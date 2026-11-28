@@ -113,6 +113,24 @@ class AcquisitionEvidenceApiTest {
     else verify(serving).search(eq("ouf:Asset"),eq(50),isNull(),any());
   }
 
+  @ParameterizedTest
+  @ValueSource(strings={PATH,ACQUISITION_PATH})
+  void emptyMediatedPostRequiresAnAdmittedReceiptEvenWithIam(String path) throws Exception {
+    boolean acquisition=ACQUISITION_PATH.equals(path);
+    byte[] empty=new byte[0];
+    http.perform(request("/udp"+path,empty).contextPath("/udp")
+        .header("Authorization","Bearer fixture-token"))
+        .andExpect(handler().handlerType(acquisition?AcquisitionEvidenceApi.class:ServingApi.class))
+        .andExpect(status().isForbidden()).andExpect(status().reason("UDP_VERIFIED_RECEIPT_REQUIRED"));
+    verify(jwtDecoder).decode("fixture-token");
+
+    String header=acquisition?ACQUISITION_HEADER:HEADER;
+    http.perform(request(path,empty).header(header,signedReceipt(path,empty)))
+        .andExpect(status().isBadRequest())
+        .andExpect(status().reason(acquisition?"UDP_ACQUISITION_QUERY_INVALID":"UDP_INVALID_SEARCH_REQUEST"));
+    verifyNoInteractions(service,serving);
+  }
+
   @Test void closedRequestIsValidatedBeforeOwnerDataAccess()throws Exception{
     String id=UUID.randomUUID().toString(),valid="{\"sourceId\":\"s\",\"runId\":\""+id+"\"}";
     for(String body:List.of("{}",valid+"{}",valid.replace("\"s\"","null"),valid.replace("\"s\"","4"),

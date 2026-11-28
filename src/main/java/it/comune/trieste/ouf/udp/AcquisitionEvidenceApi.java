@@ -14,10 +14,10 @@ public class AcquisitionEvidenceApi {
   private final AcquisitionEvidenceService service;
   public AcquisitionEvidenceApi(AcquisitionEvidenceService service){this.service=service;}
   @PostMapping(value="/acquisition",consumes="application/json",produces="application/json")
-  public Map<String,Object> read(@RequestBody byte[] raw,HttpServletRequest request){
+  public Map<String,Object> read(@RequestBody(required=false) byte[] raw,HttpServletRequest request){
     ObjectSearchReceiptFilter.requireVerifiedReceipt(request,ObjectSearchReceiptFilter.ACQUISITION_PATH);
     Query query;
-    try{if(raw.length>4096)throw invalid();
+    try{if(raw==null||raw.length>4096)throw invalid();
       var json=new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
       query=decode(json.readTree(raw));
     }catch(java.io.IOException bad){throw invalid();}
