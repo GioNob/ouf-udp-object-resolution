@@ -15,6 +15,7 @@ public class AcquisitionEvidenceApi {
   public AcquisitionEvidenceApi(AcquisitionEvidenceService service){this.service=service;}
   @PostMapping(value="/acquisition",consumes="application/json",produces="application/json")
   public Map<String,Object> read(@RequestBody byte[] raw,HttpServletRequest request){
+    ObjectSearchReceiptFilter.requireVerifiedReceipt(request,ObjectSearchReceiptFilter.ACQUISITION_PATH);
     Query query;
     try{if(raw.length>4096)throw invalid();
       var json=new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);

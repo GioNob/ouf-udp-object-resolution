@@ -17,6 +17,7 @@ public class ServingApi {
   @GetMapping("/objects") GovernedServingService.SearchPage search(@RequestParam String type,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,HttpServletRequest r){return service.search(type,pageSize,cursor,context(r));}
   // The mediated MCP request is JSON; keep the same owner-side admission and row filtering as GET.
   @PostMapping("/objects/search") GovernedServingService.SearchPage searchPost(@RequestBody JsonNode body,HttpServletRequest r){
+    ObjectSearchReceiptFilter.requireVerifiedReceipt(r,ObjectSearchReceiptFilter.PATH);
     if(body==null||!body.isObject()||body.size()>3||!body.has("type")||!body.get("type").isTextual()||body.get("type").asText().isBlank()||body.get("type").asText().length()>128||body.get("type").asText().contains("*")||body.get("type").asText().contains("%")
       ||body.has("pageSize")&&(!body.get("pageSize").canConvertToInt()||body.get("pageSize").asInt()<1||body.get("pageSize").asInt()>100)
       ||body.has("cursor")&&(!body.get("cursor").isTextual()||body.get("cursor").asText().isBlank()||body.get("cursor").asText().length()>128))
