@@ -71,7 +71,9 @@ public class GovernedServingService {
     String nextCursor=more&&!redacted?encode(rows.getLast().get("urban_object_id").toString()):null;
     boolean empty=cursor==null&&items.isEmpty();
     Integer pollAfter=publicationRef==null&&empty&&!redacted?acquisition.pollAfterSeconds(type,null,auth):null;
-    return new SearchPage(items,nextCursor,redacted,SearchOutcome.forPage(nextCursor!=null,redacted,pollAfter,empty),pollAfter,publicationRef);
+    // A visible result proves the reference through its current publication support.
+    String verifiedPublicationRef=items.isEmpty()?null:publicationRef;
+    return new SearchPage(items,nextCursor,redacted,SearchOutcome.forPage(nextCursor!=null,redacted,pollAfter,empty),pollAfter,verifiedPublicationRef);
   }
   @Transactional public Page<Map<String,Object>> relationships(UUID id,int requested,String cursor,ServingAuthorizationContext auth){return relationships(id,requested,cursor,"OUTBOUND",auth);}
   @Transactional public Page<Map<String,Object>> relationships(UUID id,int requested,String cursor,String direction,ServingAuthorizationContext auth){

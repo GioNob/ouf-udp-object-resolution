@@ -150,7 +150,7 @@ class GovernedServingRuntimeTest {
       .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(f.objectId.toString()))));
   }
 
-  @Test void postSearchAcceptsPublicationScopeWithoutFallingBackToOtherObjects()throws Exception{
+  @Test void postSearchOmitsUnverifiedPublicationRefWithoutFallingBackToOtherObjects()throws Exception{
     Fixture asset=materialize("post-scope","legacy-asset","Visible","classified",null);
     db.sql("update ouf_udp.urban_object set tenant_id='tenant-a' where urban_object_id=:id").param("id",asset.objectId).update();
     var json=new ObjectMapper();
@@ -158,9 +158,11 @@ class GovernedServingRuntimeTest {
     var body=Map.of("type","ouf:Asset","publicationRef",publicationRef,"practiceRef","practice-1");
     var response=http.perform(searchPost(json.writeValueAsString(body))
         .with(request->{it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,"reader","HUMAN",Set.of("urban.object.search"));return request;}))
-        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn();
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string(
+            org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(publicationRef)))).andReturn();
     var page=json.readTree(response.getResponse().getContentAsString());
-    assertThat(page.path("publicationRef").asText()).isEqualTo(body.get("publicationRef"));
+    assertThat(page.has("publicationRef")).isFalse();
     assertThat(page.path("items").size()).isZero();
     assertThat(page.path("outcome").asText()).isEqualTo("NO_OBJECTS");
     assertThat(page.has("practiceRef")).isFalse();
