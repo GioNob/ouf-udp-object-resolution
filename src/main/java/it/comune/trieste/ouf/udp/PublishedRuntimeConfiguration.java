@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.concurrent.*;
 import org.springframework.beans.factory.annotation.Value;
@@ -33,6 +34,16 @@ public class PublishedRuntimeConfiguration {
     var envelope=publication(ref);
     if(!source.equals(envelope.get("sourceId")))throw new IllegalStateException("UDP_API_PUBLICATION_SOURCE_MISMATCH");
     return resolve(ref,type,envelope,null);
+  }
+  Profiles resolveActiveForSource(String ref,String type,String source){
+    var envelope=read(exchange("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active",null));
+    if(!source.equals(envelope.get("sourceId")))throw invalid();
+    return resolve(ref,type,envelope,null);
+  }
+  static OffsetDateTime publicationActivatedAt(Map<String,Object> bundle){
+    if(!bundle.containsKey("activatedAt"))return null;
+    try{return OffsetDateTime.parse(text(bundle,"activatedAt"));}
+    catch(java.time.format.DateTimeParseException invalid){throw invalid();}
   }
   private Map<String,Object> publication(String ref){
     return read(exchange("/api/onboarding/v1/runtime/publications/resolve?bundleRef="+escape(ref),null));

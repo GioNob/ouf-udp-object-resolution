@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.udp;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.util.*;
@@ -14,10 +15,12 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** Real intake, claims, projections and serving. The two publication reads are fixtures. */
-@SpringBootTest(properties="ouf.udp.lake.tenant-id=default")
+@SpringBootTest(properties={"ouf.udp.lake.tenant-id=default","ouf.udp.property-provenance.enabled=true"})
 @Import(HandoffLakeCommitRuntimeTest.Config.class)
 class ApiObservationRuntimeTest {
   @Autowired JdbcClient db;
+  @Autowired ObjectMapper json;
+  @Autowired GovernedIdentityScopeLock identityScope;
   @Autowired HandoffIntakeService intake;
   @Autowired ResolutionRepository jobs;
   @Autowired ObjectResolutionService resolver;
@@ -43,7 +46,7 @@ class ApiObservationRuntimeTest {
       Set.of(ApiQuarantineService.READ,ApiQuarantineService.APPROVE,"authority.override"),"test-decision","test-correlation");
 
   @BeforeEach void setup(){
-    db.sql("truncate ouf_udp.handoff_intake,ouf_udp.urban_object restart identity cascade").update();
+    db.sql("truncate ouf_udp.handoff_intake,ouf_udp.urban_object,ouf_udp.api_property_retirement restart identity cascade").update();
     gate=mock(MaterializationReferenceGate.class);
     when(gate.verify(any())).thenReturn(true);
     config=mock(PublishedRuntimeConfiguration.class);
@@ -51,7 +54,8 @@ class ApiObservationRuntimeTest {
     var order=List.of("registry","survey","edicole","cantieri");
     var name=new UdpPorts.PropertyRule("name","name","string","OPEN",order);
     var surface=new UdpPorts.PropertyRule("surface","surface","number","OPEN",order);
-    when(config.resolveForSource(eq("bundle://road/1"),eq("ROAD"),anyString())).thenReturn(new PublishedRuntimeConfiguration.Profiles(Map.of(),identity,
+    when(config.resolveForSource(eq("bundle://road/1"),eq("ROAD"),anyString())).thenReturn(new PublishedRuntimeConfiguration.Profiles(
+        Map.of("activatedAt","2026-10-01T00:00:00Z"),identity,
         new UdpPorts.MaterializationProfile("policy://road",List.of(name,surface)),null));
     when(config.resolveForSource(eq("bundle://road/2"),eq("ROAD"),anyString())).thenReturn(new PublishedRuntimeConfiguration.Profiles(Map.of(),identity,
         new UdpPorts.MaterializationProfile("policy://road",List.of(name)),null));
@@ -870,6 +874,172 @@ class ApiObservationRuntimeTest {
         row->Map.of("name","registry-1","surface",1).equals(row.get("properties")));
     assertThat(db.sql("select count(*) from ouf_udp.property_bitemporal_interval where urban_object_id=:u and property_iri='surface' and system_to is null")
         .param("u",id).query(Integer.class).single()).isZero();
+  }
+
+  @Test void approvedBatchRetiresPropertyOfAnObjectThatIsNeverResent(){
+    UUID id=event("registry",1,false,"APPLIED");
+    var service=retirements("registry",true);
+    var command=retirement("registry");
+    assertThat(service.retire(command,null).getBody()).isEqualTo(new ApiPropertyRetirement.Result(1,true));
+    assertThat(serving.current(id,reader)).containsEntry("status","ACTIVE")
+        .containsEntry("properties",Map.of("name","registry-1"));
+    assertThat(serving.history(id,20,null,null,reader).items()).anyMatch(
+        row->Map.of("name","registry-1","surface",1).equals(row.get("properties")));
+    var revision=currentRevision(id);
+    assertThat(service.retire(command,null).getBody()).isEqualTo(new ApiPropertyRetirement.Result(0,true));
+    assertThat(currentRevision(id)).isEqualTo(revision);
+    assertThat(db.sql("select publication_ref from ouf_udp.api_retired_property_contribution").query(String.class).single())
+        .isEqualTo(command.publicationRef());
+    assertThat(db.sql("select count(*) from ouf_udp.api_handoff_outcome").query(Long.class).single()).isEqualTo(1);
+  }
+
+  @Test void approvedBatchKeepsThePropertySupportedByAnotherSource(){
+    UUID id=event("registry",1,false,"APPLIED");
+    assertThat(event("survey",2,false,"APPLIED")).isEqualTo(id);
+    var service=retirements("registry",true);
+    assertThat(service.retire(retirement("registry"),null).getBody()).isEqualTo(new ApiPropertyRetirement.Result(1,true));
+    assertThat(serving.current(id,reader)).containsEntry("properties",Map.of("name","registry-1","surface",2));
+    assertThat(db.sql("select source_id from ouf_udp.current_property_contribution where property_iri='surface'")
+        .query(String.class).single()).isEqualTo("survey");
+  }
+
+  @Test void retiringAMappedGeometryReprojectsSpatialSupportWithoutAResend(){
+    var base=config.resolveForSource("bundle://road/2","ROAD","registry");
+    var geometry=new UdpPorts.PropertyRule("geometry","geometry","json","OPEN",List.of("registry","survey"));
+    var previous=new PublishedRuntimeConfiguration.Profiles(Map.of("activatedAt","2026-10-01T00:00:00Z"),
+        base.resolution(),new UdpPorts.MaterializationProfile("policy://geometry-test",List.of(geometry)),
+        new UdpPorts.SpatialProfile("policy://geometry-test",
+            new UdpPorts.GeometryRule("geometry","EPSG:4326",4326,"test","OPEN"),List.of()));
+    when(config.resolveForSource(eq("bundle://road/3"),eq("ROAD"),anyString())).thenReturn(previous);
+    spatialEvent("registry",1,12);
+    spatialEvent("survey",1,14);
+    String current="select ST_X(g.geometry) from ouf_udp.urban_geometry_current c join ouf_udp.urban_geometry g using(geometry_revision_id)";
+    assertThat(db.sql(current).query(Double.class).single()).isEqualTo(12d);
+
+    var service=retirements("registry",false);
+    when(config.resolveActiveForSource("bundle://road/2","ROAD","registry")).thenReturn(
+        new PublishedRuntimeConfiguration.Profiles(Map.of("retiredPropertyMappings",List.of("geometry"),
+            "activatedAt","2026-10-02T00:00:00Z"),base.resolution(),base.materialization(),null));
+    var command=new ApiPropertyRetirement.Command("registry","ROAD","bundle://road/2","geometry");
+    assertThat(service.retire(command,null).getBody()).isEqualTo(new ApiPropertyRetirement.Result(1,true));
+    assertThat(db.sql(current).query(Double.class).single()).isEqualTo(14d);
+    spatialEvent("registry",2,15);
+    assertThat(db.sql(current).query(Double.class).single()).isEqualTo(14d);
+    assertThat(db.sql("select count(*) from ouf_udp.urban_geometry").query(Long.class).single()).isEqualTo(2);
+  }
+
+  @Test void delayedOriginalPublicationCannotRestoreARetiredProperty(){
+    UUID id=event("registry",1,false,"APPLIED");
+    retirements("registry",true).retire(retirement("registry"),null);
+    assertThat(event("registry",2,false,"APPLIED")).isEqualTo(id);
+    assertThat(serving.current(id,reader)).containsEntry("properties",Map.of("name","registry-2"));
+    assertThat(db.sql("select count(*) from ouf_udp.api_retired_property_contribution").query(Long.class).single()).isEqualTo(2);
+  }
+
+  @Test void aLaterApprovedPublicationCanReintroduceTheProperty(){
+    UUID id=event("registry",1,false,"APPLIED");
+    var service=retirements("registry",true);
+    service.retire(retirement("registry"),null);
+    var original=config.resolveForSource("bundle://road/1","ROAD","registry");
+    when(config.resolveForSource("bundle://road/3","ROAD","registry")).thenReturn(new PublishedRuntimeConfiguration.Profiles(
+        Map.of("activatedAt","2026-10-03T00:00:00Z"),original.resolution(),original.materialization(),null));
+    assertThat(apply(envelope("registry","EVENT",3,null,false,"v3","c",3,3),"APPLIED")).isEqualTo(id);
+    assertThat(service.retire(retirement("registry"),null).getBody()).isEqualTo(new ApiPropertyRetirement.Result(0,true));
+    assertThat(serving.current(id,reader)).containsEntry("properties",Map.of("name","registry-3","surface",3));
+  }
+
+  @Test void predecessorContributionsWithNoPublicationTimestampRemainEligible(){
+    UUID id=event("registry",1,false,"APPLIED");
+    db.sql("update ouf_udp.api_property_profile set publication_activated_at=null").update();
+    assertThat(retirements("registry",true).retire(retirement("registry"),null).getBody())
+        .isEqualTo(new ApiPropertyRetirement.Result(1,true));
+    assertThat(serving.current(id,reader)).containsEntry("properties",Map.of("name","registry-1"));
+  }
+
+  @Test void missingRetirementAuthorityDoesNotChangePublishedSupport(){
+    UUID id=event("registry",1,false,"APPLIED");
+    var service=retirements("registry",false);
+    assertThatThrownBy(()->service.retire(retirement("registry"),null)).hasMessageContaining("UDP_PROPERTY_RETIREMENT_UNVERIFIED");
+    assertThat(serving.current(id,reader)).containsEntry("properties",Map.of("name","registry-1","surface",1));
+    assertThat(db.sql("select count(*) from ouf_udp.api_property_retirement").query(Long.class).single()).isZero();
+  }
+
+  @Test void rowProvenanceUsesThePinnedMappingAndUpdatesOnceOnACorrection(){
+    stubProvenanceMapping("bundle://road/1","citation_v1");
+    stubProvenanceMapping("bundle://road/3","citation_v1");
+    var original=provenanceEvent(1,"a",1,"citation_v1","edition-1");
+    UUID id=apply(original,"APPLIED");
+    UUID initialRevision=currentRevision(id);
+    var corrected=provenanceEvent(2,"b",3,"citation_v1","edition-2");
+    assertThat(apply(corrected,"APPLIED")).isEqualTo(id);
+    assertThat(serving.current(id,reader)).containsEntry("properties",Map.of("name","unchanged","surface",1));
+    assertThat(currentRevision(id)).isNotEqualTo(initialRevision);
+    var citations=db.sql("""
+        select c.provenance_json #>> '{propertyProvenance,row,sourceUrl,sourceField}',
+          c.provenance_json #>> '{contractRefs,bundleRef}'
+        from ouf_udp.property_value v join ouf_udp.property_contribution c using(contribution_id)
+        join ouf_udp.object_revision r using(revision_id)
+        where r.urban_object_id=:u and v.property_iri='name' order by r.revision_no
+        """).param("u",id).query((rs,n)->List.of(rs.getString(1),rs.getString(2))).list();
+    assertThat(citations).containsExactly(List.of("citation_v1","bundle://road/1"),List.of("citation_v1","bundle://road/3"));
+    assertThat(intake.accept(original).duplicate()).isTrue();
+    assertThat(intake.accept(corrected).duplicate()).isTrue();
+    assertThat(db.sql("select count(*) from ouf_udp.object_revision where urban_object_id=:u")
+        .param("u",id).query(Long.class).single()).isEqualTo(2);
+  }
+
+  @Test void rowProvenanceFromADifferentMappingIsQuarantinedBeforeCanonicalWrites(){
+    stubProvenanceMapping("bundle://road/1","citation_v1");
+    var row=provenanceEvent(1,"a",1,"citation_from_other_mapping","edition-1");
+    intake.accept(row);
+    attachRawEvidence((String)row.get("handoffId"));
+    loop.tick();
+    assertThat(receipt(row)).containsEntry("failure_code","UDP_PROPERTY_PROVENANCE_UNAPPROVED").doesNotContainKey("outcome");
+    assertThat(db.sql("select count(*) from ouf_udp.property_contribution").query(Long.class).single()).isZero();
+  }
+
+  @Test void changedRowProvenanceAtTheSameSourceRevisionIsAConflict(){
+    stubProvenanceMapping("bundle://road/1","citation_v1");
+    UUID id=apply(provenanceEvent(1,"a",1,"citation_v1","edition-1"),"APPLIED");
+    UUID revision=currentRevision(id);
+    apply(provenanceEvent(1,"b",1,"citation_v1","different-edition"),"CONFLICT");
+    assertThat(currentRevision(id)).isEqualTo(revision);
+  }
+
+  private Map<String,Object> provenanceEvent(int revision,String digest,int version,String field,String edition){
+    var row=envelope("registry","EVENT",revision,null,false,"v1",digest,revision,version);
+    row.put("canonicalPayload",Map.of("code","R","name","unchanged","surface",1));
+    row.put(RowPropertyProvenance.FIELD,Map.of("version",1,"row",
+        Map.of("sourceUrl",Map.of("sourceField",field,"value","https://publication.invalid/"+edition))));
+    return row;
+  }
+
+  private void stubProvenanceMapping(String publication,String field){
+    var profile=config.resolveForSource("bundle://road/1","ROAD","registry");
+    when(config.resolveForSource(publication,"ROAD","registry")).thenReturn(new PublishedRuntimeConfiguration.Profiles(
+        Map.of("provenanceMappings",Map.of("version",1,"mappings",
+            List.of(Map.of("type","SOURCE_URL","target","ROW","sourceField",field,"accessLabel","OPEN")))),
+        profile.resolution(),profile.materialization(),null));
+  }
+
+  private UUID currentRevision(UUID object){
+    return db.sql("select current_revision_id from ouf_udp.urban_object where urban_object_id=:u")
+        .param("u",object).query(UUID.class).single();
+  }
+
+  private static ApiPropertyRetirement.Command retirement(String source){
+    return new ApiPropertyRetirement.Command(source,"ROAD","bundle://road/2","surface");
+  }
+
+  private ApiPropertyRetirement retirements(String source,boolean approved){
+    var authorization=mock(RuntimeIntakeAuthorization.class);
+    when(authorization.requireOutcomes(null,source,null)).thenReturn("default");
+    var profile=config.resolveForSource("bundle://road/2","ROAD",source);
+    Map<String,Object> bundle=approved?Map.of("retiredPropertyMappings",List.of("surface"),
+        "activatedAt","2026-10-02T00:00:00Z"):Map.of();
+    when(config.resolveActiveForSource("bundle://road/2","ROAD",source)).thenReturn(
+        new PublishedRuntimeConfiguration.Profiles(bundle,profile.resolution(),profile.materialization(),null));
+    return new ApiPropertyRetirement(db,json,tx,config,canonical,spatial,authorization,identityScope,backfill);
   }
 
   /** The candidate predicate of the V39 claim of the supported predecessor (256a0ef), verbatim. */

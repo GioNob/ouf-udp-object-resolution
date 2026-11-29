@@ -38,6 +38,8 @@ public class PublishedResolutionLoop {
       var profiles=api?configuration.resolveForSource(bundle,claim.typeCode(),
           HandoffIntakeService.text(HandoffIntakeService.object(claim.payload(),"sourceIdentity"),"sourceId"))
           :configuration.resolve(bundle,claim.typeCode());
+      var provenance=RowPropertyProvenance.approved(claim.payload(),profiles.bundle());
+      var publishedAt=api?PublishedRuntimeConfiguration.publicationActivatedAt(profiles.bundle()):null;
       gate.profilesReady(claim);
       if(!api)materializer.validatePayload(claim.payload(),profiles.materialization());
       jobs.recordMaterializationType(claim,profiles.canonicalType());
@@ -67,10 +69,13 @@ public class PublishedResolutionLoop {
           if(state.binding()!=null)state.lockTarget(profiles.canonicalType());
         }
         materializer.rememberProfile(claim.handoffId(),profiles.canonicalType(),HandoffIntakeService.text(refs,"bundleRef"),profiles.materialization());
+        var spatialProfile=profiles.spatial();
+        if(api && spatialProfile!=null && state.propertyRetired(bundle,profiles.canonicalType(),spatialProfile.geometry().sourceField(),publishedAt))
+          spatialProfile=null;
         GovernedCrsTransform.Result geometry=null;
-        if(profiles.spatial()!=null){geometry=spatial.prepare(claim.handoffId(),claim.payload(),profiles.spatial());if(!"OK".equals(geometry.status())){jobs.quarantine(claim,"UDP_SPATIAL_REVIEW_REQUIRED");return;}}
+        if(spatialProfile!=null){geometry=spatial.prepare(claim.handoffId(),claim.payload(),spatialProfile);if(!"OK".equals(geometry.status())){jobs.quarantine(claim,"UDP_SPATIAL_REVIEW_REQUIRED");return;}}
         var identity=profiles.identity();
-        if(identity!=null&&profiles.spatial()!=null){
+        if(identity!=null&&spatialProfile!=null){
           var start=spatial.futureStart(claim.payload());
           if(start!=null){jobs.awaitValidity(claim,start);return;}
         }
@@ -98,12 +103,12 @@ public class PublishedResolutionLoop {
           UUID target=identity==null?legacyDecision.targetUrbanObjectId():governedDecision.targetUrbanObjectId();
           db.sql("select urban_object_id from ouf_udp.urban_object where urban_object_id=:u for update").param("u",target).query(UUID.class).single();
           if(api && state.binding()!=null && !target.equals(state.binding()))throw new IllegalStateException("UDP_API_BINDING_DRIFT");
-          if(profiles.spatial()!=null){
-            String action=spatial.currentAction(claim.handoffId(),target,claim.payload(),profiles.spatial(),profiles.materialization(),geometry);
+          if(spatialProfile!=null){
+            String action=spatial.currentAction(claim.handoffId(),target,claim.payload(),spatialProfile,profiles.materialization(),geometry);
             if("REVIEW_REQUIRED".equals(action)){if(reactivating)state.changeBinding(false);jobs.quarantine(claim,"UDP_SPATIAL_AUTHORITY_CONFLICT");return;}
             if("FUTURE".equals(action)){if(reactivating)state.changeBinding(false);jobs.awaitValidity(claim,java.time.OffsetDateTime.parse(String.valueOf(HandoffIntakeService.object(claim.payload(),"sourceIdentity").get("validFrom"))));return;}
             if("HISTORICAL_ONLY".equals(action)){if(api){if(reactivating)state.changeBinding(false);jobs.quarantine(claim,"UDP_API_SPATIAL_VALIDITY_REVIEW");}else jobs.complete(claim);return;}
-            if("ADVANCE".equals(action))spatial.materializePrepared(claim.handoffId(),target,claim.payload(),profiles.spatial(),geometry);
+            if("ADVANCE".equals(action))spatial.materializePrepared(claim.handoffId(),target,claim.payload(),spatialProfile,geometry);
           }
           if(api){
             if(previousHistory!=null && !previousHistory.equals(target)){
@@ -121,7 +126,7 @@ public class PublishedResolutionLoop {
             state.withdrawPrevious(target);
             spatial.refreshWithdrawn(target,claim.handoffId(),profiles.materialization());
           }
-          materializer.materialize(claim.handoffId(),target,claim.payload(),profiles.materialization());
+          materializer.materialize(claim.handoffId(),target,claim.payload(),profiles.materialization(),provenance,publishedAt);
           if(identity!=null){
             // A pre-upgrade suspended NEW_OBJECT can itself have invalidated coverage.
             // Re-certify from current revisions before committing this resumed job.
@@ -144,7 +149,7 @@ public class PublishedResolutionLoop {
     }catch(PublicationAccessFailure failure){gate.transportFailure(claim,failure);
     }catch(RuntimeException failure){
       String code=Objects.toString(failure.getMessage(),"UDP_RESOLUTION_FAILED");
-      if(Set.of("UDP_API_BINDING_DRIFT","UDP_SOURCE_EPOCH_CHANGED","UDP_SPATIAL_AUTHORITY_CONFLICT","UDP_API_PUBLICATION_SOURCE_MISMATCH").contains(code))
+      if(Set.of("UDP_API_BINDING_DRIFT","UDP_SOURCE_EPOCH_CHANGED","UDP_SPATIAL_AUTHORITY_CONFLICT","UDP_API_PUBLICATION_SOURCE_MISMATCH","UDP_PROPERTY_PROVENANCE_UNAPPROVED").contains(code))
         jobs.quarantine(claim,code);
       else if(!"UDP_RESOLUTION_LEASE_LOST".equals(code))jobs.fail(claim,code);
       LOG.warn("UDP_AUTOMATIC_RESOLUTION_INCOMPLETE");

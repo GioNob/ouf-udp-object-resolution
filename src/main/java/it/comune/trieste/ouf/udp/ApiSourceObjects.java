@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.udp;
 
 import java.time.OffsetDateTime;
+import java.sql.Types;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -167,6 +168,17 @@ final class ApiSourceObjects {
 
   UUID binding(){return before==null?null:before.binding();}
   boolean upsert(){return outcome==Outcome.APPLIED || outcome==Outcome.REACTIVATED;}
+
+  boolean propertyRetired(String bundle,String canonicalType,String property,OffsetDateTime publishedAt){
+    return sql("""
+        select exists(select 1 from ouf_udp.api_property_retirement r
+          join ouf_udp.handoff_intake h on h.handoff_id=:h
+          where r.tenant_id=:tenant and r.source_id=:s and r.type_code=:t and r.canonical_type=:canonical
+            and r.publication_ref<>:bundle and r.property_iri=:property
+            and coalesce(:publishedAt<r.publication_activated_at,h.received_at<=r.verified_before))
+        """).param("canonical",canonicalType).param("bundle",bundle).param("property",property)
+        .param("publishedAt",publishedAt,Types.TIMESTAMP_WITH_TIMEZONE).query(Boolean.class).single();
+  }
 
   static UUID keyOccupant(JdbcClient db,UUID binding){
     return db.sql("""

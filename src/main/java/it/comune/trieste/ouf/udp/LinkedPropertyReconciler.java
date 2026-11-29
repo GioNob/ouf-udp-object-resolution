@@ -140,7 +140,7 @@ public final class LinkedPropertyReconciler {
     try{return Objects.equals(canonical(rule.normalizeGeometry(current)),canonical(value));}
     catch(IllegalArgumentException incompatibleHistoricalValue){return false;}
   }
-  private static Map<String,Object> evidence(Map<String,Object> row,Object original,Object normalized){var item=new LinkedHashMap<String,Object>();item.put("contributionId",row.get("contribution_id"));item.put("sourceId",row.get("source_id"));item.put("accessLabel",row.get("access_label"));item.put("originalValue",original);item.put("normalizedValue",normalized);item.put("provenance",provenance(row));return Collections.unmodifiableMap(item);}
+  private static Map<String,Object> evidence(Map<String,Object> row,Object original,Object normalized){var item=new LinkedHashMap<String,Object>();item.put("contributionId",row.get("contribution_id"));item.put("sourceId",row.get("source_id"));item.put("accessLabel",row.get("access_label"));item.put("originalValue",original);item.put("normalizedValue",normalized);item.put("provenance",RowPropertyProvenance.withoutEvidence(provenance(row)));return Collections.unmodifiableMap(item);}
   static IllegalArgumentException invalid(){return new IllegalArgumentException("UDP_PROPERTY_RECONCILIATION_PROFILE_UNSUPPORTED");}
   static IllegalArgumentException invalidValue(){return new IllegalArgumentException("UDP_PROPERTY_CONTRIBUTION_INVALID");}
 }

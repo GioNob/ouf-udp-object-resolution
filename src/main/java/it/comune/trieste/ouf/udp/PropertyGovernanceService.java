@@ -91,7 +91,7 @@ public class PropertyGovernanceService {
       auth.requireResource(capability,"object",issue.get("urban_object_id"),label,scope);auth.requireResource("urban.object.read","object",issue.get("urban_object_id"),label,scope);
       Object value=read(String.valueOf(row.get("value")),Object.class);
       if(value instanceof Map<?,?> m&&m.containsKey("geoJson")&&m.containsKey("crs"))throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_GEOMETRY_REVIEW_REQUIRED");
-      var item=new LinkedHashMap<String,Object>();item.put("contributionId",row.get("contribution_id"));item.put("sourceId",row.get("source_id"));item.put("value",value);item.put("provenance",map(String.valueOf(row.get("provenance"))));result.add(item);
+      var item=new LinkedHashMap<String,Object>();item.put("contributionId",row.get("contribution_id"));item.put("sourceId",row.get("source_id"));item.put("value",value);item.put("provenance",RowPropertyProvenance.withoutEvidence(map(String.valueOf(row.get("provenance")))));result.add(item);
     }
     return result;
   }

@@ -19,6 +19,10 @@ public class CanonicalMaterializer {
   @Transactional public Result materialize(String handoffId,UUID urbanObjectId,Map<String,Object> handoff,UdpPorts.MaterializationProfile profile){
     return materialize(handoffId,urbanObjectId,handoff,profile,false);
   }
+  @Transactional public Result materialize(String handoffId,UUID urbanObjectId,Map<String,Object> handoff,
+      UdpPorts.MaterializationProfile profile,Map<String,Object> approvedProvenance,OffsetDateTime publishedAt){
+    return materialize(handoffId,urbanObjectId,handoff,profile,false,false,null,approvedProvenance,publishedAt);
+  }
   @Transactional public Result applyAuthorityDecision(String handoffId,UUID urbanObjectId,Map<String,Object> handoff,UdpPorts.MaterializationProfile profile){
     return materialize(handoffId,urbanObjectId,handoff,profile,true);
   }
@@ -29,6 +33,19 @@ public class CanonicalMaterializer {
     materialize(handoffId,urbanObjectId,handoff,profile,false,true);
   }
   private Result materialize(String handoffId,UUID urbanObjectId,Map<String,Object> handoff,UdpPorts.MaterializationProfile profile,boolean refresh,boolean withdrawalOnly){
+    return materialize(handoffId,urbanObjectId,handoff,profile,refresh,withdrawalOnly,null,Map.of(),null);
+  }
+  @Transactional public void reprojectRetiredProperty(String originalHandoff,UUID object,Map<String,Object> original,
+      UdpPorts.MaterializationProfile profile,String property){
+    var rule=profile.properties().stream().filter(p->p.propertyIri().equals(property)).findFirst()
+        .orElseThrow(()->new IllegalStateException("UDP_PROPERTY_RETIREMENT_EVIDENCE_MISSING"));
+    var scoped=new UdpPorts.MaterializationProfile(profile.policyRef(),List.of(rule),
+        profile.bitemporalProperties().contains(property)?Set.of(property):Set.of(),profile.checkpointInterval());
+    materialize(originalHandoff,object,original,scoped,false,true,property,Map.of(),null);
+  }
+  private Result materialize(String handoffId,UUID urbanObjectId,Map<String,Object> handoff,
+      UdpPorts.MaterializationProfile profile,boolean refresh,boolean withdrawalOnly,String retiredProperty,
+      Map<String,Object> approvedProvenance,OffsetDateTime publishedAt){
     Map<String,Object> scope=db.sql("select tenant_id,canonical_type from ouf_udp.urban_object where urban_object_id=:id")
         .param("id",urbanObjectId).query().singleRow();
     identityScope.acquire(String.valueOf(scope.get("tenant_id")),String.valueOf(scope.get("canonical_type")));
@@ -42,14 +59,23 @@ public class CanonicalMaterializer {
     boolean api=handoff.containsKey("apiObservation");
     boolean retirement=api && (withdrawalOnly || "TOMBSTONE".equals(handoff.get("operation")));
     if(!refresh && !retirement)validatePayload(handoff,profile);
-    Map<String,Object> change=HandoffIntakeService.object(handoff,"changeRepresentation");String changeFingerprint=fingerprint(change);FastCurrent fast=fastCurrent(urbanObjectId);if(!api&&!refresh&&profile.properties().stream().noneMatch(r->r.reconciliation()!=null)&&changeFingerprint!=null&&fast!=null&&Objects.equals(fast.bundleRef(),HandoffIntakeService.object(handoff,"contractRefs").get("bundleRef"))&&changeFingerprint.equals(fast.changeFingerprint())){observe(handoffId,urbanObjectId,fast.revisionId(),false,fast.canonicalHash(),changeFingerprint);return new Result(fast.revisionId(),false,false);}
-    Map<String,Object> source=HandoffIntakeService.object(handoff,"sourceIdentity"),payload=HandoffIntakeService.object(handoff,"canonicalPayload"),refs=HandoffIntakeService.object(handoff,"contractRefs");String sourceId=HandoffIntakeService.text(source,"sourceId"),mode=HandoffIntakeService.text(change,"mode");OffsetDateTime observed=parse(source.get("observedAt"));Current current=current(urbanObjectId);if(!refresh)validateBase(mode,change,current);
-    if(!refresh && !retirement)contribute(handoffId,urbanObjectId,handoff,profile,payload,sourceId,observed);Map<String,Object> values=new TreeMap<>(current.values);Map<String,String> labels=new TreeMap<>(current.labels);Map<String,UUID> winners=new TreeMap<>();Map<String,Object> authority=new TreeMap<>(current.authority);Map<String,LinkedPropertyReconciler.Result> reconciled=new TreeMap<>();if(api && !refresh){
-      // Save the rules used for this observation, including policies without linked values.
-      db.sql("insert into ouf_udp.api_property_profile(handoff_id,profile) values(:h,cast(:p as jsonb)) on conflict do nothing")
-          .param("h",handoffId).param("p",write(profile)).update();
-      var affected=db.sql("select distinct c.property_iri from ouf_udp.property_contribution c join ouf_udp.api_withdrawn_support w using(handoff_id) where w.withdrawn_by=:h and c.urban_object_id=:u")
-          .param("h",handoffId).param("u",urbanObjectId).query(String.class).list();
+    Map<String,Object> change=HandoffIntakeService.object(handoff,"changeRepresentation");String changeFingerprint=retiredProperty==null?fingerprint(change):null;FastCurrent fast=fastCurrent(urbanObjectId);if(!api&&!refresh&&profile.properties().stream().noneMatch(r->r.reconciliation()!=null)&&changeFingerprint!=null&&fast!=null&&Objects.equals(fast.bundleRef(),HandoffIntakeService.object(handoff,"contractRefs").get("bundleRef"))&&changeFingerprint.equals(fast.changeFingerprint())){observe(handoffId,urbanObjectId,fast.revisionId(),false,fast.canonicalHash(),changeFingerprint);return new Result(fast.revisionId(),false,false);}
+    Map<String,Object> source=HandoffIntakeService.object(handoff,"sourceIdentity"),payload=HandoffIntakeService.object(handoff,"canonicalPayload"),refs=HandoffIntakeService.object(handoff,"contractRefs");String sourceId=HandoffIntakeService.text(source,"sourceId"),mode=HandoffIntakeService.text(change,"mode");OffsetDateTime observed=parse(source.get("observedAt"));Current current=current(urbanObjectId);if(!refresh && retiredProperty==null)validateBase(mode,change,current);
+    if(retiredProperty!=null && current.revisionId==null)throw new IllegalStateException("UDP_PROPERTY_RETIREMENT_EVIDENCE_MISSING");
+    if(api && !refresh && retiredProperty==null){
+      // The contribution fence uses the original publication's admission evidence.
+      db.sql("""
+          insert into ouf_udp.api_property_profile(handoff_id,profile,publication_activated_at)
+          values(:h,cast(:p as jsonb),:publishedAt) on conflict do nothing
+          """).param("h",handoffId).param("p",write(profile)).param("publishedAt",publishedAt,Types.TIMESTAMP_WITH_TIMEZONE).update();
+    }
+    if(!refresh && !retirement)contribute(handoffId,urbanObjectId,handoff,profile,payload,sourceId,observed,approvedProvenance);Map<String,Object> values=new TreeMap<>(current.values);Map<String,String> labels=new TreeMap<>(current.labels);Map<String,UUID> winners=new TreeMap<>();Map<String,Object> authority=new TreeMap<>(current.authority);Map<String,LinkedPropertyReconciler.Result> reconciled=new TreeMap<>();if(api && !refresh){
+      var affected=retiredProperty==null?db.sql("""
+          select distinct c.property_iri from ouf_udp.property_contribution c
+          left join ouf_udp.api_withdrawn_support w using(handoff_id)
+          left join ouf_udp.api_retired_property_contribution r using(contribution_id)
+          where c.urban_object_id=:u and (w.withdrawn_by=:h or (c.handoff_id=:h and r.contribution_id is not null))
+          """).param("h",handoffId).param("u",urbanObjectId).query(String.class).list():List.of(retiredProperty);
       var rules=new LinkedHashMap<String,UdpPorts.PropertyRule>();
       for(var rule:profile.properties())rules.put(rule.propertyIri(),rule);
       for(String iri:affected){
@@ -57,9 +83,11 @@ public class CanonicalMaterializer {
         if(!rules.containsKey(iri)){
           var retained=db.sql("""
               select pin.profile::text from ouf_udp.property_contribution c join ouf_udp.api_property_profile pin using(handoff_id)
-              left join ouf_udp.api_withdrawn_support w using(handoff_id)
-              where c.urban_object_id=:u and c.property_iri=:p and (w.handoff_id is null or w.withdrawn_by=:h)
-              order by (w.handoff_id is null) desc,c.created_at desc,c.contribution_id limit 1
+              left join ouf_udp.current_property_contribution active using(contribution_id)
+              left join ouf_udp.api_withdrawn_support w on w.handoff_id=c.handoff_id
+              where c.urban_object_id=:u and c.property_iri=:p
+                and (active.contribution_id is not null or w.withdrawn_by=:h)
+              order by (active.contribution_id is not null) desc,c.created_at desc,c.contribution_id limit 1
               """).param("u",urbanObjectId).param("p",iri).param("h",handoffId).query(String.class).optional();
           if(retained.isPresent()){
             var prior=json.convertValue(readMap(retained.get()),UdpPorts.MaterializationProfile.class);
@@ -70,18 +98,38 @@ public class CanonicalMaterializer {
       profile=new UdpPorts.MaterializationProfile(profile.policyRef(),List.copyOf(rules.values()),profile.bitemporalProperties(),profile.checkpointInterval());
     }
     selectWinners(urbanObjectId,profile,values,labels,winners,authority,reconciled);
-    if(api && !refresh)db.sql("update ouf_udp.property_bitemporal_interval set system_to=transaction_timestamp() where urban_object_id=:u and system_to is null and not jsonb_exists(cast(:v as jsonb),property_iri)")
-        .param("u",urbanObjectId).param("v",write(values)).update();
+    if(api && !refresh)db.sql("""
+        update ouf_udp.property_bitemporal_interval set system_to=transaction_timestamp()
+        where urban_object_id=:u and system_to is null and
+          (:retired is null or property_iri=:retired) and
+          (not jsonb_exists(cast(:v as jsonb),property_iri) or
+            (property_iri=:retired and exists(select 1 from ouf_udp.api_retired_property_contribution r
+              where r.contribution_id=property_bitemporal_interval.contribution_id)))
+        """).param("u",urbanObjectId).param("v",write(values)).param("retired",retiredProperty,Types.VARCHAR).update();
     recordGeometryVisibility(profile,values,winners,authority,current.authority);
-    boolean lifecycle=retirement || api && db.sql("""
+    boolean lifecycle=retiredProperty==null && (retirement || api && db.sql("""
         select exists(select 1 from ouf_udp.api_source_object where urban_object_id=:u and state='RETIRED'
           and source_id=:s and type_code=:t and source_object_id=:o)
-        """).param("u",urbanObjectId).param("s",sourceId).param("t",source.get("typeCode")).param("o",source.get("sourceObjectId")).query(Boolean.class).single();
+        """).param("u",urbanObjectId).param("s",sourceId).param("t",source.get("typeCode")).param("o",source.get("sourceObjectId")).query(Boolean.class).single());
+    if(retiredProperty!=null && current.revisionId!=null)
+      lifecycle=db.sql("""
+          select exists(select 1 from ouf_udp.property_value v
+            join ouf_udp.api_retired_property_contribution r using(contribution_id)
+            where v.revision_id=:r and v.property_iri=:p)
+          """).param("r",current.revisionId).param("p",retiredProperty).query(Boolean.class).single();
     String canonicalHash=hash(Map.of("values",values,"labels",labels)),authorityHash=hash(authority);if(!lifecycle&&canonicalHash.equals(current.canonicalHash)&&authorityHash.equals(current.authorityHash)&&datatypesMatch(current.revisionId,profile,winners)){if(recordObservation)observe(handoffId,urbanObjectId,current.revisionId,false,canonicalHash,changeFingerprint);return new Result(current.revisionId,false,false);}
     UUID revision=UUID.randomUUID();long number=db.sql("select coalesce(max(revision_no),0)+1 from ouf_udp.object_revision where urban_object_id=:u").param("u",urbanObjectId).query(Long.class).single();boolean checkpoint=current.revisionId==null||(number-1)%profile.checkpointInterval()==0;Map<String,Object> delta=checkpoint?null:delta(current.values,values);String representation=checkpoint?"FULL_CHECKPOINT":"DELTA_PATCH";
     db.sql("insert into ouf_udp.object_revision(revision_id,urban_object_id,revision_no,canonical_hash,authority_hash,authority_state,canonical_payload,access_labels,source_handoff_id,bundle_ref,semantic_publication_ref,observed_at,valid_from,valid_to,representation,base_revision_id,canonical_delta,change_fingerprint) values(:i,:u,:n,:c,:a,cast(:z as jsonb),cast(:p as jsonb),cast(:l as jsonb),:h,:b,:s,:o,:f,:t,:representation,:base,cast(:delta as jsonb),:fingerprint)")
       .param("i",revision).param("u",urbanObjectId).param("n",number).param("c",canonicalHash).param("a",authorityHash).param("z",write(authority)).param("p",checkpoint?write(values):null,Types.VARCHAR).param("l",write(labels)).param("h",handoffId).param("b",HandoffIntakeService.text(refs,"bundleRef")).param("s",HandoffIntakeService.text(refs,"semanticPublicationSetRef")).param("o",observed,Types.TIMESTAMP_WITH_TIMEZONE).param("f",parse(source.get("validFrom")),Types.TIMESTAMP_WITH_TIMEZONE).param("t",parse(source.get("validTo")),Types.TIMESTAMP_WITH_TIMEZONE).param("representation",representation).param("base",checkpoint?null:current.revisionId,Types.OTHER).param("delta",checkpoint?null:write(delta),Types.VARCHAR).param("fingerprint",changeFingerprint,Types.VARCHAR).update();
-    persistValues(revision,winners,profile,reconciled,values);if(current.revisionId!=null)db.sql("insert into ouf_udp.property_value(property_value_id,revision_id,property_iri,value_json,datatype,access_label,contribution_id,reconciliation_evidence) select gen_random_uuid(),:new,p.property_iri,p.value_json,p.datatype,p.access_label,p.contribution_id,p.reconciliation_evidence from ouf_udp.property_value p where p.revision_id=:old and jsonb_exists(cast(:retained as jsonb),p.property_iri) and not exists(select 1 from ouf_udp.property_value n where n.revision_id=:new and n.property_iri=p.property_iri)").param("new",revision).param("old",current.revisionId).param("retained",write(values)).update();bitemporal(profile,urbanObjectId,revision,winners,source,reconciled);db.sql("insert into ouf_udp.urban_object_current_state(urban_object_id,revision_id,canonical_hash,authority_hash,authority_state,canonical_payload,access_labels,change_fingerprint) values(:u,:r,:c,:a,cast(:z as jsonb),cast(:p as jsonb),cast(:l as jsonb),:f) on conflict(urban_object_id) do update set revision_id=excluded.revision_id,canonical_hash=excluded.canonical_hash,authority_hash=excluded.authority_hash,authority_state=excluded.authority_state,canonical_payload=excluded.canonical_payload,access_labels=excluded.access_labels,change_fingerprint=excluded.change_fingerprint,updated_at=transaction_timestamp()").param("u",urbanObjectId).param("r",revision).param("c",canonicalHash).param("a",authorityHash).param("z",write(authority)).param("p",write(values)).param("l",write(labels)).param("f",changeFingerprint,Types.VARCHAR).update();
+    persistValues(revision,winners,profile,reconciled,values);if(current.revisionId!=null)db.sql("insert into ouf_udp.property_value(property_value_id,revision_id,property_iri,value_json,datatype,access_label,contribution_id,reconciliation_evidence) select gen_random_uuid(),:new,p.property_iri,p.value_json,p.datatype,p.access_label,p.contribution_id,p.reconciliation_evidence from ouf_udp.property_value p where p.revision_id=:old and jsonb_exists(cast(:retained as jsonb),p.property_iri) and not exists(select 1 from ouf_udp.property_value n where n.revision_id=:new and n.property_iri=p.property_iri)").param("new",revision).param("old",current.revisionId).param("retained",write(values)).update();
+    var validitySource=source;
+    if(retiredProperty!=null && profile.bitemporalProperties().contains(retiredProperty) && winners.containsKey(retiredProperty)){
+      var validity=db.sql("select (provenance_json->'sourceIdentity')::text from ouf_udp.property_contribution where contribution_id=:id")
+          .param("id",winners.get(retiredProperty)).query(String.class).single();
+      validitySource=readMap(validity);
+    }
+    bitemporal(profile,urbanObjectId,revision,winners,validitySource,reconciled);
+    db.sql("insert into ouf_udp.urban_object_current_state(urban_object_id,revision_id,canonical_hash,authority_hash,authority_state,canonical_payload,access_labels,change_fingerprint) values(:u,:r,:c,:a,cast(:z as jsonb),cast(:p as jsonb),cast(:l as jsonb),:f) on conflict(urban_object_id) do update set revision_id=excluded.revision_id,canonical_hash=excluded.canonical_hash,authority_hash=excluded.authority_hash,authority_state=excluded.authority_state,canonical_payload=excluded.canonical_payload,access_labels=excluded.access_labels,change_fingerprint=excluded.change_fingerprint,updated_at=transaction_timestamp()").param("u",urbanObjectId).param("r",revision).param("c",canonicalHash).param("a",authorityHash).param("z",write(authority)).param("p",write(values)).param("l",write(labels)).param("f",changeFingerprint,Types.VARCHAR).update();
     db.sql("update ouf_udp.urban_object set current_revision_id=:r,revision=:n,updated_at=transaction_timestamp() where urban_object_id=:u").param("r",revision).param("n",number).param("u",urbanObjectId).update();if(recordObservation)observe(handoffId,urbanObjectId,revision,true,canonicalHash,changeFingerprint);return new Result(revision,true,false);
   }
   private static void recordGeometryVisibility(UdpPorts.MaterializationProfile profile,Map<String,Object> values,
@@ -131,11 +179,16 @@ public class CanonicalMaterializer {
         .param("g",input).param("srid",Integer.parseInt(crs.substring(5))).query(String.class).optional().orElse("");
     if(!"OK".equals(status))throw CanonicalValueType.dataError();
   }
-  private void contribute(String handoff,UUID object,Map<String,Object> envelope,UdpPorts.MaterializationProfile profile,Map<String,Object> payload,String source,OffsetDateTime observed){
+  private void contribute(String handoff,UUID object,Map<String,Object> envelope,UdpPorts.MaterializationProfile profile,
+      Map<String,Object> payload,String source,OffsetDateTime observed,Map<String,Object> approvedProvenance){
     for(var rule:profile.properties()){
       Object value;Map<String,Object> evidence;
       if(rule.reconciliation()!=null){var row=LinkedPropertyReconciler.incoming(handoff,envelope,rule);if(row==null)continue;value=rule.normalizeGeometry(LinkedPropertyReconciler.decode(row.get("value_json")));evidence=LinkedPropertyReconciler.provenance(row);}
       else {if(!payload.containsKey(rule.sourceField()))continue;value=rule.normalizeGeometry(payload.get(rule.sourceField()));evidence=provenance(handoff,envelope,rule);}
+      if(!approvedProvenance.isEmpty()){
+        evidence=new LinkedHashMap<>(evidence);
+        evidence.put(RowPropertyProvenance.FIELD,approvedProvenance);
+      }
       db.sql("insert into ouf_udp.property_contribution(contribution_id,urban_object_id,handoff_id,property_iri,value_json,value_hash,access_label,source_id,authority_rank,provenance_json,observed_at) values(gen_random_uuid(),:u,:h,:p,cast(:v as jsonb),:x,:l,:s,:a,cast(:e as jsonb),:o)").param("u",object).param("h",handoff).param("p",rule.propertyIri()).param("v",write(value)).param("x",hash(value)).param("l",rule.accessLabel()).param("s",source).param("a",rank(rule.authorityOrder(),source)).param("e",write(evidence)).param("o",observed,Types.TIMESTAMP_WITH_TIMEZONE).update();
     }
   }
@@ -165,9 +218,15 @@ public class CanonicalMaterializer {
       values.put(rule.propertyIri(),winningValue);
       labels.put(rule.propertyIri(),String.valueOf(winner.get("access_label")));
       winners.put(rule.propertyIri(),(UUID)winner.get("contribution_id"));
-      authority.put(rule.propertyIri(),Map.of("sourceId",winner.get("source_id"),"rank",winner.get("authority_rank"),
+      var state=new LinkedHashMap<String,Object>(Map.of("sourceId",winner.get("source_id"),"rank",winner.get("authority_rank"),
           "valueHash",geometry?hash(winningValue):winner.get("value_hash"),"accessLabel",winner.get("access_label"),
           "decisionRef",winner.getOrDefault("human_decision_ref",profile.policyRef())));
+      // Only a digest participates in current authority. The original evidence is confined to lineage.
+      if(winner.get("provenance") instanceof String provenanceJson){
+        Object rowEvidence=readMap(provenanceJson).get(RowPropertyProvenance.FIELD);
+        if(rowEvidence!=null)state.put("rowProvenanceHash",hash(rowEvidence));
+      }
+      authority.put(rule.propertyIri(),state);
     }
   }
   private Object contributionValue(Map<String,Object> row,UdpPorts.PropertyRule rule){

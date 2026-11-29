@@ -22,6 +22,7 @@ public class ResolutionRepository {
   }
   void validateStoredApiHandoff(Claim claim){
     contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",claim.payload());
+    RowPropertyProvenance.validateEnvelope(claim.payload());
     ApiObservation.parse(claim.payload());
   }
   @Transactional public Optional<Claim> claim(String worker,Duration lease){
