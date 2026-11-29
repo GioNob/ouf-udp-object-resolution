@@ -871,9 +871,15 @@ class ApiObservationRuntimeTest {
     obs.put("epoch","second");
     String handoff=(String)row.get("handoffId");
     intake.accept(row);loop.tick();
-    assertThat(db.sql("select state||':'||safe_failure_code from ouf_udp.materialization_job where handoff_id=:h").param("h",handoff).query(String.class).single())
-        .isEqualTo("QUARANTINED:UDP_SOURCE_EPOCH_CHANGED");
-    assertThat(intake.handoff(handoff)).doesNotContainKey("outcome");
+    assertThat(db.sql("""
+        select state,safe_failure_code,api_delta_quarantine_code
+          from ouf_udp.materialization_job where handoff_id=:h
+        """).param("h",handoff).query().singleRow())
+        .containsEntry("state","QUARANTINED")
+        .containsEntry("safe_failure_code",null)
+        .containsEntry("api_delta_quarantine_code","UDP_SOURCE_EPOCH_CHANGED");
+    assertThat(intake.handoff(handoff)).containsEntry("state","QUARANTINED")
+        .containsEntry("failure_code","UDP_SOURCE_EPOCH_CHANGED").doesNotContainKey("outcome");
     assertThat(db.sql("select last_revision from ouf_udp.api_source_object").query(Long.class).single()).isOne();
     assertThat(serving.current(id,reader).get("properties")).isEqualTo(Map.of("name","registry-1","surface",1));
   }
