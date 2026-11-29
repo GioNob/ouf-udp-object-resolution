@@ -20,6 +20,8 @@ jobs:
             revision: 256a0ef3e108cf95210d123eb2db248887e4e18f
           - schema: '42'
             revision: 149f9aa8f6481ffe2dedc0c98bdf7e0a4dc4ae78
+          - schema: '43'
+            revision: 2d91db1f96773e36d67de6bf160b1d89d96786db
     env:
       PREDECESSOR: ${{ matrix.schema == '39' && inputs.predecessor || matrix.revision }}
       PREDECESSOR_SCHEMA: ${{ matrix.schema }}

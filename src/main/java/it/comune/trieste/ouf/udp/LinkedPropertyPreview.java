@@ -34,8 +34,11 @@ final class LinkedPropertyPreview {
         UUID choice=selected.isEmpty()?null:top.stream().filter(r->PropertyEvidence.item(r).equals(selected.orElseThrow())).map(r->(UUID)r.get("contribution_id")).findFirst().orElse(null);
         var result=LinkedPropertyReconciler.reconcile(rows,rule,current.get(rule.propertyIri()),now,choice);
         var property=new LinkedHashMap<String,Object>();property.put("available",true);property.put("currentValue",current.get(rule.propertyIri()));property.put("incomingValue",HandoffIntakeService.object(envelope,"canonicalPayload").get(rule.sourceField()));property.put("proposedValue",result.value());property.put("status",result.status());property.put("conflict","CONFLICT".equals(result.status()));property.put("rule",rule);property.put("members",result.members());property.put("evidenceHash",result.evidenceHash());
-        // All source rows remain inspectable, even when a lower priority does not win.
-        property.put("contributions",rows.stream().map(r->Map.of("sourceId",r.get("source_id"),"accessLabel",r.get("access_label"),"provenance",LinkedPropertyReconciler.provenance(r),"valueJson",r.get("value_json"))).toList());
+        // Resolution review has no source-lineage grant. The property lineage endpoint
+        // applies the source and column policy to ROW evidence.
+        property.put("contributions",rows.stream().map(row->Map.of(
+            "sourceId",row.get("source_id"),"accessLabel",row.get("access_label"),"valueJson",row.get("value_json"),
+            "provenance",RowPropertyProvenance.withoutEvidence(LinkedPropertyReconciler.provenance(row)))).toList());
         properties.put(rule.propertyIri(),property);
       }
       var result=new LinkedHashMap<String,Object>();result.put("available",true);result.put("policyRef",profile.policyRef());result.put("currentRevision",state.getFirst().get("revision_id"));result.put("properties",properties);return result;

@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const [phase, objectId] = process.argv.slice(2);
+const predecessorSupportsDelta = process.env.PREDECESSOR_SCHEMA === '43';
 const directory = process.env.FIXTURE_DIR;
 const bearer = readFileSync(join(directory, 'bearer'), 'utf8');
 const refs = JSON.parse(readFileSync(join(directory, 'contract-refs.json')));
@@ -65,6 +66,12 @@ async function materialize(id, value, code = 'ci-row', sourceObjectId = code, ob
     payload.apiObservation = {schema: 'ouf.api-observation.v1', kind: 'EVENT', epoch: 'one',
       renderedSchemaVersion: '1', itemSha256: contentHash.slice(7), generation: null, snapshotAt: null};
   }
+  if (id === 'pending-api' && predecessorSupportsDelta) {
+    payload.propertyProvenance = {version: 1, row: {
+      sourceUrl: {value: 'https://citation.invalid/row', sourceField: 'citation'},
+      consultedOn: {value: '2026-02-28', sourceField: 'consultation'}
+    }};
+  }
   const receipt = await api(handoffs, payload);
   assert.deepEqual(receipt, {durable: true, duplicate: false, receiptRef: 'udp://handoffs/' + id});
   const entry = {upload, raw, payload, receipt};
@@ -99,8 +106,8 @@ switch (phase) {
     }
     break;
   case 'admit':
-    state.admitted = await materialize('return-api', 'third', 'return-row', 'return-row', true, false);
-    assert.equal(await checkProcessed(state.admitted), false);
+    state.admitted = await materialize('return-api', 'third', 'return-row', 'return-row', true, predecessorSupportsDelta);
+    assert.equal(await checkProcessed(state.admitted), predecessorSupportsDelta);
     break;
   case 'resume': {
     for (const entry of [state.pending, state.admitted]) {
@@ -118,7 +125,7 @@ switch (phase) {
     assert.equal(await checkProcessed(state.changed), true);
     assert.equal(await checkProcessed(state.restored), true);
     await retry(state.api);
-    await retry(state.pending);
+    if (!predecessorSupportsDelta) await retry(state.pending);
     assert.equal(await checkProcessed(state.pending), false);
     const path = '/api/udp/v1/objects/' + objectId;
     const current = await api(path);

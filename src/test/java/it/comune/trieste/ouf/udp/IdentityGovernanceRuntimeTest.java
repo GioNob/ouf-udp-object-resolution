@@ -240,6 +240,37 @@ class IdentityGovernanceRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.resolution_review_package_confirmation").query(Long.class).single()).isZero();
   }
 
+  @Test void issueReaderCannotSeeRowProvenanceInAConflictingPropertyPreview(){
+    UUID selected=seedCandidate("provenance-A","same");
+    seedCandidate("provenance-B","same");
+    String citation="https://citation.invalid/review";
+    String consultation="2026-02-28";
+    var seed=handoff("provenance-seed","prior","Existing");
+    intake.accept(seed);
+    var ordinary=new UdpPorts.MaterializationProfile("authority://comparison",
+        List.of(new UdpPorts.PropertyRule("name","name","string","OPEN",List.of())));
+    var rowEvidence=Map.<String,Object>of("version",1,"row",Map.of(
+        "sourceUrl",Map.of("value",citation,"sourceField","citation","scope","ROW","accessLabel","RESTRICTED"),
+        "consultedOn",Map.of("value",consultation,"sourceField","consultation","scope","ROW","accessLabel","OPEN")));
+    materializer.materialize("provenance-seed",selected,seed,ordinary,rowEvidence,null);
+    assertThat(db.sql("select provenance_json::text from ouf_udp.property_contribution where handoff_id='provenance-seed'")
+        .query(String.class).single()).contains(citation,consultation);
+
+    var incoming=handoff("provenance-incoming","incoming","same");
+    intake.accept(incoming);
+    resolution.resolve("provenance-incoming",incoming,new UdpPorts.ResolutionProfile(
+        "ATTRIBUTE_EXACT","1","policy://resolution/1","ouf:Road","identity","name"));
+    var linked=new UdpPorts.MaterializationProfile(LinkedPropertyReconciler.POLICY,List.of(
+        new UdpPorts.PropertyRule("name","name","string","OPEN",List.of(),
+            new LinkedPropertyReconciler.Rule(LinkedPropertyReconciler.POLICY,"SINGLE","EXACT_TYPED",1,"UNBOUNDED",null,null))));
+    materializer.rememberProfile("provenance-incoming","ouf:Road","bundle://1",linked);
+    var actor=new TrustedHumanContext("HUMAN","reviewer","default",Set.of("resolution.issue.read"),
+        "authz://comparison","comparison");
+    var preview=packages.prepare(actor).issues().getFirst().propertyPreviews().get(selected.toString());
+    assertThat(String.valueOf(preview)).contains("status=CONFLICT","handoff://provenance-seed")
+        .doesNotContain(RowPropertyProvenance.FIELD,citation,consultation);
+  }
+
   @Test void comparisonChangesInvalidateConfirmationAndForeignCandidateFieldsAreNeverExposed(){
     UUID selected=seedCandidate("comparison-A","same");seedCandidate("comparison-B","same");
     var seed=handoff("comparison-seed","seed","Teatro destinazione");intake.accept(seed);

@@ -306,7 +306,8 @@ public class ApiQuarantineService {
 
   private Job job(UUID id, String tenant, boolean lock) {
     return db.sql("""
-        select j.job_id,j.state_version,j.state,j.safe_failure_code,h.handoff_id,h.source_id,h.ingestion_run_id,
+        select j.job_id,j.state_version,j.state,coalesce(j.api_provenance_quarantine_code,j.safe_failure_code),
+          h.handoff_id,h.source_id,h.ingestion_run_id,
           h.type_code,l.access_label,h.payload_json#>>'{apiObservation,epoch}' epoch
         from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
         join ouf_udp.lake_object l on l.lake_object_id=coalesce(h.raw_lake_object_id,h.source_raw_lake_object_id)

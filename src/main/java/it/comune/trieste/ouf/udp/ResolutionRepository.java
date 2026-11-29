@@ -11,7 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Repository
 public class ResolutionRepository {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.lake.tenant-id:}") private String tenant = "";
-  private static final String CURRENT_CLAIM="job_id=:j and handoff_id=:handoff and state='RUNNING' and claimed_by=:w and state_version=:v and coalesce(api_delta_dispatch_at,lease_until)>clock_timestamp()";
+  private static final String CURRENT_CLAIM="job_id=:j and handoff_id=:handoff and state='RUNNING' and claimed_by=:w and state_version=:v and coalesce(api_provenance_dispatch_at,api_delta_dispatch_at,lease_until)>clock_timestamp()";
   private final JdbcClient db;
   private final ObjectMapper json;
   private final FrozenContractValidator contracts;
@@ -36,12 +36,13 @@ public class ResolutionRepository {
         with candidate as (
           select j.job_id from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
           where (:published and j.api_semantics and (
-              (j.state in ('PAUSED','RUNNING') and j.api_delta_dispatch_at<=transaction_timestamp())
-              or (j.state='QUARANTINED' and j.safe_failure_code='UDP_EVENT_CONFLICT'
+              (j.state in ('PAUSED','RUNNING') and (j.api_delta_dispatch_at<=transaction_timestamp()
+                or j.api_provenance_dispatch_at<=transaction_timestamp()))
+              or (j.state='QUARANTINED' and coalesce(j.api_provenance_quarantine_code,j.safe_failure_code)='UDP_EVENT_CONFLICT'
                 and not exists(select 1 from ouf_udp.api_handoff_outcome a where a.handoff_id=h.handoff_id)
                 and exists(select 1 from ouf_udp.api_conflict_resolution r join ouf_udp.api_handoff_outcome a using(handoff_id)
                   where a.tenant_id=j.api_tenant_id and a.source_id=h.source_id))
-              or (j.state='QUARANTINED' and j.safe_failure_code='UDP_SOURCE_EPOCH_CHANGED'
+              or (j.state='QUARANTINED' and coalesce(j.api_provenance_quarantine_code,j.safe_failure_code)='UDP_SOURCE_EPOCH_CHANGED'
                 and exists(select 1 from ouf_udp.api_epoch_transition e
                   where e.tenant_id=coalesce(j.api_tenant_id,(select l.tenant_id from ouf_udp.lake_object l
                     where l.lake_object_id=coalesce(h.raw_lake_object_id,h.source_raw_lake_object_id)
@@ -65,12 +66,14 @@ public class ResolutionRepository {
         update ouf_udp.materialization_job j set state='RUNNING',state_version=state_version+1,claimed_by=:w,
           lease_until=transaction_timestamp()+(:m*interval '1 millisecond'),attempts=attempts+1,updated_at=transaction_timestamp(),
           api_delta_dispatch_at=case when j.api_semantics then transaction_timestamp()+(:m*interval '1 millisecond') end,
+          api_provenance_dispatch_at=case when j.api_semantics and jsonb_exists(h.payload_json,'propertyProvenance')
+            then transaction_timestamp()+(:m*interval '1 millisecond') end,
           safe_failure_code=case when j.api_semantics and (j.state='QUARANTINED'
             or j.safe_failure_code in ('UDP_EVENT_CONFLICT','UDP_SOURCE_EPOCH_CHANGED'))
             then null else j.safe_failure_code end
         from candidate c,ouf_udp.handoff_intake h where j.job_id=c.job_id and h.handoff_id=j.handoff_id
         returning j.job_id,j.handoff_id,h.type_code,h.payload_json::text,j.integrity_baseline_hash,j.integrity_attempts,
-          j.state_version,j.updated_at,coalesce(j.api_delta_dispatch_at,j.lease_until)
+          j.state_version,j.updated_at,coalesce(j.api_provenance_dispatch_at,j.api_delta_dispatch_at,j.lease_until)
         """)
       .param("tenant",tenant).param("published",published).param("w",worker).param("m",lease.toMillis()).query((r,n)->new Claim(r.getObject(1,UUID.class),r.getString(2),r.getString(3),read(r.getString(4)),worker,r.getString(5),r.getInt(6),r.getLong(7),r.getTimestamp(8).toInstant(),r.getTimestamp(9).toInstant())).optional();
   }

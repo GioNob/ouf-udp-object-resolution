@@ -84,6 +84,7 @@ start(){
     -e OUF_AUTHORIZATION_BUNDLE_VERSION=1 -e OUF_AUTHORIZATION_BUNDLE_SHA256="$(sha256sum "$FIXTURE_DIR/policy.json" | cut -d' ' -f1)" \
     -v "$FIXTURE_DIR/policy.json:/tmp/policy.json:ro" -v "$FIXTURE_DIR/gateway-token:/tmp/gateway-token:ro" \
     -e OUF_UDP_EXECUTION_ENABLED=true -e OUF_UDP_EXECUTION_GATEWAY_URL=http://127.0.0.1:18083 \
+    -e OUF_UDP_PROPERTY_PROVENANCE_ENABLED=true \
     -e OUF_UDP_EXECUTION_TOKEN_FILE=/tmp/gateway-token "udp-return:$sha" \
     '--spring.flyway.ignore-migration-patterns=*:future' "--ouf.udp.execution.initial-delay-ms=${4:-1000}" >/dev/null
   for attempt in {1..120}; do
@@ -204,17 +205,27 @@ history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
 test "$(sql "select attempts from ouf_udp.materialization_job where handoff_id='pending-api'")" = 0
 test "$(sql "select count(*) from ouf_udp.api_handoff_outcome where handoff_id='pending-api'")" = 0
-# Both predecessors can admit an API handoff while the candidate owns dispatch.
+# V43 can dispatch legacy API jobs while the provenance job stays fenced.
 node scripts/ci/predecessor-scenario.mjs admit
 case "$PREDECESSOR_SCHEMA" in
-  39) expected_tenant_null=true ;;
-  42) expected_tenant_null=false ;;
+  39) expected_job=PAUSED:0:true:true ;;
+  42) expected_job=PAUSED:0:true:false ;;
+  43) expected_job=SUCCEEDED:1:true:false
+      test "$(sql "select state||':'||attempts from ouf_udp.materialization_job where handoff_id='pending-api'")" = PAUSED:0
+      test "$(sql "select count(*) from ouf_udp.property_contribution where handoff_id='pending-api'")" = 0 ;;
   *) exit 1 ;;
 esac
 test "$(sql "select state||':'||attempts||':'||api_semantics||':'||(api_tenant_id is null) from ouf_udp.materialization_job
-  where handoff_id='return-api'")" = "PAUSED:0:true:$expected_tenant_null"
+  where handoff_id='return-api'")" = "$expected_job"
 stop
 start "$candidate" "$CANDIDATE_SCHEMA"
 node scripts/ci/predecessor-scenario.mjs resume
+if [[ "$PREDECESSOR_SCHEMA" == 43 ]]; then
+  test "$(sql "select state||':'||attempts from ouf_udp.materialization_job where handoff_id='pending-api'")" = SUCCEEDED:1
+  test "$(sql "select count(*) from ouf_udp.property_contribution where handoff_id='pending-api'")" = 1
+  test "$(sql "select provenance_json#>>'{propertyProvenance,row,sourceUrl,value}',
+    provenance_json#>>'{propertyProvenance,row,consultedOn,value}' from ouf_udp.property_contribution
+    where handoff_id='pending-api'")" = 'https://citation.invalid/row|2026-02-28'
+fi
 sql "select handoff_id,outcome from ouf_udp.api_handoff_outcome order by position" > "$evidence/api-outcomes.txt"
 echo "PASS: extension intake, fenced API jobs admitted before and during rollback, V${CANDIDATE_SCHEMA} resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries" > "$evidence/result.txt"

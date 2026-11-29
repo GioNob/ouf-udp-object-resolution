@@ -56,3 +56,51 @@ begin
 end $$;
 create trigger fence_late_retired_property after insert on ouf_udp.property_contribution
   for each row execute function ouf_udp.fence_late_retired_property();
+
+-- V43 can still run on this schema. Only V44 can dispatch jobs carrying ROW provenance.
+alter table ouf_udp.materialization_job
+  add column api_provenance_dispatch_at timestamptz,
+  add column api_provenance_quarantine_code text;
+create index api_provenance_dispatch_due on ouf_udp.materialization_job(api_provenance_dispatch_at)
+  where api_provenance_dispatch_at is not null;
+
+create function ouf_udp.fence_api_provenance_dispatch() returns trigger language plpgsql as $$
+begin
+  if not new.api_semantics or not exists (
+    select 1 from ouf_udp.handoff_intake where handoff_id=new.handoff_id
+      and jsonb_exists(payload_json,'propertyProvenance')
+  ) then return new; end if;
+
+  if tg_op='UPDATE' and new.state='RUNNING'
+      and (old.state<>'RUNNING' or new.attempts<>old.attempts)
+      and new.api_provenance_dispatch_at is not distinct from old.api_provenance_dispatch_at then
+    return null;
+  end if;
+  if new.state in ('PAUSED','RUNNING') then
+    new.api_provenance_dispatch_at:=coalesce(new.api_delta_dispatch_at,new.api_provenance_dispatch_at);
+  else
+    new.api_provenance_dispatch_at:=null;
+  end if;
+  new.api_delta_dispatch_at:=null;
+
+  -- V43 also selects these two quarantine codes without consulting its dispatch clock.
+  if new.state='QUARANTINED' and new.safe_failure_code in ('UDP_EVENT_CONFLICT','UDP_SOURCE_EPOCH_CHANGED') then
+    new.api_provenance_quarantine_code:=new.safe_failure_code;
+    new.safe_failure_code:='UDP_PROPERTY_PROVENANCE_REQUIRES_V44';
+  elsif new.state<>'QUARANTINED' or new.safe_failure_code is distinct from 'UDP_PROPERTY_PROVENANCE_REQUIRES_V44' then
+    new.api_provenance_quarantine_code:=null;
+  end if;
+  return new;
+end $$;
+-- Runs after api_rev4_dispatch, which receives the older dispatch clocks.
+create trigger api_rev5_provenance_dispatch before insert or update on ouf_udp.materialization_job
+  for each row execute function ouf_udp.fence_api_provenance_dispatch();
+
+update ouf_udp.materialization_job j
+  set state='PAUSED',state_version=state_version+1,claimed_by=null,lease_until=null,
+      next_integrity_check_at=transaction_timestamp(),updated_at=transaction_timestamp()
+  from ouf_udp.handoff_intake h where h.handoff_id=j.handoff_id and j.api_semantics and j.state='RUNNING'
+    and jsonb_exists(h.payload_json,'propertyProvenance');
+update ouf_udp.materialization_job j set api_delta_dispatch_at=api_delta_dispatch_at
+  from ouf_udp.handoff_intake h where h.handoff_id=j.handoff_id and j.api_semantics
+    and j.state in ('PAUSED','QUARANTINED') and jsonb_exists(h.payload_json,'propertyProvenance');

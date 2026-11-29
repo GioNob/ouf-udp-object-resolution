@@ -38,6 +38,12 @@ const bundle = {bundleId: 'ci-publication', bundleVersion: '1', semanticReferenc
   semanticMapping: {sourceType, targetClasses: [{classIri: binding.semanticId}], propertyMappings: [{targetPropertyIri: 'name'}]},
   dataAccessPolicies: [{scope: 'PROPERTY', target: 'name', label: 'OPEN'}],
   extractionProfile: {runtime: {execution, udp: {resolution, materialization}}}};
+if (process.env.PREDECESSOR_SCHEMA === '43') {
+  bundle.provenanceMappings = {version: 1, mappings: [
+    {sourceField: 'citation', type: 'SOURCE_URL', target: 'ROW', accessLabel: 'RESTRICTED'},
+    {sourceField: 'consultation', type: 'CONSULTED_ON', target: 'ROW', accessLabel: 'OPEN'}
+  ]};
+}
 function sorted(value) {
   if (Array.isArray(value)) return value.map(sorted);
   if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])]));

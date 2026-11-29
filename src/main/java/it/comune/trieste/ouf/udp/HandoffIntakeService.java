@@ -55,7 +55,7 @@ public class HandoffIntakeService {
           coalesce((select outcome from ouf_udp.api_conflict_resolution r where r.handoff_id=h.handoff_id),
             (select outcome from ouf_udp.api_handoff_outcome a where a.handoff_id=h.handoff_id)) as outcome,
           j.job_id,j.state job_state,j.api_semantics,
-          j.safe_failure_code job_code,
+          coalesce(j.api_provenance_quarantine_code,j.safe_failure_code) job_code,
         """+SemanticReferenceFailure.RETAINED_DETAIL_SQL+"""
           reference_failure from ouf_udp.handoff_intake h left join ouf_udp.materialization_job j using(handoff_id)
           where h.handoff_id=:id and (j.api_semantics is not true or coalesce(j.api_tenant_id,:tenant)=:tenant)
