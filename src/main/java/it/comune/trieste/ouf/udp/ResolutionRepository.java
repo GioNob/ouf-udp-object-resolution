@@ -29,13 +29,19 @@ public class ResolutionRepository {
                 and exists(select 1 from ouf_udp.api_conflict_resolution r join ouf_udp.api_handoff_outcome a using(handoff_id)
                   where a.tenant_id=j.api_tenant_id and a.source_id=h.source_id))
               or (j.state='QUARANTINED' and j.safe_failure_code='UDP_SOURCE_EPOCH_CHANGED'
-                and exists(select 1 from ouf_udp.api_epoch_transition e join ouf_udp.api_quarantine_decision d using(decision_id)
-                  where e.tenant_id=j.api_tenant_id and e.source_id=h.source_id
-                    and e.accepted_epoch=h.payload_json#>>'{apiObservation,epoch}' and j.updated_at<=d.decided_at
+                and exists(select 1 from ouf_udp.api_epoch_transition e
+                  where e.tenant_id=coalesce(j.api_tenant_id,(select l.tenant_id from ouf_udp.lake_object l
+                    where l.lake_object_id=coalesce(h.raw_lake_object_id,h.source_raw_lake_object_id)
+                      and l.source_id=h.source_id and l.type_code=h.type_code and l.tier='RAW'))
+                    and e.source_id=h.source_id
+                    and e.accepted_epoch=h.payload_json#>>'{apiObservation,epoch}'
                     and not exists(select 1 from ouf_udp.api_epoch_transition next where next.tenant_id=e.tenant_id
                       and next.source_id=e.source_id and next.previous_epoch=e.accepted_epoch))))
             and not exists(select 1 from ouf_udp.api_source_block b
-              where b.source_id=h.source_id and b.tenant_id=j.api_tenant_id))
+              where b.source_id=h.source_id and b.tenant_id=j.api_tenant_id
+                and (b.evidence_handoff<>h.handoff_id or not exists(
+                  select 1 from ouf_udp.api_quarantine_decision d where d.handoff_id=b.evidence_handoff
+                    and d.tenant_id=b.tenant_id and d.action='ACCEPT_INCOMING'))))
           or (not j.api_semantics and (j.state='READY' or (j.state='RUNNING' and j.lease_until<transaction_timestamp())
             or (j.state='PAUSED' and j.next_integrity_check_at<=transaction_timestamp())))
           order by j.created_at for update of j skip locked limit 1

@@ -18,6 +18,7 @@ final class ApiSourceObjects {
   ApiObservation.State before;
   Outcome outcome;
   private UUID previousHistoryTarget;
+  private UUID conflictDecision;
   private boolean newHistory;
 
   ApiSourceObjects(JdbcClient db, String tenant, ResolutionRepository.Claim claim) {
@@ -52,8 +53,16 @@ final class ApiSourceObjects {
     // Serialize outcome positions in commit order within each authorized pagination scope.
     String tenant=(String)args.get("tenant"),source=(String)args.get("s");
     ApiQuarantineService.lockSource(db,tenant,source);
-    if(sql("select 1 from ouf_udp.api_source_block where tenant_id=:tenant and source_id=:s")
-        .query(Integer.class).optional().isPresent())return false;
+    var block=sql("""
+        select d.decision_id from ouf_udp.api_source_block b
+        left join ouf_udp.api_quarantine_decision d on d.handoff_id=b.evidence_handoff
+          and d.handoff_id=:h and d.tenant_id=b.tenant_id and d.action='ACCEPT_INCOMING'
+        where b.tenant_id=:tenant and b.source_id=:s
+        """).query().listOfRows();
+    if(!block.isEmpty()){
+      conflictDecision=(UUID)block.getFirst().get("decision_id");
+      if(conflictDecision==null)return false;
+    }
     String currentEpoch=ApiQuarantineService.currentEpoch(db,tenant,source);
     if(currentEpoch!=null && !observation.epoch().equals(currentEpoch))
       throw new IllegalStateException("UDP_SOURCE_EPOCH_CHANGED");
@@ -68,6 +77,16 @@ final class ApiSourceObjects {
           (UUID)row.get("urban_object_id"));
     }
     if(newHistory && observation.operation().equals("UPSERT"))before=null;
+    if(conflictDecision!=null){
+      if(before==null || before.revision()!=observation.revision())
+        throw new IllegalStateException("UDP_API_BINDING_DRIFT");
+      if(observation.operation().equals("TOMBSTONE"))
+        outcome=before.retiredBy()==null?Outcome.RETIRED:Outcome.DUPLICATE;
+      else if(before.retiredBy()!=null && before.binding()!=null)
+        outcome=Outcome.REACTIVATED;
+      else outcome=Outcome.APPLIED;
+      return true;
+    }
     boolean absence=observation.kind().equals("ABSENCE");
     String epochs="""
         with recursive history(epoch) as (
@@ -118,7 +137,7 @@ final class ApiSourceObjects {
           where e.tenant_id=:tenant and e.source_id=:s and a.type_code=:t and a.source_object_id=:o
             and a.state->>'epoch'=:oldEpoch)
         """).query(Boolean.class).single();
-    if(!newHistory)throw new IllegalStateException("UDP_SOURCE_EPOCH_CHANGED");
+    if(!newHistory)throw new IllegalStateException("UDP_API_BINDING_DRIFT");
     previousHistoryTarget=(UUID)old.get("urban_object_id");
     if(previousHistoryTarget!=null){
       args.put("oldTarget",previousHistoryTarget);
@@ -219,6 +238,12 @@ final class ApiSourceObjects {
       sql("update ouf_udp.api_source_object set generation=greatest(generation,:gen) where "+KEY).update();
     } else if(outcome==Outcome.DUPLICATE && before!=null && before.retiredBy()!=null && observation.operation().equals("TOMBSTONE")) {
       sql("update ouf_udp.api_source_object set last_revision=greatest(last_revision,:rev) where "+KEY).update();
+    }
+    if(conflictDecision!=null){
+      String handoff=(String)args.get("h");
+      ApiQuarantineService.appendConflictResult(db,handoff,conflictDecision,handoff,outcome.name(),target);
+      ApiQuarantineService.releaseConflict(db,(String)args.get("tenant"),(String)args.get("s"),handoff);
+      return;
     }
     sql("""
         insert into ouf_udp.api_handoff_outcome(handoff_id,tenant_id,source_id,type_code,source_object_id,ingestion_run_id,

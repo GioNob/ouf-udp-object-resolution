@@ -18,6 +18,12 @@ public class ApiQuarantineService {
   static final String READ = "resolution.issue.read";
   static final String APPROVE = "resolution.match.approve";
   static final String KEY_COLLISION = "UDP_API_REACTIVATION_KEY_OCCUPIED";
+  private static final String STALE_WITHDRAWAL = """
+      (jsonb_exists(i.evidence_json,'withdrawalCandidates') and not exists(
+        select 1 from ouf_udp.urban_geometry_role_current g where g.urban_object_id=i.source_object_id
+          and g.geometry_role=i.evidence_json->>'geometryRole'
+          and g.geometry_revision_id=(i.evidence_json->>'currentGeometryRevision')::uuid))
+      """;
   private final JdbcClient db;
 
   public ApiQuarantineService(JdbcClient db) {
@@ -92,10 +98,16 @@ public class ApiQuarantineService {
 
     switch (command.action()) {
       case "KEEP_PRIOR", "ACCEPT_INCOMING" -> {
-        String chosen="KEEP_PRIOR".equals(command.action())?evidence.prior():job.handoff();
-        appendConflictResult(db, job.handoff(), command.decisionId(), chosen, evidence.target());
-        releaseConflict(db, job.tenant(), job.source(), job.handoff());
-        transition(job, true);
+        boolean incoming = "ACCEPT_INCOMING".equals(command.action());
+        if (incoming && conflictAffectsCurrentRevision(job)) {
+          // The published worker releases the source block when its effects and outcome commit.
+          transition(job, false);
+        } else {
+          String chosen = incoming ? job.handoff() : evidence.prior();
+          appendConflictResult(db, job.handoff(), command.decisionId(), chosen, "SUPERSEDED", evidence.target());
+          releaseConflict(db, job.tenant(), job.source(), job.handoff());
+          transition(job, true);
+        }
       }
       case "SAME_HISTORY", "NEW_HISTORY" -> {
         acceptEpoch(job, command);
@@ -110,7 +122,14 @@ public class ApiQuarantineService {
           throw error(HttpStatus.CONFLICT,"UDP_API_REACTIVATION_KEY_OCCUPIED");
         transition(job, false);
       }
-      case "REASSESS_WITHDRAWAL" -> transition(job, false);
+      case "REASSESS_WITHDRAWAL" -> {
+        db.sql("""
+            update ouf_udp.spatial_resolution_issue i set state='SUPERSEDED'
+            where i.handoff_id=:h and i.state='OPEN' and i.reason_code='SPATIAL_AUTHORITY_CONFLICT' and
+            """ + STALE_WITHDRAWAL).param("h",job.handoff()).update();
+        if (!choices(job).contains(command.action())) throw stale();
+        transition(job, false);
+      }
       default -> throw stale();
     }
     db.sql("""
@@ -146,7 +165,7 @@ public class ApiQuarantineService {
     String previous = currentEpoch(db, job.tenant(), job.source());
     if (previous == null || !previous.equals(command.expectedPreviousEpoch()) || previous.equals(job.epoch()) || db.sql("""
         select exists(select 1 from ouf_udp.api_epoch_transition where tenant_id=:t and source_id=:s
-          and previous_epoch=:next)
+          and previous_epoch=:next) or exists(select 1 from ouf_udp.api_source_block where tenant_id=:t and source_id=:s)
         """).param("t",job.tenant()).param("s",job.source()).param("next",job.epoch()).query(Boolean.class).single())
       throw stale();
     boolean same = "SAME_HISTORY".equals(command.action());
@@ -172,14 +191,17 @@ public class ApiQuarantineService {
   private List<String> choices(Job job) {
     if (!"QUARANTINED".equals(job.state())) return List.of();
     return switch (Objects.toString(job.code(),"")) {
-      case "UDP_EVENT_CONFLICT" -> conflictChoices(job);
+      case "UDP_EVENT_CONFLICT" -> db.sql("""
+          select 1 from ouf_udp.api_source_block where tenant_id=:t and source_id=:s and evidence_handoff=:h
+          """).param("t",job.tenant()).param("s",job.source()).param("h",job.handoff()).query(Integer.class).optional()
+          .map(block -> List.of("KEEP_PRIOR","ACCEPT_INCOMING")).orElseGet(List::of);
       case "UDP_SOURCE_EPOCH_CHANGED" -> Objects.equals(job.epoch(), currentEpoch(db, job.tenant(), job.source()))
           ? List.of() : List.of("SAME_HISTORY","NEW_HISTORY");
       case KEY_COLLISION -> List.of("RESUME_REACTIVATION");
       case "UDP_SPATIAL_AUTHORITY_CONFLICT" -> db.sql("""
-          select exists(select 1 from ouf_udp.spatial_resolution_issue
-            where handoff_id=:h and state='OPEN' and reason_code='SPATIAL_AUTHORITY_CONFLICT')
-          """).param("h",job.handoff()).query(Boolean.class).single()
+          select exists(select 1 from ouf_udp.spatial_resolution_issue i
+            where i.handoff_id=:h and i.state='OPEN' and i.reason_code='SPATIAL_AUTHORITY_CONFLICT' and not
+          """ + STALE_WITHDRAWAL + ")").param("h",job.handoff()).query(Boolean.class).single()
           ? List.of() : List.of("REASSESS_WITHDRAWAL");
       default -> List.of();
     };
@@ -189,18 +211,20 @@ public class ApiQuarantineService {
     return command != null && "REASSESS_WITHDRAWAL".equals(command.action()) ? "authority.override" : APPROVE;
   }
 
-  private List<String> conflictChoices(Job job) {
+  private boolean conflictAffectsCurrentRevision(Job job) {
     return db.sql("""
         select exists(
           select 1 from ouf_udp.api_source_object s
           where s.tenant_id=o.tenant_id and s.source_id=o.source_id and s.type_code=o.type_code
             and s.source_object_id=o.source_object_id
-            and (s.last_revision>o.revision or (o.kind='ABSENCE' and s.generation>o.generation))
+            and s.last_revision=o.revision
+            and (o.generation is null or o.generation=s.generation)
+            and (case when o.kind='ABSENCE' then s.retired_by='ABSENCE'
+                      else s.retired_by is distinct from 'ABSENCE' end)
         )
         from ouf_udp.api_source_block b join ouf_udp.api_handoff_outcome o on o.handoff_id=b.evidence_handoff
         where b.tenant_id=:t and b.source_id=:s and b.evidence_handoff=:h
-        """).param("t",job.tenant()).param("s",job.source()).param("h",job.handoff()).query(Boolean.class).optional()
-        .map(isHistorical->isHistorical?List.of("KEEP_PRIOR","ACCEPT_INCOMING"):List.of("KEEP_PRIOR")).orElseGet(List::of);
+        """).param("t",job.tenant()).param("s",job.source()).param("h",job.handoff()).query(Boolean.class).single();
   }
 
   private Map<String,Object> keyEvidence(String handoff) {
@@ -214,9 +238,10 @@ public class ApiQuarantineService {
 
   private ConflictEvidence conflictEvidence(Job job, Consumer<ResourceContext> authorize) {
     var evidence = db.sql("""
-        select old.handoff_id,old.urban_object_id,incoming.item_sha256,old.item_sha256,incoming.operation,old.operation,
+        select old.handoff_id,coalesce(r.urban_object_id,old.urban_object_id),incoming.item_sha256,old.item_sha256,incoming.operation,old.operation,
           old.ingestion_run_id,old.type_code,j.job_id,l.access_label
         from ouf_udp.api_handoff_outcome incoming join ouf_udp.api_handoff_outcome old on old.handoff_id=incoming.conflict_with
+        left join ouf_udp.api_conflict_resolution r on r.handoff_id=old.handoff_id
         join ouf_udp.handoff_intake h on h.handoff_id=old.handoff_id
         join ouf_udp.materialization_job j on j.handoff_id=old.handoff_id
         join ouf_udp.lake_object l on l.lake_object_id=coalesce(h.raw_lake_object_id,h.source_raw_lake_object_id)
@@ -260,14 +285,14 @@ public class ApiQuarantineService {
         """).param("t",tenant).param("s",source).query(String.class).optional().orElse(null);
   }
 
-  private static void appendConflictResult(JdbcClient db, String handoff, UUID decision, String chosen, UUID target) {
+  static void appendConflictResult(JdbcClient db, String handoff, UUID decision, String chosen, String outcome, UUID target) {
     db.sql("""
         insert into ouf_udp.api_conflict_resolution(handoff_id,decision_id,position,chosen_handoff,outcome,urban_object_id)
-        values(:h,:id,nextval(pg_get_serial_sequence('ouf_udp.api_handoff_outcome','position')::regclass),:chosen,'SUPERSEDED',:target)
-        """).param("h",handoff).param("id",decision).param("chosen",chosen).param("target",target).update();
+        values(:h,:id,nextval(pg_get_serial_sequence('ouf_udp.api_handoff_outcome','position')::regclass),:chosen,:outcome,:target)
+        """).param("h",handoff).param("id",decision).param("chosen",chosen).param("outcome",outcome).param("target",target).update();
   }
 
-  private static void releaseConflict(JdbcClient db, String tenant, String source, String handoff) {
+  static void releaseConflict(JdbcClient db, String tenant, String source, String handoff) {
     if (db.sql("delete from ouf_udp.api_source_block where tenant_id=:t and source_id=:s and evidence_handoff=:h")
         .param("t",tenant).param("s",source).param("h",handoff).update() != 1) throw stale();
   }

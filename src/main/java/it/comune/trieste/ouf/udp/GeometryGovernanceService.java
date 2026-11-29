@@ -41,6 +41,12 @@ public class GeometryGovernanceService {
     actor.require("authority.override");auth.require("authority.override");
     if(!Set.of("HUMAN","HUMAN_USER").contains(auth.principalType())||!actor.subject().equals(auth.subject())||!actor.tenantId().equals(auth.tenantId()))throw new SecurityException("UDP_AUTHORIZATION_CONTEXT_MISMATCH");
     if(reason==null||reason.isBlank()||reason.length()>2000)throw new IllegalArgumentException("UDP_REASON_REQUIRED");
+    // Reassessment also locks the job before changing its issue.
+    db.sql("""
+        select j.job_id from ouf_udp.materialization_job j join ouf_udp.spatial_resolution_issue i using(handoff_id)
+        join ouf_udp.urban_object o on o.urban_object_id=i.source_object_id
+        where i.issue_id=:i and o.tenant_id=:tenant for update of j
+        """).param("i",issueId).param("tenant",auth.tenantId()).query(UUID.class).optional();
     var issue=issue(issueId,true);UUID object=(UUID)issue.get("source_object_id");authorizeObject(object,auth);
     // Serialize decisions and current-view materialization on this object.
     db.sql("select urban_object_id from ouf_udp.urban_object where urban_object_id=:u for update").param("u",object).query(UUID.class).single();
@@ -54,7 +60,7 @@ public class GeometryGovernanceService {
     if(!existing.isEmpty()){
       var old=existing.getFirst();if(chosen.equals(old.get("chosen_geometry_revision"))&&actor.subject().equals(old.get("actor_subject"))&&reason.equals(old.get("reason")))return (UUID)old.get("decision_id");throw conflict();
     }
-    UUID current=db.sql("select geometry_revision_id from ouf_udp.urban_geometry_role_current where urban_object_id=:u and geometry_role=:role for update").param("role",String.valueOf(evidence.getOrDefault("geometryRole","PRIMARY"))).param("u",object).query(UUID.class).single();
+    UUID current=db.sql("select geometry_revision_id from ouf_udp.urban_geometry_role_current where urban_object_id=:u and geometry_role=:role for update").param("role",String.valueOf(evidence.getOrDefault("geometryRole","PRIMARY"))).param("u",object).query(UUID.class).optional().orElse(null);
     if(!"OPEN".equals(issue.get("state"))||!previous.equals(current))throw conflict();
     UUID decision=UUID.randomUUID();
     db.sql("insert into ouf_udp.human_geometry_decision(decision_id,issue_id,urban_object_id,property_iri,policy_ref,previous_geometry_revision,candidate_geometry_revision,chosen_geometry_revision,actor_subject,authorization_decision_ref,reason,correlation_id) values(:d,:i,:u,:p,:policy,:old,:candidate,:chosen,:actor,:auth,:reason,:correlation)")

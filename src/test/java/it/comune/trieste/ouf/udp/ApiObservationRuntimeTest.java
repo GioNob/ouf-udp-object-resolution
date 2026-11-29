@@ -153,7 +153,7 @@ class ApiObservationRuntimeTest {
     var currentConflict=envelope("registry","EVENT",1,null,false,"v1","b",1,1);
     apply(currentConflict,"CONFLICT");
     UUID currentJob=job(currentConflict);
-    assertThat(quarantine.review(currentJob,operator,resource->{}).actions()).containsExactly("KEEP_PRIOR");
+    assertThat(quarantine.review(currentJob,operator,resource->{}).actions()).containsExactly("KEEP_PRIOR","ACCEPT_INCOMING");
     quarantine.decide(currentJob,decision(currentJob,"KEEP_PRIOR",null),operator,resource->{});
     event("registry",2,false,"APPLIED");
     var incoming=envelope("registry","EVENT",1,null,false,"v1","b",1,1);
@@ -166,6 +166,35 @@ class ApiObservationRuntimeTest {
     apply(envelope("registry","EVENT",1,null,false,"v1","c",1,1),"DUPLICATE");
     apply(envelope("registry","EVENT",1,null,false,"v1","a",1,1),"SUPERSEDED");
     apply(envelope("registry","EVENT",1,null,false,"v1","d",1,1),"CONFLICT");
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void selectingTheIncomingCurrentItemAppliesItsEffectBeforeUnblockingTheSource(boolean delete){
+    UUID target=event("registry",1,false,"APPLIED");
+    var incoming=envelope("registry","EVENT",1,null,delete,"v1","b",1,1);
+    if(!delete)incoming.put("canonicalPayload",Map.of("code","R","name","corrected","surface",2));
+    apply(incoming,"CONFLICT");
+    UUID job=job(incoming);
+    var command=decision(job,"ACCEPT_INCOMING",null);
+    long cursor=((Number)intake.outcomes("default","registry","run-1",0,100).get("nextAfter")).longValue();
+    quarantine.decide(job,command,operator,resource->{});
+    assertThat(receipt(incoming)).containsEntry("outcome","CONFLICT");
+    assertThat(db.sql("select evidence_handoff from ouf_udp.api_source_block").query(String.class).single())
+        .isEqualTo(incoming.get("handoffId"));
+    assertThat(jobs.claim("legacy",java.time.Duration.ofMinutes(2))).isEmpty();
+
+    loop.tick();
+    String definitive=delete?"RETIRED":"APPLIED";
+    assertThat(receipt(incoming)).containsEntry("outcome",definitive).containsEntry("state","PROCESSED");
+    assertThat(db.sql("select outcome from ouf_udp.api_handoff_outcome_feed where position>:p")
+        .param("p",cursor).query(String.class).single()).isEqualTo(definitive);
+    assertThat(db.sql("select count(*) from ouf_udp.api_source_block").query(Integer.class).single()).isZero();
+    assertThat(serving.current(target,reader)).containsEntry("status",delete?"RETIRED":"ACTIVE");
+    if(!delete)assertThat(serving.current(target,reader)).containsEntry("properties",Map.of("name","corrected","surface",2));
+    assertThat(quarantine.decide(job,command,operator,resource->{})).isEqualTo(command.decisionId());
+    apply(envelope("registry","EVENT",1,null,delete,"v1","b",1,1),"DUPLICATE");
+    event("registry",1,false,"SUPERSEDED");
   }
 
   @Test void sameHistoryRequiresEvidenceAndKeepsRevisionAndFingerprintContinuity(){
@@ -189,6 +218,38 @@ class ApiObservationRuntimeTest {
     var duplicate=envelope("registry","EVENT",1,null,false,"v1","a",1,1);
     HandoffIntakeService.object(duplicate,"apiObservation").put("epoch","next");
     assertThat(apply(duplicate,"DUPLICATE")).isEqualTo(target);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void epochApprovalAlsoResumesAQuarantineRecordedAfterTheDecision(boolean predecessorIntake){
+    event("registry",1,false,"APPLIED");
+    var reviewed=envelope("registry","PRESENCE",1,1L,false,"v1","a",2,1);
+    HandoffIntakeService.object(reviewed,"apiObservation").put("epoch","next");
+    intake.accept(reviewed);loop.tick();
+    var racing=envelope("registry","PRESENCE",1,2L,false,"v1","a",3,1);
+    HandoffIntakeService.object(racing,"apiObservation").put("epoch","next");
+    intake.accept(racing);
+    if(predecessorIntake){
+      attachRawEvidence((String)racing.get("handoffId"));
+      db.sql("update ouf_udp.materialization_job set api_tenant_id=null where handoff_id=:h")
+          .param("h",racing.get("handoffId")).update();
+    }
+    var claim=jobs.claimPublished("late-quarantine",java.time.Duration.ofMinutes(2)).orElseThrow();
+    assertThat(claim.handoffId()).isEqualTo(racing.get("handoffId"));
+    UUID job=job(reviewed);
+    var command=decision(job,"SAME_HISTORY","sha256:"+"a".repeat(64));
+    quarantine.decide(job,command,operator,resource->{});
+    jobs.quarantine(claim,"UDP_SOURCE_EPOCH_CHANGED");
+    assertThat(db.sql("""
+        select j.updated_at>d.decided_at from ouf_udp.materialization_job j cross join ouf_udp.api_quarantine_decision d
+        where j.job_id=:job and d.decision_id=:decision
+        """).param("job",claim.jobId()).param("decision",command.decisionId()).query(Boolean.class).single()).isTrue();
+
+    loop.tick();
+    loop.tick();
+    assertThat(receipt(reviewed)).containsEntry("outcome","SEEN");
+    assertThat(receipt(racing)).containsEntry("outcome","SEEN").containsEntry("state","PROCESSED");
   }
 
   @Test void newHistoryArchivesStateAndResolvesTheBindingAgain(){
@@ -319,19 +380,27 @@ class ApiObservationRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.urban_geometry").query(Integer.class).single()).isEqualTo(2);
   }
 
-  @Test void retiringWithConflictingSurvivorsRequiresAGeometryDecision(){
+  private void conflictingGeometrySurvivors(){
     var materialization=new UdpPorts.MaterializationProfile("policy://spatial-test",List.of(
         new UdpPorts.PropertyRule("geometry","shape","json","OPEN",List.of("registry"))));
     var mapping=new PublishedRuntimeConfiguration.Profiles(Map.of(),
         new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://test","Road","code","code"),materialization,
         new UdpPorts.SpatialProfile("policy://test",new UdpPorts.GeometryRule("geometry","EPSG:4326",4326,"test","OPEN"),List.of()));
     when(config.resolveForSource(eq("bundle://road/3"),eq("ROAD"),anyString())).thenReturn(mapping);
-    for(int i=0;i<3;i++){
-      var row=envelope(List.of("registry","survey","field").get(i),"EVENT",1,null,false,"v1","a",1,3);
-      var point=Map.of("type","Point","coordinates",List.of(12+i,45));
-      row.put("canonicalPayload",Map.of("code","R","geometry",Map.of("crs","EPSG:4326","geoJson",point)));
-      apply(row,"APPLIED");
-    }
+    spatialEvent("registry",1,12);
+    spatialEvent("survey",1,13);
+    spatialEvent("field",1,14);
+  }
+
+  private void spatialEvent(String source,int revision,int longitude){
+    var row=envelope(source,"EVENT",revision,null,false,"v1","a",revision,3);
+    var point=Map.of("type","Point","coordinates",List.of(longitude,45));
+    row.put("canonicalPayload",Map.of("code","R","geometry",Map.of("crs","EPSG:4326","geoJson",point)));
+    apply(row,"APPLIED");
+  }
+
+  @Test void retiringWithConflictingSurvivorsRequiresAGeometryDecision(){
+    conflictingGeometrySurvivors();
     var withdrawal=envelope("registry","EVENT",2,null,true,"v1","b",2,3);
     intake.accept(withdrawal);loop.tick();
     assertThat(receipt(withdrawal)).containsEntry("failure_code","UDP_SPATIAL_AUTHORITY_CONFLICT").doesNotContainKey("outcome");
@@ -359,6 +428,39 @@ class ApiObservationRuntimeTest {
     assertThat(db.sql("select geometry_revision_id from ouf_udp.urban_geometry_current").query(UUID.class).single()).isEqualTo(survivor);
     assertThat(db.sql("select count(*) from ouf_udp.human_geometry_decision where issue_id=:id")
         .param("id",issue).query(Integer.class).single()).isEqualTo(1);
+  }
+
+  @Test void withdrawalCanBeReassessedAfterTheGeometryAnchorChanges(){
+    conflictingGeometrySurvivors();
+    var withdrawal=envelope("registry","EVENT",3,null,true,"v1","b",3,3);
+    intake.accept(withdrawal);loop.tick();
+    UUID job=job(withdrawal);
+    assertThat(quarantine.review(job,operator,resource->{}).actions()).isEmpty();
+    UUID staleIssue=db.sql("select issue_id from ouf_udp.spatial_resolution_issue where state='OPEN'")
+        .query(UUID.class).single();
+    String currentSql="select geometry_revision_id from ouf_udp.urban_geometry_role_current where geometry_role='PRIMARY'";
+    UUID oldAnchor=db.sql(currentSql).query(UUID.class).single();
+    UUID survivor=db.sql("select geometry_revision_id from ouf_udp.urban_geometry where ST_X(geometry)=14")
+        .query(UUID.class).single();
+    var geometer=new ServingAuthorizationContext("HUMAN","operator","default",
+        Set.of("authority.override","resolution.issue.read","urban.geometry.read"),Set.of("OPEN"),"test-decision","test-correlation");
+
+    spatialEvent("registry",2,15);
+    UUID newAnchor=db.sql(currentSql).query(UUID.class).single();
+    assertThat(newAnchor).isNotEqualTo(oldAnchor);
+    assertThatThrownBy(()->geometryGovernance.decide(staleIssue,oldAnchor,survivor,"SURVIVOR_SELECTION",operator,geometer))
+        .hasMessageContaining("UDP_GEOMETRY_DECISION_CONFLICT");
+    quarantine.decide(job,decision(job,"REASSESS_WITHDRAWAL",null),operator,resource->{});
+    loop.tick();
+    assertThat(db.sql("select state from ouf_udp.spatial_resolution_issue where issue_id=:id")
+        .param("id",staleIssue).query(String.class).single()).isEqualTo("SUPERSEDED");
+    UUID freshIssue=db.sql("select issue_id from ouf_udp.spatial_resolution_issue where state='OPEN'")
+        .query(UUID.class).single();
+    assertThat(receipt(withdrawal)).doesNotContainKey("outcome");
+    geometryGovernance.decide(freshIssue,newAnchor,survivor,"SURVIVOR_SELECTION",operator,geometer);
+    loop.tick();
+    assertThat(receipt(withdrawal)).containsEntry("outcome","RETIRED");
+    assertThat(db.sql(currentSql).query(UUID.class).single()).isEqualTo(survivor);
   }
 
   @Test void publicationMismatchAndBindingDriftStayVisibleWithoutSpeculativeOutcomes(){

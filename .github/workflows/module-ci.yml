@@ -16,7 +16,7 @@ jobs:
     env:
       PREDECESSOR: ${{ inputs.predecessor || '256a0ef3e108cf95210d123eb2db248887e4e18f' }}
       PREDECESSOR_SCHEMA: '39'
-      CANDIDATE_SCHEMA: '41'
+      CANDIDATE_SCHEMA: '42'
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
