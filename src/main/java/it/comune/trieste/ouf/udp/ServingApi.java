@@ -4,12 +4,14 @@ import jakarta.servlet.http.HttpServletRequest;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.time.OffsetDateTime;
 import java.util.*;
+import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 @RestController @RequestMapping("/api/udp/v1")
 public class ServingApi {
+  private static final Pattern PUBLICATION_REF=Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.:-]*:[A-Za-z0-9][A-Za-z0-9_.-]*:sha256:[0-9a-f]{64}");
   private static final List<String> FORBIDDEN=List.of("X-Principal-Type","X-Principal-Subject","X-Tenant-Id","X-Capabilities","X-Allowed-Data-Labels","X-Authorization-Decision-Ref");
   private final GovernedServingService service;public ServingApi(GovernedServingService service){this.service=service;}
   @GetMapping("/objects/{id}") Map<String,Object> current(@PathVariable UUID id,HttpServletRequest r){return service.current(id,context(r));}
@@ -24,6 +26,9 @@ public class ServingApi {
       ||body.has("practiceRef")&&(!body.has("publicationRef")||!reference(body.get("practiceRef"))))
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
     for(var names=body.fieldNames();names.hasNext();)if(!Set.of("type","pageSize","cursor","publicationRef","practiceRef").contains(names.next()))throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
+    String publicationRef=body.has("publicationRef")?body.get("publicationRef").asText():null;
+    if(publicationRef!=null&&!PUBLICATION_REF.matcher(publicationRef).matches())
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"ONB_API_PLAINTEXT_FORBIDDEN");
     if(body.has("cursor"))try{UUID.fromString(new String(Base64.getUrlDecoder().decode(body.get("cursor").asText()),java.nio.charset.StandardCharsets.UTF_8));}
     catch(IllegalArgumentException invalid){throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_CURSOR_INVALID");}
     String type=body.get("type").asText();
@@ -31,8 +36,8 @@ public class ServingApi {
     String cursor=body.has("cursor")?body.get("cursor").asText():null;
     var auth=context(r);
     // practiceRef is conversation context. The owner scopes serving by the exact publication.
-    return body.has("publicationRef")
-        ?service.search(type,pageSize,cursor,body.get("publicationRef").asText(),auth)
+    return publicationRef!=null
+        ?service.search(type,pageSize,cursor,publicationRef,auth)
         :service.search(type,pageSize,cursor,auth);
   }
   private static boolean reference(JsonNode value){
