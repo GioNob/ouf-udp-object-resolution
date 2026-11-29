@@ -1,6 +1,17 @@
 name: Linked property reconciliation
 on: [push, pull_request, workflow_dispatch]
 permissions: {contents: read}
+env:
+  # Bound HTTP download retries to fit the CI job timeouts.
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=5
+    -Daether.connector.http.retryHandler.interval=5000
+    -Daether.connector.http.retryHandler.intervalMax=1800000
+    -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+    -Daether.transport.http.retryHandler.count=5
+    -Daether.transport.http.retryHandler.interval=5000
+    -Daether.transport.http.retryHandler.intervalMax=1800000
+    -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
 jobs:
   property-postgresql17:
     runs-on: ubuntu-24.04

@@ -1,6 +1,17 @@
 name: UDP Object Resolution module CI
 on: [push, pull_request, workflow_dispatch]
 permissions: {contents: read}
+env:
+  # Bound HTTP download retries for Resolver 1.x (Docker) and 2.x (runner).
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=5
+    -Daether.connector.http.retryHandler.interval=5000
+    -Daether.connector.http.retryHandler.intervalMax=1800000
+    -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+    -Daether.transport.http.retryHandler.count=5
+    -Daether.transport.http.retryHandler.interval=5000
+    -Daether.transport.http.retryHandler.intervalMax=1800000
+    -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
 jobs:
   java21-postgresql17:
     runs-on: ubuntu-24.04
@@ -60,7 +71,9 @@ jobs:
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
       - name: Build non-root container
-        run: docker build -t ouf-udp:${{ github.sha }} . && test "$(docker image inspect ouf-udp:${{ github.sha }} --format '{{.Config.User}}')" = "10004:10004"
+        run: |
+          docker build --build-arg MAVEN_ARGS --build-context maven-repository="$HOME/.m2/repository" -t ouf-udp:${{ github.sha }} .
+          test "$(docker image inspect ouf-udp:${{ github.sha }} --format '{{.Config.User}}')" = "10004:10004"
       - name: Verify runtime SDK packaging
         run: |
           jar tf target/udp-object-resolution-*.jar > target/sdk-packaging.txt
@@ -143,7 +156,7 @@ jobs:
           assert bom.get('components')
           PY
       - name: Build deployable image
-        run: docker build -t ouf-udp:${{ github.sha }} .
+        run: docker build --build-arg MAVEN_ARGS --build-context maven-repository="$HOME/.m2/repository" -t ouf-udp:${{ github.sha }} .
       - name: Scan image and write machine-readable evidence
         uses: aquasecurity/trivy-action@v0.36.0
         with:
