@@ -42,8 +42,7 @@ public class PublishedResolutionLoop {
         db.sql("select pg_advisory_xact_lock(hashtextextended(:key,0))").param("key","resolution:"+profiles.canonicalType()).query().singleRow();
         var state=api?new ApiSourceObjects(db,tenant,claim):null;
         if(api){
-          String block=state.evaluate(profiles.canonicalType());
-          if(block!=null){jobs.quarantine(claim,block);return;}
+          if(!state.evaluate(profiles.canonicalType())){jobs.parkForApiSource(claim);return;}
           if(!state.upsert()){
             if(state.outcome==ApiObservation.Outcome.RETIRED && state.binding()!=null){
               state.lockTarget(profiles.canonicalType());
@@ -72,6 +71,16 @@ public class PublishedResolutionLoop {
           if(start!=null){jobs.awaitValidity(claim,start);return;}
         }
         boolean reactivating=api && state.outcome==ApiObservation.Outcome.REACTIVATED;
+        if(reactivating){
+          UUID occupying=ApiSourceObjects.keyOccupant(db,state.binding());
+          if(occupying!=null){
+            jobs.quarantine(claim,ApiQuarantineService.KEY_COLLISION,Map.of("binding",state.binding(),"occupant",occupying));
+            return;
+          }
+        }
+        UUID previousHistory=api?state.previousHistoryTarget():null;
+        var oldHistoryCoverage=previousHistory!=null && identity!=null?identityIndex.beforeBindingChange(identity):null;
+        if(api)state.reassessArchivedBinding();
         var coverage=reactivating && identity!=null?identityIndex.beforeBindingChange(identity):null;
         if(reactivating)state.changeBinding(true);
         var governedDecision=identity==null?null:governed.resolve(claim.handoffId(),claim.payload(),profiles.materialization(),identity);
@@ -93,6 +102,18 @@ public class PublishedResolutionLoop {
             if("ADVANCE".equals(action))spatial.materializePrepared(claim.handoffId(),target,claim.payload(),profiles.spatial(),geometry);
           }
           if(api){
+            if(previousHistory!=null && !previousHistory.equals(target)){
+              state.withdrawPrevious(previousHistory);
+              spatial.refreshWithdrawn(previousHistory,claim.handoffId(),profiles.materialization());
+              if(relationships!=null){
+                var withdrawal=new HashMap<>(claim.payload());
+                withdrawal.put("operation","TOMBSTONE");
+                relationships.accept(claim.handoffId(),previousHistory,withdrawal,null);
+              }
+              materializer.reprojectWithdrawn(claim.handoffId(),previousHistory,claim.payload(),profiles.materialization());
+              state.retireUnsupported(previousHistory);
+              if(oldHistoryCoverage!=null)identityIndex.refreshBindingChange(identity,previousHistory,oldHistoryCoverage);
+            }
             state.withdrawPrevious(target);
             spatial.refreshWithdrawn(target,claim.handoffId(),profiles.materialization());
           }
@@ -108,6 +129,12 @@ public class PublishedResolutionLoop {
           if(api)state.finish(target);
         }else if(api){throw new IllegalStateException("UDP_API_IDENTITY_INCOMPLETE");}
         jobs.complete(claim);
+      });
+    }catch(SpatialMaterializer.WithdrawalReview failure){
+      tx.executeWithoutResult(status->{
+        jobs.lockClaim(claim);
+        spatial.recordWithdrawalReview(failure);
+        jobs.quarantine(claim,"UDP_SPATIAL_AUTHORITY_CONFLICT");
       });
     }catch(SemanticReferenceFailure failure){gate.reject(claim,failure);
     }catch(PublicationAccessFailure failure){gate.transportFailure(claim,failure);

@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.udp;
 
 import java.time.OffsetDateTime;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -16,6 +17,8 @@ final class ApiSourceObjects {
   final ApiObservation observation;
   ApiObservation.State before;
   Outcome outcome;
+  private UUID previousHistoryTarget;
+  private boolean newHistory;
 
   ApiSourceObjects(JdbcClient db, String tenant, ResolutionRepository.Claim claim) {
     this.db = db;
@@ -40,41 +43,127 @@ final class ApiSourceObjects {
   }
   private JdbcClient.StatementSpec sql(String query) { return db.sql(query).params(args); }
 
-  String evaluate(String canonicalType) {
+  boolean evaluate(String canonicalType) {
     // A V39 predecessor admits API handoffs without api_tenant_id (the fence still parks them).
     // Its intake authorized the same installation tenant, so the bridge adopts it here.
     sql("update ouf_udp.materialization_job set api_tenant_id=:tenant where handoff_id=:h and api_semantics and api_tenant_id is null").update();
     if(sql("select 1 from ouf_udp.materialization_job where handoff_id=:h and api_tenant_id=:tenant").query(Integer.class).optional().isEmpty())
       throw new IllegalStateException("UDP_API_BINDING_DRIFT");
     // Serialize outcome positions in commit order within each authorized pagination scope.
-    sql("select pg_advisory_xact_lock(hashtextextended('api-source:'||jsonb_build_array(cast(:tenant as text),cast(:s as text))::text,0))").query().singleRow();
-    if (sql("select 1 from ouf_udp.api_source_block where tenant_id=:tenant and source_id=:s").query(Integer.class).optional().isPresent())
-      return "UDP_EVENT_CONFLICT";
+    String tenant=(String)args.get("tenant"),source=(String)args.get("s");
+    ApiQuarantineService.lockSource(db,tenant,source);
+    if(sql("select 1 from ouf_udp.api_source_block where tenant_id=:tenant and source_id=:s")
+        .query(Integer.class).optional().isPresent())return false;
+    String currentEpoch=ApiQuarantineService.currentEpoch(db,tenant,source);
+    if(currentEpoch!=null && !observation.epoch().equals(currentEpoch))
+      throw new IllegalStateException("UDP_SOURCE_EPOCH_CHANGED");
     new GovernedIdentityScopeLock(db).acquire((String)args.get("tenant"),canonicalType);
     GovernedIdentityScopeLock.lockBinding(db,args.get("s"),args.get("t"),args.get("o"));
-    var rows=sql("select * from ouf_udp.api_source_object where "+KEY+" for update")
-        .query((r,n)->{
-          if (!observation.epoch().equals(r.getString("epoch"))) throw new IllegalStateException("UDP_SOURCE_EPOCH_CHANGED");
-          return new ApiObservation.State(r.getLong("last_revision"),r.getString("retired_by"),r.getObject("generation",Long.class),
-              r.getString("absence_snapshot_at")==null?null:OffsetDateTime.parse(r.getString("absence_snapshot_at")),r.getObject("urban_object_id",UUID.class));
-        }).list();
-    before=rows.isEmpty()?null:rows.getFirst();
+    var rows=sql("select * from ouf_udp.api_source_object where "+KEY+" for update").query().listOfRows();
+    wasArchived(rows,canonicalType);
+    if(!rows.isEmpty()){
+      var row=rows.getFirst();
+      before=new ApiObservation.State((Long)row.get("last_revision"),(String)row.get("retired_by"),(Long)row.get("generation"),
+          row.get("absence_snapshot_at")==null?null:OffsetDateTime.parse((String)row.get("absence_snapshot_at")),
+          (UUID)row.get("urban_object_id"));
+    }
+    if(newHistory && observation.operation().equals("UPSERT"))before=null;
     boolean absence=observation.kind().equals("ABSENCE");
-    String scope=" from ouf_udp.api_handoff_outcome where "+KEY+" and epoch=:epoch and "+
+    String epochs="""
+        with recursive history(epoch) as (
+          select cast(:epoch as text) union all
+          select e.previous_epoch from ouf_udp.api_epoch_transition e join history x on e.accepted_epoch=x.epoch
+          where e.tenant_id=:tenant and e.source_id=:s and e.same_history
+        )
+        """;
+    String scope=" from ouf_udp.api_handoff_outcome where "+KEY+" and epoch in (select epoch from history) and "+
         (absence?"kind='ABSENCE' and generation=:gen":"kind<>'ABSENCE' and revision=:rev");
     String exact=(observation.kind().equals("PRESENCE") || observation.kind().equals("SNAPSHOT_DELETE")
         ?" and kind in ('PRESENCE','SNAPSHOT_DELETE')":" and kind=:kind")+" and generation is not distinct from cast(:gen as bigint) and rendering=:render";
-    var prior=sql("select handoff_id,operation,item_sha256"+scope+exact+" and outcome<>'CONFLICT' order by position limit 1").query().listOfRows();
-    boolean conflict=!prior.isEmpty() && (!observation.hash().equals(prior.getFirst().get("item_sha256"))
-        || !observation.operation().equals(prior.getFirst().get("operation")));
-    boolean republished=!absence && sql("select exists(select 1"+scope+" and rendering<>:render)").query(Boolean.class).single();
-    outcome=observation.decide(before,!prior.isEmpty(),conflict,republished);
-    args.put("conflict",conflict?prior.getFirst().get("handoff_id"):null);
-    return null;
+    var prior=sql(epochs+", observations as (select *"+scope+exact+"""
+        ), decisions as (
+          select o.handoff_id,o.conflict_with,r.chosen_handoff,r.position
+          from observations o join ouf_udp.api_conflict_resolution r using(handoff_id)
+        ), winner as (
+          select coalesce((select chosen_handoff from decisions order by position desc limit 1),
+            (select handoff_id from observations where outcome<>'CONFLICT' order by position limit 1)) handoff_id
+        )
+        select o.handoff_id,o.operation,o.item_sha256,exists(
+          select 1 from decisions d join observations rejected
+            on rejected.handoff_id=case when d.chosen_handoff=d.handoff_id then d.conflict_with else d.handoff_id end
+          where rejected.item_sha256=:hash and rejected.operation=:op
+        ) rejected
+        from observations o join winner w using(handoff_id)
+        """).query().listOfRows().stream().findFirst();
+    boolean conflict=prior.isPresent() && !sameFingerprint(prior.get());
+    boolean rejected=conflict && Boolean.TRUE.equals(prior.orElseThrow().get("rejected"));
+    boolean republished=!absence && prior.isEmpty() && sql(epochs+"select exists(select 1"+scope+" and rendering<>:render and outcome<>'CONFLICT')")
+        .query(Boolean.class).single();
+    outcome=rejected?Outcome.SUPERSEDED:observation.decide(newHistory&&!absence?null:before,prior.isPresent(),conflict,republished);
+    args.put("conflict",outcome==Outcome.CONFLICT?prior.orElseThrow().get("handoff_id"):null);
+    return true;
+  }
+
+  private boolean sameFingerprint(Map<String,Object> row){
+    return observation.hash().equals(row.get("item_sha256")) && observation.operation().equals(row.get("operation"));
+  }
+
+  private void wasArchived(List<Map<String,Object>> rows,String canonicalType){
+    if(rows.isEmpty() || observation.epoch().equals(rows.getFirst().get("epoch")))return;
+    var old=rows.getFirst();
+    args.put("oldEpoch",old.get("epoch"));
+    newHistory=sql("""
+        select exists(select 1 from ouf_udp.api_source_object_archive a
+          join ouf_udp.api_epoch_transition e using(decision_id)
+          where e.tenant_id=:tenant and e.source_id=:s and a.type_code=:t and a.source_object_id=:o
+            and a.state->>'epoch'=:oldEpoch)
+        """).query(Boolean.class).single();
+    if(!newHistory)throw new IllegalStateException("UDP_SOURCE_EPOCH_CHANGED");
+    previousHistoryTarget=(UUID)old.get("urban_object_id");
+    if(previousHistoryTarget!=null){
+      args.put("oldTarget",previousHistoryTarget);
+      args.put("type",canonicalType);
+      if(sql("""
+          select 1 from ouf_udp.urban_object where urban_object_id=:oldTarget and tenant_id=:tenant
+            and canonical_type=:type and status in ('ACTIVE','RETIRED') for update
+          """).query(Integer.class).optional().isEmpty())throw new IllegalStateException("UDP_API_BINDING_DRIFT");
+    }
+  }
+
+  void reassessArchivedBinding(){
+    if(previousHistoryTarget==null)return;
+    // Identity review can commit before the new epoch's first materialization.
+    // On resumption, preserve the binding selected by that review.
+    if(sql("select 1 from ouf_udp.resolution_decision where handoff_id=:h").query(Integer.class).optional().isPresent())return;
+    int removed=sql("""
+        delete from ouf_udp.source_binding where source_id=:s and type_code=:t and source_object_id=:o
+          and urban_object_id=:oldTarget and state in ('ACTIVE','RETIRED')
+        """).update();
+    if(removed!=1)throw new IllegalStateException("UDP_API_BINDING_DRIFT");
+  }
+
+  UUID previousHistoryTarget(){return previousHistoryTarget;}
+
+  void retireUnsupported(UUID target){
+    args.put("target",target);
+    sql("""
+        update ouf_udp.urban_object set status='RETIRED' where urban_object_id=:target and status='ACTIVE'
+          and not exists(select 1 from ouf_udp.source_binding where urban_object_id=:target and state='ACTIVE')
+        """).update();
   }
 
   UUID binding(){return before==null?null:before.binding();}
   boolean upsert(){return outcome==Outcome.APPLIED || outcome==Outcome.REACTIVATED;}
+
+  static UUID keyOccupant(JdbcClient db,UUID binding){
+    return db.sql("""
+        select occupant.urban_object_id
+        from ouf_udp.urban_object retired join ouf_udp.urban_object occupant
+          on occupant.tenant_id=retired.tenant_id and occupant.canonical_type=retired.canonical_type
+          and occupant.canonical_key=retired.canonical_key and occupant.urban_object_id<>retired.urban_object_id
+        where retired.urban_object_id=:target and retired.status='RETIRED' and occupant.status='ACTIVE'
+        """).param("target",binding).query(UUID.class).optional().orElse(null);
+  }
 
   void lockTarget(String type) {
     args.put("target",binding());
@@ -93,10 +182,7 @@ final class ApiSourceObjects {
     args.put("bindingState",active?"ACTIVE":"RETIRED");
     sql("update ouf_udp.source_binding set state=:bindingState where source_id=:s and type_code=:t and source_object_id=:o and urban_object_id=:target").update();
     if(active) sql("update ouf_udp.urban_object set status='ACTIVE' where urban_object_id=:target and status='RETIRED'").update();
-    else sql("""
-        update ouf_udp.urban_object set status='RETIRED' where urban_object_id=:target and status='ACTIVE'
-        and not exists(select 1 from ouf_udp.source_binding where urban_object_id=:target and state='ACTIVE')
-        """).update();
+    else retireUnsupported(binding());
   }
 
   void withdrawPrevious(UUID target) {
@@ -124,8 +210,9 @@ final class ApiSourceObjects {
           (tenant_id,source_id,type_code,source_object_id,epoch,last_revision,state,retired_by,absence_snapshot_at,generation,urban_object_id,current_handoff)
           values(:tenant,:s,:t,:o,:epoch,:rev,:state,:by,:absence,:gen,:target,:current)
           on conflict(tenant_id,source_id,type_code,source_object_id) do update set
-            last_revision=excluded.last_revision,state=excluded.state,retired_by=excluded.retired_by,
-            absence_snapshot_at=excluded.absence_snapshot_at,generation=greatest(old.generation,excluded.generation),
+            epoch=excluded.epoch,last_revision=excluded.last_revision,state=excluded.state,retired_by=excluded.retired_by,
+            absence_snapshot_at=excluded.absence_snapshot_at,generation=case when old.epoch=excluded.epoch
+              then greatest(old.generation,excluded.generation) else excluded.generation end,
             urban_object_id=excluded.urban_object_id,current_handoff=excluded.current_handoff
           """).update();
     } else if(outcome==Outcome.SEEN) {

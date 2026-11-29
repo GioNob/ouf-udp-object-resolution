@@ -52,15 +52,16 @@ public class SpatialMaterializer {
   /** Rebuild roles whose provider disappeared, using only applied, valid support. */
   void refreshWithdrawn(UUID object,String handoff,UdpPorts.MaterializationProfile profile){
     var roles=db.sql("""
-        select r.geometry_role,g.evidence_json->>'sourceField' field from ouf_udp.urban_geometry_role_current r
+        select r.geometry_role,r.geometry_revision_id,g.evidence_json->>'sourceField' field from ouf_udp.urban_geometry_role_current r
         join ouf_udp.urban_geometry g using(geometry_revision_id) where r.urban_object_id=:u
         and exists(select 1 from ouf_udp.geometry_observation x join ouf_udp.api_withdrawn_support w using(handoff_id)
           where x.geometry_revision_id=g.geometry_revision_id and w.withdrawn_by=:h)
+        order by r.geometry_role
         """).param("u",object).param("h",handoff).query().listOfRows();
     for(var role:roles){
       String name=(String)role.get("geometry_role");
-      var order=profile.properties().stream().filter(r->r.sourceField().equals(role.get("field")))
-          .findFirst().map(UdpPorts.PropertyRule::authorityOrder).orElse(List.of());
+      var rule=profile.properties().stream().filter(r->r.sourceField().equals(role.get("field"))).findFirst();
+      var order=rule.map(UdpPorts.PropertyRule::authorityOrder).orElse(List.of());
       var rows=db.sql("""
           select distinct on (h.source_id,h.type_code,h.source_object_id) x.geometry_revision_id,h.source_id,g.access_label,
             encode(ST_AsEWKB(g.geometry),'hex') shape
@@ -73,17 +74,38 @@ public class SpatialMaterializer {
           order by h.source_id,h.type_code,h.source_object_id,x.observed_at desc nulls last,h.received_at desc,h.handoff_id
           """)
           .param("u",object).param("role",name).param("h",handoff).query().listOfRows();
-      int best=Integer.MAX_VALUE; Map<String,Object> winner=null;boolean ambiguous=false;
+      int best=Integer.MAX_VALUE;
+      var contenders=new ArrayList<Map<String,Object>>();
       for(var row:rows){
         int rank=order.indexOf(row.get("source_id"));if(rank<0)rank=10000;
-        if(rank<best){best=rank;winner=row;ambiguous=false;}
-        else if(rank==best && (!winner.get("shape").equals(row.get("shape")) || !winner.get("access_label").equals(row.get("access_label"))))ambiguous=true;
+        if(rank<best){best=rank;contenders.clear();}
+        if(rank==best)contenders.add(row);
       }
-      if(ambiguous)throw new IllegalStateException("UDP_SPATIAL_AUTHORITY_CONFLICT");
+      UUID winner=contenders.isEmpty()?null:(UUID)contenders.getFirst().get("geometry_revision_id");
+      if(contenders.stream().map(row->List.of(row.get("shape"),row.get("access_label"))).distinct().count()>1){
+        var candidates=contenders.stream().map(row->(UUID)row.get("geometry_revision_id")).distinct().sorted().toList();
+        UUID anchor=(UUID)role.get("geometry_revision_id");
+        String property=rule.map(UdpPorts.PropertyRule::propertyIri).orElseGet(()->db.sql("""
+            select g.evidence_json->>'geometryProperty' from ouf_udp.urban_geometry g where geometry_revision_id=:r
+            """).param("r",anchor).query(String.class).optional().orElse(name));
+        var approved=db.sql("""
+            select d.chosen_geometry_revision from ouf_udp.human_geometry_decision d
+            join ouf_udp.spatial_resolution_issue i using(issue_id)
+            where i.handoff_id=:h and d.urban_object_id=:u and d.policy_ref=:policy
+              and d.previous_geometry_revision=:anchor and i.evidence_json->>'geometryRole'=:role
+              and i.evidence_json->'withdrawalCandidates'=cast(:candidates as jsonb)
+            """).param("h",handoff).param("u",object).param("policy",profile.policyRef()).param("anchor",anchor)
+            .param("role",name).param("candidates",write(candidates)).query(UUID.class).optional();
+        if(approved.isEmpty() || !candidates.contains(approved.get()))
+          throw new WithdrawalReview(handoff,object,property,Map.of("policyRef",profile.policyRef(),
+              "geometryProperty",property,"geometryRole",name,"currentGeometryRevision",anchor,
+              "candidateGeometryRevision",candidates.getFirst(),"withdrawalCandidates",candidates));
+        winner=approved.get();
+      }
       db.sql("delete from ouf_udp.urban_geometry_role_current where urban_object_id=:u and geometry_role=:role").param("u",object).param("role",name).update();
       if(name.equals("PRIMARY"))db.sql("delete from ouf_udp.urban_geometry_current where urban_object_id=:u").param("u",object).update();
       if(winner!=null){
-        var id=winner.get("geometry_revision_id");
+        var id=winner;
         db.sql("insert into ouf_udp.urban_geometry_role_current(urban_object_id,geometry_role,geometry_revision_id) values(:u,:role,:g)")
             .param("u",object).param("role",name).param("g",id).update();
         if(name.equals("PRIMARY"))db.sql("insert into ouf_udp.urban_geometry_current(urban_object_id,geometry_revision_id) values(:u,:g)").param("u",object).param("g",id).update();
@@ -106,6 +128,24 @@ public class SpatialMaterializer {
           current_revision_id=coalesce(x.id,r.current_revision_id) from replacements x where r.relationship_id=x.relationship_id
         """).param("u",object).param("h",handoff).update();
   }
+  void recordWithdrawalReview(WithdrawalReview review){
+    issue(review.handoff,review.object,review.property,"SPATIAL_AUTHORITY_CONFLICT",List.of(review.object),review.evidence);
+  }
+
+  static final class WithdrawalReview extends RuntimeException {
+    final String handoff;
+    final UUID object;
+    final String property;
+    final Map<String,Object> evidence;
+
+    WithdrawalReview(String handoff,UUID object,String property,Map<String,Object> evidence){
+      super("UDP_SPATIAL_AUTHORITY_CONFLICT");
+      this.handoff=handoff;
+      this.object=object;
+      this.property=property;
+      this.evidence=evidence;
+    }
+  }
   OffsetDateTime validityNow(){return OffsetDateTime.now();}
   OffsetDateTime futureStart(Map<String,Object> payload){
     var start=time(HandoffIntakeService.object(payload,"sourceIdentity").get("validFrom"));
@@ -123,7 +163,11 @@ public class SpatialMaterializer {
       var previousIdentity=HandoffIntakeService.object(read(String.valueOf(old.get("previous_payload"))),"sourceIdentity");
       var previousTime=time(old.get("latest_observed"));var incomingTime=time(identity.get("observedAt"));
       if(previousTime!=null&&incomingTime!=null&&incomingTime.isBefore(previousTime)){storeGeometry(handoff,object,payload,spatial,(Map<?,?>)HandoffIntakeService.object(payload,"canonicalPayload").get(spatial.geometry().sourceField()),transformed,false);return "HISTORICAL_ONLY";}
-      boolean exactHumanChoice=db.sql("select 1 from ouf_udp.human_geometry_decision where urban_object_id=:u and policy_ref=:p and chosen_geometry_revision=:r limit 1").param("u",object).param("p",materialization.policyRef()).param("r",old.get("geometry_revision_id")).query(Integer.class).optional().isPresent();
+      boolean exactHumanChoice=db.sql("""
+          select 1 from ouf_udp.human_geometry_decision d join ouf_udp.spatial_resolution_issue i using(issue_id)
+          where d.urban_object_id=:u and d.policy_ref=:p and d.chosen_geometry_revision=:r
+            and not jsonb_exists(i.evidence_json,'withdrawalCandidates') limit 1
+          """).param("u",object).param("p",materialization.policyRef()).param("r",old.get("geometry_revision_id")).query(Integer.class).optional().isPresent();
       boolean sameEvidence=Boolean.TRUE.equals(old.get("equivalent"))&&spatial.geometry().accessLabel().equals(old.get("access_label"));
       if(previousTime!=null&&incomingTime!=null&&incomingTime.isAfter(previousTime)&&(!exactHumanChoice||sameEvidence))return "ADVANCE";
       if(Boolean.TRUE.equals(old.get("equivalent"))&&spatial.geometry().accessLabel().equals(old.get("access_label"))){storeGeometry(handoff,object,payload,spatial,(Map<?,?>)HandoffIntakeService.object(payload,"canonicalPayload").get(spatial.geometry().sourceField()),transformed,false);return "RETAIN";}
@@ -135,7 +179,13 @@ public class SpatialMaterializer {
     if(incoming<previous)return "ADVANCE";
     Map<?,?> original=(Map<?,?>)HandoffIntakeService.object(payload,"canonicalPayload").get(spatial.geometry().sourceField());
     UUID candidate=storeGeometry(handoff,object,payload,spatial,original,transformed,false);
-    var human=db.sql("select chosen_geometry_revision from ouf_udp.human_geometry_decision where urban_object_id=:u and policy_ref=:p and ((previous_geometry_revision=:old and candidate_geometry_revision=:candidate) or (previous_geometry_revision=:candidate and candidate_geometry_revision=:old)) order by decided_at desc limit 1")
+    var human=db.sql("""
+        select chosen_geometry_revision from ouf_udp.human_geometry_decision d join ouf_udp.spatial_resolution_issue i using(issue_id)
+        where d.urban_object_id=:u and d.policy_ref=:p and not jsonb_exists(i.evidence_json,'withdrawalCandidates')
+          and ((previous_geometry_revision=:old and candidate_geometry_revision=:candidate)
+            or (previous_geometry_revision=:candidate and candidate_geometry_revision=:old))
+        order by decided_at desc limit 1
+        """)
       .param("u",object).param("p",materialization.policyRef()).param("old",old.get("geometry_revision_id")).param("candidate",candidate).query(UUID.class).optional();
     if(human.isPresent())return human.get().equals(candidate)?"ADVANCE":"RETAIN";
     if(incoming>previous)return "RETAIN";

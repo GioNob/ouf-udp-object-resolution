@@ -32,7 +32,7 @@ public class HandoffIntakeService {
     var rows=db.sql("""
         select position,handoff_id as "handoffId",outcome,source_object_id as "sourceObjectId",
           revision::text as "sourceRevision",urban_object_id as "urbanObjectId"
-        from ouf_udp.api_handoff_outcome where tenant_id=:tenant and source_id=:s and ingestion_run_id=:run
+        from ouf_udp.api_handoff_outcome_feed where tenant_id=:tenant and source_id=:s and ingestion_run_id=:run
           and position>:after order by position limit :lim
         """).param("tenant",tenant).param("s",source).param("run",run).param("after",after).param("lim",limit+1).query().listOfRows();
     boolean more=rows.size()>limit;
@@ -44,7 +44,9 @@ public class HandoffIntakeService {
     var row=db.sql("""
         select h.handoff_id,h.ingestion_run_id,h.ingestion_id,h.source_id,h.type_code,h.source_object_id,
           h.content_hash,h.receipt_ref,h.raw_lake_object_id,h.state,h.received_at,h.processed_at,h.failure_code,
-          (select outcome from ouf_udp.api_handoff_outcome a where a.handoff_id=h.handoff_id) as outcome,
+          coalesce((select outcome from ouf_udp.api_conflict_resolution r where r.handoff_id=h.handoff_id),
+            (select outcome from ouf_udp.api_handoff_outcome a where a.handoff_id=h.handoff_id)) as outcome,
+          j.job_id,j.state job_state,j.api_semantics,
           j.safe_failure_code job_code,
         """+SemanticReferenceFailure.RETAINED_DETAIL_SQL+"""
           reference_failure from ouf_udp.handoff_intake h left join ouf_udp.materialization_job j using(handoff_id)
@@ -52,6 +54,11 @@ public class HandoffIntakeService {
         """).param("id",id).param("tenant",tenantId).query().listOfRows().stream().findFirst()
         .orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_HANDOFF_NOT_FOUND"));
     var view=new LinkedHashMap<>(row);
+    if(Boolean.TRUE.equals(view.remove("api_semantics"))){
+      if(Set.of("QUARANTINED","FAILED").contains(view.get("job_state")))view.put("state",view.get("job_state"));
+      view.put("failure_code",view.get("job_code"));
+    }else view.remove("job_id");
+    view.remove("job_state");
     if(view.get("outcome")==null)view.remove("outcome");
     Object reason=view.remove("job_code");
     if(view.remove("reference_failure") instanceof String detail){

@@ -184,4 +184,4 @@ stop
 start "$candidate" "$CANDIDATE_SCHEMA"
 node scripts/ci/predecessor-scenario.mjs resume
 sql "select handoff_id,outcome from ouf_udp.api_handoff_outcome order by position" > "$evidence/api-outcomes.txt"
-echo 'PASS: V39 extension intake, fenced pending and V39-admitted API jobs, V40 resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries' > "$evidence/result.txt"
+echo 'PASS: V39 extension intake, fenced pending and V39-admitted API jobs, V41 resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries' > "$evidence/result.txt"

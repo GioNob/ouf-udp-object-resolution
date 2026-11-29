@@ -10,7 +10,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Repository
 public class ResolutionRepository {
-  private static final String CURRENT_CLAIM="job_id=:j and handoff_id=:handoff and state='RUNNING' and claimed_by=:w and state_version=:v and coalesce(api_dispatch_at,lease_until)>clock_timestamp()";
+  private static final String CURRENT_CLAIM="job_id=:j and handoff_id=:handoff and state='RUNNING' and claimed_by=:w and state_version=:v and coalesce(api_governed_dispatch_at,lease_until)>clock_timestamp()";
   private final JdbcClient db;private final ObjectMapper json;public ResolutionRepository(JdbcClient db,ObjectMapper json){this.db=db;this.json=json;}
   @Transactional public Optional<Claim> claim(String worker,Duration lease){
     return claim(worker,lease,false);
@@ -19,13 +19,49 @@ public class ResolutionRepository {
     return claim(worker,lease,true);
   }
   private Optional<Claim> claim(String worker,Duration lease,boolean published){
-    return db.sql("with candidate as (select job_id from ouf_udp.materialization_job where (:published and api_semantics and state in ('PAUSED','RUNNING') and api_dispatch_at<=transaction_timestamp() and not exists(select 1 from ouf_udp.handoff_intake admitted join ouf_udp.api_source_block b on b.source_id=admitted.source_id where admitted.handoff_id=materialization_job.handoff_id and b.tenant_id=materialization_job.api_tenant_id)) or (not api_semantics and (state='READY' or (state='RUNNING' and lease_until<transaction_timestamp()) or (state='PAUSED' and next_integrity_check_at<=transaction_timestamp()))) order by created_at for update skip locked limit 1) update ouf_udp.materialization_job j set state='RUNNING',state_version=state_version+1,claimed_by=:w,lease_until=transaction_timestamp()+(:m*interval '1 millisecond'),attempts=attempts+1,updated_at=transaction_timestamp() from candidate c,ouf_udp.handoff_intake h where j.job_id=c.job_id and h.handoff_id=j.handoff_id returning j.job_id,j.handoff_id,h.type_code,h.payload_json::text,j.integrity_baseline_hash,j.integrity_attempts,j.state_version,j.updated_at,coalesce(j.api_dispatch_at,j.lease_until)")
+    return db.sql("""
+        with candidate as (
+          select j.job_id from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
+          where (:published and j.api_semantics and (
+              (j.state in ('PAUSED','RUNNING') and j.api_governed_dispatch_at<=transaction_timestamp())
+              or (j.state='QUARANTINED' and j.safe_failure_code='UDP_EVENT_CONFLICT'
+                and not exists(select 1 from ouf_udp.api_handoff_outcome a where a.handoff_id=h.handoff_id)
+                and exists(select 1 from ouf_udp.api_conflict_resolution r join ouf_udp.api_handoff_outcome a using(handoff_id)
+                  where a.tenant_id=j.api_tenant_id and a.source_id=h.source_id))
+              or (j.state='QUARANTINED' and j.safe_failure_code='UDP_SOURCE_EPOCH_CHANGED'
+                and exists(select 1 from ouf_udp.api_epoch_transition e join ouf_udp.api_quarantine_decision d using(decision_id)
+                  where e.tenant_id=j.api_tenant_id and e.source_id=h.source_id
+                    and e.accepted_epoch=h.payload_json#>>'{apiObservation,epoch}' and j.updated_at<=d.decided_at
+                    and not exists(select 1 from ouf_udp.api_epoch_transition next where next.tenant_id=e.tenant_id
+                      and next.source_id=e.source_id and next.previous_epoch=e.accepted_epoch))))
+            and not exists(select 1 from ouf_udp.api_source_block b
+              where b.source_id=h.source_id and b.tenant_id=j.api_tenant_id))
+          or (not j.api_semantics and (j.state='READY' or (j.state='RUNNING' and j.lease_until<transaction_timestamp())
+            or (j.state='PAUSED' and j.next_integrity_check_at<=transaction_timestamp())))
+          order by j.created_at for update of j skip locked limit 1
+        )
+        update ouf_udp.materialization_job j set state='RUNNING',state_version=state_version+1,claimed_by=:w,
+          lease_until=transaction_timestamp()+(:m*interval '1 millisecond'),attempts=attempts+1,updated_at=transaction_timestamp(),
+          safe_failure_code=case when j.api_semantics and j.state='QUARANTINED' then null else j.safe_failure_code end
+        from candidate c,ouf_udp.handoff_intake h where j.job_id=c.job_id and h.handoff_id=j.handoff_id
+        returning j.job_id,j.handoff_id,h.type_code,h.payload_json::text,j.integrity_baseline_hash,j.integrity_attempts,
+          j.state_version,j.updated_at,coalesce(j.api_governed_dispatch_at,j.lease_until)
+        """)
       .param("published",published).param("w",worker).param("m",lease.toMillis()).query((r,n)->new Claim(r.getObject(1,UUID.class),r.getString(2),r.getString(3),read(r.getString(4)),worker,r.getString(5),r.getInt(6),r.getLong(7),r.getTimestamp(8).toInstant(),r.getTimestamp(9).toInstant())).optional();
   }
   public void lockClaim(Claim claim){
     if(db.sql("select 1 from ouf_udp.materialization_job where "+CURRENT_CLAIM+" for update")
         .param("j",claim.jobId()).param("w",claim.worker()).param("v",claim.stateVersion()).param("handoff",claim.handoffId())
         .query(Integer.class).optional().isEmpty())throw new IllegalStateException("UDP_RESOLUTION_LEASE_LOST");
+  }
+  @Transactional public void parkForApiSource(Claim claim){
+    int changed=db.sql("""
+        update ouf_udp.materialization_job set state='PAUSED',state_version=state_version+1,claimed_by=null,
+          lease_until=null,next_integrity_check_at=transaction_timestamp(),safe_failure_code=null,
+          updated_at=transaction_timestamp() where
+        """+CURRENT_CLAIM).param("j",claim.jobId()).param("w",claim.worker())
+        .param("v",claim.stateVersion()).param("handoff",claim.handoffId()).update();
+    if(changed!=1)throw new IllegalStateException("UDP_RESOLUTION_LEASE_LOST");
   }
   @Transactional public void recordMaterializationType(Claim claim,String canonicalType){
     lockClaim(claim);
