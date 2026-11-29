@@ -6,20 +6,45 @@ candidate=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$PREDECESSOR" "$candidate"
 [[ "$candidate" != "$PREDECESSOR" ]]
 
-export FIXTURE_DIR
-FIXTURE_DIR=$(mktemp -d)
 evidence=target/predecessor-return
 mkdir -p "$evidence"
-build(){
-  local sha=$1
-  git archive "$sha" | docker build --label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha" -
+
+# CI Maven Central profile v1. Five retries give cold downloads time to recover
+# from throttling within the existing 10m SDK and 45m workflow limits.
+# Resolver increases the fallback delay linearly and honors Retry-After up to 5m.
+central_retry_interval_ms=$((20000 + RANDOM % 4001))
+central_retry_opts=(
+  -Daether.connector.http.retryHandler.count.central=5
+  "-Daether.connector.http.retryHandler.interval.central=$central_retry_interval_ms"
+  -Daether.connector.http.retryHandler.intervalMax.central=300000
+  -Daether.connector.http.retryHandler.serviceUnavailable.central=429,502,503,504
+)
+
+build() (
+  local sha=$1 context
+  context=$(mktemp -d)
+  trap 'rm -rf -- "$context"' EXIT
+  git -c core.autocrlf=false archive "$sha" | tar -x -C "$context"
+
+  # Historical revisions cannot declare the argument themselves. Add it only
+  # to the archived Maven stage and keep all build and test commands intact.
+  if ! grep -Fxq 'ARG MAVEN_OPTS' "$context/Dockerfile"; then
+    sed -i '/^FROM maven:3\.9\.11-eclipse-temurin-21 AS build$/a ARG MAVEN_OPTS' "$context/Dockerfile"
+  fi
+  local build_args=()
+  if grep -Fxq 'ARG MAVEN_OPTS' "$context/Dockerfile"; then
+    build_args=(--build-arg "MAVEN_OPTS=${central_retry_opts[*]}")
+  fi
+  docker build "${build_args[@]}" --label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha" "$context"
   test "$(docker image inspect "udp-return:$sha" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$sha"
   docker image inspect "udp-return:$sha" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' >> "$evidence/images.txt"
-}
+)
 build "$PREDECESSOR"
 build "$candidate"
 minio_image=$(bash scripts/ci/build-pinned-minio-image.sh)
 
+export FIXTURE_DIR
+FIXTURE_DIR=$(mktemp -d)
 cleanup(){
   docker rm -fv udp-return-app udp-return-pg udp-return-s3 >/dev/null 2>&1 || true
   if [[ -n "${fixture_pid:-}" ]]; then kill "$fixture_pid" 2>/dev/null || true; fi
