@@ -68,7 +68,7 @@ fixture_pid=$!
 curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:18083/.well-known/openid-configuration >/dev/null
 
 start(){
-  local sha=$1 version=$2 maintenance_delay=${3:-3600000}
+  local sha=$1 version=$2 maintenance_delay=${3:-3600000} applied_version
   docker run -d --name udp-return-app --network host \
     -e PORT=18080 -e SERVER_ADDRESS=127.0.0.1 \
     -e OUF_UDP_DB_URL=jdbc:postgresql://127.0.0.1:15432/postgres \
@@ -88,7 +88,11 @@ start(){
     '--spring.flyway.ignore-migration-patterns=*:future' "--ouf.udp.execution.initial-delay-ms=${4:-1000}" >/dev/null
   for attempt in {1..120}; do
     if curl -fsS http://127.0.0.1:18080/actuator/health/readiness 2>/dev/null | jq -e '.status=="UP"' >/dev/null; then
-      test "$(sql "select version from ouf_udp.flyway_schema_history where version is not null and success order by installed_rank desc limit 1")" = "$version"
+      applied_version=$(sql "select version from ouf_udp.flyway_schema_history where version is not null and success order by installed_rank desc limit 1")
+      if [[ "$applied_version" != "$version" ]]; then
+        printf 'Schema version mismatch for %s: expected %s, found %s\n' "$sha" "$version" "${applied_version:-<missing>}" >&2
+        return 1
+      fi
       return
     fi
     test "$(docker inspect -f '{{.State.Running}}' udp-return-app)" = true || break
@@ -213,4 +217,4 @@ stop
 start "$candidate" "$CANDIDATE_SCHEMA"
 node scripts/ci/predecessor-scenario.mjs resume
 sql "select handoff_id,outcome from ouf_udp.api_handoff_outcome order by position" > "$evidence/api-outcomes.txt"
-echo 'PASS: extension intake, fenced API jobs admitted before and during rollback, V43 resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries' > "$evidence/result.txt"
+echo "PASS: extension intake, fenced API jobs admitted before and during rollback, V${CANDIDATE_SCHEMA} resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries" > "$evidence/result.txt"

@@ -23,7 +23,7 @@ jobs:
     env:
       PREDECESSOR: ${{ matrix.schema == '39' && inputs.predecessor || matrix.revision }}
       PREDECESSOR_SCHEMA: ${{ matrix.schema }}
-      CANDIDATE_SCHEMA: '43'
+      CANDIDATE_SCHEMA: '44'
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
