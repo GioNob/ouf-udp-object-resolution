@@ -14,14 +14,17 @@ import java.util.*;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.springframework.core.env.Environment;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.server.ResponseStatusException;
 
 /** Only a short-lived, body-bound gateway receipt may install a mediated read principal. */
 @Component
 public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
   static final String PATH="/api/udp/v1/objects/search", HEADER="X-OUF-UDP-Search-Receipt";
   static final String ACQUISITION_PATH="/api/udp/v1/operations/acquisition",ACQUISITION_HEADER="X-OUF-UDP-Acquisition-Receipt";
+  private static final String VERIFIED_RECEIPT=ObjectSearchReceiptFilter.class.getName()+".verifiedReceipt";
   private final Environment env;
   private final Clock clock;
   private final ObjectMapper json=new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -86,7 +89,12 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
       if(acquisition){if(!owner.candidates().containsAll(AcquisitionEvidenceService.CAPABILITIES))throw new SecurityException();}
       else owner.require("urban.object.search",new ResourceContext("capability",null,tenant,null,Map.of()));
     }catch(Exception e){res.sendError(403,"INVALID_UDP_SEARCH_RECEIPT_OR_POLICY");return;}
+    wrapped.setAttribute(VERIFIED_RECEIPT,acquisition?ACQUISITION_PATH:PATH);
     chain.doFilter(wrapped,res);
+  }
+  static void requireVerifiedReceipt(HttpServletRequest request,String path){
+    if(!path.equals(request.getAttribute(VERIFIED_RECEIPT)))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_VERIFIED_RECEIPT_REQUIRED");
   }
   private static String text(JsonNode node,String key){JsonNode value=node.get(key);if(value==null||!value.isTextual()||value.asText().isBlank()||value.asText().length()>4096||value.asText().chars().anyMatch(Character::isISOControl))throw new SecurityException();return value.asText();}
   private static Set<String> words(JsonNode node,String key,boolean empty){if(empty&&node.path(key).isTextual()&&node.path(key).asText().isEmpty())return Set.of();String value=text(node,key);String[] parts=value.split(" ",-1);if(parts.length>128||Arrays.stream(parts).anyMatch(String::isBlank))throw new SecurityException();return Set.copyOf(Arrays.asList(parts));}
