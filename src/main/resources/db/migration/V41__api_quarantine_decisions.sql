@@ -56,7 +56,6 @@ create table ouf_udp.api_epoch_transition (
 create trigger api_epoch_transition_immutable before update or delete on ouf_udp.api_epoch_transition
   for each row execute function ouf_udp.reject_append_only_mutation();
 create index api_source_first_outcome on ouf_udp.api_handoff_outcome(tenant_id,source_id,position);
-create index api_source_first_outcome on ouf_udp.api_handoff_outcome(tenant_id,source_id,position);
 
 create table ouf_udp.api_source_object_archive (
   decision_id uuid not null references ouf_udp.api_epoch_transition,
