@@ -21,7 +21,7 @@ central_retry_opts=(
 )
 
 build() (
-  local sha=$1 context
+  local sha=$1 maven_cache=$2 context
   context=$(mktemp -d)
   trap 'rm -rf -- "$context"' EXIT
   git -c core.autocrlf=false archive "$sha" | tar -x -C "$context"
@@ -35,12 +35,32 @@ build() (
   if grep -Fxq 'ARG MAVEN_OPTS' "$context/Dockerfile"; then
     build_args=(--build-arg "MAVEN_OPTS=${central_retry_opts[*]}")
   fi
+  if [[ -n "$maven_cache" ]] && grep -Fxq 'FROM maven:3.9.11-eclipse-temurin-21 AS build' "$context/Dockerfile"; then
+    local cache_copy='COPY --from=maven-repository / /root/.m2/repository/'
+    if ! grep -Fxq "$cache_copy" "$context/Dockerfile"; then
+      sed -i "/^FROM maven:3\.9\.11-eclipse-temurin-21 AS build\$/a $cache_copy" "$context/Dockerfile"
+    fi
+    build_args+=(--build-context "maven-repository=$maven_cache")
+  fi
   docker build "${build_args[@]}" --label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha" "$context"
   test "$(docker image inspect "udp-return:$sha" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$sha"
   docker image inspect "udp-return:$sha" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' >> "$evidence/images.txt"
 )
-build "$PREDECESSOR"
-build "$candidate"
+
+build_images() (
+  local maven_cache=''
+  if [[ -d "${MAVEN_CACHE_REPOSITORY:-}" ]]; then
+    maven_cache=$(mktemp -d)
+    trap 'rm -rf -- "$maven_cache"' EXIT
+    # Seed only the Maven build stage. Rebuild the vendored SDK for each revision
+    # and let Maven resolve cache misses using the existing bounded HTTP profile.
+    tar -C "$MAVEN_CACHE_REPOSITORY" --exclude='./it/comune/trieste/ouf' --exclude='*.lastUpdated' -cf - . |
+      tar -C "$maven_cache" -xf -
+  fi
+  build "$PREDECESSOR" "$maven_cache"
+  build "$candidate" "$maven_cache"
+)
+build_images
 minio_image=$(bash scripts/ci/build-pinned-minio-image.sh)
 
 export FIXTURE_DIR

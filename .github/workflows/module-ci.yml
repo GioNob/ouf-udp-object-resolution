@@ -20,8 +20,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21', cache: maven}
       - name: Exercise predecessor, candidate and return on one populated database
-        run: bash scripts/ci/predecessor-return.sh
+        run: MAVEN_CACHE_REPOSITORY="$HOME/.m2/repository" bash scripts/ci/predecessor-return.sh
       - uses: actions/upload-artifact@v4
         with:
           name: udp-predecessor-return-${{ github.run_id }}
