@@ -1,7 +1,9 @@
 FROM maven:3.9.11-eclipse-temurin-21 AS build
 ARG MAVEN_OPTS
+ARG MAVEN_ARGS
 WORKDIR /build
 COPY pom.xml .
+COPY scripts/ci/maven-settings.xml scripts/ci/maven-settings.xml
 COPY src src
 COPY contracts contracts
 COPY vendor/authorization-sdk vendor/authorization-sdk

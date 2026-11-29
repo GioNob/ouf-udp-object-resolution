@@ -57,6 +57,7 @@ jobs:
       AWS_ACCESS_KEY_ID: minio-ci-access
       AWS_SECRET_ACCESS_KEY: minio-ci-secret
       AWS_REGION: us-east-1
+      MAVEN_CENTRAL_REPOSITORY_ID: google-maven-central
     steps:
       - uses: actions/checkout@v4
       - name: Validate PET traceability overlay
@@ -68,7 +69,13 @@ jobs:
       - name: Run agent tool-selection regression
         run: python3 scripts/ci/verify-tool-selection-regression.py
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            scripts/ci/maven-settings.xml
       - name: Start pinned MinIO acceptance service
         run: |
           minio_binary="$RUNNER_TEMP/minio"
@@ -93,13 +100,19 @@ jobs:
       - name: Verify and package
         run: |
           source scripts/ci/maven-central-retry.sh
+          export MAVEN_ARGS="--settings $GITHUB_WORKSPACE/scripts/ci/maven-settings.xml"
           export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }${central_retry_opts[*]}"
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
       - name: Build non-root container
         run: |
           source scripts/ci/maven-central-retry.sh
-          docker build --build-arg "MAVEN_OPTS=${central_retry_opts[*]}" --label org.opencontainers.image.revision=${{ github.sha }} --label org.opencontainers.image.source=https://github.com/GioNob/ouf-udp-object-resolution -t ouf-udp:${{ github.sha }} .
+          docker build \
+            --build-arg "MAVEN_ARGS=--settings /build/scripts/ci/maven-settings.xml" \
+            --build-arg "MAVEN_OPTS=${central_retry_opts[*]}" \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            --label org.opencontainers.image.source=https://github.com/GioNob/ouf-udp-object-resolution \
+            -t ouf-udp:${{ github.sha }} .
           test "$(docker image inspect ouf-udp:${{ github.sha }} --format '{{.Config.User}}')" = "10004:10004"
       - name: Preserve tested image for governed delivery
         if: github.event_name == 'pull_request'
