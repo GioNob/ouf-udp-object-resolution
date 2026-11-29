@@ -42,7 +42,7 @@ class ApiObservationRuntimeTest {
     when(gate.verify(any())).thenReturn(true);
     config=mock(PublishedRuntimeConfiguration.class);
     var identity=new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://test","Road","code","code");
-    var order=List.of("registry","survey");
+    var order=List.of("registry","survey","edicole","cantieri");
     var name=new UdpPorts.PropertyRule("name","name","string","OPEN",order);
     var surface=new UdpPorts.PropertyRule("surface","surface","number","OPEN",order);
     when(config.resolveForSource(eq("bundle://road/1"),eq("ROAD"),anyString())).thenReturn(new PublishedRuntimeConfiguration.Profiles(Map.of(),identity,
@@ -110,6 +110,94 @@ class ApiObservationRuntimeTest {
   }
   private Map<String,Object> receipt(Map<String,Object> row){
     return intake.handoff((String)row.get("handoffId"));
+  }
+  private static String publication(int version){
+    return "fixture-bundle:"+version+":sha256:"+Integer.toString(version).repeat(64);
+  }
+  private Map<String,Object> conversationEvent(String source,String key,String run,int revision,
+      boolean deleted,int publicationVersion,String rendering){
+    int profile=publicationVersion==3?2:1;
+    var published=config.resolveForSource("bundle://road/"+profile,"ROAD",source);
+    when(config.resolveForSource(publication(publicationVersion),"ROAD",source)).thenReturn(published);
+    var row=envelope(source,"EVENT",revision,null,deleted,rendering,"a",revision,profile);
+    row.put("ingestionRunId",run);
+    HandoffIntakeService.object(row,"sourceIdentity").put("sourceObjectId",key);
+    HandoffIntakeService.object(row,"contractRefs").put("bundleRef",publication(publicationVersion));
+    if(!deleted)row.put("canonicalPayload",Map.of("code",key,"name",key+"-"+revision,"surface",revision));
+    return row;
+  }
+  private GovernedServingService.SearchPage publicationPage(int version,int size,String cursor){
+    return serving.search("Road",size,cursor,publication(version),reader);
+  }
+
+  @Test void d109TimeZeroOutcomesAndServingAreScopedToEachPublication(){
+    var first=conversationEvent("edicole","edicola-1","time-zero-edicole",1,false,1,"v1");
+    var second=conversationEvent("edicole","edicola-2","time-zero-edicole",1,false,1,"v1");
+    assertThat(intake.accept(first).durable()).isTrue();
+    assertThat(receipt(first)).doesNotContainKey("outcome");
+    assertThat(publicationPage(1,10,null).items()).isEmpty();
+    attachRawEvidence((String)first.get("handoffId"));
+    loop.tick();
+    assertThat(receipt(first)).containsEntry("outcome","APPLIED");
+    assertThat(intake.accept(first).duplicate()).isTrue();
+    UUID secondId=apply(second,"APPLIED");
+    assertThat(publicationPage(2,10,null).items()).isEmpty();
+
+    UUID cantieriId=apply(conversationEvent("cantieri","cantiere-1","time-zero-cantieri",1,false,2,"v1"),"APPLIED");
+    var page=publicationPage(1,1,null);
+    assertThat(page.publicationRef()).isEqualTo(publication(1));
+    assertThat(page.outcome()).isEqualTo(SearchOutcome.PARTIAL);
+    assertThat(page.nextCursor()).isNotBlank();
+    var last=publicationPage(1,1,page.nextCursor());
+    assertThat(last.outcome()).isEqualTo(SearchOutcome.COMPLETE);
+    assertThat(last.nextCursor()).isNull();
+    assertThat(List.of(page.items().getFirst().get("urbanObjectId"),last.items().getFirst().get("urbanObjectId")))
+        .contains(secondId).doesNotContain(cantieriId).doesNotHaveDuplicates();
+    assertThat(publicationPage(2,10,null).items()).extracting(item->item.get("urbanObjectId")).containsExactly(cantieriId);
+    assertThat(serving.search("Road",10,null,reader).items()).hasSize(3);
+    assertThat((List<?>)intake.outcomes("default","edicole","time-zero-edicole",0,10).get("items")).hasSize(2);
+    assertThat((List<?>)intake.outcomes("default","cantieri","time-zero-cantieri",0,10).get("items")).hasSize(1);
+    var otherTenant=new ServingAuthorizationContext("HUMAN","reader","other",reader.capabilities(),
+        reader.allowedDataLabels(),"fixture","read");
+    assertThat(serving.search("Road",10,null,publication(1),otherTenant).items()).isEmpty();
+  }
+
+  @Test void d109DeltaOutcomesMatchInsertsUpdatesAndExplicitDeletes(){
+    UUID modified=apply(conversationEvent("edicole","edicola-1","time-zero",1,false,1,"v1"),"APPLIED");
+    UUID deleted=apply(conversationEvent("edicole","edicola-2","time-zero",1,false,1,"v1"),"APPLIED");
+    UUID inserted=apply(conversationEvent("edicole","edicola-3","delta",1,false,1,"v1"),"APPLIED");
+    assertThat(apply(conversationEvent("edicole","edicola-1","delta",2,false,1,"v1"),"APPLIED")).isEqualTo(modified);
+    assertThat(apply(conversationEvent("edicole","edicola-2","delta",2,true,1,"v1"),"RETIRED")).isEqualTo(deleted);
+
+    var delta=intake.outcomes("default","edicole","delta",0,10);
+    assertThat((List<?>)delta.get("items")).hasSize(3);
+    assertThat(publicationPage(1,10,null).items()).extracting(item->item.get("urbanObjectId"))
+        .containsExactlyInAnyOrder(modified,inserted);
+    assertThat(serving.current(modified,reader)).containsEntry("properties",Map.of("name","edicola-1-2","surface",2));
+    assertThat(serving.current(deleted,reader)).containsEntry("status","RETIRED").doesNotContainKey("properties");
+  }
+
+  @Test void d109RevisedPublicationContinuesIdentityAndAppliesTheResumedEventOnce(){
+    UUID edicola=apply(conversationEvent("edicole","edicola-1","time-zero",1,false,1,"v1"),"APPLIED");
+    UUID cantiere=apply(conversationEvent("cantieri","cantiere-1","time-zero",1,false,2,"v1"),"APPLIED");
+    assertThat(apply(conversationEvent("cantieri","cantiere-1","delta",2,false,2,"v1"),"APPLIED")).isEqualTo(cantiere);
+    assertThat(publicationPage(3,10,null).items()).isEmpty();
+    assertThat(serving.current(edicola,reader)).containsEntry("properties",Map.of("name","edicola-1-1","surface",1));
+
+    // The upstream checkpoint delivers the first new event under the approved revision.
+    var resumed=conversationEvent("edicole","edicola-1","resumed",2,false,3,"v2");
+    assertThat(apply(resumed,"APPLIED")).isEqualTo(edicola);
+    loop.tick();
+    assertThat(apply(conversationEvent("edicole","edicola-1","resumed",2,false,3,"v2"),"DUPLICATE")).isEqualTo(edicola);
+    assertThat(apply(conversationEvent("edicole","edicola-1","resumed",1,false,3,"v2"),"DUPLICATE_REPUBLISHED")).isEqualTo(edicola);
+    assertThat(serving.history(edicola,10,null,null,reader).items()).hasSize(2);
+    assertThat(publicationPage(3,10,null).items()).singleElement()
+        .satisfies(item->assertThat(item).containsEntry("urbanObjectId",edicola)
+            .containsEntry("properties",Map.of("name","edicola-1-2")));
+    assertThat(publicationPage(1,10,null).items()).isEmpty();
+    assertThat(publicationPage(2,10,null).items()).singleElement()
+        .satisfies(item->assertThat(item).containsEntry("urbanObjectId",cantiere)
+            .containsEntry("properties",Map.of("name","cantiere-1-2","surface",2)));
   }
   private ApiQuarantineService.Decision decision(UUID job,String action,String proof){
     var review=quarantine.review(job,operator,resource->{});

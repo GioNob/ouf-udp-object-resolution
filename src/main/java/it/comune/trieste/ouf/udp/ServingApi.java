@@ -17,14 +17,26 @@ public class ServingApi {
   @GetMapping("/objects") GovernedServingService.SearchPage search(@RequestParam String type,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,HttpServletRequest r){return service.search(type,pageSize,cursor,context(r));}
   // The mediated MCP request is JSON; keep the same owner-side admission and row filtering as GET.
   @PostMapping("/objects/search") GovernedServingService.SearchPage searchPost(@RequestBody JsonNode body,HttpServletRequest r){
-    if(body==null||!body.isObject()||body.size()>3||!body.has("type")||!body.get("type").isTextual()||body.get("type").asText().isBlank()||body.get("type").asText().length()>128||body.get("type").asText().contains("*")||body.get("type").asText().contains("%")
+    if(body==null||!body.isObject()||!body.has("type")||!body.get("type").isTextual()||body.get("type").asText().isBlank()||body.get("type").asText().length()>128||body.get("type").asText().contains("*")||body.get("type").asText().contains("%")
       ||body.has("pageSize")&&(!body.get("pageSize").canConvertToInt()||body.get("pageSize").asInt()<1||body.get("pageSize").asInt()>100)
-      ||body.has("cursor")&&(!body.get("cursor").isTextual()||body.get("cursor").asText().isBlank()||body.get("cursor").asText().length()>128))
+      ||body.has("cursor")&&(!body.get("cursor").isTextual()||body.get("cursor").asText().isBlank()||body.get("cursor").asText().length()>128)
+      ||body.has("publicationRef")&&!reference(body.get("publicationRef"))
+      ||body.has("practiceRef")&&(!body.has("publicationRef")||!reference(body.get("practiceRef"))))
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
-    for(var names=body.fieldNames();names.hasNext();)if(!Set.of("type","pageSize","cursor").contains(names.next()))throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
+    for(var names=body.fieldNames();names.hasNext();)if(!Set.of("type","pageSize","cursor","publicationRef","practiceRef").contains(names.next()))throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
     if(body.has("cursor"))try{UUID.fromString(new String(Base64.getUrlDecoder().decode(body.get("cursor").asText()),java.nio.charset.StandardCharsets.UTF_8));}
     catch(IllegalArgumentException invalid){throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_CURSOR_INVALID");}
-    return service.search(body.get("type").asText(),body.has("pageSize")?body.get("pageSize").asInt():50,body.has("cursor")?body.get("cursor").asText():null,context(r));
+    String type=body.get("type").asText();
+    int pageSize=body.has("pageSize")?body.get("pageSize").asInt():50;
+    String cursor=body.has("cursor")?body.get("cursor").asText():null;
+    var auth=context(r);
+    // practiceRef is conversation context. The owner scopes serving by the exact publication.
+    return body.has("publicationRef")
+        ?service.search(type,pageSize,cursor,body.get("publicationRef").asText(),auth)
+        :service.search(type,pageSize,cursor,auth);
+  }
+  private static boolean reference(JsonNode value){
+    return value.isTextual()&&value.asText().matches("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}");
   }
   @GetMapping("/objects/{id}/relationships") GovernedServingService.Page<Map<String,Object>> relationships(@PathVariable UUID id,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,@RequestParam(defaultValue="OUTBOUND") String direction,HttpServletRequest r){return service.relationships(id,pageSize,cursor,direction,context(r));}
   @GetMapping("/objects/{id}/lineage") List<Map<String,Object>> lineage(@PathVariable UUID id,HttpServletRequest r){return service.lineage(id,null,context(r));}
