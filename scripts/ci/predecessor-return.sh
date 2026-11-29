@@ -9,16 +9,7 @@ git merge-base --is-ancestor "$PREDECESSOR" "$candidate"
 evidence=target/predecessor-return
 mkdir -p "$evidence"
 
-# CI Maven Central profile v1. Five retries give cold downloads time to recover
-# from throttling within the existing 10m SDK and 45m workflow limits.
-# Resolver increases the fallback delay linearly and honors Retry-After up to 5m.
-central_retry_interval_ms=$((20000 + RANDOM % 4001))
-central_retry_opts=(
-  -Daether.connector.http.retryHandler.count.central=5
-  "-Daether.connector.http.retryHandler.interval.central=$central_retry_interval_ms"
-  -Daether.connector.http.retryHandler.intervalMax.central=300000
-  -Daether.connector.http.retryHandler.serviceUnavailable.central=429,502,503,504
-)
+source scripts/ci/maven-central-retry.sh
 
 build() (
   local sha=$1 context
@@ -173,10 +164,11 @@ node scripts/ci/predecessor-scenario.mjs pending
 stop
 if [[ "$PREDECESSOR_SCHEMA" == 42 ]]; then
   # Quarantined jobs without a release decision must remain readable under V42.
-  sql "update ouf_udp.materialization_job set state='QUARANTINED',state_version=state_version+1,
-    safe_failure_code=case handoff_id when 'return-epoch-quarantine' then 'UDP_SOURCE_EPOCH_CHANGED'
-      else 'UDP_EVENT_CONFLICT' end
-    where handoff_id in ('return-epoch-quarantine','return-conflict-quarantine')" >/dev/null
+  docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c \
+    "update ouf_udp.materialization_job set state='QUARANTINED',state_version=state_version+1,
+     safe_failure_code=case handoff_id when 'return-epoch-quarantine' then 'UDP_SOURCE_EPOCH_CHANGED'
+       else 'UDP_EVENT_CONFLICT' end
+     where handoff_id in ('return-epoch-quarantine','return-conflict-quarantine')" >/dev/null
 fi
 start "$PREDECESSOR" "$CANDIDATE_SCHEMA"
 touch "$FIXTURE_DIR/unavailable-once"

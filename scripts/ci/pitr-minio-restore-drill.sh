@@ -71,10 +71,12 @@ content_hash="sha256:$(sha256sum "$dr_root/object.json" | awk '{print $1}')"
 content_size="$(wc -c <"$dr_root/object.json" | tr -d ' ')"
 
 minio_image="$(bash scripts/ci/build-pinned-minio-image.sh)"
-docker run -d --name "$primary_minio" -p 59000:9000 -e MINIO_ROOT_USER="$minio_user" -e MINIO_ROOT_PASSWORD="$minio_password" -v "$dr_root/minio-primary:/data" "$minio_image" server /data >/dev/null
-wait_http http://127.0.0.1:59000/minio/health/live
-AWS_ACCESS_KEY_ID="$minio_user" AWS_SECRET_ACCESS_KEY="$minio_password" AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url http://127.0.0.1:59000 s3api create-bucket --bucket ouf-udp-dr >/dev/null
-AWS_ACCESS_KEY_ID="$minio_user" AWS_SECRET_ACCESS_KEY="$minio_password" AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url http://127.0.0.1:59000 s3api put-object --bucket ouf-udp-dr --key dr/object.json --body "$dr_root/object.json" --metadata "ouf-content-hash=$content_hash" >/dev/null
+docker run -d --name "$primary_minio" -p 127.0.0.1::9000 -e MINIO_ROOT_USER="$minio_user" -e MINIO_ROOT_PASSWORD="$minio_password" -v "$dr_root/minio-primary:/data" "$minio_image" server /data >/dev/null
+primary_minio_port="$(docker port "$primary_minio" 9000/tcp | awk -F: '{print $NF}')"
+primary_minio_url="http://127.0.0.1:$primary_minio_port"
+wait_http "$primary_minio_url/minio/health/live"
+AWS_ACCESS_KEY_ID="$minio_user" AWS_SECRET_ACCESS_KEY="$minio_password" AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url "$primary_minio_url" s3api create-bucket --bucket ouf-udp-dr >/dev/null
+AWS_ACCESS_KEY_ID="$minio_user" AWS_SECRET_ACCESS_KEY="$minio_password" AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url "$primary_minio_url" s3api put-object --bucket ouf-udp-dr --key dr/object.json --body "$dr_root/object.json" --metadata "ouf-content-hash=$content_hash" >/dev/null
 step minio_fixture_written
 
 docker exec -e PGPASSWORD="$db_password" "$primary_db" psql -U ouf_udp -d ouf_udp -v ON_ERROR_STOP=1 -c "insert into ouf_udp.lake_object(lake_object_id,tenant_id,source_id,type_code,tier,content_hash,media_type,logical_size_bytes,locator,state,retention_class,access_label,retention_until,verified_at) values('10000000-0000-0000-0000-000000000001','dr-tenant','dr-source','DR_TYPE','RAW','$content_hash','application/json',$content_size,'dr/object.json','VERIFIED','ARCHIVAL','OPEN',transaction_timestamp()+interval '365 days',transaction_timestamp());" >/dev/null
@@ -110,8 +112,10 @@ restore_started="$(date +%s)"
 docker run -d --name "$restored_db" -p 127.0.0.1::5432 -v "$dr_root/pg-restored:/var/lib/postgresql/data" -v "$dr_root/pg-archive:/archive:ro" postgis/postgis:17-3.5-alpine >/dev/null
 restored_db_port="$(docker port "$restored_db" 5432/tcp | awk -F: '{print $NF}')"
 wait_postgres "$restored_db"
-docker run -d --name "$restored_minio" -p 59001:9000 -e MINIO_ROOT_USER="$minio_user" -e MINIO_ROOT_PASSWORD="$minio_password" -v "$dr_root/minio-restored:/data" "$minio_image" server /data >/dev/null
-wait_http http://127.0.0.1:59001/minio/health/live
+docker run -d --name "$restored_minio" -p 127.0.0.1::9000 -e MINIO_ROOT_USER="$minio_user" -e MINIO_ROOT_PASSWORD="$minio_password" -v "$dr_root/minio-restored:/data" "$minio_image" server /data >/dev/null
+restored_minio_port="$(docker port "$restored_minio" 9000/tcp | awk -F: '{print $NF}')"
+restored_minio_url="http://127.0.0.1:$restored_minio_port"
+wait_http "$restored_minio_url/minio/health/live"
 restore_completed="$(date +%s)"
 step restored_systems_ready
 
@@ -119,12 +123,12 @@ retained="$(docker exec -e PGPASSWORD="$db_password" "$restored_db" psql -U ouf_
 excluded="$(docker exec -e PGPASSWORD="$db_password" "$restored_db" psql -U ouf_udp -d ouf_udp -Atc "select count(*) from ouf_udp.lake_object_event where event_type='DR_EXCLUDED'")"
 migration="$(docker exec -e PGPASSWORD="$db_password" "$restored_db" psql -U ouf_udp -d ouf_udp -Atc "select max(version::integer) from ouf_udp.flyway_schema_history where success")"
 expected_migration="$(find src/main/resources/db/migration -maxdepth 1 -type f -name 'V*__*.sql' -printf '%f\n' | sed -E 's/^V([0-9]+)__.*/\1/' | sort -n | tail -1)"
-restored_hash="$(AWS_ACCESS_KEY_ID="$minio_user" AWS_SECRET_ACCESS_KEY="$minio_password" AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url http://127.0.0.1:59001 s3api head-object --bucket ouf-udp-dr --key dr/object.json --query 'Metadata."ouf-content-hash"' --output text)"
+restored_hash="$(AWS_ACCESS_KEY_ID="$minio_user" AWS_SECRET_ACCESS_KEY="$minio_password" AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url "$restored_minio_url" s3api head-object --bucket ouf-udp-dr --key dr/object.json --query 'Metadata."ouf-content-hash"' --output text)"
 printf 'retained=%s\nexcluded=%s\nflyway=%s\nexpected_flyway=%s\nrestored_hash=%s\nexpected_hash=%s\n' "$retained" "$excluded" "$migration" "$expected_migration" "$restored_hash" "$content_hash" >"$evidence_dir/DR_VALIDATION.txt"
 [[ "$retained" == "1" && "$excluded" == "0" && "$migration" == "$expected_migration" && "$restored_hash" == "$content_hash" ]]
 step recovery_target_verified
 
-OUF_UDP_DB_URL="jdbc:postgresql://127.0.0.1:$restored_db_port/ouf_udp?sslmode=disable" OUF_UDP_DB_USER=ouf_udp OUF_UDP_DB_PASSWORD="$db_password" OUF_UDP_LAKE_REQUIRED=false OUF_UDP_S3_BUCKET=ouf-udp-dr OUF_UDP_S3_ENDPOINT=http://127.0.0.1:59001 OUF_UDP_S3_REGION=us-east-1 OUF_UDP_S3_PATH_STYLE=true OUF_UDP_LAKE_MAINTENANCE_INITIAL_DELAY_MS=1000 OUF_UDP_LAKE_MAINTENANCE_POLL_MS=1000 AWS_ACCESS_KEY_ID="$minio_user" AWS_SECRET_ACCESS_KEY="$minio_password" AWS_REGION=us-east-1 \
+OUF_UDP_DB_URL="jdbc:postgresql://127.0.0.1:$restored_db_port/ouf_udp?sslmode=disable" OUF_UDP_DB_USER=ouf_udp OUF_UDP_DB_PASSWORD="$db_password" OUF_UDP_LAKE_REQUIRED=false OUF_UDP_S3_BUCKET=ouf-udp-dr OUF_UDP_S3_ENDPOINT="$restored_minio_url" OUF_UDP_S3_REGION=us-east-1 OUF_UDP_S3_PATH_STYLE=true OUF_UDP_LAKE_MAINTENANCE_INITIAL_DELAY_MS=1000 OUF_UDP_LAKE_MAINTENANCE_POLL_MS=1000 AWS_ACCESS_KEY_ID="$minio_user" AWS_SECRET_ACCESS_KEY="$minio_password" AWS_REGION=us-east-1 \
   java -jar target/udp-object-resolution-*.jar --server.port=18082 >"$evidence_dir/restored-application.log" 2>&1 &
 app_pid="$!"
 wait_http http://127.0.0.1:18082/actuator/health

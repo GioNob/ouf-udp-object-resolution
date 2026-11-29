@@ -90,6 +90,8 @@ jobs:
           exit 1
       - name: Verify and package
         run: |
+          source scripts/ci/maven-central-retry.sh
+          export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }${central_retry_opts[*]}"
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
       - name: Build non-root container
