@@ -1,9 +1,16 @@
 package it.comune.trieste.ouf.udp;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.math.BigDecimal;
+import java.math.MathContext;
+import java.math.RoundingMode;
 import java.time.OffsetDateTime;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeSet;
 import java.util.UUID;
 
 record ApiObservation(String kind, String epoch, String rendering, String hash, String operation,
@@ -38,6 +45,81 @@ record ApiObservation(String kind, String epoch, String rendering, String hash, 
     } catch (RuntimeException invalid) {
       throw new FrozenContractValidator.ContractViolation("UDP_CONTRACT_INVALID", List.of("$.apiObservation"));
     }
+  }
+
+  static String itemHash(ObjectNode item) {
+    var normalized=item.deepCopy();
+    if (item.has("revision")) normalized.put("revision",Long.toString(item.get("revision").longValue()));
+    var canonical=new StringBuilder();
+    appendCanonical(normalized,canonical);
+    return HistoricalContractCatalog.hash(canonical.toString()).substring(7);
+  }
+
+  // The source item digest uses RFC 8785 and the decimal-string revision from the API contract.
+  private static void appendCanonical(JsonNode node,StringBuilder out) {
+    if (node.isObject()) {
+      var keys=new TreeSet<String>();
+      node.fieldNames().forEachRemaining(keys::add);
+      out.append('{');
+      boolean first=true;
+      for (String key:keys) {
+        if (!first) out.append(',');
+        first=false;
+        appendString(key,out);
+        out.append(':');
+        appendCanonical(node.get(key),out);
+      }
+      out.append('}');
+    } else if (node.isArray()) {
+      out.append('[');
+      for (int i=0;i<node.size();i++) {
+        if (i>0) out.append(',');
+        appendCanonical(node.get(i),out);
+      }
+      out.append(']');
+    } else if (node.isTextual()) {
+      appendString(node.textValue(),out);
+    } else if (node.isNumber()) {
+      double value=node.doubleValue();
+      if (value==0) { out.append('0'); return; }
+      if (value<0) out.append('-');
+      double magnitude=Math.abs(value);
+      var decimal=BigDecimal.valueOf(magnitude).stripTrailingZeros();
+      if (decimal.precision()==2) {
+        var shorter=new BigDecimal(magnitude).round(new MathContext(1,RoundingMode.HALF_EVEN));
+        if (shorter.doubleValue()==magnitude) decimal=shorter.stripTrailingZeros();
+      }
+      int exponent=decimal.precision()-decimal.scale()-1;
+      if (exponent>=-6 && exponent<21) out.append(decimal.toPlainString());
+      else out.append(decimal.movePointLeft(exponent).stripTrailingZeros().toPlainString())
+          .append('e').append(exponent>=0?"+":"").append(exponent);
+    } else {
+      out.append(node.asText());
+    }
+  }
+
+  private static void appendString(String value,StringBuilder out) {
+    out.append('"');
+    for (int i=0;i<value.length();i++) {
+      char c=value.charAt(i);
+      switch (c) {
+        case '"' -> out.append("\\\"");
+        case '\\' -> out.append("\\\\");
+        case '\b' -> out.append("\\b");
+        case '\t' -> out.append("\\t");
+        case '\n' -> out.append("\\n");
+        case '\f' -> out.append("\\f");
+        case '\r' -> out.append("\\r");
+        default -> {
+          if (c<32) out.append("\\u").append(HexFormat.of().toHexDigits(c));
+          else if (Character.isHighSurrogate(c) && i+1<value.length() && Character.isLowSurrogate(value.charAt(i+1)))
+            out.append(c).append(value.charAt(++i));
+          else if (Character.isSurrogate(c)) throw new IllegalArgumentException();
+          else out.append(c);
+        }
+      }
+    }
+    out.append('"');
   }
 
   Outcome decide(State state, boolean sameFingerprint, boolean conflict, boolean otherRendering) {

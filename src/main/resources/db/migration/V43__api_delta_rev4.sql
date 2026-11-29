@@ -23,35 +23,61 @@ create index api_conflict_occurrence_handoff on ouf_udp.api_conflict_occurrence(
 create trigger api_conflict_occurrence_immutable before update or delete on ouf_udp.api_conflict_occurrence
   for each row execute function ouf_udp.reject_append_only_mutation();
 
+create table ouf_udp.api_conflict_occurrence_evidence (
+  occurrence_ref text primary key references ouf_udp.api_conflict_occurrence,
+  envelope jsonb not null,
+  item jsonb not null,
+  raw_id uuid not null references ouf_udp.lake_object
+);
+create trigger api_conflict_occurrence_evidence_immutable before update or delete on ouf_udp.api_conflict_occurrence_evidence
+  for each row execute function ouf_udp.reject_append_only_mutation();
+
 create table ouf_udp.api_conflict_occurrence_discard (
   occurrence_ref text primary key references ouf_udp.api_conflict_occurrence,
-  decision_id uuid not null unique references ouf_udp.governance_audit
+  decision_id uuid not null unique references ouf_udp.governance_audit,
+  correction_handoff text unique references ouf_udp.handoff_intake
 );
 create trigger api_conflict_occurrence_discard_immutable before update or delete on ouf_udp.api_conflict_occurrence_discard
   for each row execute function ouf_udp.reject_append_only_mutation();
 
--- V42 knows the V41 clock and two early-wake predicates on quarantine codes.
--- Keep both out of its dispatch path when binaries are rolled back.
+-- Ingestion follows the occurrence conclusion on its original handoff.
+-- Internal correction IDs do not belong to the delivery feed of the reread run.
+create or replace view ouf_udp.api_handoff_outcome_feed as
+  select position,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id
+  from ouf_udp.api_handoff_outcome o where not exists(
+    select 1 from ouf_udp.api_conflict_occurrence_discard d where d.correction_handoff=o.handoff_id)
+  union all
+  select r.position,o.handoff_id,o.tenant_id,o.source_id,o.ingestion_run_id,o.source_object_id,o.revision,r.outcome,r.urban_object_id
+  from ouf_udp.api_conflict_resolution r join ouf_udp.api_handoff_outcome o using(handoff_id)
+  where not exists(select 1 from ouf_udp.api_conflict_occurrence_discard d where d.correction_handoff=o.handoff_id);
+
+-- Preserve the failure code for V42 GET. V43 still owns API dispatch.
 alter table ouf_udp.materialization_job
-  add column api_delta_dispatch_at timestamptz,
-  add column api_delta_quarantine_code text;
+  add column api_delta_dispatch_at timestamptz;
 create index api_delta_dispatch_due on ouf_udp.materialization_job(api_delta_dispatch_at) where api_semantics;
 
 create function ouf_udp.fence_api_delta_dispatch() returns trigger language plpgsql as $$
 begin
   if not new.api_semantics then return new; end if;
+  if tg_op='UPDATE' and old.state='QUARANTINED' and new.state='RUNNING'
+      and new.api_delta_dispatch_at is null then
+    -- V42 can find an early-wake row after approval. Hand it to the V43 queue
+    -- without issuing a live claim or consuming an attempt on the old binary.
+    new.state:='PAUSED';
+    new.claimed_by:=null;
+    new.lease_until:=transaction_timestamp();
+    new.attempts:=old.attempts;
+    new.safe_failure_code:=old.safe_failure_code;
+    new.api_delta_dispatch_at:=transaction_timestamp();
+    new.api_governed_dispatch_at:=null;
+    return new;
+  end if;
   if new.state not in ('RUNNING','PAUSED') then
     new.api_delta_dispatch_at:=null;
   elsif new.api_governed_dispatch_at is not null then
     new.api_delta_dispatch_at:=new.api_governed_dispatch_at;
   end if;
   new.api_governed_dispatch_at:=null;
-  if new.state='QUARANTINED' and new.safe_failure_code in ('UDP_EVENT_CONFLICT','UDP_SOURCE_EPOCH_CHANGED') then
-    new.api_delta_quarantine_code:=new.safe_failure_code;
-    new.safe_failure_code:=null;
-  elsif new.state<>'QUARANTINED' or new.safe_failure_code is not null then
-    new.api_delta_quarantine_code:=null;
-  end if;
   return new;
 end $$;
 create trigger api_rev4_dispatch before insert or update on ouf_udp.materialization_job
@@ -63,5 +89,4 @@ update ouf_udp.materialization_job
       next_integrity_check_at=transaction_timestamp(),updated_at=transaction_timestamp()
   where api_semantics and state='RUNNING';
 update ouf_udp.materialization_job set api_governed_dispatch_at=api_governed_dispatch_at
-  where api_semantics and (api_governed_dispatch_at is not null
-    or safe_failure_code in ('UDP_EVENT_CONFLICT','UDP_SOURCE_EPOCH_CHANGED'));
+  where api_semantics and api_governed_dispatch_at is not null;

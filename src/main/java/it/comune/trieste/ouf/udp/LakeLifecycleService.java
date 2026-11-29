@@ -109,13 +109,27 @@ public class LakeLifecycleService {
   }
   LakeCatalogRepository.Segment verifyCompacted(LakeCatalogRepository.LakeObject input){
     var segment=catalog.compactedSegment(input);
+    readCompacted(input,segment);
+    return segment;
+  }
+
+  byte[] readSourceRaw(LakeCatalogRepository.LakeObject input,LakeCatalogRepository.Segment segment){
+    if(segment!=null)return readCompacted(input,segment);
+    byte[] content=storage().read(input.locator());
+    if(content.length!=input.size()||!hash(content).equals(input.hash()))
+      throw new IllegalStateException("UDP_LAKE_CHECKSUM_MISMATCH");
+    return content;
+  }
+
+  private byte[] readCompacted(LakeCatalogRepository.LakeObject input,LakeCatalogRepository.Segment segment){
     if(segment.packSize()>67_108_864L||segment.length()!=input.size()||segment.offset()>segment.packSize()-segment.length())
       throw new IllegalStateException("UDP_LAKE_MANIFEST_UNVERIFIED");
     byte[] pack=storage().read(segment.locator());
-    if(pack.length!=segment.packSize()||!hash(pack).equals(segment.hash())
-        ||!hash(Arrays.copyOfRange(pack,(int)segment.offset(),(int)(segment.offset()+segment.length()))).equals(input.hash()))
+    if(pack.length!=segment.packSize()||!hash(pack).equals(segment.hash()))
       throw new IllegalStateException("UDP_LAKE_CHECKSUM_MISMATCH");
-    return segment;
+    byte[] content=Arrays.copyOfRange(pack,(int)segment.offset(),(int)(segment.offset()+segment.length()));
+    if(!hash(content).equals(input.hash()))throw new IllegalStateException("UDP_LAKE_CHECKSUM_MISMATCH");
+    return content;
   }
   private LakeCatalogRepository.LakeObject advanceCopy(LakeCatalogRepository.LakeObject object,String to,String correlation){
     try{return catalog.transition(object.id(),object.version(),object.state(),to,"SYSTEM","",correlation,

@@ -171,6 +171,13 @@ stop
 start "$candidate" "$CANDIDATE_SCHEMA" 3600000 3600000
 node scripts/ci/predecessor-scenario.mjs pending
 stop
+if [[ "$PREDECESSOR_SCHEMA" == 42 ]]; then
+  # Quarantined jobs without a release decision must remain readable under V42.
+  sql "update ouf_udp.materialization_job set state='QUARANTINED',state_version=state_version+1,
+    safe_failure_code=case handoff_id when 'return-epoch-quarantine' then 'UDP_SOURCE_EPOCH_CHANGED'
+      else 'UDP_EVENT_CONFLICT' end
+    where handoff_id in ('return-epoch-quarantine','return-conflict-quarantine')" >/dev/null
+fi
 start "$PREDECESSOR" "$CANDIDATE_SCHEMA"
 touch "$FIXTURE_DIR/unavailable-once"
 node scripts/ci/predecessor-scenario.mjs return "$object_id"

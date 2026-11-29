@@ -29,6 +29,11 @@ async function checkProcessed(entry) {
   assert.ok(!row.failure_code, 'Materialization failure: ' + row.failure_code);
   return row.state === 'PROCESSED';
 }
+async function checkQuarantined(id, reason) {
+  const row = await api(handoffs + '/' + id);
+  assert.equal(row.state, 'QUARANTINED');
+  assert.equal(row.failure_code, reason);
+}
 async function retry(entry) {
   const expected = {...entry.receipt, duplicate: true};
   // Both callers replay the same durable request, including its idempotency fields.
@@ -88,6 +93,10 @@ switch (phase) {
     break;
   case 'pending':
     state.pending = await materialize('pending-api', 'second', 'pending-row', 'pending-row', true, false);
+    if (process.env.PREDECESSOR_SCHEMA === '42') {
+      await materialize('return-epoch-quarantine', 'next', 'api-row', 'api-row', true, false);
+      await materialize('return-conflict-quarantine', 'discordant', 'api-row', 'api-row', true, false);
+    }
     break;
   case 'admit':
     state.admitted = await materialize('return-api', 'third', 'return-row', 'return-row', true, false);
@@ -102,6 +111,10 @@ switch (phase) {
     break;
   }
   case 'return': {
+    if (process.env.PREDECESSOR_SCHEMA === '42') {
+      await checkQuarantined('return-epoch-quarantine', 'UDP_SOURCE_EPOCH_CHANGED');
+      await checkQuarantined('return-conflict-quarantine', 'UDP_EVENT_CONFLICT');
+    }
     assert.equal(await checkProcessed(state.changed), true);
     assert.equal(await checkProcessed(state.restored), true);
     await retry(state.api);

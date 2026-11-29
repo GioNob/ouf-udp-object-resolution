@@ -3,15 +3,19 @@ package it.comune.trieste.ouf.udp;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import java.nio.charset.StandardCharsets;
+import java.time.OffsetDateTime;
 import java.util.*;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** Real intake, claims, projections and serving. The two publication reads are fixtures. */
 @SpringBootTest(properties="ouf.udp.lake.tenant-id=default")
+@Import(HandoffLakeCommitRuntimeTest.Config.class)
 class ApiObservationRuntimeTest {
   @Autowired JdbcClient db;
   @Autowired HandoffIntakeService intake;
@@ -26,6 +30,7 @@ class ApiObservationRuntimeTest {
   @Autowired GovernedIdentityIndexBackfill backfill;
   @Autowired ApiQuarantineService quarantine;
   @Autowired ApiConflictOccurrences conflicts;
+  @Autowired LakeLifecycleService lake;
   @Autowired GeometryGovernanceService geometryGovernance;
   private PublishedResolutionLoop loop;
   private PublishedRuntimeConfiguration config;
@@ -71,6 +76,14 @@ class ApiObservationRuntimeTest {
     if(delete){row.put("operation","TOMBSTONE");row.remove("canonicalPayload");}
     var refs=new HashMap<>(HandoffIntakeService.object(row,"contractRefs"));
     refs.put("bundleRef","bundle://road/"+bundle);row.put("contractRefs",refs);
+    if ("ABSENCE".equals(kind)) {
+      String proof="""
+          {"generation":%d,"lastRevision":"%d","manifestSha256":"%s","op":"ABSENCE","schema":"ouf.absence-proof.v1","snapshotAt":"%s","snapshotId":"snapshot-%d","sourceObjectId":"%s"}
+          """.formatted(generation,rev,digest.repeat(64),time,generation,objectKey).strip();
+      var raw=storeRaw(proof,"OPEN");
+      row.put("rawObjectRef","lake://"+raw.id());
+      obs.put("itemSha256",raw.hash().substring(7));
+    }
     return row;
   }
   private UUID apply(Map<String,Object> row,String expected){
@@ -332,13 +345,25 @@ class ApiObservationRuntimeTest {
     quarantine.decide(job,command,operator,resource->{});
     jobs.quarantine(claim,"UDP_SOURCE_EPOCH_CHANGED");
     assertThat(db.sql("""
-        select safe_failure_code is null and api_delta_quarantine_code='UDP_SOURCE_EPOCH_CHANGED'
+        select safe_failure_code='UDP_SOURCE_EPOCH_CHANGED'
           from ouf_udp.materialization_job where job_id=:job
         """).param("job",claim.jobId()).query(Boolean.class).single()).isTrue();
     assertThat(db.sql("""
         select j.updated_at>d.decided_at from ouf_udp.materialization_job j cross join ouf_udp.api_quarantine_decision d
         where j.job_id=:job and d.decision_id=:decision
         """).param("job",claim.jobId()).param("decision",command.decisionId()).query(Boolean.class).single()).isTrue();
+
+    if (predecessorIntake) {
+      // V42's early-wake update cannot acquire an API lease, even after the epoch is approved.
+      assertThat(db.sql("""
+          update ouf_udp.materialization_job set state='RUNNING',state_version=state_version+1,claimed_by='v42',
+            lease_until=transaction_timestamp()+interval '2 minutes',attempts=attempts+1,
+            safe_failure_code=null,updated_at=transaction_timestamp() where job_id=:job
+          returning state,claimed_by,attempts,safe_failure_code,lease_until<=transaction_timestamp() expired
+          """).param("job",claim.jobId()).query().singleRow()).containsEntry("state","PAUSED")
+          .containsEntry("claimed_by",null).containsEntry("attempts",1).containsEntry("expired",true)
+          .containsEntry("safe_failure_code","UDP_SOURCE_EPOCH_CHANGED");
+    }
 
     loop.tick();
     loop.tick();
@@ -408,12 +433,11 @@ class ApiObservationRuntimeTest {
     var original=envelope("registry","EVENT",1,null,false,"v1","a",1,1);
     String handoff="api:"+"1".repeat(64);
     original.put("handoffId",handoff);
+    attachSourceItem(original,sourceItem("registry-1"),"OPEN");
     UUID target=apply(original,"APPLIED");
     UUID jobId=job(original);
-    var first=new ApiConflictOccurrences.Report(handoff,"registry","run-1",
-        "api-page:00000000-0000-0000-0000-000000000001/2/0","b".repeat(64));
-    var second=new ApiConflictOccurrences.Report(handoff,"registry","run-1",
-        "api-page:00000000-0000-0000-0000-000000000001/2/1","c".repeat(64));
+    var first=conflictReport(original,"first reread","2/0","OPEN");
+    var second=conflictReport(original,"second reread","2/1","OPEN");
     assertThat(conflicts.report("default",first)).isEqualTo(conflicts.report("default",first));
     conflicts.report("default",second);
     assertThatThrownBy(()->conflicts.report("default",new ApiConflictOccurrences.Report(handoff,"registry","run-1",
@@ -447,19 +471,96 @@ class ApiObservationRuntimeTest {
     var original=envelope("registry","EVENT",1,null,false,"v1","a",1,1);
     String handoff="api:"+"2".repeat(64);
     original.put("handoffId",handoff);
+    attachSourceItem(original,sourceItem("registry-1"),"OPEN");
     intake.accept(original);
     UUID jobId=job(original);
-    var report=new ApiConflictOccurrences.Report(handoff,"registry","run-1",
-        "api-page:00000000-0000-0000-0000-000000000001/3/0","b".repeat(64));
-    conflicts.report("default",report);
+    var report=conflictReport(original,"early reread","3/0","OPEN");
+    conflicts.report("default",new ApiConflictOccurrences.Report(handoff,"registry","run-1",
+        report.occurrenceRef(),report.itemSha256()));
     var discard=new ApiConflictOccurrences.Discard(UUID.randomUUID(),report.occurrenceRef(),report.itemSha256(),"KEEP_ORIGINAL");
     assertThatThrownBy(()->quarantine.discardOccurrence(jobId,discard,operator,resource->{}))
         .hasMessageContaining("UDP_API_QUARANTINE_CHANGED");
     assertThat(receipt(original)).doesNotContainKey("outcome");
     loop.tick();
     assertThat(receipt(original)).containsEntry("outcome","APPLIED").containsEntry("state","QUARANTINED");
+    assertThat(quarantine.reviewOccurrences(jobId,operator,resource->{})).containsEntry("actions",List.of());
+    assertThatThrownBy(()->quarantine.discardOccurrence(jobId,discard,operator,resource->{}))
+        .hasMessageContaining("UDP_API_CONFLICT_OCCURRENCE_CHANGED");
+    conflicts.report("default",report);
     assertThat(quarantine.discardOccurrence(jobId,discard,operator,resource->{})).isEqualTo(discard.decisionId());
     assertThat(receipt(original)).containsEntry("state","PROCESSED");
+  }
+
+  @Test void r4HumanCanCompareAuthorizedItemsAndApplyTheRereadOnce(){
+    var original=envelope("registry","EVENT",1,null,false,"v1","a",1,1);
+    String handoff="api:"+"3".repeat(64);
+    original.put("handoffId",handoff);
+    attachSourceItem(original,sourceItem("registry-1"),"OPEN");
+    UUID target=apply(original,"APPLIED");
+    UUID jobId=job(original);
+
+    var report=conflictReport(original,"valid reread","4/0","RESTRICTED");
+    String digest=report.itemSha256();
+    assertThat(conflicts.report("default",report)).isEqualTo(conflicts.report("default",report));
+    assertThatThrownBy(()->quarantine.reviewOccurrences(jobId,operator,resource->{
+      if (resource.attributes().containsValue("RESTRICTED")) throw new SecurityException();
+    })).isInstanceOf(SecurityException.class);
+
+    var review=quarantine.reviewOccurrences(jobId,operator,resource->{});
+    var first=(Map<?,?>)review.get("original");
+    assertThat(first.get("envelope")).isEqualTo(original);
+    assertThat(first.get("item").toString()).contains("registry-1");
+    var evidence=(ApiConflictOccurrences.Evidence)((List<?>)review.get("occurrences")).getFirst();
+    assertThat(evidence.envelope().path("ingestionRunId").asText()).isEqualTo("run-2");
+    assertThat(evidence.item().path("properties").path("name").asText()).isEqualTo("valid reread");
+    assertThat(review.get("actions")).isEqualTo(List.of("KEEP_ORIGINAL","ACCEPT_REREAD"));
+
+    var decision=new ApiConflictOccurrences.Discard(UUID.randomUUID(),report.occurrenceRef(),digest,"VALID_ITEM","ACCEPT_REREAD");
+    assertThatThrownBy(()->quarantine.discardOccurrence(jobId,decision,operator,resource->{
+      if (resource.attributes().containsValue("RESTRICTED")) throw new SecurityException();
+    })).isInstanceOf(SecurityException.class);
+    assertThat(quarantine.discardOccurrence(jobId,decision,operator,resource->{})).isEqualTo(decision.decisionId());
+    assertThat(receipt(original)).containsEntry("state","QUARANTINED").containsEntry("outcome","APPLIED")
+        .containsEntry("conclusions",List.of(conclusion(decision.decisionId(),"RETRY_AUTHORIZED",report.occurrenceRef(),digest)));
+    loop.tick();
+    assertThat(receipt(original)).containsEntry("state","PROCESSED").containsEntry("outcome","APPLIED")
+        .containsEntry("conclusions",List.of(conclusion(decision.decisionId(),"APPLIED",report.occurrenceRef(),digest)));
+    assertThat(quarantine.discardOccurrence(jobId,decision,operator,resource->{})).isEqualTo(decision.decisionId());
+    loop.tick();
+    assertThat(serving.current(target,reader).get("properties")).isEqualTo(Map.of("name","valid reread","surface",1));
+    assertThat(db.sql("select count(*) from ouf_udp.object_revision where urban_object_id=:u")
+        .param("u",target).query(Long.class).single()).isEqualTo(2);
+    assertThat(intake.outcomes("default","registry","run-2",0,10)).containsEntry("items",List.of());
+  }
+
+  private ApiConflictOccurrences.Report conflictReport(Map<String,Object> original,String name,String ref,String label){
+    var reread=envelope("registry","EVENT",1,null,false,"v1","b",1,1);
+    String id=(String)original.get("handoffId");
+    reread.put("handoffId",id);
+    reread.put("ingestionRunId","run-2");
+    reread.put("canonicalPayload",Map.of("code","R","name",name,"surface",1));
+    String hash=attachSourceItem(reread,sourceItem(name),label);
+    return new ApiConflictOccurrences.Report(id,"registry","run-1",
+        "api-page:00000000-0000-0000-0000-000000000001/"+ref,hash,reread);
+  }
+
+  private String sourceItem(String name){
+    return """
+        {"changedAt":"2026-10-01T00:00:00Z","id":" road ","op":"UPSERT","properties":{"id":" road ","name":"%s"},"revision":1}
+        """.formatted(name).strip();
+  }
+
+  private String attachSourceItem(Map<String,Object> handoff,String item,String label){
+    var raw=storeRaw(item,label);
+    handoff.put("rawObjectRef","lake://"+raw.id());
+    String digest=HistoricalContractCatalog.hash(item.replace("\"revision\":1","\"revision\":\"1\"")).substring(7);
+    HandoffIntakeService.object(handoff,"apiObservation").put("itemSha256",digest);
+    return digest;
+  }
+
+  private LakeCatalogRepository.LakeObject storeRaw(String item,String label){
+    return lake.store(item.getBytes(StandardCharsets.UTF_8),"default","registry","ROAD","RAW","application/json",
+        "AUDIT",label,OffsetDateTime.now().plusDays(1),"test-correlation");
   }
 
   @Test void r4SameRenderingEvidenceWinsEvenAfterAnotherRenderingWasRecorded(){
@@ -737,26 +838,26 @@ class ApiObservationRuntimeTest {
     identity.put("observedAt","2026-11-29T08:00:00Z");
     var observation=HandoffIntakeService.object(absence,"apiObservation");
     observation.put("snapshotAt",identity.get("observedAt"));
-    UUID raw=UUID.randomUUID();
-    db.sql("""
-        insert into ouf_udp.lake_object(lake_object_id,tenant_id,source_id,type_code,tier,content_hash,media_type,
-          logical_size_bytes,locator,state,retention_class,access_label,retention_until)
-        values(:id,'default','registry','ROAD','RAW',:hash,'application/json',:size,:locator,
-          'VERIFIED','AUDIT','OPEN',transaction_timestamp()+interval '1 day')
-        """).param("id",raw).param("hash","sha256:"+hash).param("size",canonical.length())
-        .param("locator","fixture-"+raw).update();
+    UUID raw=storeRaw(canonical,"OPEN").id();
     absence.put("rawObjectRef","lake://"+raw);
-    Object target=org.springframework.test.util.AopTestUtils.getTargetObject(intake);
-    org.springframework.test.util.ReflectionTestUtils.setField(target,"executionEnabled",true);
-    try{
-      assertThatThrownBy(()->intake.accept(absence)).hasMessageContaining("UDP_API_ABSENCE_PROOF_MISMATCH");
-      observation.put("itemSha256",hash);
-      assertThat(ApiObservation.parse(absence).revision()).isEqualTo(9007199254740993L);
-      assertThat(intake.accept(absence).durable()).isTrue();
-      assertThat(db.sql("select source_raw_lake_object_id from ouf_udp.handoff_intake").query(UUID.class).single()).isEqualTo(raw);
-    }finally{
-      org.springframework.test.util.ReflectionTestUtils.setField(target,"executionEnabled",false);
-    }
+    assertThatThrownBy(()->intake.accept(absence)).hasMessageContaining("UDP_API_ABSENCE_PROOF_MISMATCH");
+    observation.put("itemSha256",hash);
+    identity.put("sourceObjectId","different object");
+    assertThatThrownBy(()->intake.accept(absence)).hasMessageContaining("UDP_API_ABSENCE_PROOF_MISMATCH");
+    identity.put("sourceObjectId"," x ");
+    identity.put("sourceRevision","9007199254740992");
+    assertThatThrownBy(()->intake.accept(absence)).hasMessageContaining("UDP_API_ABSENCE_PROOF_MISMATCH");
+    identity.put("sourceRevision","9007199254740993");
+    var change=HandoffIntakeService.object(absence,"changeRepresentation");
+    observation.put("generation",4L);
+    change.put("eventSequence",4L);
+    assertThatThrownBy(()->intake.accept(absence)).hasMessageContaining("UDP_API_ABSENCE_PROOF_MISMATCH");
+    observation.put("generation",3L);
+    change.put("eventSequence",3L);
+    assertThat(db.sql("select count(*) from ouf_udp.materialization_job").query(Long.class).single()).isZero();
+    assertThat(ApiObservation.parse(absence).revision()).isEqualTo(9007199254740993L);
+    assertThat(intake.accept(absence).durable()).isTrue();
+    assertThat(db.sql("select source_raw_lake_object_id from ouf_udp.handoff_intake").query(UUID.class).single()).isEqualTo(raw);
   }
 
   @Test void propertyRemovedFromTheMappingWithoutOtherSupportMovesToHistory(){
@@ -872,12 +973,11 @@ class ApiObservationRuntimeTest {
     String handoff=(String)row.get("handoffId");
     intake.accept(row);loop.tick();
     assertThat(db.sql("""
-        select state,safe_failure_code,api_delta_quarantine_code
+        select state,safe_failure_code
           from ouf_udp.materialization_job where handoff_id=:h
         """).param("h",handoff).query().singleRow())
         .containsEntry("state","QUARANTINED")
-        .containsEntry("safe_failure_code",null)
-        .containsEntry("api_delta_quarantine_code","UDP_SOURCE_EPOCH_CHANGED");
+        .containsEntry("safe_failure_code","UDP_SOURCE_EPOCH_CHANGED");
     assertThat(intake.handoff(handoff)).containsEntry("state","QUARANTINED")
         .containsEntry("failure_code","UDP_SOURCE_EPOCH_CHANGED").doesNotContainKey("outcome");
     assertThat(db.sql("select last_revision from ouf_udp.api_source_object").query(Long.class).single()).isOne();

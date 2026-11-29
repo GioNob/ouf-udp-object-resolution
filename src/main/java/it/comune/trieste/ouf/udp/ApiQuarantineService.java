@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.udp;
 
 import it.comune.trieste.ouf.authorization.ResourceContext;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -39,7 +40,7 @@ public class ApiQuarantineService {
     var job=job(id,actor.tenantId(),false);
     authorize.accept(job.resource());
     authorize.accept(job.sourceResource());
-    var original=db.sql("""
+    var original=new LinkedHashMap<>(db.sql("""
         select h.handoff_id as "handoffId", h.source_object_id as "sourceObjectId",
           h.payload_json#>>'{sourceIdentity,sourceRevision}' as "sourceRevision",
           h.payload_json#>>'{contractRefs,bundleRef}' as "publicationRef",
@@ -48,10 +49,17 @@ public class ApiQuarantineService {
           h.payload_json#>>'{apiObservation,itemSha256}' as "itemSha256",
           h.payload_json->>'operation' operation
         from ouf_udp.handoff_intake h where h.handoff_id=:h
-        """).param("h",job.handoff()).query().singleRow();
-    var evidence=occurrences.evidence(job.tenant(),job.handoff());
-    boolean canReview="SUCCEEDED".equals(job.state()) && evidence.stream().anyMatch(row->row.decisionId()==null);
-    return Map.of("original",original,"occurrences",evidence,"actions",canReview?List.of("KEEP_ORIGINAL"):List.of());
+        """).param("h",job.handoff()).query().singleRow());
+    var evidence=occurrences.evidence(job.tenant(),job.handoff(),id,authorize);
+    if (evidence.stream().anyMatch(row->row.envelope()!=null)) {
+      var envelope=occurrences.originalEnvelope(job.handoff());
+      original.put("item",occurrences.originalItem(job.tenant(),id,envelope,authorize));
+      original.put("envelope",envelope);
+    }
+    boolean canReview="SUCCEEDED".equals(job.state())
+        && evidence.stream().anyMatch(row->row.decisionId()==null && row.envelope()!=null);
+    var actions=canReview?List.of("KEEP_ORIGINAL","ACCEPT_REREAD"):List.of();
+    return Map.of("original",original,"occurrences",evidence,"actions",actions);
   }
 
   @Transactional
@@ -63,7 +71,7 @@ public class ApiQuarantineService {
     authorize.accept(job.resource());
     authorize.accept(job.sourceResource());
     if (!"SUCCEEDED".equals(job.state())) throw stale();
-    return occurrences.discard(job.tenant(),job.handoff(),discard,actor);
+    return occurrences.decide(job.tenant(),job.handoff(),id,discard,actor,authorize);
   }
 
   @Transactional(readOnly=true)
@@ -134,7 +142,7 @@ public class ApiQuarantineService {
     switch (command.action()) {
       case "KEEP_PRIOR", "ACCEPT_INCOMING" -> {
         boolean incoming = "ACCEPT_INCOMING".equals(command.action());
-        if (incoming && conflictAffectsCurrentRevision(job)) {
+        if (incoming && conflictAffectsCurrentRevision(db,job.tenant(),job.source(),job.handoff())) {
           // The published worker releases the source block when its effects and outcome commit.
           transition(job, false);
         } else {
@@ -251,7 +259,7 @@ public class ApiQuarantineService {
     return command != null && "REASSESS_WITHDRAWAL".equals(command.action()) ? "authority.override" : APPROVE;
   }
 
-  private boolean conflictAffectsCurrentRevision(Job job) {
+  static boolean conflictAffectsCurrentRevision(JdbcClient db,String tenant,String source,String handoff) {
     return db.sql("""
         select exists(
           select 1 from ouf_udp.api_source_object s
@@ -264,7 +272,7 @@ public class ApiQuarantineService {
         )
         from ouf_udp.api_source_block b join ouf_udp.api_handoff_outcome o on o.handoff_id=b.evidence_handoff
         where b.tenant_id=:t and b.source_id=:s and b.evidence_handoff=:h
-        """).param("t",job.tenant()).param("s",job.source()).param("h",job.handoff()).query(Boolean.class).single();
+        """).param("t",tenant).param("s",source).param("h",handoff).query(Boolean.class).single();
   }
 
   private Map<String,Object> keyEvidence(String handoff) {
@@ -298,7 +306,7 @@ public class ApiQuarantineService {
 
   private Job job(UUID id, String tenant, boolean lock) {
     return db.sql("""
-        select j.job_id,j.state_version,j.state,coalesce(j.api_delta_quarantine_code,j.safe_failure_code),h.handoff_id,h.source_id,h.ingestion_run_id,
+        select j.job_id,j.state_version,j.state,j.safe_failure_code,h.handoff_id,h.source_id,h.ingestion_run_id,
           h.type_code,l.access_label,h.payload_json#>>'{apiObservation,epoch}' epoch
         from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
         join ouf_udp.lake_object l on l.lake_object_id=coalesce(h.raw_lake_object_id,h.source_raw_lake_object_id)

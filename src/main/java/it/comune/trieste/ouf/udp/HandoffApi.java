@@ -30,6 +30,12 @@ public class HandoffApi {
       throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST,
           "UDP_API_CONFLICT_EVIDENCE_INVALID");
     String tenant=authorization.requireOutcomes(request,report.sourceId(),report.ingestionRunId());
+    if (report.envelope()!=null) {
+      if (!(report.envelope().get("ingestionRunId") instanceof String run) || run.isBlank())
+        throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST,
+            "UDP_API_CONFLICT_EVIDENCE_INVALID");
+      authorization.requireOutcomes(request,report.sourceId(),run);
+    }
     return ResponseEntity.status(201).body(conflicts.report(tenant,report));
   }
 
