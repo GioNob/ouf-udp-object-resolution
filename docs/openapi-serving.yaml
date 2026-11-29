@@ -66,7 +66,7 @@ components:
         type: {type: string, minLength: 1, maxLength: 128, pattern: '^[^*%]+$'}
         pageSize: {type: integer, minimum: 1, maximum: 100, default: 50}
         cursor: {type: string, minLength: 1, maxLength: 128}
-        publicationRef: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$', description: Exact bundle reference for current API source support}
+        publicationRef: {type: string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]*:[A-Za-z0-9][A-Za-z0-9_.-]*:sha256:[0-9a-f]{64}(?![\s\S])', description: Exact bundle reference for current API source support}
         practiceRef: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$', description: Optional conversation context}
     ObjectSearchPage:
       allOf:
