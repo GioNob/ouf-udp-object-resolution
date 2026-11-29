@@ -35,10 +35,29 @@ public class ApiQuarantineApi {
 
   @PostMapping("/{id}/decisions")
   Map<String,UUID> decide(@PathVariable UUID id, @RequestBody ApiQuarantineService.Decision body, HttpServletRequest request) {
-    browser.require(request);
-    var owner = OwnerAuthorization.bind(request);
-    var actor = admission(request, owner);
-    return Map.of("decisionId",service.decide(id,body,actor,resource->owner.require(ApiQuarantineService.capability(body),resource)));
+    String capability=ApiQuarantineService.capability(body);
+    browser.require(request,capability);
+    var owner=OwnerAuthorization.bind(request);
+    var actor=admission(request,owner);
+    return Map.of("decisionId",service.decide(id,body,actor,resource->owner.require(capability,resource)));
+  }
+
+  @GetMapping("/{id}/conflicts")
+  Map<String,Object> conflicts(@PathVariable UUID id,HttpServletRequest request) {
+    var owner=OwnerAuthorization.bind(request);
+    var review=service.reviewOccurrences(id,admission(request,owner),
+        resource->owner.require(ApiQuarantineService.READ,resource));
+    String token=browser.token(request);
+    return token==null?Map.of("review",review):Map.of("review",review,"csrfToken",token);
+  }
+
+  @PostMapping("/{id}/conflict-decisions")
+  Map<String,UUID> discardOccurrence(@PathVariable UUID id,@RequestBody ApiConflictOccurrences.Discard body,
+      HttpServletRequest request) {
+    browser.require(request,ApiQuarantineService.APPROVE);
+    var owner=OwnerAuthorization.bind(request);
+    return Map.of("decisionId",service.discardOccurrence(id,body,admission(request,owner),
+        resource->owner.require(ApiQuarantineService.APPROVE,resource)));
   }
 
   private static TrustedHumanContext admission(HttpServletRequest request, OwnerAuthorization owner) {

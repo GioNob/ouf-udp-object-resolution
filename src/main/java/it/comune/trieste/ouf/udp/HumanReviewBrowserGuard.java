@@ -21,7 +21,10 @@ public class HumanReviewBrowserGuard {
     return (String)session.getAttribute("ouf.review.csrf");
   }
   public void require(HttpServletRequest request){
-    var human=TrustedHumanApi.trusted(request);human.require("authority.override");checkOrigin(request);
+    require(request,"authority.override");
+  }
+  void require(HttpServletRequest request,String capability){
+    var human=TrustedHumanApi.trusted(request);human.require(capability);checkOrigin(request);
     var session=request.getSession(false);String supplied=request.getHeader("X-OUF-CSRF");
     if(session==null||supplied==null||!Objects.equals(session.getAttribute("ouf.review.subject"),human.tenantId()+"\n"+human.subject()))throw denied();
     Object expected=session.getAttribute("ouf.review.csrf");

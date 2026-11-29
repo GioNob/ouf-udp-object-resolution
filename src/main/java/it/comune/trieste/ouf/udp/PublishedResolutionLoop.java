@@ -27,9 +27,13 @@ public class PublishedResolutionLoop {
   public void tick(){
     var claimed=jobs.claimPublished(worker,Duration.ofMinutes(2));if(claimed.isEmpty())return;var claim=claimed.orElseThrow();
     try(var window=GatewayReadPacing.forClaim(claim)){
+      boolean api=claim.payload().containsKey("apiObservation");
+      if(api){
+        try{jobs.validateStoredApiHandoff(claim);}
+        catch(FrozenContractValidator.ContractViolation invalid){jobs.quarantine(claim,invalid.safeCode());return;}
+      }
       if(!gate.verify(claim))return;
       var refs=HandoffIntakeService.object(claim.payload(),"contractRefs");
-      boolean api=claim.payload().containsKey("apiObservation");
       String bundle=HandoffIntakeService.text(refs,"bundleRef");
       var profiles=api?configuration.resolveForSource(bundle,claim.typeCode(),
           HandoffIntakeService.text(HandoffIntakeService.object(claim.payload(),"sourceIdentity"),"sourceId"))

@@ -25,9 +25,45 @@ public class ApiQuarantineService {
           and g.geometry_revision_id=(i.evidence_json->>'currentGeometryRevision')::uuid))
       """;
   private final JdbcClient db;
+  private final ApiConflictOccurrences occurrences;
 
-  public ApiQuarantineService(JdbcClient db) {
+  public ApiQuarantineService(JdbcClient db, ApiConflictOccurrences occurrences) {
     this.db = db;
+    this.occurrences = occurrences;
+  }
+
+  @Transactional(readOnly=true)
+  public Map<String,Object> reviewOccurrences(UUID id,TrustedHumanContext actor,
+      Consumer<ResourceContext> authorize) {
+    actor.require(READ);
+    var job=job(id,actor.tenantId(),false);
+    authorize.accept(job.resource());
+    authorize.accept(job.sourceResource());
+    var original=db.sql("""
+        select h.handoff_id as "handoffId", h.source_object_id as "sourceObjectId",
+          h.payload_json#>>'{sourceIdentity,sourceRevision}' as "sourceRevision",
+          h.payload_json#>>'{contractRefs,bundleRef}' as "publicationRef",
+          h.payload_json#>>'{apiObservation,kind}' kind,
+          h.payload_json#>>'{apiObservation,renderedSchemaVersion}' as "renderedSchemaVersion",
+          h.payload_json#>>'{apiObservation,itemSha256}' as "itemSha256",
+          h.payload_json->>'operation' operation
+        from ouf_udp.handoff_intake h where h.handoff_id=:h
+        """).param("h",job.handoff()).query().singleRow();
+    var evidence=occurrences.evidence(job.tenant(),job.handoff());
+    boolean canReview="SUCCEEDED".equals(job.state()) && evidence.stream().anyMatch(row->row.decisionId()==null);
+    return Map.of("original",original,"occurrences",evidence,"actions",canReview?List.of("KEEP_ORIGINAL"):List.of());
+  }
+
+  @Transactional
+  public UUID discardOccurrence(UUID id,ApiConflictOccurrences.Discard discard,TrustedHumanContext actor,
+      Consumer<ResourceContext> authorize) {
+    actor.require(APPROVE);
+    var job=job(id,actor.tenantId(),true);
+    lockSource(db,job.tenant(),job.source());
+    authorize.accept(job.resource());
+    authorize.accept(job.sourceResource());
+    if (!"SUCCEEDED".equals(job.state())) throw stale();
+    return occurrences.discard(job.tenant(),job.handoff(),discard,actor);
   }
 
   @Transactional(readOnly=true)
@@ -36,7 +72,7 @@ public class ApiQuarantineService {
     var job = job(id, actor.tenantId(), false);
     authorize.accept(job.resource());
     var choices = choices(job);
-    if (choices.contains("SAME_HISTORY") || choices.contains("KEEP_PRIOR")) authorize.accept(job.sourceResource());
+    if (!choices.isEmpty()) authorize.accept(job.sourceResource());
     var conflict = choices.contains("KEEP_PRIOR") ? conflictEvidence(job, authorize) : null;
     var key = choices.contains("RESUME_REACTIVATION") ? keyEvidence(job.handoff()) : Map.<String,Object>of();
     return new Review(job.version(), job.handoff(), job.code(), choices,
@@ -44,7 +80,7 @@ public class ApiQuarantineService {
         conflict == null ? null : conflict.priorHash(), conflict == null ? null : conflict.incomingOperation(),
         conflict == null ? null : conflict.priorOperation(),
         job.epoch(), choices.contains("SAME_HISTORY") ? currentEpoch(db, job.tenant(), job.source()) : null,
-        (UUID)key.get("binding"), (UUID)key.get("occupant"));
+        (UUID)key.get("binding"), (UUID)key.get("occupant"), (String)key.get("canonical_key"));
   }
 
   @Transactional
@@ -57,10 +93,9 @@ public class ApiQuarantineService {
     String capability = capability(command);
     actor.require(capability);
     var job = job(id, actor.tenantId(), true);
-    authorize.accept(job.resource());
-    if (Set.of("KEEP_PRIOR","ACCEPT_INCOMING","SAME_HISTORY","NEW_HISTORY").contains(command.action()))
-      authorize.accept(job.sourceResource());
     lockSource(db, job.tenant(), job.source());
+    authorize.accept(job.resource());
+    authorize.accept(job.sourceResource());
     var prior = db.sql("""
         select d.handoff_id,d.job_version,d.tenant_id,d.action,d.evidence_ref,d.actor_subject,d.reason_code,e.previous_epoch
         from ouf_udp.api_quarantine_decision d left join ouf_udp.api_epoch_transition e using(decision_id)
@@ -89,12 +124,12 @@ public class ApiQuarantineService {
     db.sql("""
         insert into ouf_udp.api_quarantine_decision
           (decision_id,handoff_id,job_version,tenant_id,action,evidence_ref,actor_subject,
-            authorization_decision_ref,reason_code,correlation_id)
-        values(:id,:h,:v,:tenant,:action,:evidence,:actor,:auth,:reason,:correlation)
+            authorization_decision_ref,reason_code,correlation_id,failure_code)
+        values(:id,:h,:v,:tenant,:action,:evidence,:actor,:auth,:reason,:correlation,:failure)
         """).param("id",command.decisionId()).param("h",job.handoff()).param("v",job.version())
         .param("tenant",job.tenant()).param("action",command.action()).param("evidence",command.evidenceSha256())
         .param("actor",actor.subject()).param("auth",actor.authorizationDecisionRef())
-        .param("reason",command.reasonCode()).param("correlation",actor.correlationId()).update();
+        .param("reason",command.reasonCode()).param("correlation",actor.correlationId()).param("failure",job.code()).update();
 
     switch (command.action()) {
       case "KEEP_PRIOR", "ACCEPT_INCOMING" -> {
@@ -122,6 +157,8 @@ public class ApiQuarantineService {
           throw error(HttpStatus.CONFLICT,"UDP_API_REACTIVATION_KEY_OCCUPIED");
         transition(job, false);
       }
+      case "DISCARD" -> transition(job, true);
+      case "RETRY_RECONCILED" -> transition(job, false);
       case "REASSESS_WITHDRAWAL" -> {
         db.sql("""
             update ouf_udp.spatial_resolution_issue i set state='SUPERSEDED'
@@ -197,12 +234,15 @@ public class ApiQuarantineService {
           .map(block -> List.of("KEEP_PRIOR","ACCEPT_INCOMING")).orElseGet(List::of);
       case "UDP_SOURCE_EPOCH_CHANGED" -> Objects.equals(job.epoch(), currentEpoch(db, job.tenant(), job.source()))
           ? List.of() : List.of("SAME_HISTORY","NEW_HISTORY");
-      case KEY_COLLISION -> List.of("RESUME_REACTIVATION");
+      case KEY_COLLISION -> List.of("RESUME_REACTIVATION","DISCARD");
+      case "UDP_CONTRACT_INVALID" -> List.of("DISCARD");
+      case "UDP_API_BINDING_DRIFT", "UDP_API_SPATIAL_VALIDITY_REVIEW",
+           "UDP_SPATIAL_REVIEW_REQUIRED", "UDP_API_PUBLICATION_SOURCE_MISMATCH" -> List.of("RETRY_RECONCILED","DISCARD");
       case "UDP_SPATIAL_AUTHORITY_CONFLICT" -> db.sql("""
           select exists(select 1 from ouf_udp.spatial_resolution_issue i
             where i.handoff_id=:h and i.state='OPEN' and i.reason_code='SPATIAL_AUTHORITY_CONFLICT' and not
           """ + STALE_WITHDRAWAL + ")").param("h",job.handoff()).query(Boolean.class).single()
-          ? List.of() : List.of("REASSESS_WITHDRAWAL");
+          ? List.of("DISCARD") : List.of("REASSESS_WITHDRAWAL","DISCARD");
       default -> List.of();
     };
   }
@@ -229,9 +269,10 @@ public class ApiQuarantineService {
 
   private Map<String,Object> keyEvidence(String handoff) {
     return db.sql("""
-        select (safe_detail->>'binding')::uuid binding,(safe_detail->>'occupant')::uuid occupant
-        from ouf_udp.handoff_event where handoff_id=:h and safe_detail->>'safeFailureCode'=:code
-        order by created_at desc,event_id desc limit 1
+        select u.urban_object_id binding,(e.safe_detail->>'occupant')::uuid occupant,u.canonical_key
+        from ouf_udp.handoff_event e join ouf_udp.urban_object u on u.urban_object_id=(e.safe_detail->>'binding')::uuid
+        where e.handoff_id=:h and e.safe_detail->>'safeFailureCode'=:code
+        order by e.created_at desc,e.event_id desc limit 1
         """).param("h",handoff).param("code",KEY_COLLISION).query().listOfRows().stream().findFirst()
         .orElseThrow(ApiQuarantineService::stale);
   }
@@ -257,7 +298,7 @@ public class ApiQuarantineService {
 
   private Job job(UUID id, String tenant, boolean lock) {
     return db.sql("""
-        select j.job_id,j.state_version,j.state,j.safe_failure_code,h.handoff_id,h.source_id,h.ingestion_run_id,
+        select j.job_id,j.state_version,j.state,coalesce(j.api_delta_quarantine_code,j.safe_failure_code),h.handoff_id,h.source_id,h.ingestion_run_id,
           h.type_code,l.access_label,h.payload_json#>>'{apiObservation,epoch}' epoch
         from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
         join ouf_udp.lake_object l on l.lake_object_id=coalesce(h.raw_lake_object_id,h.source_raw_lake_object_id)
@@ -321,5 +362,5 @@ public class ApiQuarantineService {
                          String expectedPreviousEpoch) {}
   public record Review(long version,String handoffId,String failureCode,List<String> actions,String priorHandoff,
                        String incomingItemSha256,String priorItemSha256,String incomingOperation,String priorOperation,
-                       String observedEpoch,String previousEpoch,UUID binding,UUID occupyingObject) {}
+                       String observedEpoch,String previousEpoch,UUID binding,UUID occupyingObject,String canonicalKey) {}
 }

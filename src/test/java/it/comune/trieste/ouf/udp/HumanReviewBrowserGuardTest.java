@@ -8,6 +8,16 @@ import org.springframework.mock.web.MockHttpServletRequest;
 
 class HumanReviewBrowserGuardTest {
   private MockHttpServletRequest request(String subject,String actor){var r=new MockHttpServletRequest();TestAuthorization.bind(r,subject,actor,Set.of("resolution.issue.read","authority.override"));return r;}
+  @Test void apiQuarantineUsesTheDecisionCapabilityWithTheSameCsrfGuard(){
+    var guard=new HumanReviewBrowserGuard("");
+    var review=new MockHttpServletRequest();
+    TestAuthorization.bind(review,"alice","HUMAN",Set.of("resolution.issue.read","resolution.match.approve"));
+    String token=guard.token(review);
+    assertThatThrownBy(()->guard.require(review,"resolution.match.approve")).hasMessageContaining("403");
+    review.addHeader("X-OUF-CSRF",token);
+    guard.require(review,"resolution.match.approve");
+    assertThatThrownBy(()->guard.require(review)).isInstanceOf(SecurityException.class);
+  }
   @Test void csrfTokenIsBoundToHumanSessionAndSameOrigin(){
     var guard=new HumanReviewBrowserGuard("https://ouf.example");var r=request("alice","HUMAN");
     String token=guard.token(r);assertThatThrownBy(()->guard.require(r)).hasMessageContaining("403");

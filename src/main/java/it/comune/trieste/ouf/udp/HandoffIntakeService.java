@@ -40,6 +40,8 @@ public class HandoffIntakeService {
     return Map.of("schema","ouf.udp-handoff-outcomes.v1","items",items,"hasMore",more,
         "nextAfter",items.isEmpty()?after:items.getLast().get("position"));
   }
+  @org.springframework.transaction.annotation.Transactional(readOnly=true,
+      isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   public Map<String,Object> handoff(String id){
     var row=db.sql("""
         select h.handoff_id,h.ingestion_run_id,h.ingestion_id,h.source_id,h.type_code,h.source_object_id,
@@ -47,7 +49,7 @@ public class HandoffIntakeService {
           coalesce((select outcome from ouf_udp.api_conflict_resolution r where r.handoff_id=h.handoff_id),
             (select outcome from ouf_udp.api_handoff_outcome a where a.handoff_id=h.handoff_id)) as outcome,
           j.job_id,j.state job_state,j.api_semantics,
-          j.safe_failure_code job_code,
+          coalesce(j.api_delta_quarantine_code,j.safe_failure_code) job_code,
         """+SemanticReferenceFailure.RETAINED_DETAIL_SQL+"""
           reference_failure from ouf_udp.handoff_intake h left join ouf_udp.materialization_job j using(handoff_id)
           where h.handoff_id=:id and (j.api_semantics is not true or coalesce(j.api_tenant_id,:tenant)=:tenant)
@@ -57,6 +59,13 @@ public class HandoffIntakeService {
     if(Boolean.TRUE.equals(view.remove("api_semantics"))){
       if(Set.of("QUARANTINED","FAILED").contains(view.get("job_state")))view.put("state",view.get("job_state"));
       view.put("failure_code",view.get("job_code"));
+      var conclusions=conclusions(id,"SUCCEEDED".equals(view.get("job_state")) && view.get("outcome")!=null
+          && !"CONFLICT".equals(view.get("outcome")));
+      if (!conclusions.isEmpty()) view.put("conclusions",conclusions);
+      if (openConflict(id)) {
+        view.put("state","QUARANTINED");
+        view.put("failure_code","UDP_EVENT_CONFLICT");
+      }
     }else view.remove("job_id");
     view.remove("job_state");
     if(view.get("outcome")==null)view.remove("outcome");
@@ -68,11 +77,57 @@ public class HandoffIntakeService {
     }
     return view;
   }
+  private List<Map<String,Object>> conclusions(String id,boolean applied){
+    return db.sql("""
+        with decisions as (
+          select d.decision_id,d.decided_at,d.action
+          from ouf_udp.api_quarantine_decision d where d.handoff_id=:h and d.tenant_id=:tenant
+          union
+          select d.decision_id,d.decided_at,d.action
+          from ouf_udp.api_epoch_transition e join ouf_udp.api_quarantine_decision d using(decision_id)
+          join ouf_udp.handoff_intake h on h.handoff_id=:h and h.source_id=e.source_id
+          where e.tenant_id=:tenant and e.accepted_epoch=h.payload_json#>>'{apiObservation,epoch}'
+            and exists(select 1 from ouf_udp.handoff_event v where v.handoff_id=h.handoff_id
+              and v.safe_detail->>'safeFailureCode'='UDP_SOURCE_EPOCH_CHANGED')
+          union
+          select d.decision_id,d.decided_at,'GEOMETRY_AUTHORITY'
+          from ouf_udp.human_geometry_decision d join ouf_udp.spatial_resolution_issue i using(issue_id)
+          join ouf_udp.urban_object u on u.urban_object_id=d.urban_object_id
+          where i.handoff_id=:h and u.tenant_id=:tenant
+        ), results as (
+          select decision_id,decided_at,
+            case when action in ('DISCARD','KEEP_PRIOR') then 'TERMINAL_DISCARD'
+                 when :applied and row_number() over(order by decided_at desc,decision_id desc)=1 then 'APPLIED'
+                 else 'RETRY_AUTHORIZED' end disposition,
+            null::text occurrence_ref,null::text item_sha256
+          from decisions
+          union all
+          select d.decision_id,a.occurred_at,'TERMINAL_DISCARD',c.occurrence_ref,c.item_sha256
+          from ouf_udp.api_conflict_occurrence_discard d join ouf_udp.api_conflict_occurrence c using(occurrence_ref)
+          join ouf_udp.governance_audit a on a.audit_id=d.decision_id
+          where c.handoff_id=:h and c.tenant_id=:tenant
+        )
+        select decision_id::text "decisionRef",disposition,occurrence_ref "occurrenceRef",item_sha256 "itemSha256"
+        from results order by decided_at,decision_id
+        """).param("h",id).param("tenant",tenantId).param("applied",applied).query().listOfRows();
+  }
+
+  private boolean openConflict(String id){
+    return db.sql("""
+        select exists(select 1 from ouf_udp.api_conflict_occurrence c
+          where c.handoff_id=:h and c.tenant_id=:tenant and not exists(
+            select 1 from ouf_udp.api_conflict_occurrence_discard d where d.occurrence_ref=c.occurrence_ref))
+        """).param("h",id).param("tenant",tenantId).query(Boolean.class).single();
+  }
+
   private SourceRaw verifySourceRaw(Map<String,Object> payload,Map<String,Object> identity){
     String ref=text(payload,"rawObjectRef");if(!ref.startsWith("lake://"))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_REQUIRED");
     UUID id;try{id=UUID.fromString(ref.substring(7));}catch(IllegalArgumentException e){throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_INVALID");}
     var raw=lakeCatalog.get(id);
     if(!tenantId.equals(raw.tenant())||!text(identity,"sourceId").equals(raw.source())||!text(identity,"typeCode").equals(raw.type())||!"RAW".equals(raw.tier())||!Set.of("VERIFIED","COMPACTED").contains(raw.state()))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_NOT_VERIFIED");
+    if (payload.get("apiObservation") instanceof Map<?,?> api && "ABSENCE".equals(api.get("kind"))
+        && !raw.hash().equals("sha256:"+String.valueOf(api.get("itemSha256")).replaceFirst("^sha256:","")))
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_API_ABSENCE_PROOF_MISMATCH");
     return new SourceRaw(id,raw.state(),raw.locator(),"COMPACTED".equals(raw.state())?lake.verifyCompacted(raw):null);
   }
   private record SourceRaw(UUID id,String state,String locator,LakeCatalogRepository.Segment segment){}

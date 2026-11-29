@@ -53,6 +53,8 @@ final class ApiSourceObjects {
     // Serialize outcome positions in commit order within each authorized pagination scope.
     String tenant=(String)args.get("tenant"),source=(String)args.get("s");
     ApiQuarantineService.lockSource(db,tenant,source);
+    if (sql("select "+ApiConflictOccurrences.BLOCKED_BY_OCCURRENCE.formatted(":tenant", ":s", ":h"))
+        .query(Boolean.class).single()) return false;
     var block=sql("""
         select d.decision_id from ouf_udp.api_source_block b
         left join ouf_udp.api_quarantine_decision d on d.handoff_id=b.evidence_handoff
@@ -88,18 +90,10 @@ final class ApiSourceObjects {
       return true;
     }
     boolean absence=observation.kind().equals("ABSENCE");
-    String epochs="""
-        with recursive history(epoch) as (
-          select cast(:epoch as text) union all
-          select e.previous_epoch from ouf_udp.api_epoch_transition e join history x on e.accepted_epoch=x.epoch
-          where e.tenant_id=:tenant and e.source_id=:s and e.same_history
-        )
-        """;
-    String scope=" from ouf_udp.api_handoff_outcome where "+KEY+" and epoch in (select epoch from history) and "+
+    String scope=" from ouf_udp.api_handoff_outcome where "+KEY+" and epoch=:epoch and "+
         (absence?"kind='ABSENCE' and generation=:gen":"kind<>'ABSENCE' and revision=:rev");
-    String exact=(observation.kind().equals("PRESENCE") || observation.kind().equals("SNAPSHOT_DELETE")
-        ?" and kind in ('PRESENCE','SNAPSHOT_DELETE')":" and kind=:kind")+" and generation is not distinct from cast(:gen as bigint) and rendering=:render";
-    var prior=sql(epochs+", observations as (select *"+scope+exact+"""
+    String exact=" and kind=:kind and generation is not distinct from cast(:gen as bigint) and rendering=:render";
+    var prior=sql("with observations as (select *"+scope+exact+"""
         ), decisions as (
           select o.handoff_id,o.conflict_with,r.chosen_handoff,r.position
           from observations o join ouf_udp.api_conflict_resolution r using(handoff_id)
@@ -116,7 +110,7 @@ final class ApiSourceObjects {
         """).query().listOfRows().stream().findFirst();
     boolean conflict=prior.isPresent() && !sameFingerprint(prior.get());
     boolean rejected=conflict && Boolean.TRUE.equals(prior.orElseThrow().get("rejected"));
-    boolean republished=!absence && prior.isEmpty() && sql(epochs+"select exists(select 1"+scope+" and rendering<>:render and outcome<>'CONFLICT')")
+    boolean republished=!absence && prior.isEmpty() && sql("select exists(select 1"+scope+" and rendering<>:render and outcome<>'CONFLICT')")
         .query(Boolean.class).single();
     outcome=rejected?Outcome.SUPERSEDED:observation.decide(newHistory&&!absence?null:before,prior.isPresent(),conflict,republished);
     args.put("conflict",outcome==Outcome.CONFLICT?prior.orElseThrow().get("handoff_id"):null);
@@ -220,6 +214,11 @@ final class ApiSourceObjects {
     args.put("result",outcome.name());
     boolean retired=outcome==Outcome.RETIRED;
     if (upsert() || retired) {
+      if (retired && newHistory) {
+        reassessArchivedBinding();
+        target=null;
+        args.put("target",null);
+      }
       args.put("state",retired?"RETIRED":"ACTIVE");
       args.put("by",retired?observation.kind():null);
       args.put("absence",retired && observation.kind().equals("ABSENCE")?observation.snapshotAt().toString():null);
@@ -236,8 +235,8 @@ final class ApiSourceObjects {
           """).update();
     } else if(outcome==Outcome.SEEN) {
       sql("update ouf_udp.api_source_object set generation=greatest(generation,:gen) where "+KEY).update();
-    } else if(outcome==Outcome.DUPLICATE && before!=null && before.retiredBy()!=null && observation.operation().equals("TOMBSTONE")) {
-      sql("update ouf_udp.api_source_object set last_revision=greatest(last_revision,:rev) where "+KEY).update();
+    } else if(outcome==Outcome.REVISION_ADVANCED) {
+      sql("update ouf_udp.api_source_object set last_revision=:rev where "+KEY).update();
     }
     if(conflictDecision!=null){
       String handoff=(String)args.get("h");

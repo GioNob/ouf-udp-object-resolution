@@ -9,7 +9,9 @@ import java.util.UUID;
 record ApiObservation(String kind, String epoch, String rendering, String hash, String operation,
                       long revision, Long generation, OffsetDateTime observedAt, OffsetDateTime snapshotAt) {
   record State(long revision, String retiredBy, Long generation, OffsetDateTime absenceAt, UUID binding) {}
-  enum Outcome { APPLIED, DUPLICATE, DUPLICATE_REPUBLISHED, CONFLICT, SUPERSEDED, RETIRED, REACTIVATED, SEEN }
+  enum Outcome {
+    APPLIED, DUPLICATE, DUPLICATE_REPUBLISHED, CONFLICT, SUPERSEDED, RETIRED, REACTIVATED, SEEN, REVISION_ADVANCED
+  }
 
   static ApiObservation parse(Map<String,Object> payload) {
     var obs = HandoffIntakeService.object(payload, "apiObservation");
@@ -17,9 +19,12 @@ record ApiObservation(String kind, String epoch, String rendering, String hash, 
     var change = HandoffIntakeService.object(payload, "changeRepresentation");
     try {
       String id=(String)source.get("sourceObjectId");
-      if (id.isEmpty() || id.codePointCount(0,id.length())>256 || id.codePoints().anyMatch(Character::isISOControl))
+      if (id.isEmpty() || id.codePointCount(0,id.length())>256
+          || id.codePoints().anyMatch(cp->Character.isISOControl(cp) || cp>=0xD800 && cp<=0xDFFF))
         throw new IllegalArgumentException();
-      long revision = Long.parseLong((String)source.get("sourceRevision"));
+      String decimal=(String)source.get("sourceRevision");
+      if (!decimal.matches("[1-9][0-9]{0,18}")) throw new IllegalArgumentException();
+      long revision=Long.parseLong(decimal);
       Long generation = obs.get("generation") == null ? null : Long.valueOf(obs.get("generation").toString());
       Object sequence = change.get("eventSequence");
       if (!Objects.equals(Objects.toString(generation,null), Objects.toString(sequence,null)))
@@ -35,9 +40,10 @@ record ApiObservation(String kind, String epoch, String rendering, String hash, 
     }
   }
 
-  Outcome decide(State state, boolean sameKey, boolean conflict, boolean otherRendering) {
+  Outcome decide(State state, boolean sameFingerprint, boolean conflict, boolean otherRendering) {
     if (conflict) return Outcome.CONFLICT;
-    if (sameKey) return Outcome.DUPLICATE;
+    if (sameFingerprint) return Outcome.DUPLICATE;
+    if (otherRendering) return Outcome.DUPLICATE_REPUBLISHED;
     boolean delete = operation.equals("TOMBSTONE");
     if (state == null) return delete ? Outcome.RETIRED : Outcome.APPLIED;
     boolean absent = "ABSENCE".equals(state.retiredBy);
@@ -47,17 +53,17 @@ record ApiObservation(String kind, String epoch, String rendering, String hash, 
         return Outcome.SUPERSEDED;
       return active ? Outcome.RETIRED : Outcome.DUPLICATE;
     }
-    if (otherRendering && revision < state.revision) return Outcome.DUPLICATE_REPUBLISHED;
     if (revision < state.revision) return Outcome.SUPERSEDED;
-    if (absent && kind.equals("PRESENCE") && generation > state.generation)
+    // Ingestion releases snapshot handoffs only after the complete generation has been validated.
+    if (absent && kind.equals("PRESENCE")) {
+      if (generation <= state.generation) return Outcome.SUPERSEDED;
       return state.binding == null ? Outcome.APPLIED : Outcome.REACTIVATED;
-    if (otherRendering) return Outcome.DUPLICATE_REPUBLISHED;
-    if (delete && !active) return Outcome.DUPLICATE;
+    }
     if (revision == state.revision) {
       if (active && kind.equals("PRESENCE")) return Outcome.SEEN;
       return Outcome.DUPLICATE;
     }
-    if (delete) return Outcome.RETIRED;
+    if (delete) return active ? Outcome.RETIRED : Outcome.REVISION_ADVANCED;
     if (active) return Outcome.APPLIED;
     if (absent && (!kind.equals("EVENT") || !observedAt.isAfter(state.absenceAt))) return Outcome.SUPERSEDED;
     return state.binding == null ? Outcome.APPLIED : Outcome.REACTIVATED;

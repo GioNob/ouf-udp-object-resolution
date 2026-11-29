@@ -13,10 +13,17 @@ jobs:
   predecessor-return:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - schema: '39'
+            revision: 256a0ef3e108cf95210d123eb2db248887e4e18f
+          - schema: '42'
+            revision: 149f9aa8f6481ffe2dedc0c98bdf7e0a4dc4ae78
     env:
-      PREDECESSOR: ${{ inputs.predecessor || '256a0ef3e108cf95210d123eb2db248887e4e18f' }}
-      PREDECESSOR_SCHEMA: '39'
-      CANDIDATE_SCHEMA: '42'
+      PREDECESSOR: ${{ matrix.schema == '39' && inputs.predecessor || matrix.revision }}
+      PREDECESSOR_SCHEMA: ${{ matrix.schema }}
+      CANDIDATE_SCHEMA: '43'
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
@@ -24,7 +31,7 @@ jobs:
         run: bash scripts/ci/predecessor-return.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: udp-predecessor-return-${{ github.run_id }}
+          name: udp-predecessor-return-${{ matrix.schema }}-${{ github.run_id }}
           path: target/predecessor-return/
           if-no-files-found: error
           retention-days: 30

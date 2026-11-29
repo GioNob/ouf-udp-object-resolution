@@ -18,7 +18,7 @@ for path in files:
         raise SystemExit(f"MIGRATION_VERSION_REUSED={version}")
     versions[version] = path
 
-if set(versions) != set(range(1, 43)):
+if set(versions) != set(range(1, 44)):
     raise SystemExit("MIGRATION_SEQUENCE_INCOMPLETE")
 
 # V22 is pinned to the live image 944c2f5. V23–V26 were also checked
@@ -33,6 +33,8 @@ deployed = {
     38: ("V38__lake_copy_and_active_identity_contract.sql", -81279437),  # D-080 ebc5a322
     39: ("V39__lake_failed_restage.sql", -1862540699),  # D-080 e18f7032
     40: ("V40__api_source_object_state.sql", -1461646464),  # task-61i bridge
+    41: ("V41__api_quarantine_decisions.sql", 1682594638),
+    42: ("V42__api_current_conflict_outcomes.sql", -941352826),  # task-73e baseline
 }
 for version, (filename, expected) in deployed.items():
     path = versions[version]
@@ -44,5 +46,5 @@ for version, (filename, expected) in deployed.items():
     if path.name != filename or signed != expected:
         raise SystemExit(f"DEPLOYED_MIGRATION_CHANGED={version}")
 
-print("LIVE_MIGRATIONS_V22_TO_V26_AND_V37_TO_V40_IMMUTABLE=PASS LATEST=V42")
+print("LIVE_MIGRATIONS_V22_TO_V26_AND_V37_TO_V42_IMMUTABLE=PASS LATEST=V43")
 

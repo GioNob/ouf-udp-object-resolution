@@ -201,12 +201,17 @@ history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
 test "$(sql "select attempts from ouf_udp.materialization_job where handoff_id='pending-api'")" = 0
 test "$(sql "select count(*) from ouf_udp.api_handoff_outcome where handoff_id='pending-api'")" = 0
-# The V39 intake admits an API handoff without api_tenant_id; the V40 trigger still fences it.
+# Both predecessors can admit an API handoff while the candidate owns dispatch.
 node scripts/ci/predecessor-scenario.mjs admit
+case "$PREDECESSOR_SCHEMA" in
+  39) expected_tenant_null=true ;;
+  42) expected_tenant_null=false ;;
+  *) exit 1 ;;
+esac
 test "$(sql "select state||':'||attempts||':'||api_semantics||':'||(api_tenant_id is null) from ouf_udp.materialization_job
-  where handoff_id='return-api'")" = 'PAUSED:0:true:true'
+  where handoff_id='return-api'")" = "PAUSED:0:true:$expected_tenant_null"
 stop
 start "$candidate" "$CANDIDATE_SCHEMA"
 node scripts/ci/predecessor-scenario.mjs resume
 sql "select handoff_id,outcome from ouf_udp.api_handoff_outcome order by position" > "$evidence/api-outcomes.txt"
-echo 'PASS: V39 extension intake, fenced pending and V39-admitted API jobs, V41 resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries' > "$evidence/result.txt"
+echo 'PASS: extension intake, fenced API jobs admitted before and during rollback, V43 resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries' > "$evidence/result.txt"

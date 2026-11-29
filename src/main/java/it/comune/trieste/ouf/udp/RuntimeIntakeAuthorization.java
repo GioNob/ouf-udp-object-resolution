@@ -19,10 +19,13 @@ public class RuntimeIntakeAuthorization {
   }
   RuntimeIntakeAuthorization(String tenant){this(tenant,"");}
   String requireOutcomes(HttpServletRequest request,String source,String run){
+    admitOutcomes(request);
+    return require(request,"udp.candidate.write",source,run);
+  }
+  void admitOutcomes(HttpServletRequest request){
     admit(request,"udp.candidate.write");
     if(ingestionWorkload.isBlank() || !ingestionWorkload.equals(OwnerAuthorization.bind(request).principal().servicePrincipalId()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
-    return require(request,"udp.candidate.write",source,run);
   }
   public void admit(HttpServletRequest request,String capability){
     try{var owner=OwnerAuthorization.bind(request);if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE||!owner.candidates().contains(capability))throw new SecurityException();}

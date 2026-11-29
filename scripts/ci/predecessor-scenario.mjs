@@ -72,7 +72,7 @@ async function materialize(id, value, code = 'ci-row', sourceObjectId = code, ob
 }
 switch (phase) {
   case 'seed':
-    state.seed = await materialize('return-seed', 'A', 'ci-row', 'ci-row', true);
+    state.seed = await materialize('return-seed', 'A', 'ci-row', 'ci-row', process.env.PREDECESSOR_SCHEMA === '39');
     assert.equal((await api(handoffs + '/return-seed')).outcome, undefined);
     break;
   case 'candidate':
