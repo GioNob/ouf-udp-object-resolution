@@ -9,6 +9,8 @@ on:
         type: string
         default: 256a0ef3e108cf95210d123eb2db248887e4e18f
 permissions: {contents: read}
+env:
+  MAVEN_ARGS: --settings ${{ github.workspace }}/scripts/ci/maven/settings.xml
 jobs:
   predecessor-return:
     runs-on: ubuntu-24.04
@@ -20,18 +22,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
-      - name: Locate the Maven repository
-        id: maven-repository
-        run: printf 'path=%s\n' "$HOME/.m2/repository" >> "$GITHUB_OUTPUT"
       - name: Restore Maven dependencies for the archived builds
         uses: actions/cache/restore@v4
         with:
-          path: ${{ steps.maven-repository.outputs.path }}
-          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v1-${{ hashFiles('**/pom.xml') }}
-          restore-keys: setup-java-Linux-x64-maven-${{ hashFiles('**/pom.xml') }}
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven/settings.xml') }}
       - name: Exercise predecessor, candidate and return on one populated database
-        env:
-          OUF_CI_MAVEN_REPOSITORY: ${{ steps.maven-repository.outputs.path }}
         run: bash scripts/ci/predecessor-return.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -70,7 +66,13 @@ jobs:
       - name: Run agent tool-selection regression
         run: python3 scripts/ci/verify-tool-selection-regression.py
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            scripts/ci/maven/settings.xml
       - name: Start pinned MinIO acceptance service
         run: |
           minio_binary="$RUNNER_TEMP/minio"
@@ -97,7 +99,9 @@ jobs:
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
       - name: Build non-root container
-        run: docker build --label org.opencontainers.image.revision=${{ github.sha }} --label org.opencontainers.image.source=https://github.com/GioNob/ouf-udp-object-resolution -t ouf-udp:${{ github.sha }} . && test "$(docker image inspect ouf-udp:${{ github.sha }} --format '{{.Config.User}}')" = "10004:10004"
+        run: |
+          bash scripts/ci/build-module-image.sh . --label org.opencontainers.image.revision=${{ github.sha }} --label org.opencontainers.image.source=https://github.com/GioNob/ouf-udp-object-resolution -t ouf-udp:${{ github.sha }}
+          test "$(docker image inspect ouf-udp:${{ github.sha }} --format '{{.Config.User}}')" = "10004:10004"
       - name: Preserve tested image for governed delivery
         if: github.event_name == 'pull_request'
         env:
@@ -157,18 +161,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '21'}
-      - name: Locate the Maven repository
-        id: maven-repository
-        run: printf 'path=%s\n' "$HOME/.m2/repository" >> "$GITHUB_OUTPUT"
       # A job that stops at Maven's test phase can save the shared setup-java
       # cache before the package-phase plugins have ever been resolved.
       - name: Restore recovery packaging dependencies
         id: recovery-maven-cache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ steps.maven-repository.outputs.path }}
-          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v1-${{ hashFiles('**/pom.xml') }}
-          restore-keys: setup-java-Linux-x64-maven-${{ hashFiles('**/pom.xml') }}
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven/settings.xml') }}
       - name: Package recovery subject
         run: |
           bash scripts/install-authorization-sdk.sh
@@ -177,7 +177,7 @@ jobs:
         if: steps.recovery-maven-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ steps.maven-repository.outputs.path }}
+          path: ~/.m2/repository
           key: ${{ steps.recovery-maven-cache.outputs.cache-primary-key }}
       - name: Execute PostgreSQL PITR and MinIO restore drill
         run: bash scripts/ci/pitr-minio-restore-drill.sh
@@ -205,7 +205,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            scripts/ci/maven/settings.xml
       - name: Execute reproducible performance gate
         run: |
           bash scripts/install-authorization-sdk.sh
@@ -224,7 +230,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - name: Restore packaging dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven/settings.xml') }}
       - name: Package application and CycloneDX SBOM
         run: |
           bash scripts/install-authorization-sdk.sh
@@ -241,7 +252,7 @@ jobs:
           assert bom.get('components')
           PY
       - name: Build deployable image
-        run: docker build -t ouf-udp:${{ github.sha }} .
+        run: bash scripts/ci/build-module-image.sh . -t ouf-udp:${{ github.sha }}
       - name: Scan image and write machine-readable evidence
         uses: aquasecurity/trivy-action@v0.36.0
         with:
