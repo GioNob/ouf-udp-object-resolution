@@ -314,7 +314,6 @@ class SpatialMaterializerRuntimeTest {
       "urn:f3:camera|urn:f3:camera|ouf:Camera|other-tenant|camera-1|false",
       "urn:f3:camera|urn:f3:camera|ouf:Camera|default|camera-2|false"
   },delimiter='|')
-  @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="ouf.test.f3.category",matches="true")
   void geoPackageIdentityRequiresTenantExactClassCategoryAndEvidence(String existingCategory,String layerCategory,
       String existingClass,String existingTenant,String layerKey,boolean matches)throws Exception{
     assertThat(db.sql("""

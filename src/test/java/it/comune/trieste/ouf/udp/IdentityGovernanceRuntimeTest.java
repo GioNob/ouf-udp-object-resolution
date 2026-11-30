@@ -80,6 +80,10 @@ class IdentityGovernanceRuntimeTest {
     assertThat(db.sql("select state from ouf_udp.resolution_issue where issue_id=:id").param("id",issue)
         .query(String.class).single()).isEqualTo("OPEN");
     db.sql("update ouf_udp.urban_object set tenant_id='default' where urban_object_id=:id").param("id",selected).update();
+    setCategory(selected,"urn:example:pharmacy");
+    assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","changed category",selected,human))
+        .hasMessage("UDP_IDENTITY_CATEGORY_MISMATCH");
+    setCategory(selected,null);
     currentReviewCoverage();
     governance.decideResolutionIssue(issue,0,"APPROVE","checked current object",selected,human);
     assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='incoming'")
@@ -170,6 +174,45 @@ class IdentityGovernanceRuntimeTest {
     db.sql("update ouf_udp.urban_object set canonical_type='ouf:PostalAddress' where urban_object_id=:i").param("i",target).update();
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","review",target,human)).hasMessageContaining("UDP_RESOLUTION_TARGET_SCOPE_MISMATCH");assertReviewUntouched(issue);
   }
+  @Test void reviewAndMergeRecheckCategoryBeforeAnyEffects(){
+    UUID first=seedCandidate("A","same"),second=seedCandidate("B","same");
+    UUID issue=reviewIssue();
+    var merge=governance.planMerge(first,second,human);
+    setCategory(second,"urn:example:pharmacy");
+    assertThatThrownBy(()->governance.executeMerge(merge.planId(),0,"reviewed","merge-category",human))
+        .hasMessage("UDP_IDENTITY_CATEGORY_MISMATCH");
+    assertThat(governance.getPlan(merge.planId()).state()).isEqualTo("DRAFT");
+    assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","reviewed",second,human))
+        .hasMessage("UDP_IDENTITY_CATEGORY_MISMATCH");
+    assertReviewUntouched(issue);
+    var reader=new TrustedHumanContext("HUMAN_USER","reader",human.tenantId(),Set.of("resolution.issue.read"),
+        "urn:example:decision","category-review");
+    var card=packages.prepare(reader).issues().getFirst();
+    assertThat(card.candidateRefs()).containsExactlyInAnyOrder(first.toString(),second.toString());
+    assertThat(card.suggestedTargetUrbanObjectId()).isNull();
+    assertThat(card.candidateObjects().get(first.toString()).unavailableReason()).isNull();
+    var excluded=card.candidateObjects().get(second.toString());
+    assertThat(excluded.available()).isFalse();
+    assertThat(excluded.unavailableReason()).isEqualTo("UDP_IDENTITY_CATEGORY_MISMATCH");
+    assertThat(excluded.fields()).isEmpty();
+    assertThat(card.propertyPreviews()).doesNotContainKey(second.toString());
+    governance.decideResolutionIssue(issue,0,"APPROVE","confirmed eligible candidate",first,human);
+    assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='incoming'")
+        .query(UUID.class).single()).isEqualTo(first);
+  }
+
+  private void setCategory(UUID object,String category){
+    db.sql("""
+        update ouf_udp.urban_object set category_iri=:category,
+          canonical_key=case when :category is null then coalesce(category_canonical_key,canonical_key) end,
+          match_key=case when :category is null then coalesce(category_match_key,match_key) end,
+          category_canonical_key=case when :category is not null then coalesce(category_canonical_key,canonical_key) end,
+          category_match_key=case when :category is not null then coalesce(category_match_key,match_key) end
+        where urban_object_id=:id
+        """)
+        .param("category",category,java.sql.Types.VARCHAR).param("id",object).update();
+  }
+
   @Test void humanApprovalRejectsForeignTenantAndInactiveCandidate(){
     UUID target=seedCandidate("A","same");seedCandidate("B","same");UUID issue=reviewIssue();
     db.sql("update ouf_udp.urban_object set tenant_id='foreign' where urban_object_id=:i").param("i",target).update();
@@ -182,8 +225,12 @@ class IdentityGovernanceRuntimeTest {
     var other=new TrustedHumanContext("HUMAN","other","foreign",human.capabilities(),"authz://other","corr-other");
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","review",target,other)).isInstanceOf(SecurityException.class).hasMessage("UDP_REVIEW_TENANT_REQUIRED");assertReviewUntouched(issue);
   }
-  @Test void changedBindingCannotBeFalselyReportedAsApproved(){
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.NullSource
+  @org.junit.jupiter.params.provider.ValueSource(strings="urn:example:other")
+  void changedBindingCannotBeFalselyReportedAsApproved(String otherCategory){
     UUID target=seedCandidate("A","same"),other=seedCandidate("B","same");UUID issue=reviewIssue();
+    setCategory(other,otherCategory);
     db.sql("insert into ouf_udp.source_binding(source_id,type_code,source_object_id,urban_object_id,first_handoff_id) values('roads','ROAD','incoming',:u,'review-h')").param("u",other).update();
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","review",target,human)).hasMessageContaining("UDP_BINDING_CONFLICT");
     assertThat(db.sql("select state from ouf_udp.resolution_issue where issue_id=:i").param("i",issue).query(String.class).single()).isEqualTo("OPEN");
@@ -342,9 +389,54 @@ class IdentityGovernanceRuntimeTest {
   }
 
   private void currentReviewCoverage(){
-    db.sql("insert into ouf_udp.identity_lookup_coverage(tenant_id,canonical_class,policy_ref,policy_version,coverage_ref,policy_fingerprint,field_set_hash,indexed_objects,complete) values('default','ouf:Road','policy://identity/1','1','coverage://review-test','fixture','fixture',1,true) on conflict(tenant_id,canonical_class,policy_ref,policy_version) do update set coverage_ref=excluded.coverage_ref,complete=true,policy_fingerprint='fixture'")
+    db.sql("insert into ouf_udp.identity_lookup_coverage(tenant_id,canonical_class,policy_ref,policy_version,coverage_ref,policy_fingerprint,field_set_hash,indexed_objects,complete) values('default','ouf:Road','policy://identity/1','1','coverage://review-test','fixture','fixture',1,true) on conflict(tenant_id,canonical_class,policy_ref,policy_version,category_iri) do update set coverage_ref=excluded.coverage_ref,complete=true,policy_fingerprint='fixture'")
         .update();
   }
+  @Test void malformedScopesStayVisibleWhileTheOtherIssueCanBeConfirmed() throws Exception{
+    UUID target=seedCandidate("A","same");
+    seedCandidate("B","same");
+    UUID valid=reviewIssue();
+    var profile=new UdpPorts.ResolutionProfile("ATTRIBUTE_EXACT","1","urn:example:policy","ouf:Road","identity","name");
+    record BadScope(boolean governed,List<?> evidence) {}
+    String tenant="scope:tenant:"+human.tenantId(),type="scope:canonical-type:"+profile.canonicalType();
+    var invalidEvidence=List.of(
+        new BadScope(false,List.of(tenant,type,"scope:category:")),
+        new BadScope(false,List.of(tenant,tenant,type)),
+        new BadScope(true,List.of(Map.of("tenantId",human.tenantId(),"canonicalClass",profile.canonicalType(),
+            "policyRef","p","policyVersion","1","categoryIri",7))),
+        new BadScope(true,List.of(Map.of("tenantId",human.tenantId(),"canonicalClass"," ",
+            "policyRef","p","policyVersion","1"))));
+    var json=new com.fasterxml.jackson.databind.ObjectMapper();
+    for(var bad:invalidEvidence){
+      String id=UUID.randomUUID().toString();
+      var payload=handoff(id,id,"same");
+      intake.accept(payload);
+      if(bad.governed()){
+        var coverage=new GovernedIdentityEngine.Candidates("p","1",human.tenantId(),profile.canonicalType(),
+            null,false,List.of());
+        var decision=new GovernedIdentityEngine.Decision(GovernedIdentityEngine.Outcome.REVIEW_REQUIRED,
+            null,"CANDIDATE_COVERAGE_UNVERIFIED","p","1",List.of());
+        governedReviews.record(id,decision,coverage);
+      }else resolution.resolve(id,payload,profile);
+      db.sql("update ouf_udp.resolution_issue set evidence_refs=cast(:e as jsonb) where handoff_id=:h")
+          .param("e",json.writeValueAsString(bad.evidence())).param("h",id).update();
+    }
+    var actor=new TrustedHumanContext("HUMAN_USER","reader",human.tenantId(),
+        Set.of("resolution.issue.read","resolution.match.approve"),"urn:example:decision","scope-review");
+    var view=packages.prepare(actor);
+    assertThat(view.issues()).filteredOn(ResolutionReviewPackageService.IssueCard::available)
+        .extracting(ResolutionReviewPackageService.IssueCard::issueId).containsExactly(valid);
+    assertThat(view.issues()).filteredOn(card->!card.available()).hasSize(invalidEvidence.size()).allSatisfy(card->{
+      assertThat(card.unavailableReason()).isEqualTo("UDP_RESOLUTION_ISSUE_SCOPE_UNPROVEN");
+      assertThat(card.suggestedTargetUrbanObjectId()).isNull();
+      assertThat(card.propertyPreviews()).isEmpty();
+    });
+    var choice=new ResolutionReviewPackageService.Choice(valid,0,"APPROVE","checked",target);
+    assertThat(packages.confirm(view.snapshotHash(),List.of(choice),actor).issueCount()).isOne();
+    assertThat(db.sql("select state from ouf_udp.resolution_issue where issue_id<>:id").param("id",valid)
+        .query(String.class).list()).hasSize(invalidEvidence.size()).containsOnly("OPEN");
+  }
+
   private UUID reviewIssue(){
     Map<String,Object> payload=handoff("review-h","incoming","same");intake.accept(payload);
     var profile=new UdpPorts.ResolutionProfile("ATTRIBUTE_EXACT","1","policy://resolution/1","ouf:Road","identity","name");
