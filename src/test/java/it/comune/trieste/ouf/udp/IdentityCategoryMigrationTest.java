@@ -40,7 +40,7 @@ class IdentityCategoryMigrationTest {
                 'policy','1','fingerprint','original',0,'reviewer')
             """);
         migrate(resources,sql,schema,40);
-        assertThat(count(sql,"select count(*) from urban_object where category_iri is null")).isOne();
+        assertThat(count(sql,"select count(*) from urban_object_record where category_iri is null")).isOne();
         assertThat(count(sql,"""
             select count(*) from identity_lookup_coverage c join identity_preactivation_attestation a
               using (tenant_id,canonical_class,policy_ref,policy_version,policy_fingerprint,coverage_ref)
@@ -51,10 +51,11 @@ class IdentityCategoryMigrationTest {
               on conflict do nothing
             """)).isZero();
         sql.execute("""
-            insert into urban_object(urban_object_id,tenant_id,canonical_type,category_iri)
+            insert into urban_object_record(urban_object_id,tenant_id,canonical_type,category_iri)
               values(gen_random_uuid(),'example','urn:example:poi','urn:example:kiosk')
             """);
         assertThat(count(sql,"select count(*) from identity_lookup_coverage where complete")).isOne();
+        assertThat(count(sql,"select count(*) from urban_object where canonical_type='urn:example:poi'")).isZero();
         sql.execute("""
             insert into urban_object(urban_object_id,tenant_id,canonical_type)
               values(gen_random_uuid(),'example','urn:example:poi')
@@ -67,7 +68,7 @@ class IdentityCategoryMigrationTest {
               on conflict (tenant_id,canonical_type,canonical_key) where status='ACTIVE' do nothing
             """)).isZero();
         assertThat(sql.executeUpdate("""
-            insert into urban_object(urban_object_id,tenant_id,canonical_type,category_canonical_key,category_iri)
+            insert into urban_object_record(urban_object_id,tenant_id,canonical_type,category_canonical_key,category_iri)
               values(gen_random_uuid(),'example','urn:example:poi','key','urn:example:kiosk')
             """)).isOne();
       }finally{connection.rollback();}

@@ -23,13 +23,13 @@ class IdentityGovernanceRuntimeTest {
   @Autowired TransactionTemplate tx;
   private final TrustedHumanContext human=new TrustedHumanContext("HUMAN_USER","operator-1","default",Set.of("urban.merge.plan","urban.object.merge","urban.split.plan","urban.object.split","resolution.match.approve"),"authz://decision/1","corr-1");
 
-  @BeforeEach void clean(){db.sql("truncate table ouf_udp.resolution_review_package_confirmation,ouf_udp.merge_resolution_issue,ouf_udp.merge_property_contribution_link,ouf_udp.human_resolution_decision,ouf_udp.split_resolution_issue,ouf_udp.relationship_identity_history,ouf_udp.source_binding_history,ouf_udp.object_identity_history,ouf_udp.governance_audit,ouf_udp.governance_plan,ouf_udp.spatial_resolution_issue,ouf_udp.urban_geometry_current,ouf_udp.urban_geometry,ouf_udp.relationship_issue,ouf_udp.relationship_revision,ouf_udp.relationship_contribution,ouf_udp.urban_relationship,ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
+  @BeforeEach void clean(){db.sql("truncate table ouf_udp.resolution_review_package_confirmation,ouf_udp.merge_resolution_issue,ouf_udp.merge_property_contribution_link,ouf_udp.human_resolution_decision,ouf_udp.split_resolution_issue,ouf_udp.relationship_identity_history,ouf_udp.source_binding_history,ouf_udp.object_identity_history,ouf_udp.governance_audit,ouf_udp.governance_plan,ouf_udp.spatial_resolution_issue,ouf_udp.urban_geometry_current,ouf_udp.urban_geometry,ouf_udp.relationship_issue,ouf_udp.relationship_revision,ouf_udp.relationship_contribution,ouf_udp.urban_relationship,ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object_record,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
 
   @Test void mergeRequiresDryRunThenMovesBindingsRepointsEdgesAndPreservesHistory(){UUID survivor=object("S"),merged=object("M"),target=object("T");binding("hm","registry","ROAD","m-1",merged);UUID edge=UUID.randomUUID();db.sql("insert into ouf_udp.urban_relationship(relationship_id,source_object_id,relation_iri,target_object_id) values(:i,:s,'ouf:connectedTo',:t)").param("i",edge).param("s",merged).param("t",target).update();var plan=governance.planMerge(survivor,merged,human);assertThat(plan.impact()).containsEntry("bindingsToMove",1).containsEntry("relationshipsToRepoint",1);var executed=governance.executeMerge(plan.planId(),0,"same real-world entity","merge-key-1",human);assertThat(executed.state()).isEqualTo("EXECUTED");assertThat(governance.executeMerge(plan.planId(),0,"same real-world entity","merge-key-1",human)).isEqualTo(executed);Map<String,Object> identity=governance.resolveIdentity(merged);assertThat(identity.get("status")).isEqualTo("MERGED");assertThat(identity.get("redirect_to")).isEqualTo(survivor);assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='m-1'").query(UUID.class).single()).isEqualTo(survivor);assertThat(db.sql("select source_object_id from ouf_udp.urban_relationship where relationship_id=:i").param("i",edge).query(UUID.class).single()).isEqualTo(survivor);assertThat(db.sql("select previous_source_object_id from ouf_udp.relationship_identity_history where relationship_id=:i").param("i",edge).query(UUID.class).single()).isEqualTo(merged);assertThat(db.sql("select count(*) from ouf_udp.source_binding_history").query(Long.class).single()).isOne();assertThat(db.sql("select count(*) from ouf_udp.governance_audit").query(Long.class).single()).isEqualTo(2);}
 
   @Test void splitAllocatesEveryBindingOrMakesUnresolvedExplicit(){UUID original=object("O"),a=object("A"),b=object("B");binding("h1","registry","ROAD","one",original);binding("h2","survey","ROAD","two",original);Map<String,String> allocations=Map.of("registry|ROAD|one",a.toString(),"survey|ROAD|two","UNRESOLVED");var plan=governance.planSplit(original,List.of(a,b),allocations,human);assertThat(plan.impact()).containsEntry("unresolvedBindings",1);governance.executeSplit(plan.planId(),0,"source aggregate was incorrect","split-key-1",human);assertThat(governance.resolveIdentity(original).get("status")).isEqualTo("SPLIT");assertThat(db.sql("select count(*) from ouf_udp.source_binding_history").query(Long.class).single()).isEqualTo(2);assertThat(db.sql("select issue_type from ouf_udp.split_resolution_issue").query(String.class).single()).isEqualTo("BINDING_UNRESOLVED");assertThat(db.sql("select state from ouf_udp.source_binding where source_object_id='two'").query(String.class).single()).isEqualTo("UNRESOLVED");}
 
-  @Test void machineActorAndStaleVersionCannotExecuteGovernance(){UUID a=object("A"),b=object("B");TrustedHumanContext machine=new TrustedHumanContext("SERVICE_IDENTITY","worker","tenant-1",Set.of("urban.merge.plan"),"authz://machine","corr-2");assertThatThrownBy(()->governance.planMerge(a,b,machine)).isInstanceOf(SecurityException.class);var plan=governance.planMerge(a,b,human);assertThatThrownBy(()->governance.executeMerge(plan.planId(),1,"reason","merge-key-stale",human)).isInstanceOf(ResponseStatusException.class).hasMessageContaining("409");assertThat(db.sql("select status from ouf_udp.urban_object where urban_object_id=:i").param("i",b).query(String.class).single()).isEqualTo("ACTIVE");}
+  @Test void machineActorAndStaleVersionCannotExecuteGovernance(){UUID a=object("A"),b=object("B");TrustedHumanContext machine=new TrustedHumanContext("SERVICE_IDENTITY","worker","tenant-1",Set.of("urban.merge.plan"),"authz://machine","corr-2");assertThatThrownBy(()->governance.planMerge(a,b,machine)).isInstanceOf(SecurityException.class);var plan=governance.planMerge(a,b,human);assertThatThrownBy(()->governance.executeMerge(plan.planId(),1,"reason","merge-key-stale",human)).isInstanceOf(ResponseStatusException.class).hasMessageContaining("409");assertThat(db.sql("select status from ouf_udp.urban_object_record where urban_object_id=:i").param("i",b).query(String.class).single()).isEqualTo("ACTIVE");}
 
   @Test void humanIssueDecisionAddsBindingWithoutRewritingAutomaticDecision(){UUID a=seedCandidate("A","same"),b=seedCandidate("B","same");Map<String,Object> payload=handoff("review-h","incoming","same");intake.accept(payload);var profile=new UdpPorts.ResolutionProfile("ATTRIBUTE_EXACT","1","policy://resolution/1","ouf:Road","identity","name");assertThat(resolution.resolve("review-h",payload,profile).outcome()).isEqualTo("REVIEW_REQUIRED");UUID issue=db.sql("select issue_id from ouf_udp.resolution_issue").query(UUID.class).single();governance.decideResolutionIssue(issue,0,"APPROVE","operator inspected evidence",a,human);assertThat(db.sql("select state from ouf_udp.resolution_issue where issue_id=:i").param("i",issue).query(String.class).single()).isEqualTo("RESOLVED");assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='incoming'").query(UUID.class).single()).isEqualTo(a);assertThat(db.sql("select count(*) from ouf_udp.resolution_decision where handoff_id='review-h' and outcome='REVIEW_REQUIRED'").query(Long.class).single()).isOne();assertThat(db.sql("select action from ouf_udp.human_resolution_decision").query(String.class).single()).isEqualTo("APPROVE_MATCH");assertThatThrownBy(()->db.sql("delete from ouf_udp.human_resolution_decision").update()).hasStackTraceContaining("append-only");assertThat(resolution.resolve("review-h",payload,profile).outcome()).isEqualTo("MATCH");assertThat(resolution.resolve("review-h",payload,profile).targetUrbanObjectId()).isEqualTo(a);assertThat(db.sql("select state from ouf_udp.materialization_job where handoff_id='review-h'").query(String.class).single()).isEqualTo("READY");assertThat(List.of(a,b)).contains(a);}
 
@@ -80,12 +80,12 @@ class IdentityGovernanceRuntimeTest {
         .query(UUID.class).single();
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","incorrect candidate",UUID.randomUUID(),human))
         .hasMessage("UDP_TARGET_NOT_A_CANDIDATE");
-    db.sql("update ouf_udp.urban_object set tenant_id='other' where urban_object_id=:id").param("id",selected).update();
+    db.sql("update ouf_udp.urban_object_record set tenant_id='other' where urban_object_id=:id").param("id",selected).update();
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","stale scope",selected,human))
         .hasMessage("UDP_GOVERNED_TARGET_STALE");
     assertThat(db.sql("select state from ouf_udp.resolution_issue where issue_id=:id").param("id",issue)
         .query(String.class).single()).isEqualTo("OPEN");
-    db.sql("update ouf_udp.urban_object set tenant_id='default' where urban_object_id=:id").param("id",selected).update();
+    db.sql("update ouf_udp.urban_object_record set tenant_id='default' where urban_object_id=:id").param("id",selected).update();
     setCategory(selected,"urn:example:pharmacy");
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","changed category",selected,human))
         .hasMessage("UDP_IDENTITY_CATEGORY_MISMATCH");
@@ -177,7 +177,7 @@ class IdentityGovernanceRuntimeTest {
 
   @Test void humanApprovalRejectsCandidateReclassificationAfterProposal(){
     UUID target=seedCandidate("A","same");seedCandidate("B","same");UUID issue=reviewIssue();
-    db.sql("update ouf_udp.urban_object set canonical_type='ouf:PostalAddress' where urban_object_id=:i").param("i",target).update();
+    db.sql("update ouf_udp.urban_object_record set canonical_type='ouf:PostalAddress' where urban_object_id=:i").param("i",target).update();
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","review",target,human)).hasMessageContaining("UDP_RESOLUTION_TARGET_SCOPE_MISMATCH");assertReviewUntouched(issue);
   }
   @Test void reviewAndMergeRecheckCategoryBeforeAnyEffects(){
@@ -209,7 +209,7 @@ class IdentityGovernanceRuntimeTest {
 
   private void setCategory(UUID object,String category){
     db.sql("""
-        update ouf_udp.urban_object set category_iri=:category,
+        update ouf_udp.urban_object_record set category_iri=:category,
           canonical_key=case when :category is null then coalesce(category_canonical_key,canonical_key) end,
           match_key=case when :category is null then coalesce(category_match_key,match_key) end,
           category_canonical_key=case when :category is not null then coalesce(category_canonical_key,canonical_key) end,
@@ -221,9 +221,9 @@ class IdentityGovernanceRuntimeTest {
 
   @Test void humanApprovalRejectsForeignTenantAndInactiveCandidate(){
     UUID target=seedCandidate("A","same");seedCandidate("B","same");UUID issue=reviewIssue();
-    db.sql("update ouf_udp.urban_object set tenant_id='foreign' where urban_object_id=:i").param("i",target).update();
+    db.sql("update ouf_udp.urban_object_record set tenant_id='foreign' where urban_object_id=:i").param("i",target).update();
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","review",target,human)).hasMessageContaining("UDP_RESOLUTION_TARGET_SCOPE_MISMATCH");assertReviewUntouched(issue);
-    db.sql("update ouf_udp.urban_object set tenant_id='default',status='DELETED' where urban_object_id=:i").param("i",target).update();
+    db.sql("update ouf_udp.urban_object_record set tenant_id='default',status='DELETED' where urban_object_id=:i").param("i",target).update();
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","review",target,human)).hasMessageContaining("UDP_RESOLUTION_TARGET_SCOPE_MISMATCH");assertReviewUntouched(issue);
   }
   @Test void humanFromAnotherTenantCannotApproveCandidate(){
@@ -252,9 +252,9 @@ class IdentityGovernanceRuntimeTest {
   }
   @Test void mergeCannotJoinDifferentNaturesOrTenants(){
     UUID a=object("A"),b=object("B");
-    db.sql("update ouf_udp.urban_object set canonical_type='ouf:PostalAddress' where urban_object_id=:i").param("i",b).update();
+    db.sql("update ouf_udp.urban_object_record set canonical_type='ouf:PostalAddress' where urban_object_id=:i").param("i",b).update();
     assertThatThrownBy(()->governance.planMerge(a,b,human)).hasMessageContaining("UDP_IDENTITY_SCOPE_MISMATCH");
-    db.sql("update ouf_udp.urban_object set canonical_type='ouf:Road',tenant_id='foreign' where urban_object_id=:i").param("i",b).update();
+    db.sql("update ouf_udp.urban_object_record set canonical_type='ouf:Road',tenant_id='foreign' where urban_object_id=:i").param("i",b).update();
     assertThatThrownBy(()->governance.planMerge(a,b,human)).hasMessageContaining("UDP_IDENTITY_SCOPE_MISMATCH");
     assertThat(db.sql("select count(*) from ouf_udp.governance_plan").query(Long.class).single()).isZero();
   }
@@ -263,7 +263,7 @@ class IdentityGovernanceRuntimeTest {
     var other=new TrustedHumanContext("HUMAN","other","foreign",human.capabilities(),"authz://other","corr-other");
     assertThatThrownBy(()->governance.planMerge(a,b,other)).isInstanceOf(SecurityException.class);
     var plan=governance.planMerge(a,b,human);
-    db.sql("update ouf_udp.urban_object set canonical_type='ouf:PostalAddress' where urban_object_id=:i").param("i",b).update();
+    db.sql("update ouf_udp.urban_object_record set canonical_type='ouf:PostalAddress' where urban_object_id=:i").param("i",b).update();
     assertThatThrownBy(()->governance.executeMerge(plan.planId(),0,"review","scope-merge",human)).hasMessageContaining("UDP_IDENTITY_SCOPE_MISMATCH");
     assertThat(governance.getPlan(plan.planId()).state()).isEqualTo("DRAFT");
     assertThat(db.sql("select count(*) from ouf_udp.object_identity_history").query(Long.class).single()).isZero();
@@ -307,7 +307,7 @@ class IdentityGovernanceRuntimeTest {
     db.sql("update ouf_udp.urban_object_current_state set canonical_payload=jsonb_set(canonical_payload,'{name}','\"Changed\"'::jsonb) where urban_object_id=:id").param("id",selected).update();
     var choice=new ResolutionReviewPackageService.Choice(stale.issues().getFirst().issueId(),0,"DISMISS","reviewed",null);
     assertThatThrownBy(()->packages.confirm(stale.snapshotHash(),List.of(choice),actor)).hasMessageContaining("UDP_REVIEW_PACKAGE_STALE");
-    db.sql("update ouf_udp.urban_object set tenant_id='foreign' where urban_object_id=:id").param("id",selected).update();
+    db.sql("update ouf_udp.urban_object_record set tenant_id='foreign' where urban_object_id=:id").param("id",selected).update();
     var fresh=packages.prepare(actor);var hidden=fresh.issues().getFirst().candidateObjects().get(selected.toString());
     assertThat(hidden.available()).isFalse();assertThat(hidden.fields()).isEmpty();assertThat(hidden.type()).isNull();
     assertThat(packages.confirm(fresh.snapshotHash(),List.of(choice),actor).issueCount()).isOne();
@@ -341,11 +341,11 @@ class IdentityGovernanceRuntimeTest {
     var first=handoff("original-row","stable","Main");intake.accept(first);
     UUID target=resolution.resolve("original-row",first,profile).targetUrbanObjectId();
     var second=handoff("reconsider-row","stable","Updated");intake.accept(second);
-    db.sql("update ouf_udp.urban_object set status='RETIRED' where urban_object_id=:u").param("u",target).update();
+    db.sql("update ouf_udp.urban_object_record set status='RETIRED' where urban_object_id=:u").param("u",target).update();
     assertThat(resolution.resolve("reconsider-row",second,profile).outcome()).isEqualTo("REVIEW_REQUIRED");
     var issue=db.sql("select issue_id from ouf_udp.resolution_issue where handoff_id='reconsider-row'").query(UUID.class).single();
     db.sql("update ouf_udp.materialization_job set state='QUARANTINED',safe_failure_code='UDP_RESOLUTION_REVIEW_REQUIRED' where handoff_id='reconsider-row'").update();
-    db.sql("update ouf_udp.urban_object set status='ACTIVE' where urban_object_id=:u").param("u",target).update();
+    db.sql("update ouf_udp.urban_object_record set status='ACTIVE' where urban_object_id=:u").param("u",target).update();
     governance.decideResolutionIssue(issue,0,"REEVALUATE","Binding corrected",null,human);
     assertThat(resolution.resolve("reconsider-row",second,profile).outcome()).isEqualTo("REVIEW_REQUIRED");
     assertThatThrownBy(()->governance.decideResolutionIssue(issue,0,"APPROVE","stale",target,human)).hasMessageContaining("UDP_ISSUE_VERSION_CONFLICT");
@@ -402,7 +402,7 @@ class IdentityGovernanceRuntimeTest {
   }
 
   private void currentReviewCoverage(){
-    db.sql("insert into ouf_udp.identity_lookup_coverage(tenant_id,canonical_class,policy_ref,policy_version,coverage_ref,policy_fingerprint,field_set_hash,indexed_objects,complete) values('default','ouf:Road','policy://identity/1','1','coverage://review-test','fixture','fixture',1,true) on conflict(tenant_id,canonical_class,policy_ref,policy_version,category_iri) do update set coverage_ref=excluded.coverage_ref,complete=true,policy_fingerprint='fixture'")
+    db.sql("insert into ouf_udp.identity_lookup_coverage(tenant_id,canonical_class,policy_ref,policy_version,coverage_ref,policy_fingerprint,field_set_hash,indexed_objects,complete) values('default','ouf:Road','policy://identity/1','1','coverage://review-test','fixture','fixture',1,true) on conflict(tenant_id,canonical_class,policy_ref,policy_version) do update set coverage_ref=excluded.coverage_ref,complete=true,policy_fingerprint='fixture'")
         .update();
   }
   @Test void malformedScopesStayVisibleWhileTheOtherIssueCanBeConfirmed() throws Exception{
@@ -461,11 +461,11 @@ class IdentityGovernanceRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.human_resolution_decision").query(Long.class).single()).isZero();
     assertThat(db.sql("select count(*) from ouf_udp.source_binding where source_object_id='incoming'").query(Long.class).single()).isZero();
   }
-  private UUID object(String key){UUID id=UUID.randomUUID();db.sql("insert into ouf_udp.urban_object(urban_object_id,canonical_type,canonical_key,match_key) values(:i,'ouf:Road',:k,:m)").param("i",id).param("k",key.toLowerCase()).param("m",key.toLowerCase()).update();return id;}
+  private UUID object(String key){UUID id=UUID.randomUUID();db.sql("insert into ouf_udp.urban_object_record(urban_object_id,canonical_type,canonical_key,match_key) values(:i,'ouf:Road',:k,:m)").param("i",id).param("k",key.toLowerCase()).param("m",key.toLowerCase()).update();return id;}
   private UUID seedCandidate(String key,String match){return seedCandidate("default",key,match);}
   private UUID seedCandidate(String tenant,String key,String match){
     UUID id=UUID.randomUUID();
-    db.sql("insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type,canonical_key,match_key) values(:i,:tenant,'ouf:Road',:k,:m)")
+    db.sql("insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type,canonical_key,match_key) values(:i,:tenant,'ouf:Road',:k,:m)")
         .param("i",id).param("tenant",tenant).param("k",key.toLowerCase()).param("m",match).update();
     return id;
   }

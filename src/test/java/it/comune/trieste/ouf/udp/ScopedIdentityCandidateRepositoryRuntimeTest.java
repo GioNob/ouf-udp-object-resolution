@@ -35,7 +35,12 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
   @Autowired JdbcClient db;
   @Autowired org.springframework.transaction.support.TransactionTemplate tx;
   @org.junit.jupiter.api.BeforeEach void clean(){
-    db.sql("truncate table ouf_udp.identity_lookup_token,ouf_udp.identity_lookup_shape,ouf_udp.identity_lookup_shape_catalog,ouf_udp.identity_lookup_coverage").update();
+    db.sql("""
+        truncate table ouf_udp.identity_lookup_token,ouf_udp.identity_lookup_shape,
+          ouf_udp.identity_lookup_shape_catalog,ouf_udp.identity_lookup_coverage,
+          ouf_udp.category_identity_lookup_token,ouf_udp.category_identity_lookup_shape,
+          ouf_udp.category_identity_lookup_shape_catalog,ouf_udp.category_identity_lookup_coverage
+        """).update();
   }
 
   @Test void neverInfersCompletenessFromClassSizeOrEmptyResults(){
@@ -113,7 +118,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     assertThat(old.candidateRefs()).isEmpty();
     assertThat(old.reevaluation().action()).isEqualTo("REEVALUATE");
     assertThat(old.reevaluation().prerequisite()).isEqualTo(overflow?"NARROW_CANDIDATE_SCOPE":"IDENTITY_PREFLIGHT");
-    if(overflow)db.sql("update ouf_udp.urban_object set status='RETIRED' where urban_object_id=:id").param("id",extra).update();
+    if(overflow)db.sql("update ouf_udp.urban_object_record set status='RETIRED' where urban_object_id=:id").param("id",extra).update();
     backfill.rebuild(policy);
     packages.confirm(before.snapshotHash(),List.of(new ResolutionReviewPackageService.Choice(old.issueId(),old.version(),"REEVALUATE",null,null,old.reviewHash())),human);
     loop.tick();
@@ -209,14 +214,14 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     var human=new TrustedHumanContext("HUMAN_USER","reviewer","default",
         Set.of("resolution.match.approve"),"authz://review","corr-distinct");
     governance.decideResolutionIssue(issue,0,"CREATE_NEW","verified distinct physical object",null,human);
-    assertThat(db.sql("select count(*) from ouf_udp.urban_object").query(Long.class).single()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.urban_object_record").query(Long.class).single()).isOne();
     backfill.rebuild(policy);
     loop.tick();
     assertThat(db.sql("select state from ouf_udp.resolution_issue where issue_id=:i").param("i",issue)
         .query(String.class).single()).isEqualTo("OPEN");
     assertThat(db.sql("select version from ouf_udp.resolution_issue where issue_id=:i").param("i",issue)
         .query(Long.class).single()).isEqualTo(2L);
-    assertThat(db.sql("select count(*) from ouf_udp.urban_object").query(Long.class).single()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.urban_object_record").query(Long.class).single()).isOne();
     governance.decideResolutionIssue(issue,2,"CREATE_NEW","rechecked distinct physical object",null,human);
     loop.tick();
     assertThat(db.sql("select state from ouf_udp.materialization_job where handoff_id='candidate-distinct-reviewed'")
@@ -363,7 +368,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     assertThat(refreshed.attestationId()).isNotEqualTo(attestation.attestationId());
     assertThat(refreshed.coverageRef()).isNotEqualTo(attestation.coverageRef());
     db.sql("""
-        update ouf_udp.urban_object set category_iri=:category,
+        update ouf_udp.urban_object_record set category_iri=:category,
           category_canonical_key=canonical_key,category_match_key=match_key,
           canonical_key=null,match_key=null where canonical_type=:type
         """)
@@ -400,7 +405,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
         .param("id",matching).update();
     assertThat(candidates.retrieve(policy(),subject("ALPHA")).complete()).isFalse();
     assertThat(backfill.rebuild(policy()).indexedObjects()).isEqualTo(2);
-    db.sql("insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type) values(gen_random_uuid(),'default','ouf:Road')").update();
+    db.sql("insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type) values(gen_random_uuid(),'default','ouf:Road')").update();
     assertThat(candidates.retrieve(policy(),subject("ALPHA")).complete()).isFalse();
     assertThatThrownBy(()->backfill.rebuild(policy())).hasMessageContaining("UNMATERIALIZED_OBJECT");
     assertThat(candidates.retrieve(policy(),subject("ALPHA")).complete()).isFalse();
@@ -451,7 +456,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     assertThat(result.rows()).isEmpty();
     assertThat(new GovernedIdentityEngine().decide(two,subject("Alpha"),result).outcome())
         .isEqualTo(GovernedIdentityEngine.Outcome.NEW_OBJECT);
-    db.sql("insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type) values(gen_random_uuid(),'default','ouf:Road')").update();
+    db.sql("insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type) values(gen_random_uuid(),'default','ouf:Road')").update();
     assertThat(candidates.retrieve(two,subject("Alpha")).complete()).isFalse();
   }
   @Test void differentFieldShapesAreIndexedAsPotentiallyUncertainCandidates(){
@@ -524,9 +529,9 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
   @Test void governedLookupExcludesIdenticalValuesFromOtherNaturesAndTenants(){
     clearObjects();
     UUID foreignNature=materialize("address","Same address"),foreignTenant=materialize("foreign","Same address");
-    db.sql("update ouf_udp.urban_object set canonical_type='ouf:PostalAddress' where urban_object_id=:u")
+    db.sql("update ouf_udp.urban_object_record set canonical_type='ouf:PostalAddress' where urban_object_id=:u")
         .param("u",foreignNature).update();
-    db.sql("update ouf_udp.urban_object set tenant_id='another-ente' where urban_object_id=:u")
+    db.sql("update ouf_udp.urban_object_record set tenant_id='another-ente' where urban_object_id=:u")
         .param("u",foreignTenant).update();
     UUID eligible=materialize("cinema","Same address");
     assertThat(backfill.rebuild(policy()).indexedObjects()).isOne();
@@ -553,7 +558,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     org.mockito.Mockito.when(gate.verify(org.mockito.ArgumentMatchers.any())).thenReturn(true);
     var loop=new PublishedResolutionLoop(jobs,configuration,gate,resolver,materializer,null,db,tx,null,governed,backfill);
     for(String drift:List.of("nature","tenant","inactive")){
-      db.sql("update ouf_udp.urban_object set tenant_id=:tenant,canonical_type=:type,status=:status where urban_object_id=:u")
+      db.sql("update ouf_udp.urban_object_record set tenant_id=:tenant,canonical_type=:type,status=:status where urban_object_id=:u")
           .param("tenant",drift.equals("tenant")?"another-ente":policy().tenantId())
           .param("type",drift.equals("nature")?"ouf:PostalAddress":policy().canonicalClass())
           .param("status",drift.equals("inactive")?"RETIRED":"ACTIVE")
@@ -588,7 +593,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     }
     assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='existing'")
         .query(UUID.class).single()).isEqualTo(original);
-    assertThat(db.sql("select count(*) from ouf_udp.urban_object").query(Long.class).single()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.urban_object_record").query(Long.class).single()).isOne();
   }
 
   @Test void approvedExistingObjectContinuesThroughPinnedPropertiesToCommit(){
@@ -680,7 +685,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     var second=new org.springframework.transaction.support.TransactionTemplate(transactions);
     second.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     tx.executeWithoutResult(outer->{
-      db.sql("insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type,category_iri) values(gen_random_uuid(),:tenant,:type,:category)")
+      db.sql("insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type,category_iri) values(gen_random_uuid(),:tenant,:type,:category)")
           .param("tenant",policy.tenantId()).param("type",policy.canonicalClass()).param("category",policy.categoryIri()).update();
       second.executeWithoutResult(inner->{
         for(String category:Arrays.asList(policy.categoryIri(),null,"urn:example:pharmacy")){
@@ -761,7 +766,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
       assertThat(scored.outcome()).isEqualTo("MATCH");
       assertThat(scored.targetUrbanObjectId()).isEqualTo(ids.get(n));
     }
-    assertThat(db.sql("select count(*) from ouf_udp.identity_lookup_coverage where complete").query(Long.class).single()).isEqualTo(3);
+    assertThat(db.sql("select count(*) from ouf_udp.identity_lookup_coverage_all where complete").query(Long.class).single()).isEqualTo(3);
     var changed=identityRecord("changed","survey","g-1");
     assertThatThrownBy(()->governed.resolve("candidate-changed",changed,mapping,categoryPolicy("survey",categories.get(2))))
         .hasMessage("UDP_IDENTITY_CATEGORY_DRIFT");
@@ -769,7 +774,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     assertThatThrownBy(()->resolver.resolve("candidate-changed",changed,uncategorized)).hasMessage("UDP_IDENTITY_CATEGORY_DRIFT");
     assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='g-1'").query(UUID.class).single())
         .isEqualTo(ids.get(1));
-    assertThat(db.sql("select category_iri from ouf_udp.urban_object where urban_object_id=:id")
+    assertThat(db.sql("select category_iri from ouf_udp.urban_object_record where urban_object_id=:id")
         .param("id",ids.get(1)).query(String.class).single()).isEqualTo(categories.get(1));
   }
 
@@ -789,7 +794,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
         source,base.maxCandidates(),base.allowAutoNew(),base.signals(),base.sufficientRules(),base.distinctRules(),category);
   }
 
-  private void clearObjects(){db.sql("truncate table ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
+  private void clearObjects(){db.sql("truncate table ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object_record,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
   private GovernedIdentityEngine.Policy policy(){return new GovernedIdentityEngine.Policy("policy://identity/1","1","default","ouf:Road","registry",1,true,
         List.of(new GovernedIdentityEngine.Signal("ouf:name","ouf:name@semantic://publication/1",
             GovernedIdentityEngine.ComparatorKind.TEXT_V1,false,false,"assertion://name/1")),

@@ -37,7 +37,7 @@ public class AcquisitionEvidenceService {
       from ouf_udp.handoff_intake h left join ouf_udp.materialization_job j using(handoff_id)
         left join ouf_udp.resolution_decision d using(handoff_id)
         left join ouf_udp.materialization_observation o using(handoff_id)
-        left join ouf_udp.urban_object u on u.urban_object_id=o.urban_object_id
+        left join ouf_udp.urban_object_record u on u.urban_object_id=o.urban_object_id
         left join ouf_udp.lake_object raw on raw.lake_object_id=h.raw_lake_object_id
       where h.source_id=:s and h.ingestion_run_id=:r and (cast(:a as text) is null or h.handoff_id>cast(:a as text))
       order by h.handoff_id limit :n
@@ -71,9 +71,9 @@ public class AcquisitionEvidenceService {
           case when c.value_json='null'::jsonb then 'NULL' when c.value_json='""'::jsonb then 'EMPTY_STRING'
             when jsonb_typeof(c.value_json)='string' and btrim(c.value_json#>>'{}')='' then 'WHITESPACE_ONLY' else 'VALUE' end value_state,
           exists(select 1 from ouf_udp.property_value v where v.contribution_id=c.contribution_id and v.revision_id=:revision) selected_in_observed_revision,
-          exists(select 1 from ouf_udp.property_value v join ouf_udp.urban_object current_object on current_object.current_revision_id=v.revision_id
+          exists(select 1 from ouf_udp.property_value v join ouf_udp.urban_object_record current_object on current_object.current_revision_id=v.revision_id
             where v.contribution_id=c.contribution_id and current_object.urban_object_id=:object) selected_in_current_revision
-        from ouf_udp.property_contribution c join ouf_udp.urban_object u using(urban_object_id)
+        from ouf_udp.property_contribution c join ouf_udp.urban_object_record u using(urban_object_id)
         where c.handoff_id=:h and u.tenant_id=:t and c.source_id=:s and c.urban_object_id=:object
         order by c.property_iri limit 201
         """).param("h",row.get("handoff_id")).param("t",actor.tenantId()).param("s",q.sourceId())

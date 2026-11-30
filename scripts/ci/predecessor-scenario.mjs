@@ -7,18 +7,20 @@ import {setTimeout as delay} from 'node:timers/promises';
 const [phase, objectId] = process.argv.slice(2);
 const directory = process.env.FIXTURE_DIR;
 const bearer = readFileSync(join(directory, 'bearer'), 'utf8');
+const human = readFileSync(join(directory, 'human-bearer'), 'utf8');
 const refs = JSON.parse(readFileSync(join(directory, 'contract-refs.json')));
+const identity = JSON.parse(readFileSync(join(directory, 'identity.json')));
 const template = JSON.parse(readFileSync('src/test/resources/pairwise/ingestion-to-udp-relationship-handoff.json'));
 const lake = '/api/internal/v1/lake/objects';
 const handoffs = '/api/internal/v1/handoffs';
 const file = join(directory, 'receipts.json');
 const state = phase === 'seed' ? {} : JSON.parse(readFileSync(file));
-async function api(path, data) {
+async function api(path, data, {token = bearer, status = data ? 201 : 200} = {}) {
   const response = await fetch('http://127.0.0.1:18080' + path, {
     method: data ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(10000),
-    headers: {Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json'},
+    headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
     body: data ? JSON.stringify(data) : undefined});
-  assert.equal(response.status, data ? 201 : 200, phase + ' ' + path + ' HTTP ' + response.status);
+  assert.equal(response.status, status, phase + ' ' + path + ' HTTP ' + response.status);
   return response.json();
 }
 async function checkProcessed(entry) {
@@ -37,7 +39,7 @@ async function retry(entry) {
   assert.deepEqual(two, expected);
   assert.deepEqual(await api(lake, entry.upload), entry.raw);
 }
-async function materialize(id, value, code = 'ci-row', sourceObjectId = code) {
+async function materialize(id, value, code = 'ci-row', sourceObjectId = code, contractRefs = refs) {
   const runId = randomUUID();
   const content = Buffer.from(`code,name\n${code},${value}\n`);
   const contentHash = 'sha256:' + createHash('sha256').update(content).digest('hex');
@@ -52,7 +54,7 @@ async function materialize(id, value, code = 'ci-row', sourceObjectId = code) {
   const timestamp = new Date().toISOString();
   const payload = {...template, handoffId: id, ingestionRunId: runId, ingestionId: 'ingestion-' + id,
     sourceIdentity: {...template.sourceIdentity, sourceObjectId, observedAt: timestamp},
-    canonicalPayload: {code, name: value}, rawObjectRef: raw.objectRef, contractRefs: refs,
+    canonicalPayload: {code, name: value}, rawObjectRef: raw.objectRef, contractRefs,
     lineageId: 'lineage-' + id, contentHash, acquiredAt: timestamp, correlationId: runId,
     changeRepresentation: {mode: 'FULL_SNAPSHOT', canonicalContentHash: contentHash}};
   const receipt = await api(handoffs, payload);
@@ -64,9 +66,23 @@ async function materialize(id, value, code = 'ci-row', sourceObjectId = code) {
   }
   throw Error('Timed out waiting for materialization of ' + id);
 }
+async function preflight(scope, indexedObjects) {
+  const result = await api('/api/udp/v1/governance/identity/preflight', identity[scope].preflight,
+    {token: human, status: 200});
+  assert.equal(result.valid, true);
+  assert.equal(result.indexedObjects, indexedObjects);
+  assert.match(result.coverageRef, /^coverage:\/\/[0-9a-f-]{36}$/);
+  if (scope !== 'legacy') assert.equal(result.categoryIri, 'urn:ci:' + scope);
+  return result;
+}
+const categories = ['kiosk', 'sensor'];
+function materializeCategory(scope, id) {
+  return materialize(id, id, 'ci-category-shared', id, identity[scope].refs);
+}
 switch (phase) {
   case 'seed':
     state.seed = await materialize('return-seed', 'A');
+    state.seedProof = await preflight('legacy', 1);
     break;
   case 'candidate':
     assert.equal(await checkProcessed(state.seed), true);
@@ -76,6 +92,11 @@ switch (phase) {
     assert.notEqual(state.restored.raw.objectRef, state.seed.raw.objectRef);
     await materialize('return-reused-key', 'original', 'ci-reused');
     await retry(state.changed);
+    state.categoryProofs = {};
+    for (const scope of categories) {
+      await materializeCategory(scope, 'candidate-' + scope);
+      state.categoryProofs[scope] = await preflight(scope, 1);
+    }
     break;
   case 'return': {
     assert.equal(await checkProcessed(state.changed), true);
@@ -95,6 +116,20 @@ switch (phase) {
     assert.equal((await api(path)).properties.name, 'C');
     // A new source binding forces a scoped lookup among the two equal canonical keys.
     await materialize('after-return-key', 'updated', 'ci-reused', 'ci-new-binding');
+    state.legacyProof = await preflight('legacy', 2);
+    assert.notEqual(state.legacyProof.coverageRef, state.seedProof.coverageRef);
+    break;
+  }
+  case 'return-retry': {
+    assert.deepEqual(await preflight('legacy', 2), state.legacyProof);
+    break;
+  }
+  case 'resume': {
+    assert.deepEqual(await preflight('legacy', 2), state.legacyProof);
+    for (const scope of categories) {
+      assert.deepEqual(await preflight(scope, 1), state.categoryProofs[scope]);
+      await materializeCategory(scope, 'resumed-' + scope);
+    }
     break;
   }
   default: throw Error('Unknown rollback phase');

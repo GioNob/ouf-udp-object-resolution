@@ -21,7 +21,7 @@ final class LinkedPropertyPreview {
     if(profiles.isEmpty())return Map.of("available",false,"reason","PINNED_PROPERTY_PROFILE_UNAVAILABLE");
     UUID object;try{object=UUID.fromString(target);}catch(IllegalArgumentException e){return Map.of("available",false,"reason","CANDIDATE_UNAVAILABLE");}
     var pinned=profiles.getFirst();
-    var state=db.sql("select s.revision_id,s.canonical_payload::text payload from ouf_udp.urban_object o left join ouf_udp.urban_object_current_state s on s.urban_object_id=o.urban_object_id and s.revision_id=o.current_revision_id where o.urban_object_id=:u and o.tenant_id=:tenant and o.canonical_type=:type and o.category_iri is not distinct from :category and o.status='ACTIVE'").param("u",object).param("tenant",tenant).param("type",pinned.get("canonical_type")).param("category",category,java.sql.Types.VARCHAR).query().listOfRows();
+    var state=db.sql("select s.revision_id,s.canonical_payload::text payload from ouf_udp.urban_object_record o left join ouf_udp.urban_object_current_state s on s.urban_object_id=o.urban_object_id and s.revision_id=o.current_revision_id where o.urban_object_id=:u and o.tenant_id=:tenant and o.canonical_type=:type and o.category_iri is not distinct from :category and o.status='ACTIVE'").param("u",object).param("tenant",tenant).param("type",pinned.get("canonical_type")).param("category",category,java.sql.Types.VARCHAR).query().listOfRows();
     if(state.isEmpty())return Map.of("available",false,"reason","CANDIDATE_UNAVAILABLE");
     try{
       var profile=json.readValue(String.valueOf(pinned.get("profile")),UdpPorts.MaterializationProfile.class);

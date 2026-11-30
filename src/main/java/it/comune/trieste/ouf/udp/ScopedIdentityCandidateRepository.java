@@ -38,7 +38,7 @@ public class ScopedIdentityCandidateRepository {
     String policyShape=hash(String.join("\u0000",new TreeSet<>(signals.keySet())));
     String sql="""
         with coverage as (
-          select coverage_ref from ouf_udp.identity_lookup_coverage
+          select coverage_ref from @lookup@coverage
           where tenant_id=:tenant and canonical_class=:canonicalClass and category_iri is not distinct from :category
             and policy_ref=:policy and policy_version=:version
             and policy_fingerprint=:fingerprint and field_set_hash=:policyShape and complete
@@ -47,19 +47,19 @@ public class ScopedIdentityCandidateRepository {
             as s(property_iri text,semantic_ref text,comparator text,value_hash text)
         ), equal_hits as (
           select distinct t.urban_object_id
-          from seeds s join ouf_udp.identity_lookup_token t
+          from seeds s join @lookup@token t
             on t.tenant_id=:tenant and t.canonical_class=:canonicalClass
             and coalesce(t.category_iri,'')=coalesce(:category,'')
             and t.policy_ref=:policy and t.policy_version=:version
             and t.property_iri=s.property_iri and t.semantic_ref=s.semantic_ref
             and t.comparator=s.comparator and t.value_hash=s.value_hash
           join coverage on true
-          join ouf_udp.urban_object active_object on active_object.urban_object_id=t.urban_object_id
+          join ouf_udp.urban_object_record active_object on active_object.urban_object_id=t.urban_object_id
             and active_object.tenant_id=:tenant and active_object.canonical_type=:canonicalClass
             and active_object.category_iri is not distinct from :category and active_object.current_revision_id=t.revision_id and active_object.status='ACTIVE'
           order by t.urban_object_id limit :candidateLimit
         ), disjoint_shapes as materialized (
-          select c.field_set_hash from ouf_udp.identity_lookup_shape_catalog c join coverage on true
+          select c.field_set_hash from @lookup@shape_catalog c join coverage on true
           where c.tenant_id=:tenant and c.canonical_class=:canonicalClass
             and coalesce(c.category_iri,'')=coalesce(:category,'')
             and c.policy_ref=:policy and c.policy_version=:version
@@ -69,11 +69,11 @@ public class ScopedIdentityCandidateRepository {
                 select incoming.value from jsonb_array_elements_text(cast(:incomingFields as jsonb)) incoming))
         ), shape_hits as (
           select s.urban_object_id from disjoint_shapes d
-          join ouf_udp.identity_lookup_shape s on s.tenant_id=:tenant
+          join @lookup@shape s on s.tenant_id=:tenant
             and s.canonical_class=:canonicalClass
             and coalesce(s.category_iri,'')=coalesce(:category,'') and s.policy_ref=:policy
             and s.policy_version=:version and s.field_set_hash=d.field_set_hash
-          join ouf_udp.urban_object active_object on active_object.urban_object_id=s.urban_object_id
+          join ouf_udp.urban_object_record active_object on active_object.urban_object_id=s.urban_object_id
             and active_object.tenant_id=:tenant and active_object.canonical_type=:canonicalClass
             and active_object.category_iri is not distinct from :category and active_object.current_revision_id=s.revision_id and active_object.status='ACTIVE'
           order by s.field_set_hash,s.urban_object_id limit :candidateLimit
@@ -87,12 +87,12 @@ public class ScopedIdentityCandidateRepository {
                p.property_iri,p.value_json::text value_json,p.contribution_id,
                c.provenance_json #>> '{contractRefs,semanticPublicationSetRef}' publication_ref
         from snapshot left join coverage on true left join hits h on true
-          left join ouf_udp.urban_object o on o.urban_object_id=h.urban_object_id
+          left join ouf_udp.urban_object_record o on o.urban_object_id=h.urban_object_id
           left join ouf_udp.property_value p on p.revision_id=o.current_revision_id
           left join ouf_udp.property_contribution c on c.contribution_id=p.contribution_id
         order by o.urban_object_id,p.property_iri
         """;
-    List<Map<String,Object>> rows=db.sql(sql).param("tenant",policy.tenantId())
+    List<Map<String,Object>> rows=db.sql(IdentityLookupTables.forCategory(policy.categoryIri()).sql(sql)).param("tenant",policy.tenantId())
         .param("canonicalClass",policy.canonicalClass()).param("category",policy.categoryIri(),java.sql.Types.VARCHAR).param("policy",policy.ref())
         .param("version",policy.version()).param("policyShape",policyShape)
         .param("incomingFields",write(new TreeSet<>(subject.values().keySet())))

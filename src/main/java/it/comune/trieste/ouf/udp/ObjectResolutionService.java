@@ -42,7 +42,7 @@ public class ObjectResolutionService {
       refresh=previous;
     }
     if(canonical==null)return rejected(handoffId,profile,"UDP_CANONICAL_PAYLOAD_REQUIRED");
-    List<Map<String,Object>> bound=db.sql("select b.urban_object_id,b.state binding_state,u.tenant_id,u.canonical_type,u.category_iri,u.status from ouf_udp.source_binding b join ouf_udp.urban_object u on u.urban_object_id=b.urban_object_id where b.source_id=:s and b.type_code=:t and b.source_object_id=:o for update of b,u")
+    List<Map<String,Object>> bound=db.sql("select b.urban_object_id,b.state binding_state,u.tenant_id,u.canonical_type,u.category_iri,u.status from ouf_udp.source_binding b join ouf_udp.urban_object_record u on u.urban_object_id=b.urban_object_id where b.source_id=:s and b.type_code=:t and b.source_object_id=:o for update of b,u")
       .param("s",HandoffIntakeService.text(source,"sourceId")).param("t",HandoffIntakeService.text(source,"typeCode")).param("o",HandoffIntakeService.text(source,"sourceObjectId")).query().listOfRows();
     if(bound.size()==1){
       var existing=bound.getFirst();
@@ -62,11 +62,11 @@ public class ObjectResolutionService {
     boolean categorized=profile.categoryIri()!=null;
     String candidateSql=categorized?"""
         select urban_object_id,category_canonical_key canonical_key,category_match_key match_key
-        from ouf_udp.urban_object
+        from ouf_udp.urban_object_record
         where tenant_id=:tenant and canonical_type=:type and category_iri=:category and status='ACTIVE'
           and (category_match_key=:match or category_canonical_key=:key)
         """:"""
-        select urban_object_id,canonical_key,match_key from ouf_udp.urban_object
+        select urban_object_id,canonical_key,match_key from ouf_udp.urban_object_record
         where tenant_id=:tenant and canonical_type=:type and category_iri is null and status='ACTIVE'
           and (match_key=:match or canonical_key=:key)
         """;
@@ -107,11 +107,11 @@ public class ObjectResolutionService {
     if(reviewReason==null&&target==null){
       target=UUID.randomUUID();
       String insertSql=categorized?"""
-          insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type,category_iri,category_canonical_key,category_match_key)
+          insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type,category_iri,category_canonical_key,category_match_key)
           values(:id,:tenant,:type,:category,:key,:match)
           on conflict (tenant_id,canonical_type,category_iri,category_canonical_key) where status='ACTIVE' do nothing
           """:"""
-          insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type,canonical_key,match_key)
+          insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type,canonical_key,match_key)
           values(:id,:tenant,:type,:key,:match)
           on conflict (tenant_id,canonical_type,canonical_key) where status='ACTIVE' do nothing
           """;
@@ -147,7 +147,7 @@ public class ObjectResolutionService {
     return effectiveTenant().equals(object.get("tenant_id"))&&profile.canonicalType().equals(object.get("canonical_type"))&&"ACTIVE".equals(object.get("status"));
   }
   private boolean inScope(UUID target,UdpPorts.ResolutionProfile profile){
-    return db.sql("select tenant_id,canonical_type,category_iri,status from ouf_udp.urban_object where urban_object_id=:u for update").param("u",target).query().listOfRows().stream().anyMatch(v->{
+    return db.sql("select tenant_id,canonical_type,category_iri,status from ouf_udp.urban_object_record where urban_object_id=:u for update").param("u",target).query().listOfRows().stream().anyMatch(v->{
       if(!scopeMatches(v,profile))return false;
       if(!Objects.equals(profile.categoryIri(),v.get("category_iri")))throw IdentityCategory.drift();
       return true;

@@ -56,7 +56,7 @@ public class RelatedSearchService {
   }
 
   private void ensureVisibleAnchor(LogicalQueryPlan plan, ServingAuthorizationContext auth) {
-    long visible = db.sql("select count(*) from ouf_udp.urban_object where urban_object_id=:id and canonical_type=:type and tenant_id=:tenant and status='ACTIVE'")
+    long visible = db.sql("select count(*) from ouf_udp.urban_object_record where urban_object_id=:id and canonical_type=:type and tenant_id=:tenant and status='ACTIVE'")
         .param("id", plan.anchorObjectId()).param("type", plan.anchorType())
         .param("tenant", auth.tenantId()).query(Long.class).single();
     if (visible == 0) {
@@ -66,7 +66,7 @@ public class RelatedSearchService {
   }
 
   private List<Hit> outbound(LogicalQueryPlan plan, ServingAuthorizationContext auth) {
-    return db.sql("select r.relationship_id,r.target_object_id object_id,o.canonical_type from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.urban_object o on o.urban_object_id=r.target_object_id where r.source_object_id=:anchor and r.relation_iri=:relation and r.status='ACTIVE' and o.status='ACTIVE' and o.tenant_id=:tenant and o.canonical_type in (:types) and v.access_label in (:labels) order by o.canonical_type,o.urban_object_id limit :limit")
+    return db.sql("select r.relationship_id,r.target_object_id object_id,o.canonical_type from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.urban_object_record o on o.urban_object_id=r.target_object_id where r.source_object_id=:anchor and r.relation_iri=:relation and r.status='ACTIVE' and o.status='ACTIVE' and o.tenant_id=:tenant and o.canonical_type in (:types) and v.access_label in (:labels) order by o.canonical_type,o.urban_object_id limit :limit")
         .param("anchor", plan.anchorObjectId()).param("relation", plan.relationIri())
         .param("tenant", auth.tenantId()).param("types", plan.targetTypes())
         .param("labels", auth.allowedDataLabels()).param("limit", plan.maxResults() + 1)
@@ -75,7 +75,7 @@ public class RelatedSearchService {
   }
 
   private List<Hit> inbound(LogicalQueryPlan plan, ServingAuthorizationContext auth) {
-    return db.sql("select r.relationship_id,r.source_object_id object_id,o.canonical_type from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.urban_object o on o.urban_object_id=r.source_object_id where r.target_object_id=:anchor and r.relation_iri=:relation and r.status='ACTIVE' and o.status='ACTIVE' and o.tenant_id=:tenant and o.canonical_type in (:types) and v.access_label in (:labels) order by o.canonical_type,o.urban_object_id limit :limit")
+    return db.sql("select r.relationship_id,r.source_object_id object_id,o.canonical_type from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.urban_object_record o on o.urban_object_id=r.source_object_id where r.target_object_id=:anchor and r.relation_iri=:relation and r.status='ACTIVE' and o.status='ACTIVE' and o.tenant_id=:tenant and o.canonical_type in (:types) and v.access_label in (:labels) order by o.canonical_type,o.urban_object_id limit :limit")
         .param("anchor", plan.anchorObjectId()).param("relation", plan.relationIri())
         .param("tenant", auth.tenantId()).param("types", plan.targetTypes())
         .param("labels", auth.allowedDataLabels()).param("limit", plan.maxResults() + 1)

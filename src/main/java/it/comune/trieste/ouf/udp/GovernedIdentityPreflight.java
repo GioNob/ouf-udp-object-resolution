@@ -124,7 +124,7 @@ public class GovernedIdentityPreflight {
     return read(id,tenantId);
   }
   private Attestation read(UUID id,String tenantId){
-    var row=db.sql("select a.attestation_id,a.configuration_hash,a.tenant_id,a.source_id,a.canonical_class,a.category_iri,a.policy_ref,a.policy_version,a.policy_fingerprint,a.coverage_ref,a.indexed_objects, c.complete and c.coverage_ref=a.coverage_ref and c.policy_fingerprint=a.policy_fingerprint and c.field_set_hash is not null valid from ouf_udp.identity_preactivation_attestation a left join ouf_udp.identity_lookup_coverage c on c.tenant_id=a.tenant_id and c.canonical_class=a.canonical_class and c.category_iri is not distinct from a.category_iri and c.policy_ref=a.policy_ref and c.policy_version=a.policy_version where a.attestation_id=:id and a.tenant_id=:tenant")
+    var row=db.sql("select a.attestation_id,a.configuration_hash,a.tenant_id,a.source_id,a.canonical_class,a.category_iri,a.policy_ref,a.policy_version,a.policy_fingerprint,a.coverage_ref,a.indexed_objects, c.complete and c.coverage_ref=a.coverage_ref and c.policy_fingerprint=a.policy_fingerprint and c.field_set_hash is not null valid from ouf_udp.identity_preactivation_attestation a left join ouf_udp.identity_lookup_coverage_all c on c.tenant_id=a.tenant_id and c.canonical_class=a.canonical_class and c.category_iri is not distinct from a.category_iri and c.policy_ref=a.policy_ref and c.policy_version=a.policy_version where a.attestation_id=:id and a.tenant_id=:tenant")
         .param("id",id).param("tenant",tenantId).query().listOfRows().stream()
         .findFirst().orElseThrow(()->invalid("NOT_FOUND"));
     return new Attestation((UUID)row.get("attestation_id"),String.valueOf(row.get("configuration_hash")),

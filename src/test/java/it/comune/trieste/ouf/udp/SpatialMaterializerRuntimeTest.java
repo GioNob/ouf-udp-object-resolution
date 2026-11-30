@@ -18,7 +18,7 @@ class SpatialMaterializerRuntimeTest {
   private final UdpPorts.MaterializationProfile properties=new UdpPorts.MaterializationProfile("policy://authority/1",List.of(new UdpPorts.PropertyRule("identity","ouf:id","string","OPEN",List.of())));
   private final UdpPorts.GeometryRule geometry=new UdpPorts.GeometryRule("geometry","EPSG:4326",4326,"postgis-3.5/no-repair","RESTRICTED");
 
-  @BeforeEach void clean(){db.sql("truncate table ouf_udp.spatial_resolution_issue,ouf_udp.urban_geometry_current,ouf_udp.urban_geometry,ouf_udp.relationship_issue,ouf_udp.relationship_revision,ouf_udp.relationship_contribution,ouf_udp.urban_relationship,ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
+  @BeforeEach void clean(){db.sql("truncate table ouf_udp.spatial_resolution_issue,ouf_udp.urban_geometry_current,ouf_udp.urban_geometry,ouf_udp.relationship_issue,ouf_udp.relationship_revision,ouf_udp.relationship_contribution,ouf_udp.urban_relationship,ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object_record,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
 
   @Test void intersectsCreatesVersionedEdgeWithCrsAndPredicateEvidence(){storeTarget("area-h","area-1",polygon(0,0,10,10));Fixture source=create("work-h","work-1","WORKSITE","ouf:Worksite",point(5,5),"EPSG:4326");var result=spatial.materialize("work-h",source.objectId,source.payload,profile("INTERSECTS"));assertThat(result).isEqualTo(new SpatialMaterializer.Result(true,1,0));String evidence=db.sql("select resolution_evidence::text from ouf_udp.relationship_revision").query(String.class).single();assertThat(evidence).contains("INTERSECTS","geometryRevisionRef");String geometryEvidence=db.sql("select evidence_json::text from ouf_udp.urban_geometry where urban_object_id=:u").param("u",source.objectId).query(String.class).single();assertThat(geometryEvidence).contains("EPSG:4326","postgis-3.5/no-repair");}
 
@@ -84,7 +84,7 @@ class SpatialMaterializerRuntimeTest {
         .query(String.class).single()).isEqualTo("QUARANTINED");
     assertThat(db.sql("select reason_code from ouf_udp.spatial_resolution_issue where handoff_id='gpkg-rejected'")
         .query(String.class).list()).containsExactly(failure.reason);
-    assertThat(db.sql("select count(*) from ouf_udp.urban_object").query(Long.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.urban_object_record").query(Long.class).single()).isZero();
     assertThat(db.sql("select count(*) from ouf_udp.urban_geometry").query(Long.class).single()).isZero();
   }
 
@@ -94,7 +94,7 @@ class SpatialMaterializerRuntimeTest {
     var first=handoff("gpkg-first","camera-1","CAMERA",point(2,49),"EPSG:4326");
     intake.accept(first);
     loop.tick();
-    UUID object=db.sql("select urban_object_id from ouf_udp.urban_object").query(UUID.class).single();
+    UUID object=db.sql("select urban_object_id from ouf_udp.urban_object_record").query(UUID.class).single();
     var reader=new ServingAuthorizationContext("HUMAN","reader","default",
         Set.of("urban.object.read","urban.object.history.read","urban.geometry.read"),
         Set.of("OPEN","RESTRICTED"),"authz://geometry","gpkg-serving");
@@ -109,7 +109,7 @@ class SpatialMaterializerRuntimeTest {
 
     UUID secondRevision=assertCameraGeometry(object,reader,"gpkg-reloaded",3,0,500000,0);
     assertThat(secondRevision).isNotEqualTo(firstRevision);
-    assertThat(db.sql("select urban_object_id from ouf_udp.urban_object").query(UUID.class).list()).containsExactly(object);
+    assertThat(db.sql("select urban_object_id from ouf_udp.urban_object_record").query(UUID.class).list()).containsExactly(object);
     assertThat(db.sql("select state from ouf_udp.materialization_job order by handoff_id")
         .query(String.class).list()).containsExactly("SUCCEEDED","SUCCEEDED");
     assertThat(db.sql("select geometry_revision_id from ouf_udp.urban_geometry where urban_object_id=:id")
@@ -182,7 +182,7 @@ class SpatialMaterializerRuntimeTest {
       org.mockito.Mockito.when(config.resolve("bundle://1","ASSET")).thenReturn(new PublishedRuntimeConfiguration.Profiles(Map.of(),rp,authority,profile));
       var loop=new PublishedResolutionLoop(jobs,config,gate,resolution,canonical,spatial,db,new org.springframework.transaction.support.TransactionTemplate(transactions));
       intake.accept(handoff("human-a","asset","ASSET",polygon(0,0,1,1),"EPSG:4326"));loop.tick();
-      UUID object=db.sql("select urban_object_id from ouf_udp.urban_object").query(UUID.class).single();
+      UUID object=db.sql("select urban_object_id from ouf_udp.urban_object_record").query(UUID.class).single();
       UUID before=db.sql("select geometry_revision_id from ouf_udp.urban_geometry_current").query(UUID.class).single();
       var next=handoff("human-b","asset","ASSET",polygon(0,0,2,2),"EPSG:4326");HandoffIntakeService.object(next,"sourceIdentity").put("sourceId","survey");intake.accept(next);loop.tick();
       assertThat(db.sql("select state from ouf_udp.materialization_job where handoff_id='human-b'").query(String.class).single()).isEqualTo("QUARANTINED");
@@ -318,7 +318,7 @@ class SpatialMaterializerRuntimeTest {
       String existingClass,String existingTenant,String layerKey,boolean matches)throws Exception{
     assertThat(db.sql("""
         select exists(select 1 from information_schema.columns
-          where table_schema='ouf_udp' and table_name='urban_object' and column_name='category_iri')
+          where table_schema='ouf_udp' and table_name='urban_object_record' and column_name='category_iri')
         """).query(Boolean.class).single()).as("Prerequisito D-059, schema della PR #51").isTrue();
 
     var point=handoff("scope-point","point-1","CAMERA",point(2,49),"EPSG:4326");
@@ -328,7 +328,7 @@ class SpatialMaterializerRuntimeTest {
     assertThat(existing.outcome()).isEqualTo("NEW_OBJECT");
     UUID first=existing.targetUrbanObjectId();
     if(!existingTenant.equals("default")){
-      db.sql("update ouf_udp.urban_object set tenant_id=:tenant where urban_object_id=:id")
+      db.sql("update ouf_udp.urban_object_record set tenant_id=:tenant where urban_object_id=:id")
           .param("tenant",existingTenant).param("id",first).update();
     }
 
@@ -340,7 +340,7 @@ class SpatialMaterializerRuntimeTest {
     assertThat(result.outcome()).isEqualTo(matches?"MATCH":"NEW_OBJECT");
     if(matches)assertThat(result.targetUrbanObjectId()).isEqualTo(first);
     else assertThat(result.targetUrbanObjectId()).isNotNull().isNotEqualTo(first);
-    assertThat(db.sql("select category_iri from ouf_udp.urban_object where urban_object_id=:id")
+    assertThat(db.sql("select category_iri from ouf_udp.urban_object_record where urban_object_id=:id")
         .param("id",result.targetUrbanObjectId()).query().singleRow().get("category_iri")).isEqualTo(layerCategory);
   }
 

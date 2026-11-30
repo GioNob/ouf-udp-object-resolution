@@ -140,7 +140,7 @@ public class ResolutionReviewPackageService {
       for(String ref:readCandidates(String.valueOf(row.get("candidates"))))
         try{objects.add(UUID.fromString(ref));}catch(IllegalArgumentException ignored){/* unavailable reference */}
     }
-    if(!objects.isEmpty())db.sql("select distinct tenant_id,canonical_type,category_iri from ouf_udp.urban_object where tenant_id=:tenant and urban_object_id in (:objects)")
+    if(!objects.isEmpty())db.sql("select distinct tenant_id,canonical_type,category_iri from ouf_udp.urban_object_record where tenant_id=:tenant and urban_object_id in (:objects)")
         .param("tenant",tenant).param("objects",objects).query().listOfRows().forEach(row->scopes.add(GovernedIdentityScopeLock.Scope.object(row)));
     identityScope.acquireAll(scopes);
   }
@@ -159,7 +159,7 @@ public class ResolutionReviewPackageService {
     try{id=UUID.fromString(ref);}catch(IllegalArgumentException failure){return unavailable(ref,"CANDIDATE_UNAVAILABLE");}
     if(!id.toString().equals(ref))return unavailable(ref,"CANDIDATE_UNAVAILABLE");
     String sql="select o.canonical_type,o.category_iri,o.revision,s.revision_id,s.canonical_payload::text fields "
-        +"from ouf_udp.urban_object o left join ouf_udp.urban_object_current_state s "
+        +"from ouf_udp.urban_object_record o left join ouf_udp.urban_object_current_state s "
         +"on s.urban_object_id=o.urban_object_id and s.revision_id=o.current_revision_id and o.category_iri is not distinct from :category "
         +"where o.urban_object_id=:id and o.tenant_id=:tenant and o.canonical_type=:type and o.status='ACTIVE'"
         +(lock?" for share of o":"");
