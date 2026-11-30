@@ -4,7 +4,7 @@ import {readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 
-const [phase, objectId] = process.argv.slice(2);
+const [phase, objectId, conflictId] = process.argv.slice(2);
 const directory = process.env.FIXTURE_DIR;
 const bearer = readFileSync(join(directory, 'bearer'), 'utf8');
 const refs = JSON.parse(readFileSync(join(directory, 'contract-refs.json')));
@@ -13,10 +13,10 @@ const lake = '/api/internal/v1/lake/objects';
 const handoffs = '/api/internal/v1/handoffs';
 const file = join(directory, 'receipts.json');
 const state = phase === 'seed' ? {} : JSON.parse(readFileSync(file));
-async function api(path, data) {
+async function api(path, data, token = bearer) {
   const response = await fetch('http://127.0.0.1:18080' + path, {
     method: data ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(10000),
-    headers: {Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json'},
+    headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
     body: data ? JSON.stringify(data) : undefined});
   assert.equal(response.status, data ? 201 : 200, phase + ' ' + path + ' HTTP ' + response.status);
   return response.json();
@@ -37,7 +37,10 @@ async function retry(entry) {
   assert.deepEqual(two, expected);
   assert.deepEqual(await api(lake, entry.upload), entry.raw);
 }
-async function materialize(id, value, code = 'ci-row', sourceObjectId = code, rowEvidence) {
+const rowEvidence = {
+  sourceUrl: {value: 'https://example.org/catalogo/scheda', sourceField: 'fonte_struttura'},
+  consultedOn: {value: '2026-11-26', sourceField: 'data_consultazione'}};
+async function submit(id, value, code, sourceObjectId, editorialEvidence) {
   const runId = randomUUID();
   const content = Buffer.from(`code,name\n${code},${value}\n`);
   const contentHash = 'sha256:' + createHash('sha256').update(content).digest('hex');
@@ -55,18 +58,23 @@ async function materialize(id, value, code = 'ci-row', sourceObjectId = code, ro
     canonicalPayload: {code, name: value}, rawObjectRef: raw.objectRef, contractRefs: refs,
     lineageId: 'lineage-' + id, contentHash, acquiredAt: timestamp, correlationId: runId,
     changeRepresentation: {mode: 'FULL_SNAPSHOT', canonicalContentHash: contentHash}};
-  if (rowEvidence) {
+  if (editorialEvidence) {
     payload.publicationRef = refs.bundleRef;
-    payload.propertyProvenance = {version: 1, row: rowEvidence};
+    payload.propertyProvenance = {version: 1, row: editorialEvidence};
   }
   const receipt = await api(handoffs, payload);
   assert.deepEqual(receipt, {durable: true, duplicate: false, receiptRef: 'udp://handoffs/' + id});
-  const entry = {upload, raw, payload, receipt};
+  return {upload, raw, payload, receipt};
+}
+async function waitProcessed(entry) {
   for (let attempt = 0; attempt < 90; attempt++) {
     if (await checkProcessed(entry)) return entry;
     await delay(500);
   }
-  throw Error('Timed out waiting for materialization of ' + id);
+  throw Error('Timed out waiting for materialization of ' + entry.payload.handoffId);
+}
+async function materialize(id, value, code = 'ci-row', sourceObjectId = code, editorialEvidence) {
+  return waitProcessed(await submit(id, value, code, sourceObjectId, editorialEvidence));
 }
 switch (phase) {
   case 'seed':
@@ -75,17 +83,25 @@ switch (phase) {
   case 'candidate':
     assert.equal(await checkProcessed(state.seed), true);
     state.changed = await materialize('return-change', 'B');
-    state.restored = await materialize('return-restore', 'A', 'ci-row', 'ci-row', {
-      sourceUrl: {value: 'https://example.org/catalogo/scheda', sourceField: 'fonte_struttura'},
-      consultedOn: {value: '2026-11-26', sourceField: 'data_consultazione'}});
+    state.restored = await materialize('return-restore', 'A', 'ci-row', 'ci-row', rowEvidence);
     assert.equal(state.restored.raw.contentHash, state.seed.raw.contentHash);
     assert.notEqual(state.restored.raw.objectRef, state.seed.raw.objectRef);
     await materialize('return-reused-key', 'original', 'ci-reused');
     await retry(state.changed);
     break;
+  case 'queue-row':
+    state.pending = await submit('return-pending-row', 'pending', 'ci-pending', 'ci-pending', rowEvidence);
+    assert.equal(await checkProcessed(state.pending), false);
+    break;
   case 'return': {
     assert.equal(await checkProcessed(state.changed), true);
     assert.equal(await checkProcessed(state.restored), true);
+    const token = readFileSync(join(directory, 'bearer-review'), 'utf8');
+    const review = await api('/api/udp/v1/governance/properties/conflicts/' + conflictId, undefined, token);
+    assert.equal(review.candidates.length, 1);
+    assert.equal(review.candidates[0].provenance.handoffRef, 'handoff://return-restore');
+    assert.ok(!JSON.stringify(review).includes(rowEvidence.sourceUrl.value));
+    assert.ok(!JSON.stringify(review).includes(rowEvidence.consultedOn.value));
     const path = '/api/udp/v1/objects/' + objectId;
     const current = await api(path);
     assert.equal(current.properties.name, 'A');
@@ -101,6 +117,12 @@ switch (phase) {
     assert.equal((await api(path)).properties.name, 'C');
     // A new source binding forces a scoped lookup among the two equal canonical keys.
     await materialize('after-return-key', 'updated', 'ci-reused', 'ci-new-binding');
+    assert.equal(await checkProcessed(state.pending), false);
+    break;
+  }
+  case 'resume-row': {
+    await waitProcessed(state.pending);
+    await retry(state.pending);
     break;
   }
   default: throw Error('Unknown rollback phase');

@@ -108,11 +108,7 @@ public class CanonicalMaterializer {
       Object value;Map<String,Object> evidence;
       if(rule.reconciliation()!=null){var row=LinkedPropertyReconciler.incoming(handoff,envelope,rule);if(row==null)continue;value=rule.normalizeGeometry(LinkedPropertyReconciler.decode(row.get("value_json")));evidence=LinkedPropertyReconciler.provenance(row);}
       else {if(!payload.containsKey(rule.sourceField()))continue;value=rule.normalizeGeometry(payload.get(rule.sourceField()));evidence=provenance(handoff,envelope,rule);}
-      if(!editorialEvidence.isEmpty()){
-        evidence=new LinkedHashMap<>(evidence);
-        evidence.put(RowPropertyProvenance.KEY,editorialEvidence);
-      }
-      db.sql("insert into ouf_udp.property_contribution(contribution_id,urban_object_id,handoff_id,property_iri,value_json,value_hash,access_label,source_id,authority_rank,provenance_json,observed_at) values(gen_random_uuid(),:u,:h,:p,cast(:v as jsonb),:x,:l,:s,:a,cast(:e as jsonb),:o)").param("u",object).param("h",handoff).param("p",rule.propertyIri()).param("v",write(value)).param("x",hash(value)).param("l",rule.accessLabel()).param("s",source).param("a",rank(rule.authorityOrder(),source)).param("e",write(evidence)).param("o",observed,Types.TIMESTAMP_WITH_TIMEZONE).update();
+      db.sql("insert into ouf_udp.property_contribution(contribution_id,urban_object_id,handoff_id,property_iri,value_json,value_hash,access_label,source_id,authority_rank,provenance_json,row_property_provenance,observed_at) values(gen_random_uuid(),:u,:h,:p,cast(:v as jsonb),:x,:l,:s,:a,cast(:e as jsonb),cast(:row as jsonb),:o)").param("u",object).param("h",handoff).param("p",rule.propertyIri()).param("v",write(value)).param("x",hash(value)).param("l",rule.accessLabel()).param("s",source).param("a",rank(rule.authorityOrder(),source)).param("e",write(evidence)).param("row",editorialEvidence.isEmpty()?null:write(editorialEvidence),Types.VARCHAR).param("o",observed,Types.TIMESTAMP_WITH_TIMEZONE).update();
     }
   }
   private void selectWinners(UUID object,UdpPorts.MaterializationProfile profile,Map<String,Object> values,Map<String,String> labels,Map<String,UUID> winners,Map<String,Object> authority,Map<String,LinkedPropertyReconciler.Result> reconciled){

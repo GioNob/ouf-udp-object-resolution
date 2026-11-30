@@ -18,7 +18,7 @@ final class RowPropertyProvenance {
   private static final Pattern CREDENTIAL_LABEL = Pattern.compile(
       "(?i)(?:^|[^\\p{Alnum}])(?:user(?:[_.-]?name)?|pass(?:wd|word)?|pwd|"
           + "(?:(?:access|refresh|id|auth|oauth|bearer|session|security|csrf|private|api)[_.-]?)?token|"
-          + "api[_.-]?key|client[_.-]?secret|secret|credential(?:s)?|authorization|auth|oauth|"
+          + "api[_.-]?key|client[_.-]?secret|secret|credential(?:s)?|authorization(?:[_.-]?code)?|auth|oauth|"
           + "signature|sig|session(?:[_.-]?id)?|x[-_]amz[-_][a-z0-9_-]+|x[-_]goog[-_][a-z0-9_-]+)"
           + "(?:\\s*[:=]|/[^/]|$)");
   private static final Pattern CREDENTIAL_VALUE = Pattern.compile(

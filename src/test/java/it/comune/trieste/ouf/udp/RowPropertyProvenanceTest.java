@@ -60,6 +60,14 @@ class RowPropertyProvenanceTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"authorization_code", "Authorization-Code", "authorization%255Fcode"})
+  void rejectsOAuthAuthorizationCodes(String parameter) {
+    String url = "https://example.org/catalogo?" + parameter + "=segnaposto";
+    assertThatThrownBy(() -> RowPropertyProvenance.read(handoff(row(url,DAY))))
+        .isInstanceOf(RowPropertyProvenance.Failure.class).hasMessage("UDP_PROPERTY_PROVENANCE_INVALID").hasNoCause();
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"0000-01-01", "2025-02-29", "2024-13-01", "2024-01-32", "2024-1-02", "2024-01-02T00:00:00Z", ""})
   void validatesCivilDate(String date) {
     assertThatThrownBy(() -> RowPropertyProvenance.read(handoff(row(URL,date))))

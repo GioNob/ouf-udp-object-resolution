@@ -67,7 +67,7 @@ fixture_pid=$!
 curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:18083/.well-known/openid-configuration >/dev/null
 
 start(){
-  local sha=$1 version=$2 maintenance_delay=${3:-3600000}
+  local sha=$1 version=$2 maintenance_delay=${3:-3600000} execution_delay=${4:-1000}
   docker run -d --name udp-return-app --network host \
     -e PORT=18080 -e SERVER_ADDRESS=127.0.0.1 \
     -e OUF_UDP_DB_URL=jdbc:postgresql://127.0.0.1:15432/postgres \
@@ -83,6 +83,7 @@ start(){
     -e OUF_AUTHORIZATION_BUNDLE_VERSION=1 -e OUF_AUTHORIZATION_BUNDLE_SHA256="$(sha256sum "$FIXTURE_DIR/policy.json" | cut -d' ' -f1)" \
     -v "$FIXTURE_DIR/policy.json:/tmp/policy.json:ro" -v "$FIXTURE_DIR/gateway-token:/tmp/gateway-token:ro" \
     -e OUF_UDP_EXECUTION_ENABLED=true -e OUF_UDP_EXECUTION_GATEWAY_URL=http://127.0.0.1:18083 \
+    -e OUF_UDP_EXECUTION_INITIAL_DELAY_MS="$execution_delay" \
     -e OUF_UDP_EXECUTION_TOKEN_FILE=/tmp/gateway-token "udp-return:$sha" \
     '--spring.flyway.ignore-migration-patterns=*:future' >/dev/null
   for attempt in {1..120}; do
@@ -112,8 +113,14 @@ verified_type(){
     where handoff_id='return-change' and event_type='MATERIALIZATION_TYPE_VERIFIED'"
 }
 row_provenance(){
-  sql "select provenance_json->'propertyProvenance' from ouf_udp.property_contribution
-    where handoff_id='return-restore' and property_iri='name'"
+  sql "select row_property_provenance from ouf_udp.property_contribution
+    where handoff_id='$1' and property_iri='name'"
+}
+pending_job(){
+  sql "select j.state,j.attempts,j.state_version,h.state,
+      (select count(*) from ouf_udp.property_contribution c where c.handoff_id=j.handoff_id)
+    from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
+    where j.handoff_id='return-pending-row'"
 }
 
 start "$PREDECESSOR" "$PREDECESSOR_SCHEMA"
@@ -157,17 +164,37 @@ test "$(source_raw return-restore state)" = VERIFIED
 test "$(source_raw return-restore locator)" != "$seed_key"
 test "$(source_raw return-seed blocking_lineage_refs)" = 1
 test "$(source_raw return-restore blocking_lineage_refs)" = 1
-test "$(row_provenance | jq -r '.sourceUrl.scope + "/" + .consultedOn.scope')" = ROW/ROW
-row_provenance > "$evidence/provenance-candidate.json"
+test "$(row_provenance return-restore | jq -r '.sourceUrl.scope + "/" + .consultedOn.scope')" = ROW/ROW
+row_provenance return-restore > "$evidence/provenance-candidate.json"
 test "$(sql "select count(*) from ouf_udp.urban_object where tenant_id='tenant-ci' and canonical_type='ci:Worksite' and canonical_key='ci-reused'")" = 2
 copy_lineage > "$evidence/copies-candidate.txt"
 head -n 1 "$evidence/copies-candidate.txt" | diff -u "$evidence/copy-quarantined.txt" -
 history > "$evidence/flyway-candidate.txt"
 stop
+
+# The conflict points at the real candidate contribution. The reviewer only has OPEN/ANONYMOUS.
+conflict_id=$(docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -Atq -c "
+  insert into ouf_udp.property_conflict(conflict_id,urban_object_id,property_iri,
+      contribution_refs,policy_ref,evidence_hash,materialization_profile)
+  select gen_random_uuid(),urban_object_id,property_iri,jsonb_build_array(contribution_id),
+      'policy://ci/authority','ci-property-conflict',
+      '{\"policyRef\":\"policy://ci/authority\",\"bitemporalProperties\":[],\"checkpointInterval\":1,
+        \"properties\":[{\"sourceField\":\"name\",\"propertyIri\":\"name\",\"datatype\":\"string\",
+        \"accessLabel\":\"OPEN\",\"authorityOrder\":[\"worksites\"]}]}'::jsonb
+    from ouf_udp.property_contribution where handoff_id='return-restore' and property_iri='name'
+  returning conflict_id")
+test -n "$conflict_id"
+start "$candidate" "$CANDIDATE_SCHEMA" 3600000 3600000
+node scripts/ci/predecessor-scenario.mjs queue-row
+queued_job=$(pending_job)
+test "$queued_job" = 'ROW_READY|0|0|DURABLE|0'
+stop
+
 start "$PREDECESSOR" "$CANDIDATE_SCHEMA"
 touch "$FIXTURE_DIR/unavailable-once"
-node scripts/ci/predecessor-scenario.mjs return "$object_id"
-row_provenance > "$evidence/provenance-return.json"
+node scripts/ci/predecessor-scenario.mjs return "$object_id" "$conflict_id"
+test "$(pending_job)" = "$queued_job"
+row_provenance return-restore > "$evidence/provenance-return.json"
 diff -u "$evidence/provenance-candidate.json" "$evidence/provenance-return.json"
 cp "$FIXTURE_DIR/reference-methods" "$evidence/references-return.txt"
 test "$(sort -u "$evidence/references-return.txt")" = POST
@@ -194,4 +221,9 @@ test "$(sql 'select count(*) from ouf_udp.materialization_observation')" = 6
 test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCEEDED'")" = 6
 history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
+stop
+start "$candidate" "$CANDIDATE_SCHEMA"
+node scripts/ci/predecessor-scenario.mjs resume-row
+test "$(row_provenance return-pending-row)" = "$(row_provenance return-restore)"
+test "$(pending_job)" = 'SUCCEEDED|1|2|PROCESSED|1'
 echo 'PASS: A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries' > "$evidence/result.txt"

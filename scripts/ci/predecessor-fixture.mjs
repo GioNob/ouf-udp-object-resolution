@@ -9,15 +9,19 @@ const issuer = 'http://127.0.0.1:18083';
 const tenant = 'tenant-ci';
 const subject = 'ci-ingestion';
 const capabilities = ['datalake.write', 'udp.candidate.write', 'urban.object.read', 'urban.object.history.read',
-  'lineage.property.read', 'lineage.source.read'];
+  'lineage.property.read', 'lineage.source.read', 'resolution.issue.read'];
 const now = Math.floor(Date.now() / 1000);
 const {privateKey, publicKey} = generateKeyPairSync('rsa', {modulusLength: 2048});
 const jwk = {...publicKey.export({format: 'jwk'}), kid: randomUUID(), alg: 'RS256', use: 'sig'};
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 const claims = {iss: issuer, aud: 'udp-ci', iat: now, exp: now + 3600, sub: subject,
   client_id: subject, tenant_id: tenant, ouf_actor_type: 'SERVICE', acr: '1', scope: capabilities.join(' ')};
-const signed = encode({alg: 'RS256', kid: jwk.kid}) + '.' + encode(claims);
-writeFileSync(join(directory, 'bearer'), signed + '.' + sign('RSA-SHA256', Buffer.from(signed), privateKey).toString('base64url'), {mode: 0o600});
+function writeBearer(file, scope) {
+  const signed = encode({alg: 'RS256', kid: jwk.kid}) + '.' + encode({...claims, scope: scope.join(' ')});
+  writeFileSync(join(directory, file), signed + '.' + sign('RSA-SHA256', Buffer.from(signed), privateKey).toString('base64url'), {mode: 0o600});
+}
+writeBearer('bearer', capabilities);
+writeBearer('bearer-review', ['urban.object.read', 'resolution.issue.read']);
 
 const policy = {bundleId: 'return-fixture', version: 1, publishedAt: now,
   capabilities: capabilities.map(capabilityId => ({capabilityId, operation: 'EXECUTE', requiredScope: capabilityId, allowedActors: ['SERVICE']})),
@@ -37,7 +41,7 @@ const materialization = {policyRef: 'policy://ci/authority', checkpointInterval:
   properties: [{sourceField: 'name', propertyIri: 'name', datatype: 'string', accessLabel: 'OPEN', authorityOrder: [sourceType.sourceId]}]};
 const bundle = {bundleId: 'ci-publication', bundleVersion: '1', semanticReferenceBindings: [binding],
   provenanceMappings: [
-    {sourceField: 'fonte_struttura', type: 'SOURCE_URL', target: 'ROW', dataAccessLabel: 'OPEN'},
+    {sourceField: 'fonte_struttura', type: 'SOURCE_URL', target: 'ROW', dataAccessLabel: 'RESTRICTED'},
     {sourceField: 'data_consultazione', type: 'CONSULTED_ON', target: 'ROW', dataAccessLabel: 'OPEN'}],
   semanticMapping: {sourceType, targetClasses: [{classIri: binding.semanticId}], propertyMappings: [{targetPropertyIri: 'name'}]},
   dataAccessPolicies: [{scope: 'PROPERTY', target: 'name', label: 'OPEN'}],

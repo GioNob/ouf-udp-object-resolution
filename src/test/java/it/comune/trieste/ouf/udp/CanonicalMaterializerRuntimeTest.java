@@ -225,7 +225,7 @@ class CanonicalMaterializerRuntimeTest {
       assertThat(db.sql("select property_iri from ouf_udp.property_contribution order by property_iri")
           .query(String.class).list()).containsExactly("ouf:name","ouf:surface");
       assertThat(db.sql("""
-          select provenance_json->'propertyProvenance'->'sourceUrl'->>'scope'
+          select row_property_provenance->'sourceUrl'->>'scope'
           from ouf_udp.property_contribution
           """).query(String.class).list()).containsExactly("ROW","ROW");
       assertThat(db.sql("select canonical_payload::text from ouf_udp.urban_object_current_state")
@@ -261,8 +261,8 @@ class CanonicalMaterializerRuntimeTest {
             RowPropertyProvenance.verify(corrected,approved)).duplicate()).isTrue();
       }
       assertThat(db.sql("""
-          select provenance_json#>>'{propertyProvenance,sourceUrl,value}' as url,
-                 provenance_json#>>'{propertyProvenance,consultedOn,value}' as day
+          select row_property_provenance#>>'{sourceUrl,value}' as url,
+                 row_property_provenance#>>'{consultedOn,value}' as day
           from ouf_udp.property_contribution where property_iri='ouf:name' order by created_at
           """).query().listOfRows()).containsExactly(Map.of("url",url,"day",day),
           Map.of("url",correctedUrl,"day",day),Map.of("url",correctedUrl,"day",correctedDay));
