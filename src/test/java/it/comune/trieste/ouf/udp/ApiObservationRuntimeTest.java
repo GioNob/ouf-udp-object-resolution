@@ -2,16 +2,32 @@ package it.comune.trieste.ouf.udp;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.CapabilityDescriptor;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.Grant;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.PolicyBundle;
+import it.comune.trieste.ouf.authorization.LocalAuthorization;
+import it.comune.trieste.ouf.authorization.PrincipalContext;
+import it.comune.trieste.ouf.authorization.ServletAuthorization;
+import it.comune.trieste.ouf.authorization.TestAuthorization;
+import it.comune.trieste.ouf.authorization.TrustedPrincipal;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.*;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** Real intake, claims, projections and serving. The two publication reads are fixtures. */
@@ -876,17 +892,37 @@ class ApiObservationRuntimeTest {
         .param("u",id).query(Integer.class).single()).isZero();
   }
 
-  @Test void approvedBatchRetiresPropertyOfAnObjectThatIsNeverResent(){
+  @Test void ingestionCanRetirePropertyOfAnObjectThatIsNeverResentAtTheUdpEndpoint() throws Exception {
     UUID id=event("registry",1,false,"APPLIED");
-    var service=retirements("registry",true);
+    var service=retirements("registry",true,new RuntimeIntakeAuthorization("default","ingestion"));
     var command=retirement("registry");
-    assertThat(service.retire(command,null).getBody()).isEqualTo(new ApiPropertyRetirement.Result(1,true));
+    var http=MockMvcBuilders.standaloneSetup(service).build();
+    String capability="udp.candidate.write";
+    var actor=PrincipalContext.ActorType.SERVICE;
+    var principal=new TrustedPrincipal(new PrincipalContext("ingestion","default",actor,"ingestion",
+        "fixture-authentication","fixture-issuer","fixture-audience",Set.of(capability)));
+    var now=Instant.now();
+    var policy=new LocalAuthorization(Clock.systemUTC(),Duration.ofMinutes(5));
+    TestAuthorization.install(policy,new PolicyBundle("retirement-test",1,now,
+        List.of(new CapabilityDescriptor(capability,"EXECUTE",capability,Set.of(actor))),
+        List.of(new Grant("ingestion-retirement",capability,"default","ingestion",null,null,
+            now.minusSeconds(60),now.plusSeconds(300)))));
+    var request=post("/api/internal/v1/handoffs/property-retirements")
+        .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(command)).principal(principal)
+        .with(servletRequest -> {
+          servletRequest.getServletContext().setAttribute(ServletAuthorization.RUNTIME,policy);
+          return servletRequest;
+        });
+
+    http.perform(request).andExpect(status().isOk())
+        .andExpect(jsonPath("$.processedObjects").value(1)).andExpect(jsonPath("$.done").value(true));
     assertThat(serving.current(id,reader)).containsEntry("status","ACTIVE")
         .containsEntry("properties",Map.of("name","registry-1"));
     assertThat(serving.history(id,20,null,null,reader).items()).anyMatch(
         row->Map.of("name","registry-1","surface",1).equals(row.get("properties")));
     var revision=currentRevision(id);
-    assertThat(service.retire(command,null).getBody()).isEqualTo(new ApiPropertyRetirement.Result(0,true));
+    http.perform(request).andExpect(status().isOk())
+        .andExpect(jsonPath("$.processedObjects").value(0)).andExpect(jsonPath("$.done").value(true));
     assertThat(currentRevision(id)).isEqualTo(revision);
     assertThat(db.sql("select publication_ref from ouf_udp.api_retired_property_contribution").query(String.class).single())
         .isEqualTo(command.publicationRef());
@@ -988,6 +1024,27 @@ class ApiObservationRuntimeTest {
         .param("u",id).query(Long.class).single()).isEqualTo(2);
   }
 
+  @Test void propertyLineageShowsRowProvenanceToAnAuthorizedReader(){
+    String sourceField="citation_v1";
+    stubProvenanceMapping("bundle://road/1",sourceField,"RESTRICTED");
+    UUID id=apply(provenanceEvent(1,"a",1,sourceField,"edition-1"),"APPLIED");
+    var lineageGrants=Set.of("lineage.property.read","lineage.source.read");
+    var sourceReader=new ServingAuthorizationContext("HUMAN","reader","default",
+        lineageGrants,Set.of("OPEN","RESTRICTED"),"authz://test","read");
+    var openOnlyReader=new ServingAuthorizationContext("HUMAN","reader","default",
+        lineageGrants,Set.of("OPEN"),"authz://test","read");
+    var propertyReader=new ServingAuthorizationContext("HUMAN","reader","default",
+        Set.of("lineage.property.read"),Set.of("OPEN","RESTRICTED"),"authz://test","read");
+
+    assertThat(serving.lineage(id,"name",sourceReader)).singleElement().satisfies(item ->
+        assertThat(item).containsEntry(RowPropertyProvenance.FIELD,Map.of("version",1,"row",Map.of(
+            "sourceUrl",Map.of("value","https://publication.invalid/edition-1","sourceField",sourceField,"scope","ROW")))));
+    assertThat(serving.lineage(id,"name",openOnlyReader)).singleElement().satisfies(item ->
+        assertThat(item).doesNotContainKey(RowPropertyProvenance.FIELD));
+    assertThat(serving.lineage(id,"name",propertyReader)).singleElement().satisfies(item ->
+        assertThat(item).doesNotContainKey(RowPropertyProvenance.FIELD));
+  }
+
   @Test void rowProvenanceFromADifferentMappingIsQuarantinedBeforeCanonicalWrites(){
     stubProvenanceMapping("bundle://road/1","citation_v1");
     var row=provenanceEvent(1,"a",1,"citation_from_other_mapping","edition-1");
@@ -1015,10 +1072,14 @@ class ApiObservationRuntimeTest {
   }
 
   private void stubProvenanceMapping(String publication,String field){
+    stubProvenanceMapping(publication,field,"OPEN");
+  }
+
+  private void stubProvenanceMapping(String publication,String field,String label){
     var profile=config.resolveForSource("bundle://road/1","ROAD","registry");
     when(config.resolveForSource(publication,"ROAD","registry")).thenReturn(new PublishedRuntimeConfiguration.Profiles(
         Map.of("provenanceMappings",Map.of("version",1,"mappings",
-            List.of(Map.of("type","SOURCE_URL","target","ROW","sourceField",field,"accessLabel","OPEN")))),
+            List.of(Map.of("type","SOURCE_URL","target","ROW","sourceField",field,"accessLabel",label)))),
         profile.resolution(),profile.materialization(),null));
   }
 
@@ -1034,6 +1095,10 @@ class ApiObservationRuntimeTest {
   private ApiPropertyRetirement retirements(String source,boolean approved){
     var authorization=mock(RuntimeIntakeAuthorization.class);
     when(authorization.requireOutcomes(null,source,null)).thenReturn("default");
+    return retirements(source,approved,authorization);
+  }
+
+  private ApiPropertyRetirement retirements(String source,boolean approved,RuntimeIntakeAuthorization authorization){
     var profile=config.resolveForSource("bundle://road/2","ROAD",source);
     Map<String,Object> bundle=approved?Map.of("retiredPropertyMappings",List.of("surface"),
         "activatedAt","2026-10-02T00:00:00Z"):Map.of();
