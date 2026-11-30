@@ -39,6 +39,7 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U ouf_udp -d ouf_udp" --health-interval 5s --health-timeout 5s --health-retries 12
     env:
+      MAVEN_ARGS: --settings ${{ github.workspace }}/scripts/ci/maven-central-settings.xml
       OUF_UDP_DB_URL: jdbc:postgresql://127.0.0.1:5432/ouf_udp
       OUF_UDP_DB_USER: ouf_udp
       OUF_UDP_DB_PASSWORD: ci-only-password
@@ -59,7 +60,13 @@ jobs:
       - name: Run agent tool-selection regression
         run: python3 scripts/ci/verify-tool-selection-regression.py
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            scripts/ci/maven-central-settings.xml
       - name: Start pinned MinIO acceptance service
         run: |
           minio_binary="$RUNNER_TEMP/minio"
@@ -86,7 +93,12 @@ jobs:
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
       - name: Build non-root container
-        run: docker build --label org.opencontainers.image.revision=${{ github.sha }} --label org.opencontainers.image.source=https://github.com/GioNob/ouf-udp-object-resolution -t ouf-udp:${{ github.sha }} . && test "$(docker image inspect ouf-udp:${{ github.sha }} --format '{{.Config.User}}')" = "10004:10004"
+        run: |
+          docker build --build-arg MAVEN_ARGS='--settings /build/scripts/ci/maven-central-settings.xml' \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            --label org.opencontainers.image.source=https://github.com/GioNob/ouf-udp-object-resolution \
+            -t ouf-udp:${{ github.sha }} . &&
+            test "$(docker image inspect ouf-udp:${{ github.sha }} --format '{{.Config.User}}')" = "10004:10004"
       - name: Preserve tested image for governed delivery
         if: github.event_name == 'pull_request'
         env:
