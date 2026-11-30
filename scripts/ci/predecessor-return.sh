@@ -100,7 +100,7 @@ verified_type(){
 start "$PREDECESSOR" "$PREDECESSOR_SCHEMA"
 node scripts/ci/predecessor-scenario.mjs seed
 cp "$FIXTURE_DIR/reference-methods" "$evidence/references-predecessor.txt"
-test "$(sort -u "$evidence/references-predecessor.txt")" = GET
+test "$(sort -u "$evidence/references-predecessor.txt")" = POST
 : > "$FIXTURE_DIR/reference-methods"
 history > "$evidence/flyway-predecessor.txt"
 stop
@@ -147,7 +147,7 @@ start "$PREDECESSOR" "$CANDIDATE_SCHEMA"
 touch "$FIXTURE_DIR/unavailable-once"
 node scripts/ci/predecessor-scenario.mjs return "$object_id"
 cp "$FIXTURE_DIR/reference-methods" "$evidence/references-return.txt"
-test "$(sort -u "$evidence/references-return.txt")" = GET
+test "$(sort -u "$evidence/references-return.txt")" = POST
 : > "$FIXTURE_DIR/reference-methods"
 verified_type > "$evidence/materialization-type-return.txt"
 diff -u "$evidence/materialization-type-candidate.txt" "$evidence/materialization-type-return.txt"
