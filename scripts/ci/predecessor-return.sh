@@ -6,20 +6,43 @@ candidate=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$PREDECESSOR" "$candidate"
 [[ "$candidate" != "$PREDECESSOR" ]]
 
-export FIXTURE_DIR
-FIXTURE_DIR=$(mktemp -d)
 evidence=target/predecessor-return
 mkdir -p "$evidence"
-build(){
+build() (
   local sha=$1
-  git archive "$sha" | docker build --label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha" -
+  local build_dir
+  build_dir=$(mktemp -d)
+  trap 'rm -rf -- "$build_dir"' EXIT
+  mkdir "$build_dir/source"
+  git -c core.autocrlf=false -c core.eol=lf archive "$sha" | tar -xf - -C "$build_dir/source"
+
+  # The archived predecessor predates MAVEN_ARGS. Supply the CI mirror as
+  # Maven user settings so every archived Maven command uses it as written.
+  awk '
+    { print }
+    tolower($1) == "from" && $2 ~ /^maven:/ {
+      print "COPY --from=udp-ci-maven-settings maven-central-settings.xml /root/.m2/settings.xml"
+      configured = 1
+    }
+    END {
+      if (!configured) {
+        print "No Maven build stage in archived Dockerfile" > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "$build_dir/source/Dockerfile" > "$build_dir/Dockerfile"
+  docker build --file - --build-context "udp-ci-maven-settings=$PWD/scripts/ci" \
+    --label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha" \
+    "$build_dir/source" < "$build_dir/Dockerfile"
   test "$(docker image inspect "udp-return:$sha" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$sha"
   docker image inspect "udp-return:$sha" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' >> "$evidence/images.txt"
-}
+)
 build "$PREDECESSOR"
 build "$candidate"
 minio_image=$(bash scripts/ci/build-pinned-minio-image.sh)
 
+export FIXTURE_DIR
+FIXTURE_DIR=$(mktemp -d)
 cleanup(){
   docker rm -fv udp-return-app udp-return-pg udp-return-s3 >/dev/null 2>&1 || true
   if [[ -n "${fixture_pid:-}" ]]; then kill "$fixture_pid" 2>/dev/null || true; fi
