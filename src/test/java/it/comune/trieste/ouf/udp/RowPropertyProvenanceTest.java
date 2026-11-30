@@ -45,14 +45,16 @@ class RowPropertyProvenanceTest {
     assertThat(RowPropertyProvenance.visible(approved,propertyReader,"object",scope)).isEmpty();
   }
 
-  @Test void anApprovedMappingWithoutAColumnLabelKeepsTheEvidencePrivate() {
-    var approved=RowPropertyProvenance.approved(envelope(URL,"2026-02-28"),bundle(List.of(
-        Map.of("type","SOURCE_URL","target","ROW","sourceField","citation"),
-        Map.of("type","CONSULTED_ON","target","ROW","sourceField","consultation"))));
-    var sourceReader=new ServingAuthorizationContext("HUMAN","reader","tenant",
-        Set.of("lineage.source.read"),Set.of("OPEN","RESTRICTED"),"decision","correlation");
-    assertThat(approved).containsKey("row");
-    assertThat(RowPropertyProvenance.visible(approved,sourceReader,"object",Map.of("sourceRef","source"))).isEmpty();
+  @Test void aMissingOrInvalidColumnLabelRejectsTheRowEvidence() {
+    var consultation=mapping("CONSULTED_ON","consultation","OPEN");
+    var citation=Map.<String,Object>of("type","SOURCE_URL","target","ROW","sourceField","citation");
+    assertThatThrownBy(()->RowPropertyProvenance.approved(envelope(URL,"2026-02-28"),
+        bundle(List.of(citation,consultation)))).hasMessage("UDP_PROPERTY_PROVENANCE_UNAPPROVED");
+    for(String invalid:List.of("","PUBLIC","restricted")){
+      assertThatThrownBy(()->RowPropertyProvenance.approved(envelope(URL,"2026-02-28"),
+          bundle(List.of(mapping("SOURCE_URL","citation",invalid),consultation))))
+          .hasMessage("UDP_PROPERTY_PROVENANCE_UNAPPROVED");
+    }
   }
 
   private static Map<String,Object> bundle(List<Map<String,Object>> mappings) {

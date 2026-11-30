@@ -16,6 +16,7 @@ import java.util.regex.Pattern;
 final class RowPropertyProvenance {
   static final String FIELD="propertyProvenance";
   private static final Map<String,String> TYPES=Map.of("sourceUrl","SOURCE_URL","consultedOn","CONSULTED_ON");
+  private static final Set<String> ACCESS_LABELS=Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED");
   private static final Pattern CREDENTIAL=Pattern.compile(
       "(?i)(?:^|[^a-z0-9])(?:[a-z0-9_-]*(?:token|secret|password|credential|signature)"
           +"|authorization|bearer|api[_-]?key|sig)(?:[=/:\\s]|$)"
@@ -60,15 +61,10 @@ final class RowPropertyProvenance {
     for(var entry:row.entrySet()){
       var evidence=(Map<?,?>)entry.getValue();
       var mapping=rowMappings.get(TYPES.get(entry.getKey()));
-      if(mapping==null || !evidence.get("sourceField").equals(mapping.get("sourceField")))throw unapproved();
-      var approved=new LinkedHashMap<String,Object>();
-      approved.put("value",evidence.get("value"));
-      approved.put("sourceField",evidence.get("sourceField"));
-      approved.put("scope","ROW");
-      // A published mapping can pin the field before it ships its access label. Keep the
-      // evidence bound to the contribution and omit it from lineage until that label is proven.
-      if(mapping.get("accessLabel") instanceof String label && !label.isBlank())approved.put("accessLabel",label);
-      result.put((String)entry.getKey(),Map.copyOf(approved));
+      if(mapping==null || !evidence.get("sourceField").equals(mapping.get("sourceField"))
+          || !(mapping.get("accessLabel") instanceof String label) || !ACCESS_LABELS.contains(label))throw unapproved();
+      result.put((String)entry.getKey(),Map.of("value",evidence.get("value"),"sourceField",evidence.get("sourceField"),
+          "scope","ROW","accessLabel",label));
     }
     return Map.of("version",1,"row",Map.copyOf(result));
   }
