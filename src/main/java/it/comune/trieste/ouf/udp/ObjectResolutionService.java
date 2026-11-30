@@ -44,7 +44,7 @@ public class ObjectResolutionService {
     if(canonical==null)return rejected(handoffId,profile,"UDP_CANONICAL_PAYLOAD_REQUIRED");
     List<Map<String,Object>> bound=db.sql("select b.urban_object_id,b.state binding_state,u.tenant_id,u.canonical_type,u.category_iri,u.status from ouf_udp.source_binding b join ouf_udp.urban_object u on u.urban_object_id=b.urban_object_id where b.source_id=:s and b.type_code=:t and b.source_object_id=:o for update of b,u")
       .param("s",HandoffIntakeService.text(source,"sourceId")).param("t",HandoffIntakeService.text(source,"typeCode")).param("o",HandoffIntakeService.text(source,"sourceObjectId")).query().listOfRows();
-    if(bound.size()==1 && "ACTIVE".equals(bound.getFirst().get("state"))){
+    if(bound.size()==1){
       var existing=bound.getFirst();
       boolean active="ACTIVE".equals(existing.get("binding_state"))&&scopeMatches(existing,profile);
       if(active&&!Objects.equals(profile.categoryIri(),existing.get("category_iri")))throw IdentityCategory.drift();

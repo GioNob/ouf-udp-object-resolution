@@ -543,7 +543,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
   @org.junit.jupiter.params.provider.ValueSource(strings="urn:example:foreign-category")
   void unusableBindingKeepsBothWorkersInHumanReview(String objectCategory){
     clearObjects();
-    UUID original=materialize("existing","Same address");
+    UUID original=materialize("existing","Same address",objectCategory);
     db.sql("update ouf_udp.materialization_job set state='SUCCEEDED' where handoff_id='candidate-existing'").update();
     var mapping=new UdpPorts.MaterializationProfile("policy://authority/1",
         List.of(new UdpPorts.PropertyRule("name","ouf:name","string","OPEN",List.of("registry"))));
@@ -553,11 +553,11 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     org.mockito.Mockito.when(gate.verify(org.mockito.ArgumentMatchers.any())).thenReturn(true);
     var loop=new PublishedResolutionLoop(jobs,configuration,gate,resolver,materializer,null,db,tx,null,governed,backfill);
     for(String drift:List.of("nature","tenant","inactive")){
-      db.sql("update ouf_udp.urban_object set tenant_id=:tenant,canonical_type=:type,status=:status,category_iri=:category where urban_object_id=:u")
+      db.sql("update ouf_udp.urban_object set tenant_id=:tenant,canonical_type=:type,status=:status where urban_object_id=:u")
           .param("tenant",drift.equals("tenant")?"another-ente":policy().tenantId())
           .param("type",drift.equals("nature")?"ouf:PostalAddress":policy().canonicalClass())
           .param("status",drift.equals("inactive")?"RETIRED":"ACTIVE")
-          .param("category",objectCategory,java.sql.Types.VARCHAR).param("u",original).update();
+          .param("u",original).update();
       for(boolean indexed:List.of(true,false)){
         var profiles=new PublishedRuntimeConfiguration.Profiles(Map.of(),legacy,mapping,null,null,indexed?policy():null);
         org.mockito.Mockito.when(configuration.resolve("bundle://road/1","ROAD")).thenReturn(profiles);
@@ -797,9 +797,13 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
   private GovernedIdentityEngine.Subject subject(String value){return new GovernedIdentityEngine.Subject("default","ouf:Road","registry",Map.of("ouf:name",
       new GovernedIdentityEngine.Value("ouf:name@semantic://publication/1",value,"handoff://probe")));}
   private UUID materialize(String id,String name){
+    return materialize(id,name,null);
+  }
+  private UUID materialize(String id,String name,String categoryIri){
     Map<String,Object> envelope=envelope(id,name);
     intake.accept(envelope);
-    UUID object=resolver.resolve("candidate-"+id,envelope,new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://resolution/1","ouf:Road","code","code")).targetUrbanObjectId();
+    var profile=new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://resolution/1","ouf:Road","code","code",null,categoryIri);
+    UUID object=resolver.resolve("candidate-"+id,envelope,profile).targetUrbanObjectId();
     materializer.materialize("candidate-"+id,object,envelope,new UdpPorts.MaterializationProfile("policy://authority/1",
         List.of(new UdpPorts.PropertyRule("name","ouf:name","string","OPEN",List.of("registry")))));
     return object;

@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.udp;
 
 import static org.assertj.core.api.Assertions.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.*;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -9,12 +10,17 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 @SpringBootTest
 class IdentityGovernanceRuntimeTest {
   @DynamicPropertySource static void database(DynamicPropertyRegistry r){r.add("spring.datasource.url",()->required("OUF_UDP_DB_URL"));r.add("spring.datasource.username",()->required("OUF_UDP_DB_USER"));r.add("spring.datasource.password",()->required("OUF_UDP_DB_PASSWORD"));}
   @Autowired IdentityGovernanceService governance;@Autowired HandoffIntakeService intake;@Autowired ObjectResolutionService resolution;@Autowired ResolutionRepository jobs;@Autowired GovernedIdentityReviewRepository governedReviews;@Autowired GovernedIdentityResolutionService governed;@Autowired ResolutionReviewPackageService packages;@Autowired CanonicalMaterializer materializer;@Autowired JdbcClient db;
+  @Autowired ObjectMapper json;
+  @Autowired GovernedIdentityScopeLock identityScope;
+  @Autowired TransactionTemplate tx;
   private final TrustedHumanContext human=new TrustedHumanContext("HUMAN_USER","operator-1","default",Set.of("urban.merge.plan","urban.object.merge","urban.split.plan","urban.object.split","resolution.match.approve"),"authz://decision/1","corr-1");
 
   @BeforeEach void clean(){db.sql("truncate table ouf_udp.resolution_review_package_confirmation,ouf_udp.merge_resolution_issue,ouf_udp.merge_property_contribution_link,ouf_udp.human_resolution_decision,ouf_udp.split_resolution_issue,ouf_udp.relationship_identity_history,ouf_udp.source_binding_history,ouf_udp.object_identity_history,ouf_udp.governance_audit,ouf_udp.governance_plan,ouf_udp.spatial_resolution_issue,ouf_udp.urban_geometry_current,ouf_udp.urban_geometry,ouf_udp.relationship_issue,ouf_udp.relationship_revision,ouf_udp.relationship_contribution,ouf_udp.urban_relationship,ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
@@ -371,11 +377,16 @@ class IdentityGovernanceRuntimeTest {
     seedCandidate("A","same");seedCandidate("B","same");
     UUID historical=reviewIssue();
     db.sql("update ouf_udp.resolution_issue set tenant_id=null where issue_id=:i").param("i",historical).update();
+    seedCandidate("second","A","same");seedCandidate("second","B","same");
+    var secondResolution=new ObjectResolutionService(db,json,identityScope);
+    ReflectionTestUtils.setField(secondResolution,"tenant","second");
+    var profile=new UdpPorts.ResolutionProfile("ATTRIBUTE_EXACT","1","policy://resolution/1","ouf:Road","identity","name");
     for(String tenant:List.of("default","second")){
-      var payload=handoff("visible-"+tenant,"row-"+tenant,"same");intake.accept(payload);
-      var profile=new UdpPorts.ResolutionProfile("ATTRIBUTE_EXACT","1","policy://resolution/1","ouf:Road","identity","name");
-      resolution.resolve("visible-"+tenant,payload,profile);
-      db.sql("update ouf_udp.resolution_issue set tenant_id=:t where handoff_id=:h").param("t",tenant).param("h","visible-"+tenant).update();
+      String id="visible-"+tenant;
+      var payload=handoff(id,"row-"+tenant,"same");intake.accept(payload);
+      var resolver="default".equals(tenant)?resolution:secondResolution;
+      var decision=tx.execute(status->resolver.resolve(id,payload,profile));
+      assertThat(decision.outcome()).isEqualTo("REVIEW_REQUIRED");
     }
     for(String tenant:List.of("default","second")){
       var actor=new TrustedHumanContext("HUMAN","reviewer",tenant,Set.of("resolution.issue.read","resolution.match.approve"),"authz://review","package");
@@ -383,7 +394,9 @@ class IdentityGovernanceRuntimeTest {
       assertThat(view.issues()).hasSize(1);
       var card=view.issues().getFirst();
       assertThat(card.issueId()).isNotEqualTo(historical);
-      packages.confirm(view.snapshotHash(),List.of(new ResolutionReviewPackageService.Choice(card.issueId(),card.version(),"DISMISS","reviewed",null,card.reviewHash())),actor);
+      assertThat(card.available()).isTrue();
+      var choice=new ResolutionReviewPackageService.Choice(card.issueId(),card.version(),"DISMISS","reviewed",null,card.reviewHash());
+      assertThat(packages.confirm(view.snapshotHash(),List.of(choice),actor).issueCount()).isOne();
     }
     assertThat(db.sql("select issue_id from ouf_udp.unattributed_resolution_issue").query(UUID.class).single()).isEqualTo(historical);
   }
@@ -449,7 +462,13 @@ class IdentityGovernanceRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.source_binding where source_object_id='incoming'").query(Long.class).single()).isZero();
   }
   private UUID object(String key){UUID id=UUID.randomUUID();db.sql("insert into ouf_udp.urban_object(urban_object_id,canonical_type,canonical_key,match_key) values(:i,'ouf:Road',:k,:m)").param("i",id).param("k",key.toLowerCase()).param("m",key.toLowerCase()).update();return id;}
-  private UUID seedCandidate(String key,String match){UUID id=UUID.randomUUID();db.sql("insert into ouf_udp.urban_object(urban_object_id,canonical_type,canonical_key,match_key) values(:i,'ouf:Road',:k,:m)").param("i",id).param("k",key.toLowerCase()).param("m",match).update();return id;}
+  private UUID seedCandidate(String key,String match){return seedCandidate("default",key,match);}
+  private UUID seedCandidate(String tenant,String key,String match){
+    UUID id=UUID.randomUUID();
+    db.sql("insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type,canonical_key,match_key) values(:i,:tenant,'ouf:Road',:k,:m)")
+        .param("i",id).param("tenant",tenant).param("k",key.toLowerCase()).param("m",match).update();
+    return id;
+  }
   private void binding(String handoff,String source,String type,String sourceObject,UUID target){db.sql("insert into ouf_udp.handoff_intake(handoff_id,ingestion_run_id,ingestion_id,source_id,type_code,source_object_id,content_hash,payload_json,receipt_ref) values(:h,'run','ing',:s,:t,:o,:c,'{}',:r)").param("h",handoff).param("s",source).param("t",type).param("o",sourceObject).param("c","sha256:"+handoff).param("r","udp://"+handoff).update();db.sql("insert into ouf_udp.source_binding(source_id,type_code,source_object_id,urban_object_id,first_handoff_id) values(:s,:t,:o,:u,:h)").param("s",source).param("t",type).param("o",sourceObject).param("u",target).param("h",handoff).update();}
   private static Map<String,Object> handoff(String id,String object,String name){return new LinkedHashMap<>(Map.ofEntries(Map.entry("handoffId",id),Map.entry("ingestionRunId","run-1"),Map.entry("ingestionId","ing-"+id),Map.entry("sourceIdentity",new LinkedHashMap<>(Map.of("sourceId","roads","typeCode","ROAD","sourceObjectId",object))),Map.entry("operation","UPSERT"),Map.entry("canonicalPayload",Map.of("identity",object,"name",name)),Map.entry("contractRefs",Map.of("sourceSchemaRef","schema://1","bundleRef","bundle://1","semanticPublicationSetRef","semantic://1","adapterProfileRef","adapter://1")),Map.entry("lineageId","lineage-"+id),Map.entry("contentHash","sha256:"+id),Map.entry("acquiredAt","2026-09-13T00:00:00Z"),Map.entry("changeRepresentation",Map.of("mode","FULL_SNAPSHOT"))));}
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}
