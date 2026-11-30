@@ -20,7 +20,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
+      - name: Locate the Maven repository
+        id: maven-repository
+        run: printf 'path=%s\n' "$HOME/.m2/repository" >> "$GITHUB_OUTPUT"
+      - name: Restore Maven dependencies for the archived builds
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.maven-repository.outputs.path }}
+          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v1-${{ hashFiles('**/pom.xml') }}
+          restore-keys: setup-java-Linux-x64-maven-${{ hashFiles('**/pom.xml') }}
       - name: Exercise predecessor, candidate and return on one populated database
+        env:
+          OUF_CI_MAVEN_REPOSITORY: ${{ steps.maven-repository.outputs.path }}
         run: bash scripts/ci/predecessor-return.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -145,11 +156,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - name: Locate the Maven repository
+        id: maven-repository
+        run: printf 'path=%s\n' "$HOME/.m2/repository" >> "$GITHUB_OUTPUT"
+      # A job that stops at Maven's test phase can save the shared setup-java
+      # cache before the package-phase plugins have ever been resolved.
+      - name: Restore recovery packaging dependencies
+        id: recovery-maven-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.maven-repository.outputs.path }}
+          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v1-${{ hashFiles('**/pom.xml') }}
+          restore-keys: setup-java-Linux-x64-maven-${{ hashFiles('**/pom.xml') }}
       - name: Package recovery subject
         run: |
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -DskipTests package
+      - name: Save dependencies after successful recovery packaging
+        if: steps.recovery-maven-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.maven-repository.outputs.path }}
+          key: ${{ steps.recovery-maven-cache.outputs.cache-primary-key }}
       - name: Execute PostgreSQL PITR and MinIO restore drill
         run: bash scripts/ci/pitr-minio-restore-drill.sh
       - name: Upload disaster recovery evidence

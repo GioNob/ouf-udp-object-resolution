@@ -8,11 +8,26 @@ git merge-base --is-ancestor "$PREDECESSOR" "$candidate"
 
 export FIXTURE_DIR
 FIXTURE_DIR=$(mktemp -d)
+trap 'rm -rf -- "$FIXTURE_DIR"' EXIT
 evidence=target/predecessor-return
 mkdir -p "$evidence"
 build(){
   local sha=$1
-  git archive "$sha" | docker build --label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha" -
+  local -a args=(--label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha")
+  local maven_repository=${OUF_CI_MAVEN_REPOSITORY:-}
+  if [[ -d "$maven_repository" ]] && git show "$sha:Dockerfile" | grep '^FROM maven:.* AS build$' >/dev/null; then
+    local context="$FIXTURE_DIR/build-$sha"
+    local dockerfile="$FIXTURE_DIR/Dockerfile-$sha"
+    mkdir "$context"
+    git archive "$sha" | tar -xf - -C "$context"
+    # Seed only Maven's local repository. Keep the archived build and its
+    # SDK checksum verification, tests and packaging commands intact.
+    sed '/^FROM maven:.* AS build$/a COPY --from=ouf-ci-maven-cache . /root/.m2/repository/' \
+      "$context/Dockerfile" > "$dockerfile"
+    docker build "${args[@]}" --build-context "ouf-ci-maven-cache=$maven_repository" -f "$dockerfile" "$context"
+  else
+    git archive "$sha" | docker build "${args[@]}" -
+  fi
   test "$(docker image inspect "udp-return:$sha" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$sha"
   docker image inspect "udp-return:$sha" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' >> "$evidence/images.txt"
 }
@@ -23,7 +38,7 @@ minio_image=$(bash scripts/ci/build-pinned-minio-image.sh)
 cleanup(){
   docker rm -fv udp-return-app udp-return-pg udp-return-s3 >/dev/null 2>&1 || true
   if [[ -n "${fixture_pid:-}" ]]; then kill "$fixture_pid" 2>/dev/null || true; fi
-  rm -rf "$FIXTURE_DIR"
+  rm -rf -- "$FIXTURE_DIR"
 }
 trap cleanup EXIT
 export POSTGRES_PASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION=us-east-1
