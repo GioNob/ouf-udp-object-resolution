@@ -262,37 +262,43 @@ class SpatialMaterializerRuntimeTest {
         Set.of("OPEN","RESTRICTED"),"authz://geometry","gpkg-full");
     var visibleBeforeFootprint=serving.current(first.objectId,publicReader);
 
-    var footprint=handoff("gpkg-footprint","camera-1","CAMERA",polygon(2.1,49.1,2.2,49.2),"EPSG:4326");
-    var source=HandoffIntakeService.object(footprint,"sourceIdentity");
-    source.put("sourceId","sit-footprints");
-    source.put("validFrom","2000-01-01T00:00:00Z");
-    intake.accept(footprint);
-    var match=resolution.resolve("gpkg-footprint",footprint,identity);
-    assertThat(match.outcome()).isEqualTo("MATCH");
-    assertThat(match.targetUrbanObjectId()).isEqualTo(first.objectId);
-    var profile=new UdpPorts.SpatialProfile("policy://geometry/footprint",
-        new UdpPorts.GeometryRule("geometry","EPSG:4326",4326,"1","RESTRICTED",null,"FOOTPRINT"),List.of());
-    assertThat(spatial.materialize("gpkg-footprint",first.objectId,footprint,profile).geometryStored()).isTrue();
+    new org.springframework.transaction.support.TransactionTemplate(transactions).executeWithoutResult(status->{
+      // PostgreSQL keeps transaction_timestamp() fixed while this transaction is open.
+      var validTo=db.sql("select transaction_timestamp()+interval '1 microsecond'")
+          .query(java.time.OffsetDateTime.class).single();
+      var footprint=handoff("gpkg-footprint","camera-1","CAMERA",polygon(2.1,49.1,2.2,49.2),"EPSG:4326");
+      var source=HandoffIntakeService.object(footprint,"sourceIdentity");
+      source.put("sourceId","sit-footprints");
+      source.put("validFrom","2000-01-01T00:00:00Z");
+      source.put("validTo",validTo.toInstant().toString());
+      intake.accept(footprint);
+      var match=resolution.resolve("gpkg-footprint",footprint,identity);
+      assertThat(match.outcome()).isEqualTo("MATCH");
+      assertThat(match.targetUrbanObjectId()).isEqualTo(first.objectId);
+      var profile=new UdpPorts.SpatialProfile("policy://geometry/footprint",
+          new UdpPorts.GeometryRule("geometry","EPSG:4326",4326,"1","RESTRICTED",null,"FOOTPRINT"),List.of());
+      assertThat(spatial.materialize("gpkg-footprint",first.objectId,footprint,profile).geometryStored()).isTrue();
 
-    var revisions=db.sql("""
-        select g.geometry_revision_id,g.geometry_role,g.access_label,h.source_id
-        from ouf_udp.urban_geometry g join ouf_udp.handoff_intake h using(handoff_id)
-        where g.urban_object_id=:id
-        """).param("id",first.objectId).query().listOfRows();
-    assertThat(revisions.stream().map(row->row.get("geometry_revision_id")).distinct()).hasSize(2);
-    assertThat(revisions).extracting(row->row.get("geometry_role"),row->row.get("access_label"),row->row.get("source_id"))
-        .containsExactlyInAnyOrder(tuple("PRIMARY","OPEN","spatial-source"),tuple("FOOTPRINT","RESTRICTED","sit-footprints"));
-    assertThat(serving.current(first.objectId,publicReader)).isEqualTo(visibleBeforeFootprint);
-    var geometries=json.valueToTree(serving.current(first.objectId,fullReader)).path("geometries");
-    assertThat(geometries.size()).isEqualTo(2);
-    var visibleFootprint=geometries.path(0);
-    assertThat(visibleFootprint.path("role").asText()).isEqualTo("FOOTPRINT");
-    assertThat(visibleFootprint.path("geometry").path("type").asText()).isEqualTo("Polygon");
-    assertThat(visibleFootprint.path("provenance").path("handoffRef").asText()).isEqualTo("handoff://gpkg-footprint");
-    assertThat(visibleFootprint.path("validFrom").isValueNode()).isTrue();
-    assertThat(geometries.path(1).path("role").asText()).isEqualTo("PRIMARY");
+      var revisions=db.sql("""
+          select g.geometry_revision_id,g.geometry_role,g.access_label,h.source_id
+          from ouf_udp.urban_geometry g join ouf_udp.handoff_intake h using(handoff_id)
+          where g.urban_object_id=:id
+          """).param("id",first.objectId).query().listOfRows();
+      assertThat(revisions.stream().map(row->row.get("geometry_revision_id")).distinct()).hasSize(2);
+      assertThat(revisions).extracting(row->row.get("geometry_role"),row->row.get("access_label"),row->row.get("source_id"))
+          .containsExactlyInAnyOrder(tuple("PRIMARY","OPEN","spatial-source"),tuple("FOOTPRINT","RESTRICTED","sit-footprints"));
+      assertThat(serving.current(first.objectId,publicReader)).isEqualTo(visibleBeforeFootprint);
+      var geometries=json.valueToTree(serving.current(first.objectId,fullReader)).path("geometries");
+      assertThat(geometries.size()).isEqualTo(2);
+      var visibleFootprint=geometries.path(0);
+      assertThat(visibleFootprint.path("role").asText()).isEqualTo("FOOTPRINT");
+      assertThat(visibleFootprint.path("geometry").path("type").asText()).isEqualTo("Polygon");
+      assertThat(visibleFootprint.path("provenance").path("handoffRef").asText()).isEqualTo("handoff://gpkg-footprint");
+      assertThat(visibleFootprint.path("validFrom").isValueNode()).isTrue();
+      assertThat(geometries.path(1).path("role").asText()).isEqualTo("PRIMARY");
+    });
 
-    db.sql("update ouf_udp.urban_geometry set valid_to=transaction_timestamp() where handoff_id='gpkg-footprint'").update();
+    // A fresh transaction sees the original footprint revision after its validity window.
     assertThat(serving.current(first.objectId,fullReader)).isEqualTo(visibleBeforeFootprint);
   }
 
