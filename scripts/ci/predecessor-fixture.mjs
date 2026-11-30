@@ -8,7 +8,8 @@ const directory = process.env.FIXTURE_DIR;
 const issuer = 'http://127.0.0.1:18083';
 const tenant = 'tenant-ci';
 const subject = 'ci-ingestion';
-const capabilities = ['datalake.write', 'udp.candidate.write', 'urban.object.read', 'urban.object.history.read'];
+const capabilities = ['datalake.write', 'udp.candidate.write', 'urban.object.read', 'urban.object.history.read',
+  'lineage.property.read', 'lineage.source.read'];
 const now = Math.floor(Date.now() / 1000);
 const {privateKey, publicKey} = generateKeyPairSync('rsa', {modulusLength: 2048});
 const jwk = {...publicKey.export({format: 'jwk'}), kid: randomUUID(), alg: 'RS256', use: 'sig'};
@@ -35,6 +36,9 @@ const resolution = {strategyId: 'ATTRIBUTE_EXACT', strategyVersion: '1', policyR
 const materialization = {policyRef: 'policy://ci/authority', checkpointInterval: 1, bitemporalProperties: [],
   properties: [{sourceField: 'name', propertyIri: 'name', datatype: 'string', accessLabel: 'OPEN', authorityOrder: [sourceType.sourceId]}]};
 const bundle = {bundleId: 'ci-publication', bundleVersion: '1', semanticReferenceBindings: [binding],
+  provenanceMappings: [
+    {sourceField: 'fonte_struttura', type: 'SOURCE_URL', target: 'ROW', dataAccessLabel: 'OPEN'},
+    {sourceField: 'data_consultazione', type: 'CONSULTED_ON', target: 'ROW', dataAccessLabel: 'OPEN'}],
   semanticMapping: {sourceType, targetClasses: [{classIri: binding.semanticId}], propertyMappings: [{targetPropertyIri: 'name'}]},
   dataAccessPolicies: [{scope: 'PROPERTY', target: 'name', label: 'OPEN'}],
   extractionProfile: {runtime: {execution, udp: {resolution, materialization}}}};

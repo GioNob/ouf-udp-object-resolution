@@ -96,6 +96,10 @@ verified_type(){
   sql "select safe_detail->>'canonicalType' from ouf_udp.handoff_event
     where handoff_id='return-change' and event_type='MATERIALIZATION_TYPE_VERIFIED'"
 }
+row_provenance(){
+  sql "select provenance_json->'propertyProvenance' from ouf_udp.property_contribution
+    where handoff_id='return-restore' and property_iri='name'"
+}
 
 start "$PREDECESSOR" "$PREDECESSOR_SCHEMA"
 node scripts/ci/predecessor-scenario.mjs seed
@@ -138,6 +142,8 @@ test "$(source_raw return-restore state)" = VERIFIED
 test "$(source_raw return-restore locator)" != "$seed_key"
 test "$(source_raw return-seed blocking_lineage_refs)" = 1
 test "$(source_raw return-restore blocking_lineage_refs)" = 1
+test "$(row_provenance | jq -r '.sourceUrl.scope + "/" + .consultedOn.scope')" = ROW/ROW
+row_provenance > "$evidence/provenance-candidate.json"
 test "$(sql "select count(*) from ouf_udp.urban_object where tenant_id='tenant-ci' and canonical_type='ci:Worksite' and canonical_key='ci-reused'")" = 2
 copy_lineage > "$evidence/copies-candidate.txt"
 head -n 1 "$evidence/copies-candidate.txt" | diff -u "$evidence/copy-quarantined.txt" -
@@ -146,6 +152,8 @@ stop
 start "$PREDECESSOR" "$CANDIDATE_SCHEMA"
 touch "$FIXTURE_DIR/unavailable-once"
 node scripts/ci/predecessor-scenario.mjs return "$object_id"
+row_provenance > "$evidence/provenance-return.json"
+diff -u "$evidence/provenance-candidate.json" "$evidence/provenance-return.json"
 cp "$FIXTURE_DIR/reference-methods" "$evidence/references-return.txt"
 test "$(sort -u "$evidence/references-return.txt")" = POST
 : > "$FIXTURE_DIR/reference-methods"

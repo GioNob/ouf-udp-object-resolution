@@ -13,6 +13,7 @@ import org.springframework.test.context.DynamicPropertySource;
 class CanonicalMaterializerRuntimeTest {
   @DynamicPropertySource static void database(DynamicPropertyRegistry r){r.add("spring.datasource.url",()->required("OUF_UDP_DB_URL"));r.add("spring.datasource.username",()->required("OUF_UDP_DB_USER"));r.add("spring.datasource.password",()->required("OUF_UDP_DB_PASSWORD"));}
   @Autowired PropertyGovernanceService governance;@Autowired HandoffIntakeService intake;@Autowired ObjectResolutionService resolution;@Autowired CanonicalMaterializer materializer;@Autowired JdbcClient db;
+  @Autowired GovernedServingService serving;
   private final UdpPorts.ResolutionProfile resolutionProfile=new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://resolution/1","ouf:Road","code","code");
   private final UdpPorts.MaterializationProfile authorityProfile=new UdpPorts.MaterializationProfile("policy://authority/1",List.of(new UdpPorts.PropertyRule("name","ouf:name","string","OPEN",List.of("registry","survey")),new UdpPorts.PropertyRule("surface","ouf:surface","number","RESTRICTED",List.of("survey","registry"))));
 
@@ -207,6 +208,114 @@ class CanonicalMaterializerRuntimeTest {
     assertThat(db.sql("select urban_object_id from ouf_udp.materialization_observation where handoff_id='second-key'").query(UUID.class).single()).isEqualTo(object);
   }
   @Autowired IdentityGovernanceService identityGovernance;
+
+  @Test void rowEvidenceIsAttachedToEachContributionAndCorrectionsKeepCanonicalHistory(){
+    String url=RowPropertyProvenanceTest.URL, day=RowPropertyProvenanceTest.DAY;
+    var approved=RowPropertyProvenanceTest.bundle(RowPropertyProvenanceTest.defaultRules());
+    var publications=org.mockito.Mockito.mock(PublishedRuntimeConfiguration.class);
+    org.mockito.Mockito.when(publications.resolveProvenance(org.mockito.ArgumentMatchers.anyMap()))
+        .thenAnswer(call->RowPropertyProvenance.verify(call.getArgument(0),approved));
+    org.springframework.test.util.ReflectionTestUtils.setField(intake,"publications",publications);
+    try {
+      var first=editorialHandoff("row-first","1",url,day);
+      var original=acceptAndMaterialize(first,approved);
+      UUID object=original.objectId();
+      UUID canonicalRevision=db.sql("select current_revision_id from ouf_udp.urban_object where urban_object_id=:id")
+          .param("id",object).query(UUID.class).single();
+      assertThat(intake.accept(first).duplicate()).isTrue();
+      assertThat(db.sql("select property_iri from ouf_udp.property_contribution order by property_iri")
+          .query(String.class).list()).containsExactly("ouf:name","ouf:surface");
+      assertThat(db.sql("""
+          select provenance_json->'propertyProvenance'->'sourceUrl'->>'scope'
+          from ouf_udp.property_contribution
+          """).query(String.class).list()).containsExactly("ROW","ROW");
+      assertThat(db.sql("select canonical_payload::text from ouf_udp.urban_object_current_state")
+          .query(String.class).single()).doesNotContain("fonte_struttura","data_consultazione",url,day);
+
+      var sourceCapability=Set.of("lineage.property.read","lineage.source.read");
+      var full=RowPropertyProvenanceTest.auth(sourceCapability,Set.of("OPEN","RESTRICTED"));
+      for(String iri:List.of("ouf:name","ouf:surface")) {
+        assertThat(serving.lineage(object,iri,full)).singleElement().satisfies(item ->
+            assertThat(item.get("propertyProvenance")).isEqualTo(Map.of(
+                "sourceUrl",Map.of("value",url,"sourceField","fonte_struttura","scope","ROW"),
+                "consultedOn",Map.of("value",day,"sourceField","data_consultazione","scope","ROW"))));
+      }
+      var readPublic=RowPropertyProvenanceTest.auth(sourceCapability,Set.of("OPEN"));
+      assertThat(serving.lineage(object,"ouf:surface",readPublic)).isEmpty();
+      var sourceOnly=RowPropertyProvenanceTest.auth(Set.of("lineage.source.read"),Set.of("OPEN","RESTRICTED"));
+      assertThatThrownBy(()->serving.lineage(object,"ouf:name",sourceOnly)).isInstanceOf(SecurityException.class);
+      assertThat(serving.lineage(object,"ouf:name",readPublic)).singleElement().satisfies(item ->
+          assertThat(item.get("propertyProvenance")).isEqualTo(Map.of(
+              "consultedOn",Map.of("value",day,"sourceField","data_consultazione","scope","ROW"))));
+      var rawOnly=RowPropertyProvenanceTest.auth(Set.of("lineage.property.read","lineage.raw.read"),
+          Set.of("OPEN","RESTRICTED"));
+      assertThat(serving.lineage(object,"ouf:name",rawOnly)).singleElement().satisfies(item ->
+          assertThat(item).containsKey("rawObjectRef").doesNotContainKey("propertyProvenance"));
+
+      String correctedUrl="https://example.org/catalogo/correzione", correctedDay="2026-11-26";
+      var urlCorrection=editorialHandoff("row-url","2",correctedUrl,day);
+      var dateCorrection=editorialHandoff("row-date","3",correctedUrl,correctedDay);
+      for(var corrected:List.of(urlCorrection,dateCorrection)) {
+        assertThat(acceptAndMaterialize(corrected,approved).objectId()).isEqualTo(object);
+        assertThat(intake.accept(corrected).duplicate()).isTrue();
+        assertThat(materializer.materialize(corrected.get("handoffId").toString(),object,corrected,authorityProfile,
+            RowPropertyProvenance.verify(corrected,approved)).duplicate()).isTrue();
+      }
+      assertThat(db.sql("""
+          select provenance_json#>>'{propertyProvenance,sourceUrl,value}' as url,
+                 provenance_json#>>'{propertyProvenance,consultedOn,value}' as day
+          from ouf_udp.property_contribution where property_iri='ouf:name' order by created_at
+          """).query().listOfRows()).containsExactly(Map.of("url",url,"day",day),
+          Map.of("url",correctedUrl,"day",day),Map.of("url",correctedUrl,"day",correctedDay));
+      assertThat(db.sql("select revision_id from ouf_udp.object_revision").query(UUID.class).list())
+          .containsExactly(canonicalRevision);
+      assertThat(db.sql("select count(*) from ouf_udp.property_contribution").query(Long.class).single()).isEqualTo(6);
+
+      for(var conflict:List.of(editorialHandoff("row-date","3",url,correctedDay),
+          editorialHandoff("row-date","3",correctedUrl,day))) {
+        assertThatThrownBy(()->intake.accept(conflict))
+            .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
+            .hasMessageContaining("409");
+      }
+      var wrongColumn=editorialHandoff("row-unapproved","4",url,day);
+      wrongColumn.put("propertyProvenance",Map.of("version",1,"row",Map.of(
+          "sourceUrl",RowPropertyProvenanceTest.field(url,"altra_colonna"))));
+      assertThatThrownBy(()->intake.accept(wrongColumn)).isInstanceOf(RowPropertyProvenance.Failure.class);
+      var wrongTarget=RowPropertyProvenanceTest.bundle(List.of(
+          RowPropertyProvenanceTest.rule("fonte_struttura","SOURCE_URL","ouf:name","RESTRICTED"),
+          RowPropertyProvenanceTest.rule("data_consultazione","CONSULTED_ON","ROW","OPEN")));
+      org.mockito.Mockito.doAnswer(call->RowPropertyProvenance.verify(call.getArgument(0),wrongTarget))
+          .when(publications).resolveProvenance(org.mockito.ArgumentMatchers.anyMap());
+      assertThatThrownBy(()->intake.accept(editorialHandoff("row-wrong-target","4",url,day)))
+          .isInstanceOf(RowPropertyProvenance.Failure.class);
+      assertThat(db.sql("select count(*) from ouf_udp.handoff_intake").query(Long.class).single()).isEqualTo(3);
+      assertThat(intake.accept(first).duplicate()).isTrue();
+      assertThat(db.sql("select payload_json->>'publicationRef' from ouf_udp.handoff_intake where handoff_id='row-first'")
+          .query(String.class).single()).isEqualTo(RowPropertyProvenanceTest.REF);
+    } finally {
+      org.springframework.test.util.ReflectionTestUtils.setField(intake,"publications",null);
+    }
+  }
+
+  private Map<String,Object> editorialHandoff(String id,String revision,String url,String day){
+    var payload=handoff(id,"registry","editorial-record","EDITORIAL","Esito",12);
+    var identity=new LinkedHashMap<>(HandoffIntakeService.object(payload,"sourceIdentity"));
+    identity.put("sourceRevision",revision);
+    payload.put("sourceIdentity",identity);
+    payload.put("changeRepresentation",Map.of("mode","FULL_SNAPSHOT","canonicalContentHash","same-canonical",
+        "geometryHash","same-geometry","relationshipsHash","same-relationships","contractEvidenceHash","same-contract"));
+    payload.put("publicationRef",HandoffIntakeService.object(payload,"contractRefs").get("bundleRef"));
+    payload.put("propertyProvenance",Map.of("version",1,"row",RowPropertyProvenanceTest.row(url,day)));
+    return payload;
+  }
+
+  private Fixture acceptAndMaterialize(Map<String,Object> handoff,Map<String,Object> bundle){
+    String id=handoff.get("handoffId").toString();
+    assertThat(intake.accept(handoff).duplicate()).isFalse();
+    UUID object=resolution.resolve(id,handoff,resolutionProfile).targetUrbanObjectId();
+    materializer.materialize(id,object,handoff,authorityProfile,RowPropertyProvenance.verify(handoff,bundle));
+    return new Fixture(object,handoff);
+  }
   private Fixture resolved(String handoff,String source,String object,String code,String name,int surface){Map<String,Object> payload=handoff(handoff,source,object,code,name,surface);intake.accept(payload);var decision=resolution.resolve(handoff,payload,resolutionProfile);return new Fixture(decision.targetUrbanObjectId(),payload);}
   static Map<String,Object> handoff(String id,String source,String object,String code,String name,int surface){return new LinkedHashMap<>(Map.ofEntries(Map.entry("handoffId",id),Map.entry("ingestionRunId","run-1"),Map.entry("ingestionId","ing-"+id),Map.entry("sourceIdentity",new LinkedHashMap<>(Map.of("sourceId",source,"typeCode","ROAD","sourceObjectId",object,"observedAt","2026-09-12T00:00:00Z"))),Map.entry("operation","UPSERT"),Map.entry("canonicalPayload",Map.of("code",code,"name",name,"surface",surface)),Map.entry("rawObjectRef","raw://"+id),Map.entry("contractRefs",Map.of("sourceSchemaRef","schema://road/1","bundleRef","bundle://road/1","semanticPublicationSetRef","semantic://publication/1","adapterProfileRef","adapter://rest/1")),Map.entry("lineageId","lineage-"+id),Map.entry("contentHash","sha256:"+id),Map.entry("acquiredAt","2026-09-12T00:00:00Z"),Map.entry("changeRepresentation",Map.of("mode","FULL_SNAPSHOT"))));}
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}

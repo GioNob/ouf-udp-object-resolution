@@ -37,7 +37,7 @@ async function retry(entry) {
   assert.deepEqual(two, expected);
   assert.deepEqual(await api(lake, entry.upload), entry.raw);
 }
-async function materialize(id, value, code = 'ci-row', sourceObjectId = code) {
+async function materialize(id, value, code = 'ci-row', sourceObjectId = code, rowEvidence) {
   const runId = randomUUID();
   const content = Buffer.from(`code,name\n${code},${value}\n`);
   const contentHash = 'sha256:' + createHash('sha256').update(content).digest('hex');
@@ -55,6 +55,10 @@ async function materialize(id, value, code = 'ci-row', sourceObjectId = code) {
     canonicalPayload: {code, name: value}, rawObjectRef: raw.objectRef, contractRefs: refs,
     lineageId: 'lineage-' + id, contentHash, acquiredAt: timestamp, correlationId: runId,
     changeRepresentation: {mode: 'FULL_SNAPSHOT', canonicalContentHash: contentHash}};
+  if (rowEvidence) {
+    payload.publicationRef = refs.bundleRef;
+    payload.propertyProvenance = {version: 1, row: rowEvidence};
+  }
   const receipt = await api(handoffs, payload);
   assert.deepEqual(receipt, {durable: true, duplicate: false, receiptRef: 'udp://handoffs/' + id});
   const entry = {upload, raw, payload, receipt};
@@ -71,7 +75,9 @@ switch (phase) {
   case 'candidate':
     assert.equal(await checkProcessed(state.seed), true);
     state.changed = await materialize('return-change', 'B');
-    state.restored = await materialize('return-restore', 'A');
+    state.restored = await materialize('return-restore', 'A', 'ci-row', 'ci-row', {
+      sourceUrl: {value: 'https://example.org/catalogo/scheda', sourceField: 'fonte_struttura'},
+      consultedOn: {value: '2026-11-26', sourceField: 'data_consultazione'}});
     assert.equal(state.restored.raw.contentHash, state.seed.raw.contentHash);
     assert.notEqual(state.restored.raw.objectRef, state.seed.raw.objectRef);
     await materialize('return-reused-key', 'original', 'ci-reused');

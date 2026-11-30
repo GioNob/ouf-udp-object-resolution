@@ -1,6 +1,9 @@
 package it.comune.trieste.ouf.udp;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.sql.Types;
@@ -17,10 +20,37 @@ import org.springframework.web.server.ResponseStatusException;
 public class HandoffIntakeService {
   @Value("${ouf.udp.execution.enabled:false}") private boolean executionEnabled;
   @org.springframework.beans.factory.annotation.Autowired private LakeCatalogRepository lakeCatalog;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) private PublishedRuntimeConfiguration publications;
   private final JdbcClient db;private final ObjectMapper json;private final FrozenContractValidator contracts;private final LakeLifecycleService lake;private final TransactionTemplate transactions;private final boolean lakeRequired;private final int rawRetentionDays;private final String rawRetentionClass;private final String rawAccessLabel;private final String tenantId;
   public HandoffIntakeService(JdbcClient db,ObjectMapper json,FrozenContractValidator contracts,LakeLifecycleService lake,TransactionTemplate transactions,@Value("${ouf.udp.lake.required:true}") boolean lakeRequired,@Value("${ouf.udp.lake.raw-retention-days:0}") int rawRetentionDays,@Value("${ouf.udp.lake.raw-retention-class:}") String rawRetentionClass,@Value("${ouf.udp.lake.raw-access-label:}") String rawAccessLabel,@Value("${ouf.udp.lake.tenant-id:}") String tenantId){this.db=db;this.json=json;this.contracts=contracts;this.lake=lake;this.transactions=transactions;this.lakeRequired=lakeRequired;this.rawRetentionDays=rawRetentionDays;this.rawRetentionClass=rawRetentionClass;this.rawAccessLabel=rawAccessLabel;this.tenantId=tenantId;}
   public Receipt accept(Map<String,Object> payload){
-    contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);String id=text(payload,"handoffId"),hash=text(payload,"contentHash");Map<String,Object> identity=object(payload,"sourceIdentity");String receipt="udp://handoffs/"+id;List<Map<String,Object>> prior=db.sql("select content_hash,receipt_ref,payload_json=cast(:payload as jsonb) payload_matches from ouf_udp.handoff_intake where handoff_id=:h").param("h",id).param("payload",write(payload)).query().listOfRows();if(!prior.isEmpty())return duplicate(hash,prior.getFirst());String encoded=write(payload);SourceRaw sourceRaw=executionEnabled?verifySourceRaw(payload,identity):null;UUID rawLakeObject=null;if(lakeRequired){if(rawRetentionDays<=0||rawRetentionClass.isBlank()||rawAccessLabel.isBlank()||tenantId.isBlank())throw new IllegalStateException("UDP_LAKE_RETENTION_POLICY_REQUIRED");var raw=lake.store(encoded.getBytes(StandardCharsets.UTF_8),tenantId,text(identity,"sourceId"),text(identity,"typeCode"),"RAW","application/json",rawRetentionClass,rawAccessLabel,OffsetDateTime.now().plusDays(rawRetentionDays),String.valueOf(payload.getOrDefault("correlationId",id)));if(!"VERIFIED".equals(raw.state()))throw new IllegalStateException("UDP_LAKE_RAW_NOT_VERIFIED");rawLakeObject=raw.id();}UUID finalRawLakeObject=rawLakeObject;return transactions.execute(status->{if(sourceRaw!=null)lockSourceRaw(sourceRaw);int inserted=db.sql("insert into ouf_udp.handoff_intake(handoff_id,ingestion_run_id,ingestion_id,source_id,type_code,source_object_id,content_hash,payload_json,receipt_ref,raw_lake_object_id) values(:h,:r,:i,:s,:t,:o,:c,cast(:p as jsonb),:x,:lake) on conflict(handoff_id) do nothing").param("h",id).param("r",text(payload,"ingestionRunId")).param("i",text(payload,"ingestionId")).param("s",text(identity,"sourceId")).param("t",text(identity,"typeCode")).param("o",text(identity,"sourceObjectId")).param("c",hash).param("p",encoded).param("x",receipt).param("lake",finalRawLakeObject,Types.OTHER).update();if(inserted==0)return duplicate(hash,db.sql("select content_hash,receipt_ref,payload_json=cast(:payload as jsonb) payload_matches from ouf_udp.handoff_intake where handoff_id=:h").param("h",id).param("payload",write(payload)).query().singleRow());db.sql("insert into ouf_udp.materialization_job(job_id,handoff_id) values(gen_random_uuid(),:h)").param("h",id).update();if(sourceRaw!=null){if(sourceRaw.segment()!=null)retainRaw(sourceRaw.segment().pack());db.sql("update ouf_udp.handoff_intake set source_raw_lake_object_id=:raw where handoff_id=:h").param("raw",sourceRaw.id()).param("h",id).update();retainRaw(sourceRaw.id());}event(id,"HANDOFF_DURABLE",finalRawLakeObject==null?Map.of("receiptRef",receipt):Map.of("receiptRef",receipt,"rawLakeObjectId",finalRawLakeObject.toString()));return new Receipt(receipt,true,false);});
+    boolean hasProvenance=!RowPropertyProvenance.read(payload).isEmpty();
+    if(hasProvenance)RowPropertyProvenance.publicationRef(payload);
+    contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+    String id=text(payload,"handoffId"),hash=text(payload,"contentHash");
+    Map<String,Object> identity=object(payload,"sourceIdentity");
+    String receipt="udp://handoffs/"+id;
+    var prior=db.sql("select content_hash,receipt_ref,payload_json=cast(:payload as jsonb) payload_matches from ouf_udp.handoff_intake where handoff_id=:h")
+        .param("h",id).param("payload",write(payload)).query().listOfRows();
+    if(!prior.isEmpty())return duplicate(hash,prior.getFirst());
+    if(hasProvenance){
+      if(publications==null)throw RowPropertyProvenance.unverified();
+      publications.resolveProvenance(payload);
+    }
+    String encoded=write(payload);SourceRaw sourceRaw=executionEnabled?verifySourceRaw(payload,identity):null;UUID rawLakeObject=null;if(lakeRequired){if(rawRetentionDays<=0||rawRetentionClass.isBlank()||rawAccessLabel.isBlank()||tenantId.isBlank())throw new IllegalStateException("UDP_LAKE_RETENTION_POLICY_REQUIRED");var raw=lake.store(encoded.getBytes(StandardCharsets.UTF_8),tenantId,text(identity,"sourceId"),text(identity,"typeCode"),"RAW","application/json",rawRetentionClass,rawAccessLabel,OffsetDateTime.now().plusDays(rawRetentionDays),String.valueOf(payload.getOrDefault("correlationId",id)));if(!"VERIFIED".equals(raw.state()))throw new IllegalStateException("UDP_LAKE_RAW_NOT_VERIFIED");rawLakeObject=raw.id();}UUID finalRawLakeObject=rawLakeObject;return transactions.execute(status->{if(sourceRaw!=null)lockSourceRaw(sourceRaw);int inserted=db.sql("insert into ouf_udp.handoff_intake(handoff_id,ingestion_run_id,ingestion_id,source_id,type_code,source_object_id,content_hash,payload_json,receipt_ref,raw_lake_object_id) values(:h,:r,:i,:s,:t,:o,:c,cast(:p as jsonb),:x,:lake) on conflict(handoff_id) do nothing").param("h",id).param("r",text(payload,"ingestionRunId")).param("i",text(payload,"ingestionId")).param("s",text(identity,"sourceId")).param("t",text(identity,"typeCode")).param("o",text(identity,"sourceObjectId")).param("c",hash).param("p",encoded).param("x",receipt).param("lake",finalRawLakeObject,Types.OTHER).update();if(inserted==0)return duplicate(hash,db.sql("select content_hash,receipt_ref,payload_json=cast(:payload as jsonb) payload_matches from ouf_udp.handoff_intake where handoff_id=:h").param("h",id).param("payload",write(payload)).query().singleRow());db.sql("insert into ouf_udp.materialization_job(job_id,handoff_id) values(gen_random_uuid(),:h)").param("h",id).update();if(sourceRaw!=null){if(sourceRaw.segment()!=null)retainRaw(sourceRaw.segment().pack());db.sql("update ouf_udp.handoff_intake set source_raw_lake_object_id=:raw where handoff_id=:h").param("raw",sourceRaw.id()).param("h",id).update();retainRaw(sourceRaw.id());}event(id,"HANDOFF_DURABLE",finalRawLakeObject==null?Map.of("receiptRef",receipt):Map.of("receiptRef",receipt,"rawLakeObjectId",finalRawLakeObject.toString()));return new Receipt(receipt,true,false);});
+  }
+  Map<String,Object> decode(byte[] body){
+    try{
+      Map<String,Object> payload=json.readerFor(new TypeReference<Map<String,Object>>(){})
+          .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+          .without(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION)
+          .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+          .readValue(body);
+      if(payload!=null)return payload;
+    }catch(java.io.IOException unreadable){
+      throw new RowPropertyProvenance.Failure("UDP_HANDOFF_JSON_INVALID","Il JSON dell’handoff non è valido.");
+    }
+    throw new RowPropertyProvenance.Failure("UDP_HANDOFF_JSON_INVALID","Il JSON dell’handoff non è valido.");
   }
   public Map<String,Object> handoff(String id){
     var row=db.sql("""
