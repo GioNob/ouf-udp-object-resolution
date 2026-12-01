@@ -124,12 +124,18 @@ switch (phase) {
     assert.deepEqual(await preflight('legacy', 2), state.legacyProof);
     break;
   }
+  case 'return-bound': {
+    const fresh = await materialize('after-return-bound', 'updated in V39', 'ci-category-shared',
+      'candidate-kiosk', identity.kiosk.refs);
+    await retry(fresh);
+    assert.deepEqual(await preflight('legacy', 2), state.legacyProof);
+    break;
+  }
   case 'resume': {
     assert.deepEqual(await preflight('legacy', 2), state.legacyProof);
-    for (const scope of categories) {
-      assert.deepEqual(await preflight(scope, 1), state.categoryProofs[scope]);
-      await materializeCategory(scope, 'resumed-' + scope);
-    }
+    assert.notEqual((await preflight('kiosk', 1)).coverageRef, state.categoryProofs.kiosk.coverageRef);
+    assert.deepEqual(await preflight('sensor', 1), state.categoryProofs.sensor);
+    for (const scope of categories) await materializeCategory(scope, 'resumed-' + scope);
     break;
   }
   default: throw Error('Unknown rollback phase');

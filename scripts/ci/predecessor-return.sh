@@ -195,6 +195,16 @@ test "$(identity_lookup category_)" = "$categorized_lookup"
 node scripts/ci/predecessor-scenario.mjs return-retry
 test "$(identity_lookup '')" = "$legacy_lookup"
 test "$(identity_lookup category_)" = "$categorized_lookup"
+node scripts/ci/predecessor-scenario.mjs return-bound
+test "$(sql "select count(*) from ouf_udp.resolution_decision d
+  join ouf_udp.source_binding b on b.urban_object_id=d.target_urban_object_id
+  join ouf_udp.urban_object_record o on o.urban_object_id=b.urban_object_id
+  join ouf_udp.object_revision r on r.revision_id=o.current_revision_id
+  where d.handoff_id='after-return-bound' and d.strategy_id='ATTRIBUTE_EXACT' and d.outcome='MATCH'
+    and b.first_handoff_id='candidate-kiosk' and b.state='ACTIVE' and o.category_iri='urn:ci:kiosk'
+    and r.source_handoff_id=d.handoff_id")" = 1
+test "$(identity_lookup '')" = "$legacy_lookup"
+test "$(sql "select category_iri from ouf_udp.category_identity_lookup_coverage where complete")" = urn:ci:sensor
 cp "$FIXTURE_DIR/reference-methods" "$evidence/references-return.txt"
 test "$(sort -u "$evidence/references-return.txt")" = POST
 : > "$FIXTURE_DIR/reference-methods"
@@ -216,8 +226,8 @@ test "$(source_raw after-return copy_no)" = 0
 test "$(sql 'select count(*) from ouf_udp.lake_object where copy_no>0')" = 1
 test "$(sql "select count(*) from ouf_udp.source_binding b join ouf_udp.urban_object u using(urban_object_id)
   where u.status='ACTIVE' and u.canonical_key='ci-reused' and b.source_object_id in ('ci-reused','ci-new-binding')")" = 2
-test "$(sql 'select count(*) from ouf_udp.materialization_observation')" = 8
-test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCEEDED'")" = 8
+test "$(sql 'select count(*) from ouf_udp.materialization_observation')" = 9
+test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCEEDED'")" = 9
 history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
 stop

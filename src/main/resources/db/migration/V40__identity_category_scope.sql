@@ -55,15 +55,46 @@ alter table ouf_udp.urban_object_record
   add constraint urban_object_category_keys_check check (
     (category_iri is null and category_canonical_key is null and category_match_key is null)
     or (category_iri is not null and canonical_key is null and match_key is null));
--- V39 scans active objects by tenant and class during governed backfill.
--- Give that runtime the same writable relation and columns over its own scope.
--- The candidate uses the base table. Drop the legacy view only in a future
--- contract migration after V39 has left the rollback window.
+-- V39 already takes this transaction lock before resolving a source binding
+-- and holds it through materialization. Index its exact key to resolve the
+-- backend's locks without scanning the binding table.
+create function ouf_udp.source_binding_lock_id(source text, type_code text, source_object text)
+returns bigint language sql immutable strict as $$
+  select hashtextextended('source-binding:' || jsonb_build_array(source,type_code,source_object)::text,0)
+$$;
+create index source_binding_active_lock_idx on ouf_udp.source_binding
+  (ouf_udp.source_binding_lock_id(source_id,type_code,source_object_id)) where state='ACTIVE';
+
+-- Backfill and unbound matching still see the uncategorized scope. For a
+-- locked active binding, V39 can also lock and update its existing target.
+-- The candidate uses the base table throughout the rollback window.
 create view ouf_udp.urban_object as
   select urban_object_id,canonical_type,canonical_key,match_key,status,revision,
          created_at,updated_at,current_revision_id,redirect_to,tenant_id
-    from ouf_udp.urban_object_record where category_iri is null
+    from ouf_udp.urban_object_record
+    where category_iri is null or (status='ACTIVE' and urban_object_id in (
+      select b.urban_object_id from pg_catalog.pg_locks l
+      join ouf_udp.source_binding b on ouf_udp.source_binding_lock_id(b.source_id,b.type_code,b.source_object_id)
+        = ((l.classid::bigint << 32) | l.objid::bigint)
+      where l.pid=pg_backend_pid() and l.locktype='advisory' and l.objsubid=1
+        and l.granted and l.mode='ExclusiveLock' and b.state='ACTIVE'
+    ))
   with local check option;
+
+-- Binding visibility must never let a V39 governed refresh certify a
+-- categorized object in the uncategorized lookup.
+create function ouf_udp.enforce_legacy_identity_lookup_scope() returns trigger language plpgsql as $$
+begin
+  if exists (select 1 from ouf_udp.urban_object_record
+      where urban_object_id=new.urban_object_id and category_iri is not null) then
+    raise exception using errcode='23514', message='UDP_LEGACY_IDENTITY_LOOKUP_SCOPE_MISMATCH';
+  end if;
+  return new;
+end $$;
+create trigger legacy_identity_lookup_token_scope before insert or update of urban_object_id
+  on ouf_udp.identity_lookup_token for each row execute function ouf_udp.enforce_legacy_identity_lookup_scope();
+create trigger legacy_identity_lookup_shape_scope before insert or update of urban_object_id
+  on ouf_udp.identity_lookup_shape for each row execute function ouf_udp.enforce_legacy_identity_lookup_scope();
 
 create unique index urban_object_scope_key_idx on ouf_udp.urban_object_record
   (tenant_id,canonical_type,category_iri,category_canonical_key) where status='ACTIVE';
