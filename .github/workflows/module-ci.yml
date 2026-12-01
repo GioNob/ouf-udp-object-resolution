@@ -154,10 +154,18 @@ jobs:
   disaster-recovery-drill:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      MAVEN_ARGS: --settings ${{ github.workspace }}/scripts/ci/maven-central-settings.xml
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            scripts/ci/maven-central-settings.xml
       - name: Package recovery subject
         run: |
           bash scripts/install-authorization-sdk.sh
