@@ -297,9 +297,16 @@ test "$(sql "select count(*) from ouf_udp.handoff_event where handoff_id='return
 pending_object=$(sql "select urban_object_id from ouf_udp.materialization_observation where handoff_id='return-pending-row'")
 node scripts/ci/predecessor-scenario.mjs row-lineage "$pending_object"
 history | diff -u "$evidence/flyway-candidate.txt" -
+node scripts/ci/predecessor-scenario.mjs resume-legacy
+test "$(sql "select count(*) from ouf_udp.identity_lookup_token t
+  join ouf_udp.urban_object_record o using(urban_object_id)
+  where t.policy_ref='policy://ci/governed' and t.property_iri='name'
+    and t.urban_object_id='$pending_object' and t.revision_id=o.current_revision_id
+    and o.category_iri is null")" = 1
+resumed_legacy_lookup=$(identity_lookup '')
 node scripts/ci/predecessor-scenario.mjs resume-category
 test "$(category_objects)" = "$categorized_objects"
-test "$(identity_lookup '')" = "$legacy_lookup"
+test "$(identity_lookup '')" = "$resumed_legacy_lookup"
 test "$(sql "select count(*) from ouf_udp.materialization_observation a
   join ouf_udp.materialization_observation b using(urban_object_id)
   where a.handoff_id in ('candidate-kiosk','candidate-sensor')

@@ -142,9 +142,9 @@ async function rejectInvalidRows() {
     503, 'UDP_PUBLICATION_UNAVAILABLE');
   assert.ok(Number(headers.get('retry-after')) > 0, 'Missing publication Retry-After');
 }
+const preflightPath = '/api/udp/v1/governance/identity/preflight';
 async function preflight(scope, indexedObjects) {
-  const result = await api('/api/udp/v1/governance/identity/preflight', identity[scope].preflight,
-    human, 200);
+  const result = await api(preflightPath, identity[scope].preflight, human, 200);
   assert.equal(result.valid, true);
   assert.equal(result.indexedObjects, indexedObjects);
   assert.match(result.coverageRef, /^coverage:\/\/[0-9a-f-]{36}$/);
@@ -239,6 +239,14 @@ switch (phase) {
     }
     break;
   }
+  case 'resume-legacy': {
+    // The resumed ROW adds ci-pending to the uncategorized Worksite scope.
+    const retiredProof = await api(preflightPath + '?id=' + state.legacyProof.attestationId, undefined, human);
+    assert.deepEqual(retiredProof, {...state.legacyProof, valid: false});
+    state.resumedLegacyProof = await preflight('legacy', 3);
+    assert.notEqual(state.resumedLegacyProof.coverageRef, state.legacyProof.coverageRef);
+    break;
+  }
   case 'return-retry': {
     assert.deepEqual(await preflight('legacy', 2), state.legacyProof);
     break;
@@ -251,7 +259,7 @@ switch (phase) {
     break;
   }
   case 'resume-category': {
-    assert.deepEqual(await preflight('legacy', 2), state.legacyProof);
+    assert.deepEqual(await preflight('legacy', 3), state.resumedLegacyProof);
     assert.notEqual((await preflight('kiosk', 1)).coverageRef, state.categoryProofs.kiosk.coverageRef);
     assert.deepEqual(await preflight('sensor', 1), state.categoryProofs.sensor);
     for (const scope of categories) await materializeCategory(scope, 'resumed-' + scope);
