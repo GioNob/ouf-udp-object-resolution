@@ -2,6 +2,10 @@ package it.comune.trieste.ouf.udp;
 
 import static it.comune.trieste.ouf.udp.SearchReceiptFixture.*;
 import it.comune.trieste.ouf.authorization.*;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.CapabilityDescriptor;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.Grant;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.PolicyBundle;
+import it.comune.trieste.ouf.authorization.PrincipalContext.ActorType;
 import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -19,7 +23,8 @@ import static org.assertj.core.api.Assertions.*;
 /** Contratto C-RS per l’ammissione della ricerca correlata. */
 class RelatedSearchReceiptFilterTest {
   @TempDir Path dir;
-  private static final String RELATED="urban.object.related_search", SEARCH="urban.object.search";
+  private static final String RELATED=RELATED_CAPABILITY, SEARCH="urban.object.search";
+  private static final Instant RECEIPT_TIME = Instant.ofEpochSecond(1001);
   private static final byte[] BODY=("{\"anchorObjectId\":\"00000000-0000-0000-0000-000000000001\",\"anchorType\":\"ouf:Street\","
     +"\"relationIri\":\"ouf:locatedOn\",\"direction\":\"INBOUND\",\"targetTypes\":[\"ouf:Dehor\"],\"maxResults\":10}").getBytes(StandardCharsets.UTF_8);
   private final Map<String,String> properties=new LinkedHashMap<>();
@@ -38,10 +43,14 @@ class RelatedSearchReceiptFilterTest {
   private static Map<String,Object> related(){return payload(RELATED_PATH,RELATED,BODY);}
   private record Run(int status,String error,boolean forwarded,Principal principal,String body,String correlation){}
   private Run run(String method,String uri,byte[] body,String header,String grantedSubject,Set<String> granted)throws Exception {
-    var req=new MockHttpServletRequest(method,uri);req.setContent(body);if(header!=null)req.addHeader(HEADER,header);
+    var req=new MockHttpServletRequest(method,uri);
     TestAuthorization.bind(req,grantedSubject,"HUMAN",granted);
+    return run(req, body, header);
+  }
+  private Run run(MockHttpServletRequest req, byte[] body, String header) throws Exception {
+    req.setContent(body);if(header!=null)req.addHeader(HEADER,header);
     var res=new MockHttpServletResponse();var chain=new MockFilterChain();
-    new ObjectSearchReceiptFilter(environment(),Clock.fixed(Instant.ofEpochSecond(1001),ZoneOffset.UTC)).doFilter(req,res,chain);
+    new ObjectSearchReceiptFilter(environment(),Clock.fixed(RECEIPT_TIME,ZoneOffset.UTC)).doFilter(req,res,chain);
     var next=chain.getRequest() instanceof HttpServletRequest r?r:null;
     return new Run(res.getStatus(),res.getErrorMessage(),next!=null,next==null?null:next.getUserPrincipal(),
       next==null?null:new String(next.getInputStream().readAllBytes(),StandardCharsets.UTF_8),next==null?null:(String)next.getAttribute("ouf.correlationId"));
@@ -49,6 +58,42 @@ class RelatedSearchReceiptFilterTest {
   private Run related(String header)throws Exception {return run("POST",RELATED_PATH,BODY,header,"human-a",Set.of(RELATED));}
   private void assertDenied(Run run){
     assertThat(run.status()).isEqualTo(403);assertThat(run.error()).isEqualTo("INVALID_UDP_SEARCH_RECEIPT_OR_POLICY");assertThat(run.forwarded()).isFalse();
+  }
+
+  @Test
+  void ownerCataloguePreservesTheHistoricalRegistrationAndOnlyAddsHumanInV2() throws Exception {
+    var revisions = relatedSearchRevisions();
+    assertThat(revisions.isArray()).isTrue();
+    assertThat(revisions.size()).isEqualTo(2);
+    for (int index = 0; index < revisions.size(); index++) {
+      assertThat(revisions.get(index).path("revision").isIntegralNumber()).isTrue();
+      assertThat(revisions.get(index).path("revision").intValue()).isEqualTo(index + 1);
+      assertThat(revisions.get(index).path("ownerRef").asText()).isEqualTo("udp");
+    }
+    assertThat(relatedSearchDescriptor(1)).isEqualTo(new CapabilityDescriptor(RELATED, "SEARCH", RELATED,
+        Set.of(ActorType.SERVICE, ActorType.AI_AGENT)));
+    assertThat(relatedSearchDescriptor(2)).isEqualTo(new CapabilityDescriptor(RELATED, "SEARCH", RELATED,
+        Set.of(ActorType.SERVICE, ActorType.AI_AGENT, ActorType.HUMAN)));
+  }
+
+  @Test
+  void signedHumanReceiptRequiresV2AndAnApplicableGrant() throws Exception {
+    var grant = new Grant("related-search", RELATED, "tenant-a", "human-a", "client-test", null,
+        RECEIPT_TIME.minusSeconds(60), RECEIPT_TIME.plusSeconds(60));
+    String receipt = signed(related());
+
+    assertDenied(runWithRelatedRevision(receipt, 1, List.of(grant)));
+    assertDenied(runWithRelatedRevision(receipt, 2, List.of()));
+    assertThat(runWithRelatedRevision(receipt, 2, List.of(grant)).forwarded()).isTrue();
+  }
+
+  private Run runWithRelatedRevision(String receipt, int revision, List<Grant> grants) throws Exception {
+    var policy = new LocalAuthorization(Clock.fixed(RECEIPT_TIME, ZoneOffset.UTC), Duration.ofHours(1));
+    TestAuthorization.install(policy, new PolicyBundle("related-search", revision, RECEIPT_TIME,
+        List.of(relatedSearchDescriptor(revision)), grants));
+    var request = new MockHttpServletRequest("POST", RELATED_PATH);
+    request.getServletContext().setAttribute(ServletAuthorization.RUNTIME, policy);
+    return run(request, BODY, receipt);
   }
 
   @Test @DisplayName("UDP-60m-01 Principal, corpo e correlazione dopo l’ammissione")

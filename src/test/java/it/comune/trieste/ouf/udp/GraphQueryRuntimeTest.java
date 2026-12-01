@@ -86,11 +86,31 @@ class GraphQueryRuntimeTest {
   }
   private org.springframework.test.web.servlet.request.RequestPostProcessor policy(Set<String> caps,String denyCap,String type,String id,Map<String,String> scope){return request->{
     TestAuthorization.bind(request,"reader","HUMAN",caps);
-    if (request.getHeader(SearchReceiptFixture.HEADER) != null) request.setUserPrincipal(null);
+    boolean mediated = request.getHeader(SearchReceiptFixture.HEADER) != null;
+    if (mediated) request.setUserPrincipal(null);
     request.setAttribute("ouf.allowedDataLabels",Set.of("OPEN","RESTRICTED"));
-    if(denyCap!=null){var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);var old=engine.currentSnapshot().bundle();var g=old.grants().stream().filter(x->x.capabilityId().equals(denyCap)).findFirst().orElseThrow();var grants=new ArrayList<>(old.grants());
-      grants.add(new Grant("query-deny",denyCap,g.tenantId(),g.subjectId(),null,null,g.validFrom(),g.validUntil(),new GrantConstraints("DENY",null,type,id,scope,Set.of("OPEN"),Set.of(),null,Set.of(),null)));
-      try{TestAuthorization.install(engine,new PolicyBundle(old.bundleId(),2,old.publishedAt(),old.capabilities(),grants));}catch(Exception e){throw new IllegalStateException(e);}
-    }return request;};}
+    if (denyCap != null || mediated) {
+      var engine = (LocalAuthorization) request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+      var old = engine.currentSnapshot().bundle();
+      var grants = new ArrayList<>(old.grants());
+      if (denyCap != null) {
+        var g = old.grants().stream().filter(x -> x.capabilityId().equals(denyCap)).findFirst().orElseThrow();
+        grants.add(new Grant("query-deny", denyCap, g.tenantId(), g.subjectId(), null, null,
+            g.validFrom(), g.validUntil(),
+            new GrantConstraints("DENY", null, type, id, scope, Set.of("OPEN"), Set.of(), null, Set.of(), null)));
+      }
+      var descriptors = new ArrayList<>(old.capabilities());
+      try {
+        if (mediated) {
+          descriptors.removeIf(c -> c.capabilityId().equals(SearchReceiptFixture.RELATED_CAPABILITY));
+          descriptors.add(SearchReceiptFixture.relatedSearchDescriptor(2));
+        }
+        TestAuthorization.install(engine, new PolicyBundle(old.bundleId(), 2, old.publishedAt(), descriptors, grants));
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+    }
+    return request;
+  };}
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}
 }

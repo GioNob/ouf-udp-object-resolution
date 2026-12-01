@@ -1,7 +1,11 @@
 package it.comune.trieste.ouf.udp;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.CapabilityDescriptor;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
@@ -15,10 +19,24 @@ final class SearchReceiptFixture {
   static final String KEY = "ab".repeat(32);
   static final String ISSUER = "https://auth.invalid";
   static final String RELATED_PATH = "/api/udp/v1/objects/related-search";
+  static final String RELATED_CAPABILITY = "urban.object.related_search";
   static final String HEADER = "X-OUF-UDP-Search-Receipt";
   private static final ObjectMapper JSON = new ObjectMapper();
 
   private SearchReceiptFixture() {}
+
+  static JsonNode relatedSearchRevisions() throws IOException {
+    return JSON.readTree(Path.of("catalogue/udp-related-search-capabilities.json").toFile());
+  }
+
+  static CapabilityDescriptor relatedSearchDescriptor(int revision) throws IOException {
+    for (JsonNode entry : relatedSearchRevisions()) {
+      if (entry.path("revision").intValue() == revision) {
+        return JSON.treeToValue(entry.get("descriptor"), CapabilityDescriptor.class);
+      }
+    }
+    throw new IllegalArgumentException("Missing related search descriptor revision " + revision);
+  }
 
   static Map<String, Object> payload(String path, String capability, byte[] body, long issued) {
     var receipt = new LinkedHashMap<String, Object>();

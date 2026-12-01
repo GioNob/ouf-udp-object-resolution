@@ -22,6 +22,22 @@ indexes. Authorization is checked before translation; anchor tenant/type,
 relationship access label, target tenant/type and the cumulative correlation
 budget are enforced server-side.
 
+## Owner authorization descriptor
+
+[`catalogue/udp-related-search-capabilities.json`](../catalogue/udp-related-search-capabilities.json)
+defines the two revisions approved by UDP for `urban.object.related_search`
+under D-113. Revision 1 reproduces the historical IAM registration. Revision 2
+adds `HUMAN` to `SERVICE` and `AI_AGENT`, with the same `udp` owner, `SEARCH`
+operation and scope `urban.object.related_search`.
+
+A mediated HUMAN request needs a valid route- and body-bound gateway receipt
+and an applicable grant in the active policy. UDP then checks object read
+permission on the anchor and both endpoints, and evaluates the relationship
+grant and data access label within the same policy snapshot. The same typed
+plan, tenant boundary and correlation budget apply. Authorization and
+Onboarding manage registration and THS publication of the active revision
+and grants in the subsequent D-113 steps.
+
 ## Capability manifest publication gate
 
 `mcp-capability-manifest-v1.json` is the canonical description overlay for all
