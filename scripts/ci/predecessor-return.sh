@@ -154,6 +154,11 @@ pending_job(){
     from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
     where j.handoff_id='return-pending-row'"
 }
+api_return_jobs(){
+  sql "select j.handoff_id,j.state,j.attempts,j.state_version,coalesce(o.outcome,'-')
+    from ouf_udp.materialization_job j left join ouf_udp.api_handoff_outcome o using(handoff_id)
+    where j.handoff_id in ('candidate-api','pending-api') order by j.handoff_id"
+}
 category_objects(){
   sql "select category_iri,urban_object_id from ouf_udp.urban_object_record
     where tenant_id='tenant-ci' and canonical_type='ci:Worksite' and status='ACTIVE'
@@ -274,9 +279,11 @@ if "$legacy_bridge"; then
   node scripts/ci/predecessor-scenario.mjs queue-row
   queued_job=$(pending_job)
   test "$queued_job" = 'ROW_READY|0|0|DURABLE|0'
-else
-  node scripts/ci/predecessor-scenario.mjs pending
 fi
+node scripts/ci/predecessor-scenario.mjs pending
+api_return_jobs > "$evidence/api-jobs-before-return.txt"
+cut -d'|' -f1,2,5 "$evidence/api-jobs-before-return.txt" | diff -u <(printf '%s\n' \
+  'candidate-api|SUCCEEDED|APPLIED' 'pending-api|PAUSED|-') -
 stop
 if [[ "$PREDECESSOR_SCHEMA" == 44 ]]; then
   # The API predecessor must still read quarantines without a release decision.
@@ -296,6 +303,7 @@ if "$legacy_bridge"; then
 fi
 touch "$FIXTURE_DIR/unavailable-once"
 node scripts/ci/predecessor-scenario.mjs return "$object_id" "$conflict_id"
+api_return_jobs | diff -u "$evidence/api-jobs-before-return.txt" -
 if "$legacy_bridge"; then
   test "$(pending_job)" = "$queued_job"
   row_provenance return-restore > "$evidence/provenance-return.json"
@@ -341,12 +349,12 @@ test "$(sql 'select count(*) from ouf_udp.lake_object where copy_no>0')" = 1
 test "$(sql "select count(*) from ouf_udp.source_binding b join ouf_udp.urban_object u using(urban_object_id)
   where u.status='ACTIVE' and u.canonical_key='ci-reused' and b.source_object_id in ('ci-reused','ci-new-binding')")" = 2
 expected_succeeded=7
-if "$legacy_bridge"; then expected_succeeded=9; fi
+if "$legacy_bridge"; then expected_succeeded=10; fi
 test "$(sql 'select count(*) from ouf_udp.materialization_observation')" = "$expected_succeeded"
 test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCEEDED'")" = "$expected_succeeded"
 history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
-if ! "$legacy_bridge"; then admit_api_during_return; fi
+admit_api_during_return
 stop
 if "$legacy_bridge"; then
   start "$candidate" "$CANDIDATE_SCHEMA" 3600000 3600000
@@ -382,13 +390,6 @@ if "$legacy_bridge"; then
       and b.handoff_id=replace(a.handoff_id,'candidate-','resumed-')")" = 2
   history | diff -u "$evidence/flyway-candidate.txt" -
   echo 'PASS: RC3 ROW isolation, pre-RAW rejection, governed lineage and replay, V39 governed backfill and category isolation' >> "$evidence/result.txt"
-  # Finish the coverage proof before creating API objects in the same scope.
-  stop
-  start "$candidate" "$CANDIDATE_SCHEMA" 3600000 3600000
-  node scripts/ci/predecessor-scenario.mjs pending
-  stop
-  start "$PREDECESSOR" "$CANDIDATE_SCHEMA"
-  admit_api_during_return
   stop
 fi
 start "$candidate" "$CANDIDATE_SCHEMA"

@@ -3,11 +3,14 @@ package it.comune.trieste.ouf.udp;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 import it.comune.trieste.ouf.authorization.TestAuthorization;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.server.ResponseStatusException;
 
 /** ouf.delta-position.v1 §14: outcome reads are reserved to the configured Ingestion workload. */
@@ -20,6 +23,27 @@ class HandoffOutcomeApiTest {
     return request;
   }
   private HandoffApi api(String workload){return new HandoffApi(service,new RuntimeIntakeAuthorization("tenant-a",workload),conflicts);}
+
+  @Test void legacyHandoffNamedOutcomesAndTheFeedHaveDistinctRoutes() throws Exception {
+    var mvc=MockMvcBuilders.standaloneSetup(api("ingestion")).build();
+    when(service.handoff("outcomes")).thenReturn(Map.of("source_id","roads","ingestion_run_id","run-1",
+        "receipt_ref","udp://handoffs/outcomes","state","DURABLE"));
+    when(service.outcomes("tenant-a","roads","run-1",0,100))
+        .thenReturn(Map.of("schema","ouf.udp-handoff-outcomes.v1","items",List.of()));
+
+    mvc.perform(get("/api/internal/v1/handoffs/outcomes").with(request->{
+      TestAuthorization.bind(request,"other-service","SERVICE",Set.of("udp.candidate.write"));
+      return request;
+    })).andExpect(status().isOk()).andExpect(jsonPath("$.receipt_ref").value("udp://handoffs/outcomes"));
+
+    mvc.perform(get("/api/internal/v1/handoff-outcomes").param("sourceId","roads").param("ingestionRunId","run-1")
+        .with(request->{
+          TestAuthorization.bind(request,"ingestion","SERVICE",Set.of("udp.candidate.write"));
+          return request;
+        })).andExpect(status().isOk()).andExpect(jsonPath("$.schema").value("ouf.udp-handoff-outcomes.v1"));
+    verify(service).handoff("outcomes");
+    verify(service).outcomes("tenant-a","roads","run-1",0,100);
+  }
 
   @Test void pageIsServedOnlyToTheIngestionWorkloadOfTheTenant(){
     when(service.outcomes("tenant-a","roads","run-1",0,100)).thenReturn(Map.of("items",List.of()));

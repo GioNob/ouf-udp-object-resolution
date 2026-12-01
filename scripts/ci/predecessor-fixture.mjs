@@ -87,10 +87,20 @@ function publish(publication) {
 writeFileSync(join(directory, 'contract-refs.json'), JSON.stringify(publish(bundle)));
 writeFileSync(join(directory, 'wrong-target-ref'), publish(wrongTargetBundle).bundleRef);
 
+function categoryMapping(scope) {
+  const category = scope === 'legacy' ? undefined : {schemeIri: 'urn:ci:categories', conceptIri: 'urn:ci:' + scope};
+  return {...bundle.semanticMapping, targetClasses: [{classIri: binding.semanticId, category}]};
+}
+const {checksum: _, ...basePublication} = bundle;
+function publishCategory(scope, semanticMapping) {
+  return publish({...basePublication, bundleId: 'ci-publication-' + scope, semanticMapping});
+}
+// V39's identity preflight indexes the uncategorized scope independently of the API jobs.
+writeFileSync(join(directory, 'api-contract-refs.json'), JSON.stringify(publishCategory('api', categoryMapping('api'))));
+
 const identity = {};
 for (const scope of ['legacy', 'kiosk', 'sensor']) {
-  const category = scope === 'legacy' ? undefined : {schemeIri: 'urn:ci:categories', conceptIri: 'urn:ci:' + scope};
-  const semanticMapping = {...bundle.semanticMapping, targetClasses: [{classIri: binding.semanticId, category}]};
+  const semanticMapping = categoryMapping(scope);
   const policyRef = 'policy://ci/governed';
   const governedIdentity = {ref: policyRef, version: '1', tenantId: tenant, canonicalClass: binding.semanticId,
     sourceId: sourceType.sourceId, maxCandidates: 10, allowAutoNew: false,
@@ -101,10 +111,7 @@ for (const scope of ['legacy', 'kiosk', 'sensor']) {
   const configuration = {semanticMapping, extractionProfile: {runtime: {udp: {materialization,
     resolution: {strategyId: 'GOVERNED_IDENTITY', strategyVersion: '1', policyRef, governedIdentity}}}}};
   identity[scope] = {preflight: {sourceId: sourceType.sourceId, configurationHash: checksum(configuration), configuration}};
-  if (category) {
-    const {checksum: _, ...base} = bundle;
-    identity[scope].refs = publish({...base, bundleId: 'ci-publication-' + scope, semanticMapping});
-  }
+  if (scope !== 'legacy') identity[scope].refs = publishCategory(scope, semanticMapping);
 }
 writeFileSync(join(directory, 'identity.json'), JSON.stringify(identity));
 

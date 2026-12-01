@@ -11,6 +11,8 @@ const legacyBridge = predecessorSchema === '39';
 const bearer = readFileSync(join(directory, 'bearer'), 'utf8');
 const human = readFileSync(join(directory, 'human-bearer'), 'utf8');
 const refs = JSON.parse(readFileSync(join(directory, 'contract-refs.json')));
+const apiRefs = legacyBridge ? JSON.parse(readFileSync(join(directory, 'api-contract-refs.json'))) : refs;
+const apiOptions = {observation: true, contractRefs: apiRefs};
 const identity = JSON.parse(readFileSync(join(directory, 'identity.json')));
 const template = JSON.parse(readFileSync('src/test/resources/pairwise/ingestion-to-udp-relationship-handoff.json'));
 const lake = '/api/internal/v1/lake/objects';
@@ -190,10 +192,9 @@ switch (phase) {
         await materializeCategory(scope, 'candidate-' + scope);
         state.categoryProofs[scope] = await preflight(scope, 1);
       }
-    } else {
-      state.api = await materialize('candidate-api', 'first', 'api-row', 'api-row', {observation: true});
-      assert.equal((await api(handoffs + '/candidate-api')).outcome, 'APPLIED');
     }
+    state.api = await materialize('candidate-api', 'first', 'api-row', 'api-row', apiOptions);
+    assert.equal((await api(handoffs + '/candidate-api')).outcome, 'APPLIED');
     break;
   case 'reject-row':
     await rejectInvalidRows();
@@ -211,14 +212,14 @@ switch (phase) {
     break;
   }
   case 'pending':
-    state.pendingApi = await submit('pending-api', 'second', 'pending-row', 'pending-row', {observation: true});
+    state.pendingApi = await submit('pending-api', 'second', 'pending-row', 'pending-row', apiOptions);
     if (predecessorSchema === '44') {
       await submit('return-epoch-quarantine', 'next', 'api-row', 'api-row', {observation: true});
       await submit('return-conflict-quarantine', 'discordant', 'api-row', 'api-row', {observation: true});
     }
     break;
   case 'admit':
-    state.admitted = await submit('return-api', 'third', 'return-row', 'return-row', {observation: true});
+    state.admitted = await submit('return-api', 'third', 'return-row', 'return-row', apiOptions);
     assert.equal(await checkProcessed(state.admitted), false);
     break;
   case 'resume-api':
@@ -235,11 +236,9 @@ switch (phase) {
     }
     assert.equal(await checkProcessed(state.changed), true);
     assert.equal(await checkProcessed(state.restored), true);
-    if (!legacyBridge) {
-      await retry(state.api);
-      await retry(state.pendingApi);
-      assert.equal(await checkProcessed(state.pendingApi), false);
-    }
+    await retry(state.api);
+    await retry(state.pendingApi);
+    assert.equal(await checkProcessed(state.pendingApi), false);
     if (legacyBridge) {
       const token = readFileSync(join(directory, 'bearer-review'), 'utf8');
       const review = await api('/api/udp/v1/governance/properties/conflicts/' + conflictId, undefined, {token});

@@ -11,6 +11,7 @@ import org.springframework.web.util.UriComponentsBuilder;
 @RestController
 public class HandoffApi {
   static final String LEGACY_PATH = "/api/internal/v1/handoffs";
+  static final String OUTCOMES_PATH = "/api/internal/v1/handoff-outcomes";
   static final String ROW_V1_PATH = "/rc3/row/v1/handoff";
 
   private final HandoffIntakeService service;
@@ -64,7 +65,7 @@ public class HandoffApi {
     return response.body(Map.of("code",failure.getMessage(),"message",
         failure.retryable()?"Il bundle approvato è temporaneamente indisponibile.":"Impossibile verificare il bundle approvato."));
   }
-  @GetMapping(LEGACY_PATH+"/outcomes") Map<String,Object> outcomes(@RequestParam String sourceId,@RequestParam String ingestionRunId,
+  @GetMapping(OUTCOMES_PATH) Map<String,Object> outcomes(@RequestParam String sourceId,@RequestParam String ingestionRunId,
       @RequestParam(defaultValue="0") long after,@RequestParam(defaultValue="100") int limit,HttpServletRequest request){
     if(sourceId.isBlank() || ingestionRunId.isBlank() || after<0 || limit<1 || limit>200)
       throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST,"UDP_OUTCOME_PAGE_INVALID");

@@ -40,7 +40,7 @@ Il worker pubblicato (`PublishedResolutionLoop`) valuta l'osservazione **prima**
 
 ## Esiti per handoff (§14)
 - `GET /api/internal/v1/handoffs/{handoffId}`: `outcome` solo quando definitivo.
-- `GET /api/internal/v1/handoffs/outcomes?sourceId=&ingestionRunId=&after=&limit=`: pagina `ouf.udp-handoff-outcomes.v1`, `limit` 1–200, ordinata per `position`.
+- `GET /api/internal/v1/handoff-outcomes?sourceId=&ingestionRunId=&after=&limit=`: pagina `ouf.udp-handoff-outcomes.v1`, `limit` 1–200, ordinata per `position`.
 - Autorizzazione: `SERVICE` del tenant con `udp.candidate.write` sullo scope sorgente e run, e principal = `ouf.udp.ingestion-workload`.
 
 ## D-080 e ritorno al predecessore
