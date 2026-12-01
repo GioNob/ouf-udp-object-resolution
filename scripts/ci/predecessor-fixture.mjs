@@ -10,18 +10,22 @@ const tenant = 'tenant-ci';
 const subject = 'ci-ingestion';
 const capabilities = ['datalake.write', 'udp.candidate.write', 'urban.object.read', 'urban.object.history.read',
   'lineage.property.read', 'lineage.source.read', 'resolution.issue.read'];
+const reviewer = 'ci-identity-reviewer';
+const preflightCapability = 'urban.identity.preflight';
 const now = Math.floor(Date.now() / 1000);
 const {privateKey, publicKey} = generateKeyPairSync('rsa', {modulusLength: 2048});
 const jwk = {...publicKey.export({format: 'jwk'}), kid: randomUUID(), alg: 'RS256', use: 'sig'};
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 const claims = {iss: issuer, aud: 'udp-ci', iat: now, exp: now + 3600, sub: subject,
   client_id: subject, tenant_id: tenant, ouf_actor_type: 'SERVICE', acr: '1', scope: capabilities.join(' ')};
-function writeBearer(file, scope, actor = subject) {
+function writeBearer(file, scope, actor = subject, extraClaims = {}) {
   const signed = encode({alg: 'RS256', kid: jwk.kid}) + '.' +
-    encode({...claims, sub: actor, client_id: actor, scope: scope.join(' ')});
+    encode({...claims, sub: actor, client_id: actor, scope: scope.join(' '), ...extraClaims});
   writeFileSync(join(directory, file), signed + '.' + sign('RSA-SHA256', Buffer.from(signed), privateKey).toString('base64url'), {mode: 0o600});
 }
 writeBearer('bearer', capabilities);
+writeBearer('human-bearer', [preflightCapability], reviewer,
+  {client_id: subject, ouf_actor_type: 'HUMAN', auth_time: now});
 writeBearer('bearer-review', ['urban.object.read', 'resolution.issue.read']);
 const publicReader = 'ci-public-lineage';
 const otherSourceReader = 'ci-no-source';
@@ -43,6 +47,9 @@ const policy = {bundleId: 'return-fixture', version: 1, publishedAt: now,
     grant('lineage.source.read', publicReader, {resourceAttributes: {sourceRef: sourceType.sourceId}, allowedDataLabels: ['OPEN']}),
     grant('lineage.property.read', otherSourceReader),
     grant('lineage.source.read', otherSourceReader, {resourceAttributes: {sourceRef: 'different-source'}})]};
+policy.capabilities.push({capabilityId: preflightCapability, operation: 'EXECUTE',
+  requiredScope: preflightCapability, allowedActors: ['HUMAN']});
+policy.grants.push(grant(preflightCapability, reviewer));
 writeFileSync(join(directory, 'policy.json'), JSON.stringify(policy), {mode: 0o444});
 const gatewayToken = randomBytes(32).toString('hex');
 writeFileSync(join(directory, 'gateway-token'), gatewayToken, {mode: 0o444});
@@ -69,15 +76,37 @@ function sorted(value) {
 const wrongTargetBundle = structuredClone(bundle);
 wrongTargetBundle.bundleVersion = '2';
 wrongTargetBundle.provenanceMappings[0].target = 'name';
-function pin(publication) {
-  publication.checksum = 'sha256:' + createHash('sha256').update(JSON.stringify(sorted(publication))).digest('hex');
-  return [publication.bundleId, publication.bundleVersion, publication.checksum].join(':');
+const checksum = value => 'sha256:' + createHash('sha256').update(JSON.stringify(sorted(value))).digest('hex');
+const publications = new Map();
+function publish(publication) {
+  publication.checksum = checksum(publication);
+  const bundleRef = [publication.bundleId, publication.bundleVersion, publication.checksum].join(':');
+  publications.set(bundleRef, publication);
+  return {...execution, bundleRef};
 }
-const bundleRef = pin(bundle);
-const wrongTargetRef = pin(wrongTargetBundle);
-const publications = new Map([[bundleRef, bundle], [wrongTargetRef, wrongTargetBundle]]);
-writeFileSync(join(directory, 'contract-refs.json'), JSON.stringify({...execution, bundleRef}));
-writeFileSync(join(directory, 'wrong-target-ref'), wrongTargetRef);
+writeFileSync(join(directory, 'contract-refs.json'), JSON.stringify(publish(bundle)));
+writeFileSync(join(directory, 'wrong-target-ref'), publish(wrongTargetBundle).bundleRef);
+
+const identity = {};
+for (const scope of ['legacy', 'kiosk', 'sensor']) {
+  const category = scope === 'legacy' ? undefined : {schemeIri: 'urn:ci:categories', conceptIri: 'urn:ci:' + scope};
+  const semanticMapping = {...bundle.semanticMapping, targetClasses: [{classIri: binding.semanticId, category}]};
+  const policyRef = 'policy://ci/governed';
+  const governedIdentity = {ref: policyRef, version: '1', tenantId: tenant, canonicalClass: binding.semanticId,
+    sourceId: sourceType.sourceId, maxCandidates: 10, allowAutoNew: false,
+    signals: [{id: 'name', semanticRef: 'name@' + execution.semanticPublicationSetRef,
+      comparator: 'TEXT_V1', excludesOnDisagreement: false, uniqueWithinScope: false,
+      assertionRef: 'assertion://ci/name'}],
+    sufficientRules: [{id: 'name', signalIds: ['name'], assertionRef: 'assertion://ci/rule'}]};
+  const configuration = {semanticMapping, extractionProfile: {runtime: {udp: {materialization,
+    resolution: {strategyId: 'GOVERNED_IDENTITY', strategyVersion: '1', policyRef, governedIdentity}}}}};
+  identity[scope] = {preflight: {sourceId: sourceType.sourceId, configurationHash: checksum(configuration), configuration}};
+  if (category) {
+    const {checksum: _, ...base} = bundle;
+    identity[scope].refs = publish({...base, bundleId: 'ci-publication-' + scope, semanticMapping});
+  }
+}
+writeFileSync(join(directory, 'identity.json'), JSON.stringify(identity));
 
 const tupleKeys = ['semanticId', 'revisionId', 'publicationSetId'];
 const compact = {semantic_id: binding.semanticId, semantic_version: binding.semanticVersion,

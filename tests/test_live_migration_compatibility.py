@@ -19,7 +19,6 @@ class LiveMigrationCompatibilityTest(unittest.TestCase):
             command = [sys.executable, str(fixture / script)]
 
             v40 = fixture / migration_dir / "V40__identity_category_scope.sql"
-            v40.touch(exist_ok=True)
             complete = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(complete.returncode, 0, complete.stderr)
 

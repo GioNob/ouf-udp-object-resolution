@@ -143,7 +143,7 @@ public class MaterializationRecoveryService {
                          where r.urban_object_id=o.urban_object_id and r.bundle_ref=:bundle and d.handoff_id=b.first_handoff_id
                            and (jsonb_exists(d.evidence_refs,'scope:canonical-type:'||o.canonical_type)
                                 or d.evidence_refs->0->>'canonicalClass'=o.canonical_type)) same_profile
-        from ouf_udp.source_binding b join ouf_udp.urban_object o using(urban_object_id)
+        from ouf_udp.source_binding b join ouf_udp.urban_object_record o using(urban_object_id)
         where b.source_id=:s and b.type_code=:t and b.source_object_id=:o
         """+(lock?" for update of b,o":""))
         .param("bundle",row.get("bundle_ref"),java.sql.Types.VARCHAR)

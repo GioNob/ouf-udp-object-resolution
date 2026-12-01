@@ -18,7 +18,7 @@ public class ObjectResolutionService {
     return resolve(handoffId,payload,profile,null);
   }
   @Transactional public Decision resolve(String handoffId,Map<String,Object> payload,UdpPorts.ResolutionProfile profile,GovernedCrsTransform.Result geometry){
-    identityScope.acquire(tenant==null||tenant.isBlank()?"default":tenant,profile.canonicalType());
+    identityScope.acquire(effectiveTenant(),profile.canonicalType(),profile.categoryIri());
     Map<String,Object> source=HandoffIntakeService.object(payload,"sourceIdentity"),canonical=HandoffIntakeService.object(payload,"canonicalPayload");
     GovernedIdentityScopeLock.lockBinding(db,source.get("sourceId"),source.get("typeCode"),source.get("sourceObjectId"));
     Map<String,Object> refresh=null;
@@ -42,11 +42,12 @@ public class ObjectResolutionService {
       refresh=previous;
     }
     if(canonical==null)return rejected(handoffId,profile,"UDP_CANONICAL_PAYLOAD_REQUIRED");
-    List<Map<String,Object>> bound=db.sql("select b.urban_object_id,b.state binding_state,u.tenant_id,u.canonical_type,u.status from ouf_udp.source_binding b join ouf_udp.urban_object u on u.urban_object_id=b.urban_object_id where b.source_id=:s and b.type_code=:t and b.source_object_id=:o for update of b,u")
+    List<Map<String,Object>> bound=db.sql("select b.urban_object_id,b.state binding_state,u.tenant_id,u.canonical_type,u.category_iri,u.status from ouf_udp.source_binding b join ouf_udp.urban_object_record u on u.urban_object_id=b.urban_object_id where b.source_id=:s and b.type_code=:t and b.source_object_id=:o for update of b,u")
       .param("s",HandoffIntakeService.text(source,"sourceId")).param("t",HandoffIntakeService.text(source,"typeCode")).param("o",HandoffIntakeService.text(source,"sourceObjectId")).query().listOfRows();
     if(bound.size()==1){
       var existing=bound.getFirst();
       boolean active="ACTIVE".equals(existing.get("binding_state"))&&scopeMatches(existing,profile);
+      if(active&&!Objects.equals(profile.categoryIri(),existing.get("category_iri")))throw IdentityCategory.drift();
       if(refresh!=null&&(active||!"UNRESOLVED".equals(existing.get("binding_state"))||createApproved))
         return refreshed(refresh,active?"ACTIVE_SOURCE_BINDING":"UDP_SOURCE_BINDING_SCOPE_MISMATCH",
             active?List.of((UUID)existing.get("urban_object_id")):List.of(),scopeEvidence(handoffId,profile,"validation://binding"));
@@ -58,12 +59,21 @@ public class ObjectResolutionService {
       }
     }
     String canonicalKey=value(canonical,profile.canonicalKeyProperty()),matchKey=value(canonical,profile.matchProperty());
-    var keyQuery=db.sql("""
-        select urban_object_id,canonical_key,match_key from ouf_udp.urban_object
-        where tenant_id=:tenant and canonical_type=:type and status='ACTIVE'
-          and (match_key=:match or canonical_key=:key) order by urban_object_id
-        """+(profile.weighted()==null?"":" limit :limit")+" for update").param("tenant",effectiveTenant()).param("type",profile.canonicalType())
+    boolean categorized=profile.categoryIri()!=null;
+    String candidateSql=categorized?"""
+        select urban_object_id,category_canonical_key canonical_key,category_match_key match_key
+        from ouf_udp.urban_object_record
+        where tenant_id=:tenant and canonical_type=:type and category_iri=:category and status='ACTIVE'
+          and (category_match_key=:match or category_canonical_key=:key)
+        """:"""
+        select urban_object_id,canonical_key,match_key from ouf_udp.urban_object_record
+        where tenant_id=:tenant and canonical_type=:type and category_iri is null and status='ACTIVE'
+          and (match_key=:match or canonical_key=:key)
+        """;
+    var keyQuery=db.sql(candidateSql+" order by urban_object_id"
+        +(profile.weighted()==null?"":" limit :limit")+" for update").param("tenant",effectiveTenant()).param("type",profile.canonicalType())
         .param("match",matchKey,java.sql.Types.VARCHAR).param("key",canonicalKey,java.sql.Types.VARCHAR);
+    if(categorized)keyQuery.param("category",profile.categoryIri());
     if(profile.weighted()!=null)keyQuery.param("limit",profile.weighted().maxCandidates()+1);
     var keys=keyQuery.query().listOfRows();
     List<UUID> candidates=keys.stream().map(row->(UUID)row.get("urban_object_id")).toList();
@@ -96,11 +106,18 @@ public class ObjectResolutionService {
     UUID target=candidates.size()==1?candidates.getFirst():null;
     if(reviewReason==null&&target==null){
       target=UUID.randomUUID();
-      int inserted=db.sql("""
-          insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type,canonical_key,match_key)
+      String insertSql=categorized?"""
+          insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type,category_iri,category_canonical_key,category_match_key)
+          values(:id,:tenant,:type,:category,:key,:match)
+          on conflict (tenant_id,canonical_type,category_iri,category_canonical_key) where status='ACTIVE' do nothing
+          """:"""
+          insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type,canonical_key,match_key)
           values(:id,:tenant,:type,:key,:match)
           on conflict (tenant_id,canonical_type,canonical_key) where status='ACTIVE' do nothing
-          """).param("id",target).param("tenant",effectiveTenant()).param("type",profile.canonicalType())
+          """;
+      var insert=db.sql(insertSql);
+      if(categorized)insert.param("category",profile.categoryIri());
+      int inserted=insert.param("id",target).param("tenant",effectiveTenant()).param("type",profile.canonicalType())
           .param("key",canonicalKey,java.sql.Types.VARCHAR).param("match",matchKey,java.sql.Types.VARCHAR).update();
       if(inserted==0){
         reviewReason="UDP_RESOLUTION_KEY_CONFLICT";
@@ -130,7 +147,11 @@ public class ObjectResolutionService {
     return effectiveTenant().equals(object.get("tenant_id"))&&profile.canonicalType().equals(object.get("canonical_type"))&&"ACTIVE".equals(object.get("status"));
   }
   private boolean inScope(UUID target,UdpPorts.ResolutionProfile profile){
-    return db.sql("select tenant_id,canonical_type,status from ouf_udp.urban_object where urban_object_id=:u for update").param("u",target).query().listOfRows().stream().anyMatch(v->scopeMatches(v,profile));
+    return db.sql("select tenant_id,canonical_type,category_iri,status from ouf_udp.urban_object_record where urban_object_id=:u for update").param("u",target).query().listOfRows().stream().anyMatch(v->{
+      if(!scopeMatches(v,profile))return false;
+      if(!Objects.equals(profile.categoryIri(),v.get("category_iri")))throw IdentityCategory.drift();
+      return true;
+    });
   }
   private Decision bindingReview(String handoff,UdpPorts.ResolutionProfile profile){
     List<String> evidence=scopeEvidence(handoff,profile,"validation://UDP_SOURCE_BINDING_SCOPE_MISMATCH");
@@ -138,7 +159,11 @@ public class ObjectResolutionService {
     db.sql("insert into ouf_udp.resolution_issue(issue_id,resolution_decision_id,handoff_id,reason_code,candidate_refs,evidence_refs,tenant_id) values(gen_random_uuid(),:d,:h,'UDP_SOURCE_BINDING_SCOPE_MISMATCH','[]'::jsonb,cast(:e as jsonb),:tenant)").param("d",id).param("h",handoff).param("e",write(evidence)).param("tenant",effectiveTenant()).update();
     return new Decision("REVIEW_REQUIRED",null,false);
   }
-  private List<String> scopeEvidence(String handoff,UdpPorts.ResolutionProfile p,String reason){return List.of("handoff://"+handoff,reason,"scope:tenant:"+effectiveTenant(),"scope:canonical-type:"+p.canonicalType());}
+  private List<String> scopeEvidence(String handoff,UdpPorts.ResolutionProfile p,String reason){
+    List<String> refs=new ArrayList<>(List.of("handoff://"+handoff,reason,"scope:tenant:"+effectiveTenant(),"scope:canonical-type:"+p.canonicalType()));
+    if(p.categoryIri()!=null)refs.add("scope:category:"+p.categoryIri());
+    return refs;
+  }
   private Decision rejected(String handoff,UdpPorts.ResolutionProfile p,String reason){decision(handoff,"REJECTED",null,p,List.of("validation://"+reason),null);return new Decision("REJECTED",null,false);}
   private UUID decision(String handoff,String outcome,UUID target,UdpPorts.ResolutionProfile p,List<String> evidence,Double confidence){return decision(handoff,outcome,target,p,evidence,confidence,null);}
   private UUID decision(String handoff,String outcome,UUID target,UdpPorts.ResolutionProfile p,List<String> evidence,Double confidence,WeightedIdentity.Outcome scored){UUID id=UUID.randomUUID();var spec=db.sql("insert into ouf_udp.resolution_decision(resolution_decision_id,handoff_id,candidate_ref,outcome,target_urban_object_id,strategy_id,strategy_version,evidence_refs,confidence,decided_by,policy_ref,score_evidence) values(:i,:h,:c,:o,:u,:s,:v,cast(:e as jsonb),:f,'SERVICE_IDENTITY',:p,cast(:score as jsonb))").param("i",id).param("h",handoff).param("c","handoff://"+handoff).param("o",outcome).param("u",target,java.sql.Types.OTHER).param("s",p.strategyId()).param("v",p.strategyVersion()).param("e",write(evidence)).param("f",confidence,java.sql.Types.NUMERIC).param("p",p.policyRef()).param("score",scored==null?null:write(scored),java.sql.Types.VARCHAR);spec.update();return id;}
