@@ -16,7 +16,7 @@ class CanonicalMaterializerRuntimeTest {
   private final UdpPorts.ResolutionProfile resolutionProfile=new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://resolution/1","ouf:Road","code","code");
   private final UdpPorts.MaterializationProfile authorityProfile=new UdpPorts.MaterializationProfile("policy://authority/1",List.of(new UdpPorts.PropertyRule("name","ouf:name","string","OPEN",List.of("registry","survey")),new UdpPorts.PropertyRule("surface","ouf:surface","number","RESTRICTED",List.of("survey","registry"))));
 
-  @BeforeEach void clean(){db.sql("truncate table ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
+  @BeforeEach void clean(){db.sql("truncate table ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
 
   @Test void createsImmutableRevisionWithPropertyLabelsAndFullProvenance(){Fixture f=resolved("h-1","registry","r-1","R1","Via Roma",42);var result=materializer.materialize("h-1",f.objectId,f.payload,authorityProfile);assertThat(result.materialChange()).isTrue();assertThat(db.sql("select revision from ouf_udp.urban_object where urban_object_id=:u").param("u",f.objectId).query(Long.class).single()).isOne();assertThat(db.sql("select access_label from ouf_udp.property_value where property_iri='ouf:surface'").query(String.class).single()).isEqualTo("RESTRICTED");String provenance=db.sql("select provenance_json::text from ouf_udp.property_contribution where property_iri='ouf:name'").query(String.class).single();assertThat(provenance).contains("lineage-h-1","bundle://road/1","semantic://publication/1","raw://h-1");assertThatThrownBy(()->db.sql("delete from ouf_udp.object_revision where revision_id=:r").param("r",result.revisionId()).update()).hasStackTraceContaining("append-only");}
 
@@ -221,13 +221,14 @@ class CanonicalMaterializerRuntimeTest {
       UUID object=original.objectId();
       UUID canonicalRevision=db.sql("select current_revision_id from ouf_udp.urban_object where urban_object_id=:id")
           .param("id",object).query(UUID.class).single();
-      assertThat(intake.accept(first).duplicate()).isTrue();
+      assertThat(intake.acceptRowV1(first).duplicate()).isTrue();
       assertThat(db.sql("select property_iri from ouf_udp.property_contribution order by property_iri")
           .query(String.class).list()).containsExactly("ouf:name","ouf:surface");
       assertThat(db.sql("""
-          select row_property_provenance->'sourceUrl'->>'scope'
-          from ouf_udp.property_contribution
-          """).query(String.class).list()).containsExactly("ROW","ROW");
+          select concat_ws('/', provenance_json#>>'{propertyProvenance,sourceUrl,scope}',
+            provenance_json#>>'{propertyProvenance,consultedOn,scope}')
+          from ouf_udp.property_contribution_record
+          """).query(String.class).list()).containsExactly("ROW/ROW","ROW/ROW");
       assertThat(db.sql("select canonical_payload::text from ouf_udp.urban_object_current_state")
           .query(String.class).single()).doesNotContain("fonte_struttura","data_consultazione",url,day);
 
@@ -256,14 +257,14 @@ class CanonicalMaterializerRuntimeTest {
       var dateCorrection=editorialHandoff("row-date","3",correctedUrl,correctedDay);
       for(var corrected:List.of(urlCorrection,dateCorrection)) {
         assertThat(acceptAndMaterialize(corrected,approved).objectId()).isEqualTo(object);
-        assertThat(intake.accept(corrected).duplicate()).isTrue();
+        assertThat(intake.acceptRowV1(corrected).duplicate()).isTrue();
         assertThat(materializer.materialize(corrected.get("handoffId").toString(),object,corrected,authorityProfile,
             RowPropertyProvenance.verify(corrected,approved)).duplicate()).isTrue();
       }
       assertThat(db.sql("""
-          select row_property_provenance#>>'{sourceUrl,value}' as url,
-                 row_property_provenance#>>'{consultedOn,value}' as day
-          from ouf_udp.property_contribution where property_iri='ouf:name' order by created_at
+          select provenance_json#>>'{propertyProvenance,sourceUrl,value}' as url,
+                 provenance_json#>>'{propertyProvenance,consultedOn,value}' as day
+          from ouf_udp.property_contribution_record where property_iri='ouf:name' order by created_at
           """).query().listOfRows()).containsExactly(Map.of("url",url,"day",day),
           Map.of("url",correctedUrl,"day",day),Map.of("url",correctedUrl,"day",correctedDay));
       assertThat(db.sql("select revision_id from ouf_udp.object_revision").query(UUID.class).list())
@@ -272,23 +273,23 @@ class CanonicalMaterializerRuntimeTest {
 
       for(var conflict:List.of(editorialHandoff("row-date","3",url,correctedDay),
           editorialHandoff("row-date","3",correctedUrl,day))) {
-        assertThatThrownBy(()->intake.accept(conflict))
+        assertThatThrownBy(()->intake.acceptRowV1(conflict))
             .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
             .hasMessageContaining("409");
       }
       var wrongColumn=editorialHandoff("row-unapproved","4",url,day);
       wrongColumn.put("propertyProvenance",Map.of("version",1,"row",Map.of(
           "sourceUrl",RowPropertyProvenanceTest.field(url,"altra_colonna"))));
-      assertThatThrownBy(()->intake.accept(wrongColumn)).isInstanceOf(RowPropertyProvenance.Failure.class);
+      assertThatThrownBy(()->intake.acceptRowV1(wrongColumn)).isInstanceOf(RowPropertyProvenance.Failure.class);
       var wrongTarget=RowPropertyProvenanceTest.bundle(List.of(
           RowPropertyProvenanceTest.rule("fonte_struttura","SOURCE_URL","ouf:name","RESTRICTED"),
           RowPropertyProvenanceTest.rule("data_consultazione","CONSULTED_ON","ROW","OPEN")));
       org.mockito.Mockito.doAnswer(call->RowPropertyProvenance.verify(call.getArgument(0),wrongTarget))
           .when(publications).resolveProvenance(org.mockito.ArgumentMatchers.anyMap());
-      assertThatThrownBy(()->intake.accept(editorialHandoff("row-wrong-target","4",url,day)))
+      assertThatThrownBy(()->intake.acceptRowV1(editorialHandoff("row-wrong-target","4",url,day)))
           .isInstanceOf(RowPropertyProvenance.Failure.class);
       assertThat(db.sql("select count(*) from ouf_udp.handoff_intake").query(Long.class).single()).isEqualTo(3);
-      assertThat(intake.accept(first).duplicate()).isTrue();
+      assertThat(intake.acceptRowV1(first).duplicate()).isTrue();
       assertThat(db.sql("select payload_json->>'publicationRef' from ouf_udp.handoff_intake where handoff_id='row-first'")
           .query(String.class).single()).isEqualTo(RowPropertyProvenanceTest.REF);
     } finally {
@@ -310,7 +311,7 @@ class CanonicalMaterializerRuntimeTest {
 
   private Fixture acceptAndMaterialize(Map<String,Object> handoff,Map<String,Object> bundle){
     String id=handoff.get("handoffId").toString();
-    assertThat(intake.accept(handoff).duplicate()).isFalse();
+    assertThat(intake.acceptRowV1(handoff).duplicate()).isFalse();
     UUID object=resolution.resolve(id,handoff,resolutionProfile).targetUrbanObjectId();
     materializer.materialize(id,object,handoff,authorityProfile,RowPropertyProvenance.verify(handoff,bundle));
     return new Fixture(object,handoff);

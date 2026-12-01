@@ -103,8 +103,31 @@ verified_type(){
     where handoff_id='return-change' and event_type='MATERIALIZATION_TYPE_VERIFIED'"
 }
 row_provenance(){
-  sql "select row_property_provenance from ouf_udp.property_contribution
+  sql "select provenance_json->'propertyProvenance' from ouf_udp.property_contribution_record
     where handoff_id='$1' and property_iri='name'"
+}
+raw_inventory(){
+  aws --endpoint-url http://127.0.0.1:19000 s3api list-objects-v2 --bucket udp-return-fixture --prefix lake/tenant-ci/raw/ --output json |
+    jq -ce '[(.Contents // [])[] | {Key,ETag,Size,LastModified}] | sort_by(.Key)'
+}
+row_writes(){
+  sql "select 'handoffs',count(*) from ouf_udp.handoff_intake
+    union all select 'jobs',count(*) from ouf_udp.materialization_job
+    union all select 'observations',count(*) from ouf_udp.materialization_observation
+    union all select 'contributions',count(*) from ouf_udp.property_contribution
+    union all select 'handoff_events',count(*) from ouf_udp.handoff_event
+    union all select 'lake_events',count(*) from ouf_udp.lake_object_event
+    union all select 'serving_audit',count(*) from ouf_udp.serving_access_audit
+    union all select 'governance_audit',count(*) from ouf_udp.governance_audit"
+  sql "select lake_object_id,state,state_version,blocking_lineage_refs from ouf_udp.lake_object
+    where tier='RAW' order by lake_object_id"
+  raw_inventory
+}
+assert_safe_rejection_logs(){
+  local marker='ci-editorial-rejection-marker' encoded='%63%69%2d%65%64%69%74%6f%72%69%61%6c%2d%72%65%6a%65%63%74%69%6f%6e%2d%6d%61%72%6b%65%72'
+  local logs
+  logs=$(docker logs udp-return-app 2>&1; docker logs udp-return-pg 2>&1)
+  [[ "$logs" != *"$marker"* && "$logs" != *"$encoded"* ]]
 }
 pending_job(){
   sql "select j.state,j.attempts,j.state_version,h.state,
@@ -132,6 +155,12 @@ docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c 
   "insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type,canonical_key,match_key,status)
    values(gen_random_uuid(),'tenant-ci','ci:Worksite','ci-reused','ci-reused','RETIRED')" >/dev/null
 start "$candidate" "$CANDIDATE_SCHEMA" 1000
+expected_migrations='41|V41__row_provenance_rollback.sql'
+if [[ -f src/main/resources/db/migration/V40__identity_category_scope.sql ]]; then
+  expected_migrations=$'40|V40__identity_category_scope.sql\n'"$expected_migrations"
+fi
+test "$(sql "select version,script from ouf_udp.flyway_schema_history
+  where version in ('40','41') and success order by installed_rank")" = "$expected_migrations"
 for attempt in {1..30}; do
   [[ "$(source_raw return-seed state)" == QUARANTINED ]] && break
   sleep 1
@@ -155,6 +184,9 @@ test "$(source_raw return-restore locator)" != "$seed_key"
 test "$(source_raw return-seed blocking_lineage_refs)" = 1
 test "$(source_raw return-restore blocking_lineage_refs)" = 1
 test "$(row_provenance return-restore | jq -r '.sourceUrl.scope + "/" + .consultedOn.scope')" = ROW/ROW
+test "$(sql "select count(*) from ouf_udp.handoff_intake h,
+  jsonb_object_keys(h.payload_json#>'{propertyProvenance,row}')
+  where h.handoff_id='return-restore' and h.payload_json#>>'{propertyProvenance,version}'='1'")" = 2
 row_provenance return-restore > "$evidence/provenance-candidate.json"
 test "$(sql "select count(*) from ouf_udp.urban_object where tenant_id='tenant-ci' and canonical_type='ci:Worksite' and canonical_key='ci-reused'")" = 2
 copy_lineage > "$evidence/copies-candidate.txt"
@@ -175,12 +207,20 @@ conflict_id=$(docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -
   returning conflict_id")
 test -n "$conflict_id"
 start "$candidate" "$CANDIDATE_SCHEMA" 3600000 3600000
+before_rejection=$(row_writes)
+node scripts/ci/predecessor-scenario.mjs reject-row
+test "$(row_writes)" = "$before_rejection"
+assert_safe_rejection_logs
 node scripts/ci/predecessor-scenario.mjs queue-row
 queued_job=$(pending_job)
 test "$queued_job" = 'ROW_READY|0|0|DURABLE|0'
 stop
 
 start "$PREDECESSOR" "$CANDIDATE_SCHEMA"
+before_rejection=$(row_writes)
+node scripts/ci/predecessor-scenario.mjs return-row-unavailable
+test "$(row_writes)" = "$before_rejection"
+assert_safe_rejection_logs
 touch "$FIXTURE_DIR/unavailable-once"
 node scripts/ci/predecessor-scenario.mjs return "$object_id" "$conflict_id"
 test "$(pending_job)" = "$queued_job"
@@ -213,7 +253,14 @@ history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
 stop
 start "$candidate" "$CANDIDATE_SCHEMA"
+before_replay=$(raw_inventory)
 node scripts/ci/predecessor-scenario.mjs resume-row
+test "$(raw_inventory)" = "$before_replay"
 test "$(row_provenance return-pending-row)" = "$(row_provenance return-restore)"
 test "$(pending_job)" = 'SUCCEEDED|1|2|PROCESSED|1'
-echo 'PASS: A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries' > "$evidence/result.txt"
+test "$(sql "select count(*) from ouf_udp.materialization_observation where handoff_id='return-pending-row'")" = 1
+test "$(sql "select count(*) from ouf_udp.handoff_event where handoff_id='return-pending-row' and event_type='HANDOFF_DURABLE'")" = 1
+pending_object=$(sql "select urban_object_id from ouf_udp.materialization_observation where handoff_id='return-pending-row'")
+node scripts/ci/predecessor-scenario.mjs row-lineage "$pending_object"
+history | diff -u "$evidence/flyway-candidate.txt" -
+echo 'PASS: RC3 ROW isolation, pre-RAW rejection, governed lineage and replay, legacy bridge and Flyway history' > "$evidence/result.txt"

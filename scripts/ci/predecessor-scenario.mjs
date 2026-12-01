@@ -11,13 +11,18 @@ const refs = JSON.parse(readFileSync(join(directory, 'contract-refs.json')));
 const template = JSON.parse(readFileSync('src/test/resources/pairwise/ingestion-to-udp-relationship-handoff.json'));
 const lake = '/api/internal/v1/lake/objects';
 const handoffs = '/api/internal/v1/handoffs';
+const rowHandoffs = '/rc3/row/v1/handoff';
 const file = join(directory, 'receipts.json');
 const state = phase === 'seed' ? {} : JSON.parse(readFileSync(file));
+async function request(path, data, token = bearer) {
+  const headers = {'Content-Type': 'application/json'};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  return fetch('http://127.0.0.1:18080' + path, {
+    method: data ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(10000), headers,
+    body: typeof data === 'string' ? data : data ? JSON.stringify(data) : undefined});
+}
 async function api(path, data, token = bearer) {
-  const response = await fetch('http://127.0.0.1:18080' + path, {
-    method: data ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(10000),
-    headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
-    body: data ? JSON.stringify(data) : undefined});
+  const response = await request(path, data, token);
   assert.equal(response.status, data ? 201 : 200, phase + ' ' + path + ' HTTP ' + response.status);
   return response.json();
 }
@@ -32,7 +37,8 @@ async function checkProcessed(entry) {
 async function retry(entry) {
   const expected = {...entry.receipt, duplicate: true};
   // Both callers replay the same durable request, including its idempotency fields.
-  const [one, two] = await Promise.all([api(handoffs, entry.payload), api(handoffs, entry.payload)]);
+  const route = entry.payload.propertyProvenance ? rowHandoffs : handoffs;
+  const [one, two] = await Promise.all([api(route, entry.payload), api(route, entry.payload)]);
   assert.deepEqual(one, expected);
   assert.deepEqual(two, expected);
   assert.deepEqual(await api(lake, entry.upload), entry.raw);
@@ -62,7 +68,7 @@ async function submit(id, value, code, sourceObjectId, editorialEvidence) {
     payload.publicationRef = refs.bundleRef;
     payload.propertyProvenance = {version: 1, row: editorialEvidence};
   }
-  const receipt = await api(handoffs, payload);
+  const receipt = await api(editorialEvidence ? rowHandoffs : handoffs, payload);
   assert.deepEqual(receipt, {durable: true, duplicate: false, receiptRef: 'udp://handoffs/' + id});
   return {upload, raw, payload, receipt};
 }
@@ -75,6 +81,62 @@ async function waitProcessed(entry) {
 }
 async function materialize(id, value, code = 'ci-row', sourceObjectId = code, editorialEvidence) {
   return waitProcessed(await submit(id, value, code, sourceObjectId, editorialEvidence));
+}
+
+const redactionMarker = 'ci-editorial-rejection-marker';
+const encodedMarker = Array.from(redactionMarker, char => '%' + char.charCodeAt(0).toString(16)).join('');
+function rowProbe(id) {
+  const payload = structuredClone(state.restored.payload);
+  payload.handoffId = id;
+  payload.lineageId = 'lineage-' + id;
+  return payload;
+}
+async function reject(name, path, body, status, code, token = bearer) {
+  const response = await request(path, body, token);
+  assert.equal(response.status, status, name + ' HTTP status');
+  const text = await response.text();
+  assert.ok(!text.includes(redactionMarker) && !text.includes(encodedMarker), name + ' leaked evidence');
+  if (code) assert.equal(JSON.parse(text).code, code, name + ' error code');
+  return response.headers;
+}
+async function rejectInvalidRows() {
+  const invalid = 'UDP_PROPERTY_PROVENANCE_INVALID';
+  const unverified = 'UDP_PROPERTY_PROVENANCE_UNVERIFIED';
+  const wrongTargetRef = readFileSync(join(directory, 'wrong-target-ref'), 'utf8');
+  const variants = [
+    ['version', p => {p.propertyProvenance.version = 2;}, invalid],
+    ['missing-row', p => {delete p.propertyProvenance.row;}, invalid],
+    ['missing-block', p => {delete p.propertyProvenance;}, invalid],
+    ['by-property', p => {p.propertyProvenance.byProperty = {'urn:ci:name': p.propertyProvenance.row};}, invalid],
+    ['unknown-key', p => {p.propertyProvenance.row[redactionMarker] = {};}, invalid],
+    ['invalid-date', p => {p.propertyProvenance.row.consultedOn.value = '2026-02-29';}, invalid],
+    ['malformed-url', p => {p.propertyProvenance.row.sourceUrl.value = 'https://[' + redactionMarker;}, invalid],
+    ['userinfo', p => {p.propertyProvenance.row.sourceUrl.value = 'https://' + redactionMarker + '@example.org/';}, invalid],
+    ['query', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/?authorization_code=' + redactionMarker;}, invalid],
+    ['encoded-query', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/?authorization%255Fcode=' + encodedMarker;}, invalid],
+    ['fragment', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/#access_token=' + redactionMarker;}, invalid],
+    ['encoded-fragment', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/#access%5Ftoken%3D' + encodedMarker;}, invalid],
+    ['unknown-reference', p => {p.publicationRef = p.contractRefs.bundleRef = 'bundle://ci/unknown';}, 'UDP_PUBLICATION_REFERENCE_NOT_FOUND'],
+    ['mismatched-reference', p => {p.publicationRef = 'bundle://ci/other';}, unverified],
+    ['mismatched-column', p => {p.propertyProvenance.row.sourceUrl.sourceField = 'data_consultazione';}, unverified],
+    ['mismatched-target', p => {p.publicationRef = p.contractRefs.bundleRef = wrongTargetRef;}, unverified],
+  ];
+  for (const [name, mutate, code] of variants) {
+    const payload = rowProbe('rejected-' + name);
+    payload.propertyProvenance.row.sourceUrl.value = 'https://example.org/' + redactionMarker;
+    mutate(payload);
+    await reject(name, rowHandoffs, payload, 422, code);
+  }
+  const duplicate = rowProbe('rejected-duplicate');
+  duplicate.propertyProvenance.row.sourceUrl.value = 'https://example.org/' + redactionMarker;
+  const body = JSON.stringify(duplicate).replace('"sourceUrl":{"value":', '"sourceUrl":{"value":"duplicate","value":');
+  await reject('duplicate', rowHandoffs, body, 400, 'UDP_HANDOFF_JSON_INVALID');
+  await reject('row-on-legacy', handoffs, rowProbe('rejected-legacy-route'), 422, 'UDP_PROPERTY_PROVENANCE_ROUTE_REQUIRED');
+  await reject('unauthenticated-row', rowHandoffs, rowProbe('rejected-without-auth'), 401, undefined, '');
+  writeFileSync(join(directory, 'unavailable-once'), '');
+  const headers = await reject('publication-temporarily-unavailable', rowHandoffs, rowProbe('deferred-publication'),
+    503, 'UDP_PUBLICATION_UNAVAILABLE');
+  assert.ok(Number(headers.get('retry-after')) > 0, 'Missing publication Retry-After');
 }
 switch (phase) {
   case 'seed':
@@ -89,10 +151,21 @@ switch (phase) {
     await materialize('return-reused-key', 'original', 'ci-reused');
     await retry(state.changed);
     break;
+  case 'reject-row':
+    await rejectInvalidRows();
+    break;
   case 'queue-row':
     state.pending = await submit('return-pending-row', 'pending', 'ci-pending', 'ci-pending', rowEvidence);
     assert.equal(await checkProcessed(state.pending), false);
     break;
+  case 'return-row-unavailable': {
+    await reject('valid-on-predecessor', rowHandoffs, rowProbe('return-new-row'), 404);
+    const invalid = rowProbe('return-new-invalid-row');
+    invalid.propertyProvenance.row.sourceUrl.value = 'https://example.org/?authorization_code=' + redactionMarker;
+    await reject('invalid-on-predecessor', rowHandoffs, invalid, 404);
+    await reject('replay-on-predecessor', rowHandoffs, state.pending.payload, 404);
+    break;
+  }
   case 'return': {
     assert.equal(await checkProcessed(state.changed), true);
     assert.equal(await checkProcessed(state.restored), true);
@@ -109,8 +182,8 @@ switch (phase) {
     assert.deepEqual(history.map(row => [row.revision_no, row.properties.name]), [[3,'A'],[2,'B'],[1,'A']]);
     assert.equal(new Set(history.map(row => row.revision_id)).size, 3);
     assert.equal(history[0].revision_id, current.revisionId);
-    // Same content as both copies. The bridge must return the candidate's verified UUID.
-    await retry(state.restored);
+    // The RAW upload remains a legacy operation, including the verified copy selected by the candidate.
+    assert.deepEqual(await api(lake, state.restored.upload), state.restored.raw);
     await retry(state.changed);
     const fresh = await materialize('after-return', 'C');
     await retry(fresh);
@@ -120,9 +193,25 @@ switch (phase) {
     assert.equal(await checkProcessed(state.pending), false);
     break;
   }
-  case 'resume-row': {
-    await waitProcessed(state.pending);
-    await retry(state.pending);
+  case 'resume-row':
+    await Promise.all([retry(state.pending), waitProcessed(state.pending)]);
+    await retry(state.restored);
+    break;
+  case 'row-lineage': {
+    const path = '/api/udp/v1/objects/' + objectId + '/properties/name/lineage';
+    const expected = Object.fromEntries(Object.entries(rowEvidence)
+      .map(([key, evidence]) => [key, {...evidence, scope: 'ROW'}]));
+    for (const [file, visible] of [
+      ['bearer', expected],
+      ['bearer-public-lineage', {consultedOn: expected.consultedOn}],
+      ['bearer-no-source', undefined],
+    ]) {
+      const token = readFileSync(join(directory, file), 'utf8');
+      const items = await api(path, undefined, token);
+      assert.equal(items.length, 1);
+      assert.equal(items[0].handoffRef, 'handoff://return-pending-row');
+      assert.deepEqual(items[0].propertyProvenance, visible);
+    }
     break;
   }
   default: throw Error('Unknown rollback phase');

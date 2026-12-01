@@ -11,7 +11,10 @@ import org.springframework.web.filter.OncePerRequestFilter;
 @Component @Order(0)
 public class RuntimeIntakeSizeFilter extends OncePerRequestFilter {
   private static final long LIMIT=10_485_760;
-  @Override protected boolean shouldNotFilter(HttpServletRequest r){return !(r.getRequestURI().equals("/api/internal/v1/handoffs")||r.getRequestURI().equals("/api/internal/v1/lake/objects"));}
+  @Override protected boolean shouldNotFilter(HttpServletRequest request){
+    String path=request.getRequestURI().substring(request.getContextPath().length());
+    return !(path.equals(HandoffApi.LEGACY_PATH)||path.equals(HandoffApi.ROW_V1_PATH)||path.equals("/api/internal/v1/lake/objects"));
+  }
   @Override protected void doFilterInternal(HttpServletRequest request,HttpServletResponse response,FilterChain chain)throws ServletException,IOException{
     if(request.getContentLengthLong()>LIMIT){response.sendError(413);return;}
     chain.doFilter(new HttpServletRequestWrapper(request){

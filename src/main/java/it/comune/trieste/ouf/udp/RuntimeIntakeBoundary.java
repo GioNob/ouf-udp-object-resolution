@@ -15,6 +15,6 @@ public class RuntimeIntakeBoundary implements WebMvcConfigurer {
       String capability=request.getRequestURI().startsWith("/api/internal/v1/lake/")?"datalake.write":"udp.candidate.write";
       authorization.admit(request,capability);
       if(request.getContentLengthLong()>10_485_760)throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.PAYLOAD_TOO_LARGE,"UDP_INTAKE_BODY_LIMIT");return true;
-    }}).addPathPatterns("/api/internal/v1/handoffs","/api/internal/v1/handoffs/**","/api/internal/v1/lake/objects");
+    }}).addPathPatterns(HandoffApi.LEGACY_PATH,HandoffApi.LEGACY_PATH+"/**",HandoffApi.ROW_V1_PATH,"/api/internal/v1/lake/objects");
   }
 }

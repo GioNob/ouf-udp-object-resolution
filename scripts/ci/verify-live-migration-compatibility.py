@@ -18,9 +18,18 @@ for path in files:
         raise SystemExit(f"MIGRATION_VERSION_REUSED={version}")
     versions[version] = path
 
-latest = 40
-if set(versions) != set(range(1, latest + 1)):
+latest = 41
+# F4 can be tested independently from V39. In the integrated train V40 is
+# exclusively the expand/contract migration owned by 78c.
+expected = set(range(1, 40)) | {latest}
+if 40 in versions:
+    expected.add(40)
+    if versions[40].name != "V40__identity_category_scope.sql":
+        raise SystemExit("V40_RESERVED_FOR_78C")
+if set(versions) != expected:
     raise SystemExit("MIGRATION_SEQUENCE_INCOMPLETE")
+if versions[latest].name != "V41__row_provenance_rollback.sql":
+    raise SystemExit("V41_RESERVED_FOR_79C")
 
 # V22 is pinned to the live image 944c2f5. V23–V26 were also checked
 # against the applied flyway_schema_history on 2026-09-29.

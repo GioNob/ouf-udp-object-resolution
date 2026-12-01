@@ -92,7 +92,7 @@ public class UdpIamSecurityConfiguration {
     http.csrf(csrf -> csrf.disable());
     http.sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
     http.authorizeHttpRequests(auth -> auth
-        .requestMatchers("/api/udp/v1/governance/**", "/api/internal/v1/**").authenticated()
+        .requestMatchers("/api/udp/v1/governance/**", "/api/internal/v1/**", HandoffApi.ROW_V1_PATH).authenticated()
         .anyRequest().permitAll());
     http.oauth2ResourceServer(oauth -> oauth.jwt(jwt -> jwt.jwtAuthenticationConverter(udpTrustedJwtConverter)));
     // The servlet API adapter wraps the request and supplies its own principal.

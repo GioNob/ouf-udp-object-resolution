@@ -16,22 +16,37 @@ const jwk = {...publicKey.export({format: 'jwk'}), kid: randomUUID(), alg: 'RS25
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 const claims = {iss: issuer, aud: 'udp-ci', iat: now, exp: now + 3600, sub: subject,
   client_id: subject, tenant_id: tenant, ouf_actor_type: 'SERVICE', acr: '1', scope: capabilities.join(' ')};
-function writeBearer(file, scope) {
-  const signed = encode({alg: 'RS256', kid: jwk.kid}) + '.' + encode({...claims, scope: scope.join(' ')});
+function writeBearer(file, scope, actor = subject) {
+  const signed = encode({alg: 'RS256', kid: jwk.kid}) + '.' +
+    encode({...claims, sub: actor, client_id: actor, scope: scope.join(' ')});
   writeFileSync(join(directory, file), signed + '.' + sign('RSA-SHA256', Buffer.from(signed), privateKey).toString('base64url'), {mode: 0o600});
 }
 writeBearer('bearer', capabilities);
 writeBearer('bearer-review', ['urban.object.read', 'resolution.issue.read']);
+const publicReader = 'ci-public-lineage';
+const otherSourceReader = 'ci-no-source';
+const lineage = ['lineage.property.read', 'lineage.source.read'];
+writeBearer('bearer-public-lineage', lineage, publicReader);
+writeBearer('bearer-no-source', lineage, otherSourceReader);
+
+const sourceType = {sourceId: 'worksites', typeCode: 'WORKSITE'};
+function grant(capabilityId, subjectId, constraints) {
+  return {grantId: 'grant:' + subjectId + ':' + capabilityId, capabilityId,
+    tenantId: tenant, subjectId, validFrom: now - 5, validUntil: now + 3600, constraints};
+}
 
 const policy = {bundleId: 'return-fixture', version: 1, publishedAt: now,
   capabilities: capabilities.map(capabilityId => ({capabilityId, operation: 'EXECUTE', requiredScope: capabilityId, allowedActors: ['SERVICE']})),
-  grants: capabilities.map(capabilityId => ({grantId: 'grant:' + capabilityId, capabilityId,
-    tenantId: tenant, subjectId: subject, validFrom: now - 5, validUntil: now + 3600}))};
+  grants: [...capabilities.map(capabilityId => grant(capabilityId, subject, capabilityId === 'lineage.source.read'
+    ? {resourceAttributes: {sourceRef: sourceType.sourceId}, allowedDataLabels: ['OPEN', 'RESTRICTED']} : undefined)),
+    grant('lineage.property.read', publicReader),
+    grant('lineage.source.read', publicReader, {resourceAttributes: {sourceRef: sourceType.sourceId}, allowedDataLabels: ['OPEN']}),
+    grant('lineage.property.read', otherSourceReader),
+    grant('lineage.source.read', otherSourceReader, {resourceAttributes: {sourceRef: 'different-source'}})]};
 writeFileSync(join(directory, 'policy.json'), JSON.stringify(policy), {mode: 0o444});
 const gatewayToken = randomBytes(32).toString('hex');
 writeFileSync(join(directory, 'gateway-token'), gatewayToken, {mode: 0o444});
 
-const sourceType = {sourceId: 'worksites', typeCode: 'WORKSITE'};
 const binding = {semanticId: 'ci:Worksite', semanticVersion: '1', revisionId: randomUUID(), publicationSetId: randomUUID()};
 const execution = {sourceSchemaRef: 'schema://ci/1', semanticPublicationSetRef: binding.publicationSetId,
   adapterProfileRef: 'adapter://ci/1', mappingRefs: ['mapping://ci/1']};
@@ -51,9 +66,18 @@ function sorted(value) {
   if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])]));
   return value;
 }
-bundle.checksum = 'sha256:' + createHash('sha256').update(JSON.stringify(sorted(bundle))).digest('hex');
-const bundleRef = [bundle.bundleId, bundle.bundleVersion, bundle.checksum].join(':');
+const wrongTargetBundle = structuredClone(bundle);
+wrongTargetBundle.bundleVersion = '2';
+wrongTargetBundle.provenanceMappings[0].target = 'name';
+function pin(publication) {
+  publication.checksum = 'sha256:' + createHash('sha256').update(JSON.stringify(sorted(publication))).digest('hex');
+  return [publication.bundleId, publication.bundleVersion, publication.checksum].join(':');
+}
+const bundleRef = pin(bundle);
+const wrongTargetRef = pin(wrongTargetBundle);
+const publications = new Map([[bundleRef, bundle], [wrongTargetRef, wrongTargetBundle]]);
 writeFileSync(join(directory, 'contract-refs.json'), JSON.stringify({...execution, bundleRef}));
+writeFileSync(join(directory, 'wrong-target-ref'), wrongTargetRef);
 
 const tupleKeys = ['semanticId', 'revisionId', 'publicationSetId'];
 const compact = {semantic_id: binding.semanticId, semantic_version: binding.semanticVersion,
@@ -69,14 +93,15 @@ createServer(async (request, response) => {
     body = {keys: [jwk]};
   } else if (request.headers.authorization !== 'Bearer ' + gatewayToken) {
     response.writeHead(401).end(); return;
-  } else if (url.pathname === '/api/onboarding/v1/runtime/publications/resolve' && url.searchParams.get('bundleRef') === bundleRef) {
+  } else if (url.pathname === '/api/onboarding/v1/runtime/publications/resolve' && publications.has(url.searchParams.get('bundleRef'))) {
     const outage = join(directory, 'unavailable-once');
     if (existsSync(outage)) {
       unlinkSync(outage);
       response.writeHead(429, {'Retry-After': '1'}).end();
       return;
     }
-    body = {tenantId: tenant, sourceId: sourceType.sourceId, checksum: bundle.checksum, bundle};
+    const publication = publications.get(url.searchParams.get('bundleRef'));
+    body = {tenantId: tenant, sourceId: sourceType.sourceId, checksum: publication.checksum, bundle: publication};
   } else if (request.method === 'POST' && url.pathname === '/api/semantic/v1/references:resolve-batch') {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
