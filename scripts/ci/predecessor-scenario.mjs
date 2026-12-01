@@ -6,9 +6,13 @@ import {setTimeout as delay} from 'node:timers/promises';
 
 const [phase, objectId, conflictId] = process.argv.slice(2);
 const directory = process.env.FIXTURE_DIR;
+const predecessorSchema = process.env.PREDECESSOR_SCHEMA;
+const legacyBridge = predecessorSchema === '39';
 const bearer = readFileSync(join(directory, 'bearer'), 'utf8');
 const human = readFileSync(join(directory, 'human-bearer'), 'utf8');
 const refs = JSON.parse(readFileSync(join(directory, 'contract-refs.json')));
+const apiRefs = legacyBridge ? JSON.parse(readFileSync(join(directory, 'api-contract-refs.json'))) : refs;
+const apiOptions = {observation: true, contractRefs: apiRefs};
 const identity = JSON.parse(readFileSync(join(directory, 'identity.json')));
 const template = JSON.parse(readFileSync('src/test/resources/pairwise/ingestion-to-udp-relationship-handoff.json'));
 const lake = '/api/internal/v1/lake/objects';
@@ -36,6 +40,11 @@ async function checkProcessed(entry) {
   assert.ok(!row.failure_code, 'Materialization failure: ' + row.failure_code);
   return row.state === 'PROCESSED';
 }
+async function checkQuarantined(id, reason) {
+  const row = await api(handoffs + '/' + id);
+  assert.equal(row.state, 'QUARANTINED');
+  assert.equal(row.failure_code, reason);
+}
 async function retryHandoff(entry) {
   const expected = {...entry.receipt, duplicate: true};
   // Both callers replay the same durable request, including its idempotency fields.
@@ -51,7 +60,7 @@ async function retry(entry) {
 const rowEvidence = {
   sourceUrl: {value: 'https://example.org/catalogo/scheda', sourceField: 'fonte_struttura'},
   consultedOn: {value: '2026-11-26', sourceField: 'data_consultazione'}};
-async function submit(id, value, code, sourceObjectId, {editorialEvidence, contractRefs = refs} = {}) {
+async function submit(id, value, code, sourceObjectId, {editorialEvidence, contractRefs = refs, observation = false} = {}) {
   const runId = randomUUID();
   const content = Buffer.from(`code,name\n${code},${value}\n`);
   const contentHash = 'sha256:' + createHash('sha256').update(content).digest('hex');
@@ -72,6 +81,11 @@ async function submit(id, value, code, sourceObjectId, {editorialEvidence, contr
   if (editorialEvidence) {
     payload.publicationRef = contractRefs.bundleRef;
     payload.propertyProvenance = {version: 1, row: editorialEvidence};
+  }
+  if (observation) {
+    payload.sourceIdentity.sourceRevision = '1';
+    payload.apiObservation = {schema: 'ouf.api-observation.v1', kind: 'EVENT', epoch: 'one',
+      renderedSchemaVersion: '1', itemSha256: contentHash.slice(7), generation: null, snapshotAt: null};
   }
   const receipt = await api(editorialEvidence ? rowHandoffs : handoffs, payload);
   assert.deepEqual(receipt, {durable: true, duplicate: false, receiptRef: 'udp://handoffs/' + id});
@@ -160,22 +174,27 @@ function materializeCategory(scope, id) {
 }
 switch (phase) {
   case 'seed':
-    state.seed = await materialize('return-seed', 'A');
-    state.seedProof = await preflight('legacy', 1);
+    state.seed = await materialize('return-seed', 'A', 'ci-row', 'ci-row', {observation: legacyBridge});
+    assert.equal((await api(handoffs + '/return-seed')).outcome, undefined);
+    if (legacyBridge) state.seedProof = await preflight('legacy', 1);
     break;
   case 'candidate':
     assert.equal(await checkProcessed(state.seed), true);
     state.changed = await materialize('return-change', 'B');
-    state.restored = await materialize('return-restore', 'A', 'ci-row', 'ci-row', {editorialEvidence: rowEvidence});
+    state.restored = await materialize('return-restore', 'A', 'ci-row', 'ci-row', {editorialEvidence: legacyBridge ? rowEvidence : undefined});
     assert.equal(state.restored.raw.contentHash, state.seed.raw.contentHash);
     assert.notEqual(state.restored.raw.objectRef, state.seed.raw.objectRef);
     await materialize('return-reused-key', 'original', 'ci-reused');
     await retry(state.changed);
-    state.categoryProofs = {};
-    for (const scope of categories) {
-      await materializeCategory(scope, 'candidate-' + scope);
-      state.categoryProofs[scope] = await preflight(scope, 1);
+    if (legacyBridge) {
+      state.categoryProofs = {};
+      for (const scope of categories) {
+        await materializeCategory(scope, 'candidate-' + scope);
+        state.categoryProofs[scope] = await preflight(scope, 1);
+      }
     }
+    state.api = await materialize('candidate-api', 'first', 'api-row', 'api-row', apiOptions);
+    assert.equal((await api(handoffs + '/candidate-api')).outcome, 'APPLIED');
     break;
   case 'reject-row':
     await rejectInvalidRows();
@@ -192,15 +211,42 @@ switch (phase) {
     await reject('replay-on-predecessor', rowHandoffs, state.pending.payload, 404);
     break;
   }
+  case 'pending':
+    state.pendingApi = await submit('pending-api', 'second', 'pending-row', 'pending-row', apiOptions);
+    if (predecessorSchema === '44') {
+      await submit('return-epoch-quarantine', 'next', 'api-row', 'api-row', {observation: true});
+      await submit('return-conflict-quarantine', 'discordant', 'api-row', 'api-row', {observation: true});
+    }
+    break;
+  case 'admit':
+    state.admitted = await submit('return-api', 'third', 'return-row', 'return-row', apiOptions);
+    assert.equal(await checkProcessed(state.admitted), false);
+    break;
+  case 'resume-api':
+    for (const entry of [state.pendingApi, state.admitted]) {
+      await waitProcessed(entry);
+      assert.equal((await api(handoffs + '/' + entry.payload.handoffId)).outcome, 'APPLIED');
+      await retry(entry);
+    }
+    break;
   case 'return': {
+    if (predecessorSchema === '44') {
+      await checkQuarantined('return-epoch-quarantine', 'UDP_SOURCE_EPOCH_CHANGED');
+      await checkQuarantined('return-conflict-quarantine', 'UDP_EVENT_CONFLICT');
+    }
     assert.equal(await checkProcessed(state.changed), true);
     assert.equal(await checkProcessed(state.restored), true);
-    const token = readFileSync(join(directory, 'bearer-review'), 'utf8');
-    const review = await api('/api/udp/v1/governance/properties/conflicts/' + conflictId, undefined, {token});
-    assert.equal(review.candidates.length, 1);
-    assert.equal(review.candidates[0].provenance.handoffRef, 'handoff://return-restore');
-    assert.ok(!JSON.stringify(review).includes(rowEvidence.sourceUrl.value));
-    assert.ok(!JSON.stringify(review).includes(rowEvidence.consultedOn.value));
+    await retry(state.api);
+    await retry(state.pendingApi);
+    assert.equal(await checkProcessed(state.pendingApi), false);
+    if (legacyBridge) {
+      const token = readFileSync(join(directory, 'bearer-review'), 'utf8');
+      const review = await api('/api/udp/v1/governance/properties/conflicts/' + conflictId, undefined, {token});
+      assert.equal(review.candidates.length, 1);
+      assert.equal(review.candidates[0].provenance.handoffRef, 'handoff://return-restore');
+      assert.ok(!JSON.stringify(review).includes(rowEvidence.sourceUrl.value));
+      assert.ok(!JSON.stringify(review).includes(rowEvidence.consultedOn.value));
+    }
     const path = '/api/udp/v1/objects/' + objectId;
     const current = await api(path);
     assert.equal(current.properties.name, 'A');
@@ -218,9 +264,11 @@ switch (phase) {
     assert.equal((await api(path)).properties.name, 'C');
     // A new source binding forces a scoped lookup among the two equal canonical keys.
     await materialize('after-return-key', 'updated', 'ci-reused', 'ci-new-binding');
-    state.legacyProof = await preflight('legacy', 2);
-    assert.notEqual(state.legacyProof.coverageRef, state.seedProof.coverageRef);
-    assert.equal(await checkProcessed(state.pending), false);
+    if (legacyBridge) {
+      state.legacyProof = await preflight('legacy', 2);
+      assert.notEqual(state.legacyProof.coverageRef, state.seedProof.coverageRef);
+      assert.equal(await checkProcessed(state.pending), false);
+    }
     break;
   }
   case 'resume-row':

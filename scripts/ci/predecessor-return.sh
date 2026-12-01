@@ -9,14 +9,32 @@ python3 scripts/ci/verify-live-migration-compatibility.py
 
 evidence=target/predecessor-return
 mkdir -p "$evidence"
+legacy_bridge=false
+[[ "$PREDECESSOR_SCHEMA" != 39 ]] || legacy_bridge=true
+
 build() (
   local sha=$1
   local context
   context=$(mktemp -d)
   trap 'rm -rf -- "$context"' EXIT
   git -c core.autocrlf=false -c core.eol=lf archive "$sha" | tar -xf - -C "$context"
+  local labels=(--label "org.opencontainers.image.revision=$sha")
+  if [[ "$sha" == "$PREDECESSOR" && "$PREDECESSOR_SCHEMA" == 44 ]]; then
+    # The 73e archive has the original colliding V40-V42 names. For the API
+    # predecessor fixture use its binary sources with the train catalog through V44.
+    local migrations=src/main/resources/db/migration
+    rm -f -- "$context/$migrations"/V*__*.sql
+    for sql_file in "$migrations"/V*__*.sql; do
+      local version=${sql_file##*/V}
+      if (( ${version%%__*} <= PREDECESSOR_SCHEMA )); then
+        cp -- "$sql_file" "$context/$migrations/"
+      fi
+    done
+    (cd "$context/$migrations" && sha256sum V*__*.sql) > "$evidence/flyway-v44-fixture.sha256"
+    labels+=(--label org.ouf.ci.fixture.schema=44)
+  fi
   bash scripts/ci/build-module-image.sh "$context" \
-    --label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha"
+    "${labels[@]}" -t "udp-return:$sha"
   test "$(docker image inspect "udp-return:$sha" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$sha"
   docker image inspect "udp-return:$sha" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' >> "$evidence/images.txt"
 )
@@ -74,9 +92,9 @@ start(){
     -e OUF_AUTHORIZATION_BUNDLE_VERSION=1 -e OUF_AUTHORIZATION_BUNDLE_SHA256="$(sha256sum "$FIXTURE_DIR/policy.json" | cut -d' ' -f1)" \
     -v "$FIXTURE_DIR/policy.json:/tmp/policy.json:ro" -v "$FIXTURE_DIR/gateway-token:/tmp/gateway-token:ro" \
     -e OUF_UDP_EXECUTION_ENABLED=true -e OUF_UDP_EXECUTION_GATEWAY_URL=http://127.0.0.1:18083 \
-    -e OUF_UDP_EXECUTION_INITIAL_DELAY_MS="$execution_delay" \
+    -e OUF_UDP_EXECUTION_INITIAL_DELAY_MS="$execution_delay" -e OUF_UDP_INGESTION_WORKLOAD=ci-ingestion \
     -e OUF_UDP_EXECUTION_TOKEN_FILE=/tmp/gateway-token "udp-return:$sha" \
-    '--spring.flyway.ignore-migration-patterns=*:future' >/dev/null
+    '--spring.flyway.ignore-migration-patterns=*:future' "--ouf.udp.execution.initial-delay-ms=$execution_delay" >/dev/null
   for attempt in {1..120}; do
     if curl -fsS http://127.0.0.1:18080/actuator/health/readiness 2>/dev/null | jq -e '.status=="UP"' >/dev/null; then
       test "$(sql "select version from ouf_udp.flyway_schema_history where version is not null and success order by installed_rank desc limit 1")" = "$version"
@@ -136,6 +154,11 @@ pending_job(){
     from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
     where j.handoff_id='return-pending-row'"
 }
+api_return_jobs(){
+  sql "select j.handoff_id,j.state,j.attempts,j.state_version,coalesce(o.outcome,'-')
+    from ouf_udp.materialization_job j left join ouf_udp.api_handoff_outcome o using(handoff_id)
+    where j.handoff_id in ('candidate-api','pending-api') order by j.handoff_id"
+}
 category_objects(){
   sql "select category_iri,urban_object_id from ouf_udp.urban_object_record
     where tenant_id='tenant-ci' and canonical_type='ci:Worksite' and status='ACTIVE'
@@ -148,6 +171,19 @@ identity_lookup(){
     sql "select coalesce(jsonb_agg(to_jsonb(t) order by to_jsonb(t)), '[]'::jsonb)
       from ouf_udp.${prefix}identity_lookup_${table} t where policy_ref='policy://ci/governed'" || return
   done
+}
+
+admit_api_during_return(){
+  test "$(sql "select attempts from ouf_udp.materialization_job where handoff_id='pending-api'")" = 0
+  test "$(sql "select count(*) from ouf_udp.api_handoff_outcome where handoff_id='pending-api'")" = 0
+  node scripts/ci/predecessor-scenario.mjs admit
+  case "$PREDECESSOR_SCHEMA" in
+    39|41) expected_tenant_null=true ;;
+    44) expected_tenant_null=false ;;
+    *) exit 1 ;;
+  esac
+  test "$(sql "select state||':'||attempts||':'||api_semantics||':'||(api_tenant_id is null) from ouf_udp.materialization_job
+    where handoff_id='return-api'")" = "PAUSED:0:true:$expected_tenant_null"
 }
 
 start "$PREDECESSOR" "$PREDECESSOR_SCHEMA"
@@ -169,9 +205,12 @@ docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c 
   "insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type,canonical_key,match_key,status)
    values(gen_random_uuid(),'tenant-ci','ci:Worksite','ci-reused','ci-reused','RETIRED')" >/dev/null
 start "$candidate" "$CANDIDATE_SCHEMA" 1000
-expected_migrations=$'40|V40__identity_category_scope.sql\n41|V41__row_provenance_rollback.sql'
+expected_migrations=$(printf '%s\n' \
+  '40|V40__identity_category_scope.sql' '41|V41__row_provenance_rollback.sql' \
+  '42|V42__api_source_object_state.sql' '43|V43__api_quarantine_decisions.sql' \
+  '44|V44__api_current_conflict_outcomes.sql' '45|V45__api_delta_rev4.sql')
 test "$(sql "select version,script from ouf_udp.flyway_schema_history
-  where version in ('40','41') and success order by installed_rank")" = "$expected_migrations"
+  where version::int between 40 and 45 and success order by installed_rank")" = "$expected_migrations"
 for attempt in {1..30}; do
   [[ "$(source_raw return-seed state)" == QUARANTINED ]] && break
   sleep 1
@@ -194,72 +233,100 @@ test "$(source_raw return-restore state)" = VERIFIED
 test "$(source_raw return-restore locator)" != "$seed_key"
 test "$(source_raw return-seed blocking_lineage_refs)" = 1
 test "$(source_raw return-restore blocking_lineage_refs)" = 1
-test "$(row_provenance return-restore | jq -r '.sourceUrl.scope + "/" + .consultedOn.scope')" = ROW/ROW
-test "$(sql "select count(*) from ouf_udp.handoff_intake h,
-  jsonb_object_keys(h.payload_json#>'{propertyProvenance,row}')
-  where h.handoff_id='return-restore' and h.payload_json#>>'{propertyProvenance,version}'='1'")" = 2
-row_provenance return-restore > "$evidence/provenance-candidate.json"
+if "$legacy_bridge"; then
+  test "$(row_provenance return-restore | jq -r '.sourceUrl.scope + "/" + .consultedOn.scope')" = ROW/ROW
+  test "$(sql "select count(*) from ouf_udp.handoff_intake h,
+    jsonb_object_keys(h.payload_json#>'{propertyProvenance,row}')
+    where h.handoff_id='return-restore' and h.payload_json#>>'{propertyProvenance,version}'='1'")" = 2
+  row_provenance return-restore > "$evidence/provenance-candidate.json"
+fi
 test "$(sql "select count(*) from ouf_udp.urban_object where tenant_id='tenant-ci' and canonical_type='ci:Worksite' and canonical_key='ci-reused'")" = 2
-categorized_objects=$(category_objects)
-test "$(printf '%s\n' "$categorized_objects" | cut -d'|' -f1)" = "$(printf '%s\n' urn:ci:kiosk urn:ci:sensor)"
-test "$(printf '%s\n' "$categorized_objects" | cut -d'|' -f2 | sort -u | wc -l)" = 2
-test "$(sql "select count(*) from ouf_udp.category_identity_lookup_coverage where complete and indexed_objects=1")" = 2
-categorized_lookup=$(identity_lookup category_)
+if "$legacy_bridge"; then
+  categorized_objects=$(category_objects)
+  test "$(printf '%s\n' "$categorized_objects" | cut -d'|' -f1)" = "$(printf '%s\n' urn:ci:kiosk urn:ci:sensor)"
+  test "$(printf '%s\n' "$categorized_objects" | cut -d'|' -f2 | sort -u | wc -l)" = 2
+  test "$(sql "select count(*) from ouf_udp.category_identity_lookup_coverage where complete and indexed_objects=1")" = 2
+  categorized_lookup=$(identity_lookup category_)
+fi
 copy_lineage > "$evidence/copies-candidate.txt"
 head -n 1 "$evidence/copies-candidate.txt" | diff -u "$evidence/copy-quarantined.txt" -
 history > "$evidence/flyway-candidate.txt"
+head -n "$(wc -l < "$evidence/flyway-predecessor.txt")" "$evidence/flyway-candidate.txt" |
+  diff -u "$evidence/flyway-predecessor.txt" -
 stop
 
-# The conflict points at the real candidate contribution. The reviewer only has OPEN/ANONYMOUS.
-conflict_id=$(docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -Atq -c "
-  insert into ouf_udp.property_conflict(conflict_id,urban_object_id,property_iri,
-      contribution_refs,policy_ref,evidence_hash,materialization_profile)
-  select gen_random_uuid(),urban_object_id,property_iri,jsonb_build_array(contribution_id),
-      'policy://ci/authority','ci-property-conflict',
-      '{\"policyRef\":\"policy://ci/authority\",\"bitemporalProperties\":[],\"checkpointInterval\":1,
-        \"properties\":[{\"sourceField\":\"name\",\"propertyIri\":\"name\",\"datatype\":\"string\",
-        \"accessLabel\":\"OPEN\",\"authorityOrder\":[\"worksites\"]}]}'::jsonb
-    from ouf_udp.property_contribution where handoff_id='return-restore' and property_iri='name'
-  returning conflict_id")
-test -n "$conflict_id"
+conflict_id=""
+if "$legacy_bridge"; then
+  # The conflict points at the real candidate contribution. The reviewer only has OPEN/ANONYMOUS.
+  conflict_id=$(docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -Atq -c "
+    insert into ouf_udp.property_conflict(conflict_id,urban_object_id,property_iri,
+        contribution_refs,policy_ref,evidence_hash,materialization_profile)
+    select gen_random_uuid(),urban_object_id,property_iri,jsonb_build_array(contribution_id),
+        'policy://ci/authority','ci-property-conflict',
+        '{\"policyRef\":\"policy://ci/authority\",\"bitemporalProperties\":[],\"checkpointInterval\":1,
+          \"properties\":[{\"sourceField\":\"name\",\"propertyIri\":\"name\",\"datatype\":\"string\",
+          \"accessLabel\":\"OPEN\",\"authorityOrder\":[\"worksites\"]}]}'::jsonb
+      from ouf_udp.property_contribution where handoff_id='return-restore' and property_iri='name'
+    returning conflict_id")
+  test -n "$conflict_id"
+fi
 start "$candidate" "$CANDIDATE_SCHEMA" 3600000 3600000
-before_rejection=$(row_writes)
-node scripts/ci/predecessor-scenario.mjs reject-row
-test "$(row_writes)" = "$before_rejection"
-assert_safe_rejection_logs
-node scripts/ci/predecessor-scenario.mjs queue-row
-queued_job=$(pending_job)
-test "$queued_job" = 'ROW_READY|0|0|DURABLE|0'
+if "$legacy_bridge"; then
+  before_rejection=$(row_writes)
+  node scripts/ci/predecessor-scenario.mjs reject-row
+  test "$(row_writes)" = "$before_rejection"
+  assert_safe_rejection_logs
+  node scripts/ci/predecessor-scenario.mjs queue-row
+  queued_job=$(pending_job)
+  test "$queued_job" = 'ROW_READY|0|0|DURABLE|0'
+fi
+node scripts/ci/predecessor-scenario.mjs pending
+api_return_jobs > "$evidence/api-jobs-before-return.txt"
+cut -d'|' -f1,2,5 "$evidence/api-jobs-before-return.txt" | diff -u <(printf '%s\n' \
+  'candidate-api|SUCCEEDED|APPLIED' 'pending-api|PAUSED|-') -
 stop
+if [[ "$PREDECESSOR_SCHEMA" == 44 ]]; then
+  # The API predecessor must still read quarantines without a release decision.
+  docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c \
+    "update ouf_udp.materialization_job set state='QUARANTINED',state_version=state_version+1,
+     safe_failure_code=case handoff_id when 'return-epoch-quarantine' then 'UDP_SOURCE_EPOCH_CHANGED'
+       else 'UDP_EVENT_CONFLICT' end
+     where handoff_id in ('return-epoch-quarantine','return-conflict-quarantine')" >/dev/null
+fi
 
 start "$PREDECESSOR" "$CANDIDATE_SCHEMA"
-before_rejection=$(row_writes)
-node scripts/ci/predecessor-scenario.mjs return-row-unavailable
-test "$(row_writes)" = "$before_rejection"
-assert_safe_rejection_logs
+if "$legacy_bridge"; then
+  before_rejection=$(row_writes)
+  node scripts/ci/predecessor-scenario.mjs return-row-unavailable
+  test "$(row_writes)" = "$before_rejection"
+  assert_safe_rejection_logs
+fi
 touch "$FIXTURE_DIR/unavailable-once"
 node scripts/ci/predecessor-scenario.mjs return "$object_id" "$conflict_id"
-test "$(pending_job)" = "$queued_job"
-row_provenance return-restore > "$evidence/provenance-return.json"
-diff -u "$evidence/provenance-candidate.json" "$evidence/provenance-return.json"
-test "$(sql "select count(*) from ouf_udp.identity_lookup_coverage where complete and policy_ref='policy://ci/governed' and indexed_objects=2")" = 1
-test "$(sql "select count(*) from ouf_udp.identity_lookup_token where policy_ref='policy://ci/governed'")" = 2
-test "$(sql "select count(*) from ouf_udp.identity_lookup_shape_catalog where policy_ref='policy://ci/governed' and indexed_objects=2")" = 1
-legacy_lookup=$(identity_lookup '')
-test "$(identity_lookup category_)" = "$categorized_lookup"
-node scripts/ci/predecessor-scenario.mjs return-retry
-test "$(identity_lookup '')" = "$legacy_lookup"
-test "$(identity_lookup category_)" = "$categorized_lookup"
-node scripts/ci/predecessor-scenario.mjs return-bound
-test "$(sql "select count(*) from ouf_udp.resolution_decision d
-  join ouf_udp.source_binding b on b.urban_object_id=d.target_urban_object_id
-  join ouf_udp.urban_object_record o on o.urban_object_id=b.urban_object_id
-  join ouf_udp.object_revision r on r.revision_id=o.current_revision_id
-  where d.handoff_id='after-return-bound' and d.strategy_id='ATTRIBUTE_EXACT' and d.outcome='MATCH'
-    and b.first_handoff_id='candidate-kiosk' and b.state='ACTIVE' and o.category_iri='urn:ci:kiosk'
-    and r.source_handoff_id=d.handoff_id")" = 1
-test "$(identity_lookup '')" = "$legacy_lookup"
-test "$(sql "select category_iri from ouf_udp.category_identity_lookup_coverage where complete")" = urn:ci:sensor
+api_return_jobs | diff -u "$evidence/api-jobs-before-return.txt" -
+if "$legacy_bridge"; then
+  test "$(pending_job)" = "$queued_job"
+  row_provenance return-restore > "$evidence/provenance-return.json"
+  diff -u "$evidence/provenance-candidate.json" "$evidence/provenance-return.json"
+  test "$(sql "select count(*) from ouf_udp.identity_lookup_coverage where complete and policy_ref='policy://ci/governed' and indexed_objects=2")" = 1
+  test "$(sql "select count(*) from ouf_udp.identity_lookup_token where policy_ref='policy://ci/governed'")" = 2
+  test "$(sql "select count(*) from ouf_udp.identity_lookup_shape_catalog where policy_ref='policy://ci/governed' and indexed_objects=2")" = 1
+  legacy_lookup=$(identity_lookup '')
+  test "$(identity_lookup category_)" = "$categorized_lookup"
+  node scripts/ci/predecessor-scenario.mjs return-retry
+  test "$(identity_lookup '')" = "$legacy_lookup"
+  test "$(identity_lookup category_)" = "$categorized_lookup"
+  node scripts/ci/predecessor-scenario.mjs return-bound
+  test "$(sql "select count(*) from ouf_udp.resolution_decision d
+    join ouf_udp.source_binding b on b.urban_object_id=d.target_urban_object_id
+    join ouf_udp.urban_object_record o on o.urban_object_id=b.urban_object_id
+    join ouf_udp.object_revision r on r.revision_id=o.current_revision_id
+    where d.handoff_id='after-return-bound' and d.strategy_id='ATTRIBUTE_EXACT' and d.outcome='MATCH'
+      and b.first_handoff_id='candidate-kiosk' and b.state='ACTIVE' and o.category_iri='urn:ci:kiosk'
+      and r.source_handoff_id=d.handoff_id")" = 1
+  test "$(identity_lookup '')" = "$legacy_lookup"
+  test "$(sql "select category_iri from ouf_udp.category_identity_lookup_coverage where complete")" = urn:ci:sensor
+fi
 cp "$FIXTURE_DIR/reference-methods" "$evidence/references-return.txt"
 test "$(sort -u "$evidence/references-return.txt")" = POST
 : > "$FIXTURE_DIR/reference-methods"
@@ -281,41 +348,52 @@ test "$(source_raw after-return copy_no)" = 0
 test "$(sql 'select count(*) from ouf_udp.lake_object where copy_no>0')" = 1
 test "$(sql "select count(*) from ouf_udp.source_binding b join ouf_udp.urban_object u using(urban_object_id)
   where u.status='ACTIVE' and u.canonical_key='ci-reused' and b.source_object_id in ('ci-reused','ci-new-binding')")" = 2
-test "$(sql 'select count(*) from ouf_udp.materialization_observation')" = 9
-test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCEEDED'")" = 9
+expected_succeeded=7
+if "$legacy_bridge"; then expected_succeeded=10; fi
+test "$(sql 'select count(*) from ouf_udp.materialization_observation')" = "$expected_succeeded"
+test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCEEDED'")" = "$expected_succeeded"
 history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
+admit_api_during_return
 stop
-start "$candidate" "$CANDIDATE_SCHEMA" 3600000 3600000
-node scripts/ci/predecessor-scenario.mjs return-retry
-test "$(identity_lookup '')" = "$legacy_lookup"
-test "$(pending_job)" = "$queued_job"
-stop
+if "$legacy_bridge"; then
+  start "$candidate" "$CANDIDATE_SCHEMA" 3600000 3600000
+  node scripts/ci/predecessor-scenario.mjs return-retry
+  test "$(identity_lookup '')" = "$legacy_lookup"
+  test "$(pending_job)" = "$queued_job"
+  stop
 
+  start "$candidate" "$CANDIDATE_SCHEMA"
+  before_replay=$(raw_inventory)
+  node scripts/ci/predecessor-scenario.mjs resume-row
+  test "$(raw_inventory)" = "$before_replay"
+  test "$(row_provenance return-pending-row)" = "$(row_provenance return-restore)"
+  test "$(pending_job)" = 'SUCCEEDED|1|2|PROCESSED|1'
+  test "$(sql "select count(*) from ouf_udp.materialization_observation where handoff_id='return-pending-row'")" = 1
+  test "$(sql "select count(*) from ouf_udp.handoff_event where handoff_id='return-pending-row' and event_type='HANDOFF_DURABLE'")" = 1
+  pending_object=$(sql "select urban_object_id from ouf_udp.materialization_observation where handoff_id='return-pending-row'")
+  node scripts/ci/predecessor-scenario.mjs row-lineage "$pending_object"
+  history | diff -u "$evidence/flyway-candidate.txt" -
+  node scripts/ci/predecessor-scenario.mjs resume-legacy
+  test "$(sql "select count(*) from ouf_udp.identity_lookup_token t
+    join ouf_udp.urban_object_record o using(urban_object_id)
+    where t.policy_ref='policy://ci/governed' and t.property_iri='name'
+      and t.urban_object_id='$pending_object' and t.revision_id=o.current_revision_id
+      and o.category_iri is null")" = 1
+  resumed_legacy_lookup=$(identity_lookup '')
+  node scripts/ci/predecessor-scenario.mjs resume-category
+  test "$(category_objects)" = "$categorized_objects"
+  test "$(identity_lookup '')" = "$resumed_legacy_lookup"
+  test "$(sql "select count(*) from ouf_udp.materialization_observation a
+    join ouf_udp.materialization_observation b using(urban_object_id)
+    where a.handoff_id in ('candidate-kiosk','candidate-sensor')
+      and b.handoff_id=replace(a.handoff_id,'candidate-','resumed-')")" = 2
+  history | diff -u "$evidence/flyway-candidate.txt" -
+  echo 'PASS: RC3 ROW isolation, pre-RAW rejection, governed lineage and replay, V39 governed backfill and category isolation' >> "$evidence/result.txt"
+  stop
+fi
 start "$candidate" "$CANDIDATE_SCHEMA"
-before_replay=$(raw_inventory)
-node scripts/ci/predecessor-scenario.mjs resume-row
-test "$(raw_inventory)" = "$before_replay"
-test "$(row_provenance return-pending-row)" = "$(row_provenance return-restore)"
-test "$(pending_job)" = 'SUCCEEDED|1|2|PROCESSED|1'
-test "$(sql "select count(*) from ouf_udp.materialization_observation where handoff_id='return-pending-row'")" = 1
-test "$(sql "select count(*) from ouf_udp.handoff_event where handoff_id='return-pending-row' and event_type='HANDOFF_DURABLE'")" = 1
-pending_object=$(sql "select urban_object_id from ouf_udp.materialization_observation where handoff_id='return-pending-row'")
-node scripts/ci/predecessor-scenario.mjs row-lineage "$pending_object"
+node scripts/ci/predecessor-scenario.mjs resume-api
+sql "select handoff_id,outcome from ouf_udp.api_handoff_outcome order by position" > "$evidence/api-outcomes.txt"
 history | diff -u "$evidence/flyway-candidate.txt" -
-node scripts/ci/predecessor-scenario.mjs resume-legacy
-test "$(sql "select count(*) from ouf_udp.identity_lookup_token t
-  join ouf_udp.urban_object_record o using(urban_object_id)
-  where t.policy_ref='policy://ci/governed' and t.property_iri='name'
-    and t.urban_object_id='$pending_object' and t.revision_id=o.current_revision_id
-    and o.category_iri is null")" = 1
-resumed_legacy_lookup=$(identity_lookup '')
-node scripts/ci/predecessor-scenario.mjs resume-category
-test "$(category_objects)" = "$categorized_objects"
-test "$(identity_lookup '')" = "$resumed_legacy_lookup"
-test "$(sql "select count(*) from ouf_udp.materialization_observation a
-  join ouf_udp.materialization_observation b using(urban_object_id)
-  where a.handoff_id in ('candidate-kiosk','candidate-sensor')
-    and b.handoff_id=replace(a.handoff_id,'candidate-','resumed-')")" = 2
-history | diff -u "$evidence/flyway-candidate.txt" -
-echo 'PASS: RC3 ROW isolation, pre-RAW rejection, governed lineage and replay, V39 governed backfill, category isolation and Flyway history' > "$evidence/result.txt"
+echo 'PASS: fenced API jobs admitted before and during return, V45 resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key and Flyway history' >> "$evidence/result.txt"

@@ -7,7 +7,7 @@ import unittest
 
 
 class LiveMigrationCompatibilityTest(unittest.TestCase):
-    def test_v41_requires_v40(self):
+    def test_v45_requires_complete_unchanged_history(self):
         repository = Path(__file__).resolve().parents[1]
         migration_dir = Path("src/main/resources/db/migration")
         script = Path("scripts/ci/verify-live-migration-compatibility.py")
@@ -19,10 +19,23 @@ class LiveMigrationCompatibilityTest(unittest.TestCase):
             command = [sys.executable, str(fixture / script)]
 
             v40 = fixture / migration_dir / "V40__identity_category_scope.sql"
+            v41 = fixture / migration_dir / "V41__row_provenance_rollback.sql"
+            v45 = fixture / migration_dir / "V45__api_delta_rev4.sql"
             complete = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(complete.returncode, 0, complete.stderr)
+            self.assertIn("LATEST=V45", complete.stdout)
 
-            v40.unlink()
-            gap = subprocess.run(command, capture_output=True, text=True)
-            self.assertEqual(gap.returncode, 1)
-            self.assertEqual(gap.stderr.strip(), "MIGRATION_SEQUENCE_INCOMPLETE")
+            for migration in (v40, v45):
+                with self.subTest(missing=migration.name):
+                    content = migration.read_bytes()
+                    migration.unlink()
+                    gap = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(gap.returncode, 1)
+                    self.assertEqual(gap.stderr.strip(), "MIGRATION_SEQUENCE_INCOMPLETE")
+                    migration.write_bytes(content)
+
+            with v41.open("ab") as migration:
+                migration.write(b"\n-- changed deployed migration\n")
+            changed = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(changed.returncode, 1)
+            self.assertEqual(changed.stderr.strip(), "DEPLOYED_MIGRATION_CHANGED=41")

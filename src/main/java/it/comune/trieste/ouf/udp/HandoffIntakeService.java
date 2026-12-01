@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import java.nio.charset.StandardCharsets;
@@ -37,17 +38,24 @@ public class HandoffIntakeService {
   }
   private Receipt acceptValidatedRoute(Map<String,Object> payload,boolean rowV1){
     contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+    boolean api=payload.containsKey("apiObservation");
+    if(api && rowV1)
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_API_OBSERVATION_ROUTE_REQUIRED");
+    var observation=api?ApiObservation.parse(payload):null;
+    if(api && (tenantId.isBlank() || (payload.containsKey("tenantId") && !tenantId.equals(payload.get("tenantId")))))
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_API_TENANT_MISMATCH");
     String id=text(payload,"handoffId"),hash=text(payload,"contentHash");
     Map<String,Object> identity=object(payload,"sourceIdentity");
     String receipt="udp://handoffs/"+id;
     String encoded=encodeHandoff(payload,rowV1);
-    var prior=storedHandoff(id,encoded);
+    var prior=storedHandoff(id,encoded,api);
     if(prior.isPresent())return duplicate(hash,prior.get());
     if(rowV1){
       if(publications==null)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_RC3_ROW_V1_UNAVAILABLE");
       publications.resolveProvenance(payload);
     }
-    SourceRaw sourceRaw=executionEnabled?verifySourceRaw(payload,identity):null;
+    SourceRaw sourceRaw=(executionEnabled || (observation!=null && "ABSENCE".equals(observation.kind())))
+        ?verifySourceRaw(payload,identity,observation):null;
     UUID rawLakeObject=lakeRequired?storeRaw(payload,identity,encoded,id):null;
     return transactions.execute(status->{
       if(sourceRaw!=null)lockSourceRaw(sourceRaw);
@@ -60,10 +68,10 @@ public class HandoffIntakeService {
           .param("s",text(identity,"sourceId")).param("t",text(identity,"typeCode"))
           .param("o",text(identity,"sourceObjectId")).param("c",hash).param("p",encoded)
           .param("x",receipt).param("lake",rawLakeObject,Types.OTHER).update();
-      if(inserted==0)return duplicate(hash,storedHandoff(id,encoded).orElseThrow());
+      if(inserted==0)return duplicate(hash,storedHandoff(id,encoded,api).orElseThrow());
 
-      db.sql("insert into ouf_udp.materialization_job(job_id,handoff_id) values(gen_random_uuid(),:h)")
-          .param("h",id).update();
+      db.sql("insert into ouf_udp.materialization_job(job_id,handoff_id,api_tenant_id) values(gen_random_uuid(),:h,:tenant)")
+          .param("h",id).param("tenant",api?tenantId:null,Types.VARCHAR).update();
       if(sourceRaw!=null){
         if(sourceRaw.segment()!=null)retainRaw(sourceRaw.segment().pack());
         db.sql("update ouf_udp.handoff_intake set source_raw_lake_object_id=:raw where handoff_id=:h")
@@ -76,11 +84,15 @@ public class HandoffIntakeService {
     });
   }
 
-  private Optional<Map<String,Object>> storedHandoff(String id,String encoded){
+  private Optional<Map<String,Object>> storedHandoff(String id,String encoded,boolean api){
     return db.sql("""
-        select content_hash,receipt_ref,payload_json=cast(:payload as jsonb) payload_matches
-        from ouf_udp.handoff_intake where handoff_id=:h
-        """).param("h",id).param("payload",encoded).query().listOfRows().stream().findFirst();
+        select h.content_hash,h.receipt_ref,
+          (h.payload_json=cast(:payload as jsonb) and (not :api or exists(
+            select 1 from ouf_udp.materialization_job j where j.handoff_id=h.handoff_id
+              and coalesce(j.api_tenant_id,:tenant)=:tenant))) payload_matches
+        from ouf_udp.handoff_intake h where h.handoff_id=:h
+        """).param("h",id).param("payload",encoded).param("api",api).param("tenant",tenantId)
+        .query().listOfRows().stream().findFirst();
   }
 
   private UUID storeRaw(Map<String,Object> payload,Map<String,Object> identity,String encoded,String id){
@@ -106,17 +118,47 @@ public class HandoffIntakeService {
     }
     throw new RowPropertyProvenance.Failure("UDP_HANDOFF_JSON_INVALID","Il JSON dell’handoff non è valido.");
   }
+  Map<String,Object> outcomes(String tenant,String source,String run,long after,int limit){
+    var rows=db.sql("""
+        select position,handoff_id as "handoffId",outcome,source_object_id as "sourceObjectId",
+          revision::text as "sourceRevision",urban_object_id as "urbanObjectId"
+        from ouf_udp.api_handoff_outcome_feed where tenant_id=:tenant and source_id=:s and ingestion_run_id=:run
+          and position>:after order by position limit :lim
+        """).param("tenant",tenant).param("s",source).param("run",run).param("after",after).param("lim",limit+1).query().listOfRows();
+    boolean more=rows.size()>limit;
+    var items=more?rows.subList(0,limit):rows;
+    return Map.of("schema","ouf.udp-handoff-outcomes.v1","items",items,"hasMore",more,
+        "nextAfter",items.isEmpty()?after:items.getLast().get("position"));
+  }
+  @org.springframework.transaction.annotation.Transactional(readOnly=true,
+      isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   public Map<String,Object> handoff(String id){
     var row=db.sql("""
         select h.handoff_id,h.ingestion_run_id,h.ingestion_id,h.source_id,h.type_code,h.source_object_id,
           h.content_hash,h.receipt_ref,h.raw_lake_object_id,h.state,h.received_at,h.processed_at,h.failure_code,
+          coalesce((select outcome from ouf_udp.api_conflict_resolution r where r.handoff_id=h.handoff_id),
+            (select outcome from ouf_udp.api_handoff_outcome a where a.handoff_id=h.handoff_id)) as outcome,
+          j.job_id,j.state job_state,j.api_semantics,
           j.safe_failure_code job_code,
         """+SemanticReferenceFailure.RETAINED_DETAIL_SQL+"""
           reference_failure from ouf_udp.handoff_intake h left join ouf_udp.materialization_job j using(handoff_id)
-          where h.handoff_id=:id
-        """).param("id",id).query().listOfRows().stream().findFirst()
+          where h.handoff_id=:id and (j.api_semantics is not true or coalesce(j.api_tenant_id,:tenant)=:tenant)
+        """).param("id",id).param("tenant",tenantId).query().listOfRows().stream().findFirst()
         .orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_HANDOFF_NOT_FOUND"));
     var view=new LinkedHashMap<>(row);
+    if(Boolean.TRUE.equals(view.remove("api_semantics"))){
+      if(Set.of("QUARANTINED","FAILED").contains(view.get("job_state")))view.put("state",view.get("job_state"));
+      view.put("failure_code",view.get("job_code"));
+      var conclusions=conclusions(id,"SUCCEEDED".equals(view.get("job_state")) && view.get("outcome")!=null
+          && !"CONFLICT".equals(view.get("outcome")));
+      if (!conclusions.isEmpty()) view.put("conclusions",conclusions);
+      if (openConflict(id)) {
+        view.put("state","QUARANTINED");
+        view.put("failure_code","UDP_EVENT_CONFLICT");
+      }
+    }else view.remove("job_id");
+    view.remove("job_state");
+    if(view.get("outcome")==null)view.remove("outcome");
     Object reason=view.remove("job_code");
     if(view.remove("reference_failure") instanceof String detail){
       view.put("failure_code",reason);
@@ -125,14 +167,139 @@ public class HandoffIntakeService {
     }
     return view;
   }
-  private SourceRaw verifySourceRaw(Map<String,Object> payload,Map<String,Object> identity){
+  private List<Map<String,Object>> conclusions(String id,boolean applied){
+    return db.sql("""
+        with decisions as (
+          select d.decision_id,d.decided_at,d.action
+          from ouf_udp.api_quarantine_decision d where d.handoff_id=:h and d.tenant_id=:tenant
+          union
+          select d.decision_id,d.decided_at,d.action
+          from ouf_udp.api_epoch_transition e join ouf_udp.api_quarantine_decision d using(decision_id)
+          join ouf_udp.handoff_intake h on h.handoff_id=:h and h.source_id=e.source_id
+          where e.tenant_id=:tenant and e.accepted_epoch=h.payload_json#>>'{apiObservation,epoch}'
+            and exists(select 1 from ouf_udp.handoff_event v where v.handoff_id=h.handoff_id
+              and v.safe_detail->>'safeFailureCode'='UDP_SOURCE_EPOCH_CHANGED')
+          union
+          select d.decision_id,d.decided_at,'GEOMETRY_AUTHORITY'
+          from ouf_udp.human_geometry_decision d join ouf_udp.spatial_resolution_issue i using(issue_id)
+          join ouf_udp.urban_object_record u on u.urban_object_id=d.urban_object_id
+          where i.handoff_id=:h and u.tenant_id=:tenant
+        ), results as (
+          select decision_id,decided_at,
+            case when action in ('DISCARD','KEEP_PRIOR') then 'TERMINAL_DISCARD'
+                 when :applied and row_number() over(order by decided_at desc,decision_id desc)=1 then 'APPLIED'
+                 else 'RETRY_AUTHORIZED' end disposition,
+            null::text occurrence_ref,null::text item_sha256
+          from decisions
+          union all
+          select d.decision_id,a.occurred_at,
+            case when d.correction_handoff is null then 'TERMINAL_DISCARD'
+                 when r.handoff_id is not null then 'APPLIED'
+                 else 'RETRY_AUTHORIZED' end,c.occurrence_ref,c.item_sha256
+          from ouf_udp.api_conflict_occurrence_discard d join ouf_udp.api_conflict_occurrence c using(occurrence_ref)
+          join ouf_udp.governance_audit a on a.audit_id=d.decision_id
+          left join ouf_udp.api_conflict_resolution r on r.handoff_id=d.correction_handoff
+          where c.handoff_id=:h and c.tenant_id=:tenant
+        )
+        select decision_id::text "decisionRef",disposition,occurrence_ref "occurrenceRef",item_sha256 "itemSha256"
+        from results order by decided_at,decision_id
+        """).param("h",id).param("tenant",tenantId).param("applied",applied).query().listOfRows();
+  }
+
+  private boolean openConflict(String id){
+    return db.sql("""
+        select exists(select 1 from ouf_udp.api_conflict_occurrence c where c.handoff_id=:h and c.tenant_id=:tenant and
+        """+ApiConflictOccurrences.OPEN+")").param("h",id).param("tenant",tenantId).query(Boolean.class).single();
+  }
+
+  private SourceRaw verifySourceRaw(Map<String,Object> payload,Map<String,Object> identity,ApiObservation observation){
+    var raw=sourceRaw(payload,identity);
+    if (observation!=null && "ABSENCE".equals(observation.kind())) {
+      if (!raw.hash().equals("sha256:"+observation.hash())) throw absenceMismatch();
+      var segment=compactedSegment(raw);
+      verifyAbsenceProof(readRaw(raw,segment),identity,observation);
+      return new SourceRaw(raw.id(),raw.state(),raw.locator(),segment);
+    }
+    return new SourceRaw(raw.id(),raw.state(),raw.locator(),"COMPACTED".equals(raw.state())?lake.verifyCompacted(raw):null);
+  }
+
+  void validateApiEnvelope(Map<String,Object> payload){
+    contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+    ApiObservation.parse(payload);
+    if (payload.containsKey("tenantId") && !tenantId.equals(payload.get("tenantId")))
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_API_TENANT_MISMATCH");
+  }
+
+  LakeCatalogRepository.LakeObject sourceRaw(Map<String,Object> payload,Map<String,Object> identity){
     String ref=text(payload,"rawObjectRef");if(!ref.startsWith("lake://"))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_REQUIRED");
     UUID id;try{id=UUID.fromString(ref.substring(7));}catch(IllegalArgumentException e){throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_INVALID");}
     var raw=lakeCatalog.get(id);
     if(!tenantId.equals(raw.tenant())||!text(identity,"sourceId").equals(raw.source())||!text(identity,"typeCode").equals(raw.type())||!"RAW".equals(raw.tier())||!Set.of("VERIFIED","COMPACTED").contains(raw.state()))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_NOT_VERIFIED");
-    return new SourceRaw(id,raw.state(),raw.locator(),"COMPACTED".equals(raw.state())?lake.verifyCompacted(raw):null);
+    return raw;
+  }
+
+  LakeCatalogRepository.Segment compactedSegment(LakeCatalogRepository.LakeObject raw){
+    return "COMPACTED".equals(raw.state())?lakeCatalog.compactedSegment(raw):null;
+  }
+
+  JsonNode readRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
+    byte[] content=lake.readSourceRaw(raw,segment);
+    try {
+      return json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+          DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(content);
+    } catch(java.io.IOException e) {
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_JSON_INVALID");
+    }
+  }
+
+  static void verifyAbsenceProof(JsonNode proof,Map<String,Object> identity,ApiObservation observation){
+    if (proof==null || !proof.isObject()) throw absenceMismatch();
+    var generation=proof.path("generation");
+    if (proof.size()!=8 || !"ouf.absence-proof.v1".equals(proof.path("schema").textValue())
+        || !"ABSENCE".equals(proof.path("op").textValue())
+        || !text(identity,"sourceObjectId").equals(proof.path("sourceObjectId").textValue())
+        || !text(identity,"sourceRevision").equals(proof.path("lastRevision").textValue())
+        || !generation.isIntegralNumber() || !generation.canConvertToLong()
+        || !Objects.equals(observation.generation(),generation.longValue())
+        || !proof.path("snapshotId").isTextual() || proof.path("snapshotId").textValue().isBlank()
+        || !proof.path("manifestSha256").isTextual() || !proof.path("manifestSha256").textValue().matches("[a-f0-9]{64}")
+        || !proof.path("snapshotAt").isTextual()) throw absenceMismatch();
+    try {
+      if (!observation.snapshotAt().isEqual(OffsetDateTime.parse(proof.path("snapshotAt").textValue())))
+        throw absenceMismatch();
+    } catch(java.time.format.DateTimeParseException malformed) {
+      throw absenceMismatch();
+    }
+  }
+
+  private static ResponseStatusException absenceMismatch(){
+    return new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_API_ABSENCE_PROOF_MISMATCH");
   }
   private record SourceRaw(UUID id,String state,String locator,LakeCatalogRepository.Segment segment){}
+
+  void retainEvidenceRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
+    lockSourceRaw(new SourceRaw(raw.id(),raw.state(),raw.locator(),segment));
+    retainRaw(raw.id());
+    if(segment!=null)retainRaw(segment.pack());
+  }
+
+  void admitCorrection(String id,String tenant,Map<String,Object> envelope,LakeCatalogRepository.LakeObject raw){
+    var payload=new HashMap<>(envelope);
+    payload.put("handoffId",id);
+    var identity=object(payload,"sourceIdentity");
+    String receipt="udp://handoffs/"+id;
+    retainEvidenceRaw(raw,compactedSegment(raw));
+    db.sql("""
+        insert into ouf_udp.handoff_intake(handoff_id,ingestion_run_id,ingestion_id,source_id,type_code,source_object_id,
+          content_hash,payload_json,receipt_ref,source_raw_lake_object_id)
+        values(:h,:r,:i,:s,:t,:o,:hash,cast(:p as jsonb),:receipt,:raw)
+        """).param("h",id).param("r",text(payload,"ingestionRunId")).param("i",text(payload,"ingestionId"))
+        .param("s",text(identity,"sourceId")).param("t",text(identity,"typeCode")).param("o",text(identity,"sourceObjectId"))
+        .param("hash",text(payload,"contentHash")).param("p",write(payload)).param("receipt",receipt).param("raw",raw.id()).update();
+    db.sql("insert into ouf_udp.materialization_job(job_id,handoff_id,api_tenant_id) values(gen_random_uuid(),:h,:tenant)")
+        .param("h",id).param("tenant",tenant).update();
+    event(id,"HANDOFF_DURABLE",Map.of("receiptRef",receipt));
+  }
   private void lockSourceRaw(SourceRaw raw){
     lockLocator(raw.id(),raw.state(),raw.locator());
     if(raw.segment()!=null)lockLocator(raw.segment().pack(),raw.segment().state(),raw.segment().catalogLocator());
