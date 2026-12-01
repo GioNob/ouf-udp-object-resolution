@@ -23,7 +23,7 @@ async function request(path, data, token = bearer) {
     method: data ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(10000), headers,
     body: typeof data === 'string' ? data : data ? JSON.stringify(data) : undefined});
 }
-async function api(path, data, token = bearer, status = data ? 201 : 200) {
+async function api(path, data, {token = bearer, status = data ? 201 : 200} = {}) {
   const response = await request(path, data, token);
   assert.equal(response.status, status, phase + ' ' + path + ' HTTP ' + response.status);
   return response.json();
@@ -144,7 +144,7 @@ async function rejectInvalidRows() {
 }
 const preflightPath = '/api/udp/v1/governance/identity/preflight';
 async function preflight(scope, indexedObjects) {
-  const result = await api(preflightPath, identity[scope].preflight, human, 200);
+  const result = await api(preflightPath, identity[scope].preflight, {token: human, status: 200});
   assert.equal(result.valid, true);
   assert.equal(result.indexedObjects, indexedObjects);
   assert.match(result.coverageRef, /^coverage:\/\/[0-9a-f-]{36}$/);
@@ -193,7 +193,7 @@ switch (phase) {
     assert.equal(await checkProcessed(state.changed), true);
     assert.equal(await checkProcessed(state.restored), true);
     const token = readFileSync(join(directory, 'bearer-review'), 'utf8');
-    const review = await api('/api/udp/v1/governance/properties/conflicts/' + conflictId, undefined, token);
+    const review = await api('/api/udp/v1/governance/properties/conflicts/' + conflictId, undefined, {token});
     assert.equal(review.candidates.length, 1);
     assert.equal(review.candidates[0].provenance.handoffRef, 'handoff://return-restore');
     assert.ok(!JSON.stringify(review).includes(rowEvidence.sourceUrl.value));
@@ -232,7 +232,7 @@ switch (phase) {
       ['bearer-no-source', undefined],
     ]) {
       const token = readFileSync(join(directory, file), 'utf8');
-      const items = await api(path, undefined, token);
+      const items = await api(path, undefined, {token});
       assert.equal(items.length, 1);
       assert.equal(items[0].handoffRef, 'handoff://return-pending-row');
       assert.deepEqual(items[0].propertyProvenance, visible);
@@ -241,7 +241,7 @@ switch (phase) {
   }
   case 'resume-legacy': {
     // The resumed ROW adds ci-pending to the uncategorized Worksite scope.
-    const retiredProof = await api(preflightPath + '?id=' + state.legacyProof.attestationId, undefined, human);
+    const retiredProof = await api(preflightPath + '?id=' + state.legacyProof.attestationId, undefined, {token: human});
     assert.deepEqual(retiredProof, {...state.legacyProof, valid: false});
     state.resumedLegacyProof = await preflight('legacy', 3);
     assert.notEqual(state.resumedLegacyProof.coverageRef, state.legacyProof.coverageRef);

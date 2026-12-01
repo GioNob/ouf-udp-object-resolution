@@ -10,7 +10,7 @@ on:
         default: 256a0ef3e108cf95210d123eb2db248887e4e18f
 permissions: {contents: read}
 env:
-  MAVEN_ARGS: --settings ${{ github.workspace }}/scripts/ci/maven/settings.xml
+  MAVEN_ARGS: --settings ${{ github.workspace }}/scripts/ci/maven-central-settings.xml
 jobs:
   predecessor-return:
     runs-on: ubuntu-24.04
@@ -26,7 +26,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.m2/repository
-          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven/settings.xml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven-central-settings.xml') }}
       - name: Exercise predecessor, candidate and return on one populated database
         run: bash scripts/ci/predecessor-return.sh
       - uses: actions/upload-artifact@v4
@@ -74,7 +74,7 @@ jobs:
           cache: maven
           cache-dependency-path: |
             **/pom.xml
-            scripts/ci/maven/settings.xml
+            scripts/ci/maven-central-settings.xml
       - name: Start pinned MinIO acceptance service
         run: |
           minio_binary="$RUNNER_TEMP/minio"
@@ -102,7 +102,10 @@ jobs:
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
       - name: Build non-root container
         run: |
-          bash scripts/ci/build-module-image.sh . --label org.opencontainers.image.revision=${{ github.sha }} --label org.opencontainers.image.source=https://github.com/GioNob/ouf-udp-object-resolution -t ouf-udp:${{ github.sha }}
+          bash scripts/ci/build-module-image.sh . \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            --label org.opencontainers.image.source=https://github.com/GioNob/ouf-udp-object-resolution \
+            -t ouf-udp:${{ github.sha }}
           test "$(docker image inspect ouf-udp:${{ github.sha }} --format '{{.Config.User}}')" = "10004:10004"
       - name: Preserve tested image for governed delivery
         if: github.event_name == 'pull_request'
@@ -170,7 +173,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.m2/repository
-          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven/settings.xml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven-central-settings.xml') }}
       - name: Package recovery subject
         run: |
           bash scripts/install-authorization-sdk.sh
@@ -213,7 +216,7 @@ jobs:
           cache: maven
           cache-dependency-path: |
             **/pom.xml
-            scripts/ci/maven/settings.xml
+            scripts/ci/maven-central-settings.xml
       - name: Execute reproducible performance gate
         run: |
           bash scripts/install-authorization-sdk.sh
@@ -237,7 +240,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository
-          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven/settings.xml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven-central-settings.xml') }}
       - name: Package application and CycloneDX SBOM
         run: |
           bash scripts/install-authorization-sdk.sh

@@ -52,6 +52,11 @@ jobs:
           test=E.parse(files[0]).getroot()
           assert int(test.attrib['tests'])>0 and int(test.attrib['skipped'])==0
           assert int(test.attrib['failures'])==0 and int(test.attrib['errors'])==0
+          files=list(Path('target/surefire-reports').glob('TEST-*SpatialMaterializerRuntimeTest.xml'))
+          assert len(files)==1
+          matrix=[case for case in E.parse(files[0]).getroot().iter('testcase')
+                  if case.attrib['name'].startswith('geoPackageIdentityRequiresTenantExactClassCategoryAndEvidence')]
+          assert len(matrix)==9 and all(case.find('skipped') is None for case in matrix)
           PY
       - name: Upload R2d evidence
         if: always()

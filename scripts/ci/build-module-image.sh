@@ -12,9 +12,9 @@ fi
 
 dockerfile=$(mktemp)
 trap 'rm -f -- "$dockerfile"' EXIT
-contexts=(--build-context "ouf-ci-maven-settings=$script_dir/maven")
+contexts=(--build-context "ouf-ci-maven-settings=$script_dir")
 # Match the runner's Maven repository ID and leave the build instructions intact.
-insertions=(-e "/$maven_stage/a COPY --from=ouf-ci-maven-settings settings.xml /root/.m2/settings.xml")
+insertions=(-e "/$maven_stage/a COPY --from=ouf-ci-maven-settings maven-central-settings.xml /root/.m2/settings.xml")
 if [[ -d "$maven_repository" ]]; then
   contexts+=(--build-context "ouf-ci-maven-cache=$maven_repository")
   insertions+=(-e "/$maven_stage/a COPY --from=ouf-ci-maven-cache . /root/.m2/repository/")
