@@ -3,6 +3,8 @@ package it.comune.trieste.ouf.udp;
 import static org.assertj.core.api.Assertions.*;
 import java.util.*;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -16,7 +18,7 @@ class SpatialMaterializerRuntimeTest {
   private final UdpPorts.MaterializationProfile properties=new UdpPorts.MaterializationProfile("policy://authority/1",List.of(new UdpPorts.PropertyRule("identity","ouf:id","string","OPEN",List.of())));
   private final UdpPorts.GeometryRule geometry=new UdpPorts.GeometryRule("geometry","EPSG:4326",4326,"postgis-3.5/no-repair","RESTRICTED");
 
-  @BeforeEach void clean(){db.sql("truncate table ouf_udp.spatial_resolution_issue,ouf_udp.urban_geometry_current,ouf_udp.urban_geometry,ouf_udp.relationship_issue,ouf_udp.relationship_revision,ouf_udp.relationship_contribution,ouf_udp.urban_relationship,ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
+  @BeforeEach void clean(){db.sql("truncate table ouf_udp.spatial_resolution_issue,ouf_udp.urban_geometry_current,ouf_udp.urban_geometry,ouf_udp.relationship_issue,ouf_udp.relationship_revision,ouf_udp.relationship_contribution,ouf_udp.urban_relationship,ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object_record,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
 
   @Test void intersectsCreatesVersionedEdgeWithCrsAndPredicateEvidence(){storeTarget("area-h","area-1",polygon(0,0,10,10));Fixture source=create("work-h","work-1","WORKSITE","ouf:Worksite",point(5,5),"EPSG:4326");var result=spatial.materialize("work-h",source.objectId,source.payload,profile("INTERSECTS"));assertThat(result).isEqualTo(new SpatialMaterializer.Result(true,1,0));String evidence=db.sql("select resolution_evidence::text from ouf_udp.relationship_revision").query(String.class).single();assertThat(evidence).contains("INTERSECTS","geometryRevisionRef");String geometryEvidence=db.sql("select evidence_json::text from ouf_udp.urban_geometry where urban_object_id=:u").param("u",source.objectId).query(String.class).single();assertThat(geometryEvidence).contains("EPSG:4326","postgis-3.5/no-repair");}
 
@@ -43,25 +45,113 @@ class SpatialMaterializerRuntimeTest {
     assertThat(serving.current(source.objectId,restricted)).doesNotContainKeys("geometry","canonicalGeometry","geometryProvenance","geometryCrs");
   }
 
-  @Test void publishedLoopRejectsBeforeCreatingAnObjectAndConvertsApprovedProfile(){
-    var helper=new GovernedCrsTransformRuntimeTest();helper.db=db;helper.json=json;
-    var geo=new SpatialMaterializer(db,json,new GovernedCrsTransform(db,json,32631,""));
-    var config=org.mockito.Mockito.mock(PublishedRuntimeConfiguration.class);var gate=org.mockito.Mockito.mock(MaterializationReferenceGate.class);
+  private enum InvalidCrs {
+    REJECT("SPATIAL_CRS_REJECTED"), SOURCE_DRIFT("SPATIAL_CRS_MISMATCH"),
+    NO_SOURCE_OPERATION("SPATIAL_CRS_DECISION_REQUIRED"), NO_SERVING_OPERATION("SPATIAL_CRS_DECISION_REQUIRED"),
+    MISSING_GRID("SPATIAL_TRANSFORM_UNAVAILABLE"), WRONG_CONTROL("SPATIAL_TRANSFORM_CONTROL_FAILED");
+
+    final String reason;
+
+    InvalidCrs(String reason){this.reason=reason;}
+  }
+
+  @ParameterizedTest
+  @EnumSource(InvalidCrs.class)
+  void publishedGeoPackageCrsFailureQuarantinesBeforeCreatingAnObject(InvalidCrs failure){
+    var crs=new GovernedCrsTransformRuntimeTest();crs.db=db;crs.json=json;
+    var forward=crs.forward();
+    var sourceOperation=switch(failure){
+      case REJECT, NO_SOURCE_OPERATION -> null;
+      case MISSING_GRID -> crs.requiresMissingGrid();
+      case WRONG_CONTROL -> crs.op(4326,32631,forward.pipeline(),forward.sourceBounds(),List.of(
+          new UdpPorts.CrsControlPoint(2,49,0,0,.001),forward.controlPoints().get(1)));
+      default -> forward;
+    };
+    var servingOperation=switch(failure){
+      case REJECT, NO_SERVING_OPERATION -> null;
+      default -> crs.backward();
+    };
+    var rule=crs.rule(4326,32631,"XY",failure==InvalidCrs.REJECT?"REJECT":"CONVERT",sourceOperation,servingOperation);
+    var loop=cameraLoop(rule);
+    String sourceCrs=failure==InvalidCrs.SOURCE_DRIFT?"EPSG:4258":"EPSG:4326";
+    var observation=handoff("gpkg-rejected","camera-1","CAMERA",point(2,49),sourceCrs);
+    var receipt=intake.accept(observation);
+    loop.tick();
+    assertThat(intake.accept(observation)).isEqualTo(new HandoffIntakeService.Receipt(receipt.receiptRef(),true,true));
+    loop.tick();
+
+    assertThat(db.sql("select state from ouf_udp.materialization_job where handoff_id='gpkg-rejected'")
+        .query(String.class).single()).isEqualTo("QUARANTINED");
+    assertThat(db.sql("select reason_code from ouf_udp.spatial_resolution_issue where handoff_id='gpkg-rejected'")
+        .query(String.class).list()).containsExactly(failure.reason);
+    assertThat(db.sql("select count(*) from ouf_udp.urban_object_record").query(Long.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.urban_geometry").query(Long.class).single()).isZero();
+  }
+
+  @Test void publishedGeoPackageConversionReloadAndReplayKeepIdentityAndGeometryHistory(){
+    var crs=new GovernedCrsTransformRuntimeTest();crs.db=db;crs.json=json;
+    var loop=cameraLoop(crs.rule(4326,32631,"XY","CONVERT",crs.forward(),crs.backward()));
+    var first=handoff("gpkg-first","camera-1","CAMERA",point(2,49),"EPSG:4326");
+    intake.accept(first);
+    loop.tick();
+    UUID object=db.sql("select urban_object_id from ouf_udp.urban_object_record").query(UUID.class).single();
+    var reader=new ServingAuthorizationContext("HUMAN","reader","default",
+        Set.of("urban.object.read","urban.object.history.read","urban.geometry.read"),
+        Set.of("OPEN","RESTRICTED"),"authz://geometry","gpkg-serving");
+    UUID firstRevision=assertCameraGeometry(object,reader,"gpkg-first",2,49,426857.9877165967,5427937.523342293);
+
+    var reloaded=handoff("gpkg-reloaded","camera-1","CAMERA",point(3,0),"EPSG:4326");
+    HandoffIntakeService.object(reloaded,"sourceIdentity").put("observedAt","2026-09-13T00:00:00Z");
+    var receipt=intake.accept(reloaded);
+    loop.tick();
+    assertThat(intake.accept(reloaded)).isEqualTo(new HandoffIntakeService.Receipt(receipt.receiptRef(),true,true));
+    loop.tick();
+
+    UUID secondRevision=assertCameraGeometry(object,reader,"gpkg-reloaded",3,0,500000,0);
+    assertThat(secondRevision).isNotEqualTo(firstRevision);
+    assertThat(db.sql("select urban_object_id from ouf_udp.urban_object_record").query(UUID.class).list()).containsExactly(object);
+    assertThat(db.sql("select state from ouf_udp.materialization_job order by handoff_id")
+        .query(String.class).list()).containsExactly("SUCCEEDED","SUCCEEDED");
+    assertThat(db.sql("select geometry_revision_id from ouf_udp.urban_geometry where urban_object_id=:id")
+        .param("id",object).query(UUID.class).list()).containsExactlyInAnyOrder(firstRevision,secondRevision);
+    assertThat(serving.history(object,10,null,null,reader).items()).hasSize(2);
+  }
+
+  private PublishedResolutionLoop cameraLoop(UdpPorts.GeometryRule rule){
+    var materializer=new SpatialMaterializer(db,json,new GovernedCrsTransform(db,json,rule.canonicalSrid(),""));
+    var config=org.mockito.Mockito.mock(PublishedRuntimeConfiguration.class);
+    var gate=org.mockito.Mockito.mock(MaterializationReferenceGate.class);
     org.mockito.Mockito.when(gate.verify(org.mockito.ArgumentMatchers.any())).thenReturn(true);
-    var rp=new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://resolution/1","ouf:Camera","identity","identity");
-    var rejected=new UdpPorts.SpatialProfile("policy://spatial/reject",helper.rule(4326,32631,"XY","REJECT",null,null),List.of());
-    org.mockito.Mockito.when(config.resolve("bundle://1","CAMERA")).thenReturn(new PublishedRuntimeConfiguration.Profiles(Map.of(),rp,properties,rejected));
-    var loop=new PublishedResolutionLoop(jobs,config,gate,resolution,canonical,geo,db,new org.springframework.transaction.support.TransactionTemplate(transactions));
-    intake.accept(handoff("rejected-auto","camera-rejected","CAMERA",point(2,49),"EPSG:4326"));loop.tick();
-    assertThat(db.sql("select state from ouf_udp.materialization_job where handoff_id='rejected-auto'").query(String.class).single()).isEqualTo("QUARANTINED");
-    assertThat(db.sql("select reason_code from ouf_udp.spatial_resolution_issue where handoff_id='rejected-auto'").query(String.class).single()).isEqualTo("SPATIAL_CRS_REJECTED");
-    assertThat(db.sql("select count(*) from ouf_udp.urban_object").query(Long.class).single()).isZero();
-    var accepted=new UdpPorts.SpatialProfile("policy://spatial/convert",helper.rule(4326,32631,"XY","CONVERT",helper.forward(),helper.backward()),List.of());
-    org.mockito.Mockito.when(config.resolve("bundle://1","CAMERA")).thenReturn(new PublishedRuntimeConfiguration.Profiles(Map.of(),rp,properties,accepted));
-    intake.accept(handoff("converted-auto","camera-converted","CAMERA",point(2,49),"EPSG:4326"));loop.tick();
-    assertThat(db.sql("select state from ouf_udp.materialization_job where handoff_id='converted-auto'").query(String.class).single()).isEqualTo("SUCCEEDED");
-    assertThat(db.sql("select ST_SRID(canonical_geometry) from ouf_udp.urban_geometry where handoff_id='converted-auto'").query(Integer.class).single()).isEqualTo(32631);
-    assertThat(db.sql("select count(*) from ouf_udp.object_revision").query(Long.class).single()).isOne();
+    var identity=new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://resolution/1","ouf:Camera","identity","identity");
+    var profile=new UdpPorts.SpatialProfile("policy://spatial/gpkg",rule,List.of());
+    org.mockito.Mockito.when(config.resolve("bundle://1","CAMERA"))
+        .thenReturn(new PublishedRuntimeConfiguration.Profiles(Map.of(),identity,spatialMapping(),profile));
+    return new PublishedResolutionLoop(jobs,config,gate,resolution,canonical,materializer,db,
+        new org.springframework.transaction.support.TransactionTemplate(transactions));
+  }
+
+  private UUID assertCameraGeometry(UUID object,ServingAuthorizationContext reader,String handoff,
+      double longitude,double latitude,double easting,double northing){
+    var projection=json.valueToTree(serving.current(object,reader));
+    assertThat(projection.path("geometries").size()).isOne();
+    var item=projection.path("geometries").path(0);
+    assertThat(item.path("role").asText()).isEqualTo("PRIMARY");
+    assertThat(item.path("geometryCrs").asText()).isEqualTo("EPSG:4326");
+    assertThat(item.path("canonicalGeometry").path("crs").asText()).isEqualTo("EPSG:32631");
+    var coordinates=item.path("geometry").path("coordinates");
+    assertThat(coordinates.size()).isEqualTo(2);
+    assertThat(coordinates.path(0).asDouble()).isCloseTo(longitude,within(1e-8));
+    assertThat(coordinates.path(1).asDouble()).isCloseTo(latitude,within(1e-8));
+    var canonicalCoordinates=item.path("canonicalGeometry").path("geoJson").path("coordinates");
+    assertThat(canonicalCoordinates.size()).isEqualTo(2);
+    assertThat(canonicalCoordinates.path(0).asDouble()).isCloseTo(easting,within(.001));
+    assertThat(canonicalCoordinates.path(1).asDouble()).isCloseTo(northing,within(.001));
+    var provenance=item.path("provenance");
+    assertThat(provenance.path("handoffRef").asText()).isEqualTo("handoff://"+handoff);
+    assertThat(provenance.path("sourceCrs").asText()).isEqualTo("EPSG:4326");
+    assertThat(provenance.path("policy").path("sourceOperation").path("operationId").asText()).isEqualTo("test-operation");
+    assertThat(provenance.path("policy").path("servingOperation").path("operationId").asText()).isEqualTo("test-operation");
+    return UUID.fromString(item.path("revisionId").asText());
   }
 
   @Test void divergentSourcesRequireReviewBeforeChangingCurrentGeometry(){
@@ -92,7 +182,7 @@ class SpatialMaterializerRuntimeTest {
       org.mockito.Mockito.when(config.resolve("bundle://1","ASSET")).thenReturn(new PublishedRuntimeConfiguration.Profiles(Map.of(),rp,authority,profile));
       var loop=new PublishedResolutionLoop(jobs,config,gate,resolution,canonical,spatial,db,new org.springframework.transaction.support.TransactionTemplate(transactions));
       intake.accept(handoff("human-a","asset","ASSET",polygon(0,0,1,1),"EPSG:4326"));loop.tick();
-      UUID object=db.sql("select urban_object_id from ouf_udp.urban_object").query(UUID.class).single();
+      UUID object=db.sql("select urban_object_id from ouf_udp.urban_object_record").query(UUID.class).single();
       UUID before=db.sql("select geometry_revision_id from ouf_udp.urban_geometry_current").query(UUID.class).single();
       var next=handoff("human-b","asset","ASSET",polygon(0,0,2,2),"EPSG:4326");HandoffIntakeService.object(next,"sourceIdentity").put("sourceId","survey");intake.accept(next);loop.tick();
       assertThat(db.sql("select state from ouf_udp.materialization_job where handoff_id='human-b'").query(String.class).single()).isEqualTo("QUARANTINED");
@@ -156,6 +246,109 @@ class SpatialMaterializerRuntimeTest {
     assertThat((List<?>)serving.current(first.objectId,auth).get("geometries")).hasSize(2);
     var denied=new ServingAuthorizationContext("HUMAN","reader","default",Set.of("urban.object.read","urban.geometry.read"),Set.of("OPEN"),"authz://roles","roles");
     assertThat(serving.current(first.objectId,denied)).doesNotContainKeys("geometry","geometries");
+  }
+
+  @Test void geoPackagePointAndFootprintKeepSeparateRevisionsAndVisibilityOnOneObject(){
+    String type="ouf:Camera";
+    var identity=new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://resolution/1",type,"identity","identity");
+    var first=create("gpkg-point","camera-1","CAMERA",type,point(2,49),"EPSG:4326");
+    var primary=new UdpPorts.SpatialProfile("policy://geometry/primary",
+        new UdpPorts.GeometryRule("geometry","EPSG:4326",4326,"1","OPEN"),List.of());
+    assertThat(spatial.materialize("gpkg-point",first.objectId,first.payload,primary).geometryStored()).isTrue();
+    var caps=Set.of("urban.object.read","urban.geometry.read");
+    var publicReader=new ServingAuthorizationContext("HUMAN","public-reader","default",caps,
+        Set.of("OPEN"),"authz://geometry","gpkg-open");
+    var fullReader=new ServingAuthorizationContext("HUMAN","full-reader","default",caps,
+        Set.of("OPEN","RESTRICTED"),"authz://geometry","gpkg-full");
+    var visibleBeforeFootprint=serving.current(first.objectId,publicReader);
+
+    new org.springframework.transaction.support.TransactionTemplate(transactions).executeWithoutResult(status->{
+      // PostgreSQL keeps transaction_timestamp() fixed while this transaction is open.
+      var validTo=db.sql("select transaction_timestamp()+interval '1 microsecond'")
+          .query(java.time.OffsetDateTime.class).single();
+      var footprint=handoff("gpkg-footprint","camera-1","CAMERA",polygon(2.1,49.1,2.2,49.2),"EPSG:4326");
+      var source=HandoffIntakeService.object(footprint,"sourceIdentity");
+      source.put("sourceId","sit-footprints");
+      source.put("validFrom","2000-01-01T00:00:00Z");
+      source.put("validTo",validTo.toInstant().toString());
+      intake.accept(footprint);
+      var match=resolution.resolve("gpkg-footprint",footprint,identity);
+      assertThat(match.outcome()).isEqualTo("MATCH");
+      assertThat(match.targetUrbanObjectId()).isEqualTo(first.objectId);
+      var profile=new UdpPorts.SpatialProfile("policy://geometry/footprint",
+          new UdpPorts.GeometryRule("geometry","EPSG:4326",4326,"1","RESTRICTED",null,"FOOTPRINT"),List.of());
+      assertThat(spatial.materialize("gpkg-footprint",first.objectId,footprint,profile).geometryStored()).isTrue();
+
+      var revisions=db.sql("""
+          select g.geometry_revision_id,g.geometry_role,g.access_label,h.source_id
+          from ouf_udp.urban_geometry g join ouf_udp.handoff_intake h using(handoff_id)
+          where g.urban_object_id=:id
+          """).param("id",first.objectId).query().listOfRows();
+      assertThat(revisions.stream().map(row->row.get("geometry_revision_id")).distinct()).hasSize(2);
+      assertThat(revisions).extracting(row->row.get("geometry_role"),row->row.get("access_label"),row->row.get("source_id"))
+          .containsExactlyInAnyOrder(tuple("PRIMARY","OPEN","spatial-source"),tuple("FOOTPRINT","RESTRICTED","sit-footprints"));
+      assertThat(serving.current(first.objectId,publicReader)).isEqualTo(visibleBeforeFootprint);
+      var geometries=json.valueToTree(serving.current(first.objectId,fullReader)).path("geometries");
+      assertThat(geometries.size()).isEqualTo(2);
+      var visibleFootprint=geometries.path(0);
+      assertThat(visibleFootprint.path("role").asText()).isEqualTo("FOOTPRINT");
+      assertThat(visibleFootprint.path("geometry").path("type").asText()).isEqualTo("Polygon");
+      assertThat(visibleFootprint.path("provenance").path("handoffRef").asText()).isEqualTo("handoff://gpkg-footprint");
+      assertThat(visibleFootprint.path("validFrom").isValueNode()).isTrue();
+      assertThat(geometries.path(1).path("role").asText()).isEqualTo("PRIMARY");
+    });
+
+    // A fresh transaction sees the original footprint revision after its validity window.
+    assertThat(serving.current(first.objectId,fullReader)).isEqualTo(visibleBeforeFootprint);
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource(value={
+      "urn:f3:camera|urn:f3:camera|ouf:Camera|default|camera-1|true",
+      "||ouf:Camera|default|camera-1|true",
+      "urn:f3:camera|urn:f3:sensor|ouf:Camera|default|camera-1|false",
+      "urn:f3:camera|urn:f3:Camera|ouf:Camera|default|camera-1|false",
+      "urn:f3:camera||ouf:Camera|default|camera-1|false",
+      "|urn:f3:camera|ouf:Camera|default|camera-1|false",
+      "urn:f3:camera|urn:f3:camera|ouf:camera|default|camera-1|false",
+      "urn:f3:camera|urn:f3:camera|ouf:Camera|other-tenant|camera-1|false",
+      "urn:f3:camera|urn:f3:camera|ouf:Camera|default|camera-2|false"
+  },delimiter='|')
+  void geoPackageIdentityRequiresTenantExactClassCategoryAndEvidence(String existingCategory,String layerCategory,
+      String existingClass,String existingTenant,String layerKey,boolean matches)throws Exception{
+    assertThat(db.sql("""
+        select exists(select 1 from information_schema.columns
+          where table_schema='ouf_udp' and table_name='urban_object_record' and column_name='category_iri')
+        """).query(Boolean.class).single()).as("Prerequisito D-059, schema della PR #51").isTrue();
+
+    var point=handoff("scope-point","point-1","CAMERA",point(2,49),"EPSG:4326");
+    HandoffIntakeService.object(point,"canonicalPayload").put("identity","camera-1");
+    intake.accept(point);
+    var existing=resolution.resolve("scope-point",point,categoryProfile(existingClass,existingCategory));
+    assertThat(existing.outcome()).isEqualTo("NEW_OBJECT");
+    UUID first=existing.targetUrbanObjectId();
+    if(!existingTenant.equals("default")){
+      db.sql("update ouf_udp.urban_object_record set tenant_id=:tenant where urban_object_id=:id")
+          .param("tenant",existingTenant).param("id",first).update();
+    }
+
+    var footprint=handoff("scope-footprint","feature-1","CAMERA",polygon(2.1,49.1,2.2,49.2),"EPSG:4326");
+    HandoffIntakeService.object(footprint,"sourceIdentity").put("sourceId","sit-footprints");
+    HandoffIntakeService.object(footprint,"canonicalPayload").put("identity",layerKey);
+    intake.accept(footprint);
+    var result=resolution.resolve("scope-footprint",footprint,categoryProfile("ouf:Camera",layerCategory));
+    assertThat(result.outcome()).isEqualTo(matches?"MATCH":"NEW_OBJECT");
+    if(matches)assertThat(result.targetUrbanObjectId()).isEqualTo(first);
+    else assertThat(result.targetUrbanObjectId()).isNotNull().isNotEqualTo(first);
+    assertThat(db.sql("select category_iri from ouf_udp.urban_object_record where urban_object_id=:id")
+        .param("id",result.targetUrbanObjectId()).query().singleRow().get("category_iri")).isEqualTo(layerCategory);
+  }
+
+  private UdpPorts.ResolutionProfile categoryProfile(String type,String category)throws Exception{
+    var profile=(com.fasterxml.jackson.databind.node.ObjectNode)json.valueToTree(new UdpPorts.ResolutionProfile(
+        "CANONICAL_KEY","1","policy://resolution/1",type,"identity","identity"));
+    if(category!=null)profile.put("categoryIri",category);
+    return json.treeToValue(profile,UdpPorts.ResolutionProfile.class);
   }
 
   @Test void geometryValidityIsPreservedAndNoncurrentIntervalsDoNotAdvance(){

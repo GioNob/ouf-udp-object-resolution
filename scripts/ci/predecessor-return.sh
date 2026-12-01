@@ -6,20 +6,43 @@ candidate=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$PREDECESSOR" "$candidate"
 [[ "$candidate" != "$PREDECESSOR" ]]
 
-export FIXTURE_DIR
-FIXTURE_DIR=$(mktemp -d)
 evidence=target/predecessor-return
 mkdir -p "$evidence"
-build(){
+build() (
   local sha=$1
-  git archive "$sha" | docker build --label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha" -
+  local build_dir
+  build_dir=$(mktemp -d)
+  trap 'rm -rf -- "$build_dir"' EXIT
+  mkdir "$build_dir/source"
+  git -c core.autocrlf=false -c core.eol=lf archive "$sha" | tar -xf - -C "$build_dir/source"
+
+  # The archived predecessor predates MAVEN_ARGS. Supply the CI mirror as
+  # Maven user settings so every archived Maven command uses it as written.
+  awk '
+    { print }
+    tolower($1) == "from" && $2 ~ /^maven:/ {
+      print "COPY --from=udp-ci-maven-settings maven-central-settings.xml /root/.m2/settings.xml"
+      configured = 1
+    }
+    END {
+      if (!configured) {
+        print "No Maven build stage in archived Dockerfile" > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "$build_dir/source/Dockerfile" > "$build_dir/Dockerfile"
+  docker build --file - --build-context "udp-ci-maven-settings=$PWD/scripts/ci" \
+    --label "org.opencontainers.image.revision=$sha" -t "udp-return:$sha" \
+    "$build_dir/source" < "$build_dir/Dockerfile"
   test "$(docker image inspect "udp-return:$sha" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$sha"
   docker image inspect "udp-return:$sha" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' >> "$evidence/images.txt"
-}
+)
 build "$PREDECESSOR"
 build "$candidate"
 minio_image=$(bash scripts/ci/build-pinned-minio-image.sh)
 
+export FIXTURE_DIR
+FIXTURE_DIR=$(mktemp -d)
 cleanup(){
   docker rm -fv udp-return-app udp-return-pg udp-return-s3 >/dev/null 2>&1 || true
   if [[ -n "${fixture_pid:-}" ]]; then kill "$fixture_pid" 2>/dev/null || true; fi
@@ -96,6 +119,19 @@ verified_type(){
   sql "select safe_detail->>'canonicalType' from ouf_udp.handoff_event
     where handoff_id='return-change' and event_type='MATERIALIZATION_TYPE_VERIFIED'"
 }
+category_objects(){
+  sql "select category_iri,urban_object_id from ouf_udp.urban_object_record
+    where tenant_id='tenant-ci' and canonical_type='ci:Worksite' and status='ACTIVE'
+      and category_canonical_key='ci-category-shared' and category_match_key='ci-category-shared'
+    order by category_iri"
+}
+identity_lookup(){
+  local prefix=$1 table
+  for table in coverage token shape shape_catalog; do
+    sql "select coalesce(jsonb_agg(to_jsonb(t) order by to_jsonb(t)), '[]'::jsonb)
+      from ouf_udp.${prefix}identity_lookup_${table} t where policy_ref='policy://ci/governed'" || return
+  done
+}
 
 start "$PREDECESSOR" "$PREDECESSOR_SCHEMA"
 node scripts/ci/predecessor-scenario.mjs seed
@@ -139,6 +175,11 @@ test "$(source_raw return-restore locator)" != "$seed_key"
 test "$(source_raw return-seed blocking_lineage_refs)" = 1
 test "$(source_raw return-restore blocking_lineage_refs)" = 1
 test "$(sql "select count(*) from ouf_udp.urban_object where tenant_id='tenant-ci' and canonical_type='ci:Worksite' and canonical_key='ci-reused'")" = 2
+categorized_objects=$(category_objects)
+test "$(printf '%s\n' "$categorized_objects" | cut -d'|' -f1)" = "$(printf '%s\n' urn:ci:kiosk urn:ci:sensor)"
+test "$(printf '%s\n' "$categorized_objects" | cut -d'|' -f2 | sort -u | wc -l)" = 2
+test "$(sql "select count(*) from ouf_udp.category_identity_lookup_coverage where complete and indexed_objects=1")" = 2
+categorized_lookup=$(identity_lookup category_)
 copy_lineage > "$evidence/copies-candidate.txt"
 head -n 1 "$evidence/copies-candidate.txt" | diff -u "$evidence/copy-quarantined.txt" -
 history > "$evidence/flyway-candidate.txt"
@@ -146,6 +187,24 @@ stop
 start "$PREDECESSOR" "$CANDIDATE_SCHEMA"
 touch "$FIXTURE_DIR/unavailable-once"
 node scripts/ci/predecessor-scenario.mjs return "$object_id"
+test "$(sql "select count(*) from ouf_udp.identity_lookup_coverage where complete and policy_ref='policy://ci/governed' and indexed_objects=2")" = 1
+test "$(sql "select count(*) from ouf_udp.identity_lookup_token where policy_ref='policy://ci/governed'")" = 2
+test "$(sql "select count(*) from ouf_udp.identity_lookup_shape_catalog where policy_ref='policy://ci/governed' and indexed_objects=2")" = 1
+legacy_lookup=$(identity_lookup '')
+test "$(identity_lookup category_)" = "$categorized_lookup"
+node scripts/ci/predecessor-scenario.mjs return-retry
+test "$(identity_lookup '')" = "$legacy_lookup"
+test "$(identity_lookup category_)" = "$categorized_lookup"
+node scripts/ci/predecessor-scenario.mjs return-bound
+test "$(sql "select count(*) from ouf_udp.resolution_decision d
+  join ouf_udp.source_binding b on b.urban_object_id=d.target_urban_object_id
+  join ouf_udp.urban_object_record o on o.urban_object_id=b.urban_object_id
+  join ouf_udp.object_revision r on r.revision_id=o.current_revision_id
+  where d.handoff_id='after-return-bound' and d.strategy_id='ATTRIBUTE_EXACT' and d.outcome='MATCH'
+    and b.first_handoff_id='candidate-kiosk' and b.state='ACTIVE' and o.category_iri='urn:ci:kiosk'
+    and r.source_handoff_id=d.handoff_id")" = 1
+test "$(identity_lookup '')" = "$legacy_lookup"
+test "$(sql "select category_iri from ouf_udp.category_identity_lookup_coverage where complete")" = urn:ci:sensor
 cp "$FIXTURE_DIR/reference-methods" "$evidence/references-return.txt"
 test "$(sort -u "$evidence/references-return.txt")" = POST
 : > "$FIXTURE_DIR/reference-methods"
@@ -167,8 +226,17 @@ test "$(source_raw after-return copy_no)" = 0
 test "$(sql 'select count(*) from ouf_udp.lake_object where copy_no>0')" = 1
 test "$(sql "select count(*) from ouf_udp.source_binding b join ouf_udp.urban_object u using(urban_object_id)
   where u.status='ACTIVE' and u.canonical_key='ci-reused' and b.source_object_id in ('ci-reused','ci-new-binding')")" = 2
-test "$(sql 'select count(*) from ouf_udp.materialization_observation')" = 6
-test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCEEDED'")" = 6
+test "$(sql 'select count(*) from ouf_udp.materialization_observation')" = 9
+test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCEEDED'")" = 9
 history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
-echo 'PASS: A/B/A history, B8 copies and lineage, scoped canonical key, bridge read/write and idempotent retries' > "$evidence/result.txt"
+stop
+start "$candidate" "$CANDIDATE_SCHEMA"
+node scripts/ci/predecessor-scenario.mjs resume
+test "$(category_objects)" = "$categorized_objects"
+test "$(identity_lookup '')" = "$legacy_lookup"
+test "$(sql "select count(*) from ouf_udp.materialization_observation a
+  join ouf_udp.materialization_observation b using(urban_object_id)
+  where a.handoff_id in ('candidate-kiosk','candidate-sensor')
+    and b.handoff_id=replace(a.handoff_id,'candidate-','resumed-')")" = 2
+echo 'PASS: A/B/A history, B8 lineage, categorized identity, V39 governed backfill and retry, V40 resume' > "$evidence/result.txt"

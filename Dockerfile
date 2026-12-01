@@ -1,5 +1,7 @@
 FROM maven:3.9.11-eclipse-temurin-21 AS build
 WORKDIR /build
+ARG MAVEN_ARGS
+COPY scripts/ci/maven-central-settings.xml scripts/ci/maven-central-settings.xml
 COPY pom.xml .
 COPY src src
 COPY contracts contracts

@@ -51,7 +51,7 @@ public class PublishedResolutionLoop {
           if(reconcileIndex&&(!governedDecision.resumed()||profiles.spatial()==null||!spatiallySuspended(claim.handoffId())))
             throw new IllegalStateException("UDP_IDENTITY_COVERAGE_UNVERIFIED");
           UUID target=identity==null?legacyDecision.targetUrbanObjectId():governedDecision.targetUrbanObjectId();
-          db.sql("select urban_object_id from ouf_udp.urban_object where urban_object_id=:u for update").param("u",target).query(UUID.class).single();
+          db.sql("select urban_object_id from ouf_udp.urban_object_record where urban_object_id=:u for update").param("u",target).query(UUID.class).single();
           if(profiles.spatial()!=null){
             String action=spatial.currentAction(claim.handoffId(),target,claim.payload(),profiles.spatial(),profiles.materialization(),geometry);
             if("REVIEW_REQUIRED".equals(action)){jobs.quarantine(claim,"UDP_SPATIAL_AUTHORITY_CONFLICT");return;}
