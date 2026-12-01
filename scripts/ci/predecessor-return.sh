@@ -286,6 +286,12 @@ test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCE
 history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
 stop
+start "$candidate" "$CANDIDATE_SCHEMA" 3600000 3600000
+node scripts/ci/predecessor-scenario.mjs return-retry
+test "$(identity_lookup '')" = "$legacy_lookup"
+test "$(pending_job)" = "$queued_job"
+stop
+
 start "$candidate" "$CANDIDATE_SCHEMA"
 before_replay=$(raw_inventory)
 node scripts/ci/predecessor-scenario.mjs resume-row

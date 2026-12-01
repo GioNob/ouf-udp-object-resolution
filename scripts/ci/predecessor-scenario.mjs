@@ -36,13 +36,16 @@ async function checkProcessed(entry) {
   assert.ok(!row.failure_code, 'Materialization failure: ' + row.failure_code);
   return row.state === 'PROCESSED';
 }
-async function retry(entry) {
+async function retryHandoff(entry) {
   const expected = {...entry.receipt, duplicate: true};
   // Both callers replay the same durable request, including its idempotency fields.
   const route = entry.payload.propertyProvenance ? rowHandoffs : handoffs;
   const [one, two] = await Promise.all([api(route, entry.payload), api(route, entry.payload)]);
   assert.deepEqual(one, expected);
   assert.deepEqual(two, expected);
+}
+async function retry(entry) {
+  await retryHandoff(entry);
   assert.deepEqual(await api(lake, entry.upload), entry.raw);
 }
 const rowEvidence = {
@@ -205,6 +208,8 @@ switch (phase) {
     assert.deepEqual(history.map(row => [row.revision_no, row.properties.name]), [[3,'A'],[2,'B'],[1,'A']]);
     assert.equal(new Set(history.map(row => row.revision_id)).size, 3);
     assert.equal(history[0].revision_id, current.revisionId);
+    // Replay the original legacy A handoff before checking the restored A RAW copy.
+    await retryHandoff(state.seed);
     // The RAW upload remains a legacy operation, including the verified copy selected by the candidate.
     assert.deepEqual(await api(lake, state.restored.upload), state.restored.raw);
     await retry(state.changed);
