@@ -19,5 +19,10 @@ if [[ -d "$maven_repository" ]]; then
   contexts+=(--build-context "ouf-ci-maven-cache=$maven_repository")
   insertions+=(-e "/$maven_stage/a COPY --from=ouf-ci-maven-cache . /root/.m2/repository/")
 fi
+# Historical revisions may not expose the Maven retry options.
+source "$script_dir/maven-central-retry.sh"
+if ! grep -Fxq 'ARG MAVEN_OPTS' "$context/Dockerfile"; then
+  insertions+=(-e "/$maven_stage/a ARG MAVEN_OPTS")
+fi
 sed "${insertions[@]}" "$context/Dockerfile" > "$dockerfile"
-docker build "$@" "${contexts[@]}" -f "$dockerfile" "$context"
+docker build --build-arg "MAVEN_OPTS=${central_retry_opts[*]}" "$@" "${contexts[@]}" -f "$dockerfile" "$context"

@@ -16,6 +16,8 @@ import org.springframework.web.server.ResponseStatusException;
 public class AcquisitionEvidenceService {
   public static final Set<String> CAPABILITIES=Set.of("urban.object.read","lineage.object.read","lineage.property.read");
   private static final ObjectMapper LABEL_JSON=new ObjectMapper();
+  private static final String OCCURRENCE_BLOCK=ApiConflictOccurrences.BLOCKED_BY_OCCURRENCE
+      .formatted("coalesce(j.api_tenant_id,:tenant)","h.source_id","h.handoff_id");
   private final JdbcClient db;private final String installationTenant;
   public AcquisitionEvidenceService(JdbcClient db,@Value("${ouf.udp.lake.tenant-id:}")String tenant){this.db=db;this.installationTenant=tenant;}
   @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ,timeout=10)
@@ -25,7 +27,12 @@ public class AcquisitionEvidenceService {
     var rows=db.sql("""
       select h.handoff_id,h.ingestion_run_id,h.state intake_state,h.content_hash,h.received_at,h.processed_at,h.failure_code,
         h.receipt_ref _receipt,h.payload_json->>'lineageId' lineage_id,
-        h.payload_json->'dataAccessLabels' _labels,regexp_replace(j.state,'^ROW_','') job_state,j.attempts job_attempts,
+        h.payload_json->'dataAccessLabels' _labels,
+        -- V42 parks a queued API job as PAUSED without a failure code (D-080 fence): it is READY, not blocked.
+        case when j.api_semantics and j.state='PAUSED' and j.safe_failure_code is null and not exists(select 1
+          from ouf_udp.api_source_block b where b.source_id=h.source_id and b.tenant_id=coalesce(j.api_tenant_id,:tenant))
+          and not """+OCCURRENCE_BLOCK+"""
+          then 'READY' else regexp_replace(j.state,'^ROW_','') end job_state,j.attempts job_attempts,
         d.outcome resolution_outcome,d.resolution_decision_id,
         o.observation_id,o.urban_object_id,o.revision_id,o.material_change,
         u.revision current_revision,u.status object_status,
@@ -41,7 +48,7 @@ public class AcquisitionEvidenceService {
         left join ouf_udp.lake_object raw on raw.lake_object_id=h.raw_lake_object_id
       where h.source_id=:s and h.ingestion_run_id=:r and (cast(:a as text) is null or h.handoff_id>cast(:a as text))
       order by h.handoff_id limit :n
-      """).param("s",q.sourceId()).param("r",q.runId().toString()).param("a",q.afterHandoffId(),Types.VARCHAR).param("n",q.limit()+1).query().listOfRows();
+      """).param("tenant",actor.tenantId()).param("s",q.sourceId()).param("r",q.runId().toString()).param("a",q.afterHandoffId(),Types.VARCHAR).param("n",q.limit()+1).query().listOfRows();
     boolean more=rows.size()>q.limit();if(more)rows=rows.subList(0,q.limit());
     var items=new ArrayList<Map<String,Object>>();boolean redacted=false,propertiesTruncated=false,blocked=false;
     var redactionReasons=new TreeSet<String>();
@@ -73,7 +80,7 @@ public class AcquisitionEvidenceService {
           exists(select 1 from ouf_udp.property_value v where v.contribution_id=c.contribution_id and v.revision_id=:revision) selected_in_observed_revision,
           exists(select 1 from ouf_udp.property_value v join ouf_udp.urban_object_record current_object on current_object.current_revision_id=v.revision_id
             where v.contribution_id=c.contribution_id and current_object.urban_object_id=:object) selected_in_current_revision
-        from ouf_udp.property_contribution c join ouf_udp.urban_object_record u using(urban_object_id)
+        from ouf_udp.property_contribution_record c join ouf_udp.urban_object_record u using(urban_object_id)
         where c.handoff_id=:h and u.tenant_id=:t and c.source_id=:s and c.urban_object_id=:object
         order by c.property_iri limit 201
         """).param("h",row.get("handoff_id")).param("t",actor.tenantId()).param("s",q.sourceId())
@@ -102,15 +109,19 @@ public class AcquisitionEvidenceService {
     // The durable receipt, tenant and job state are read from the same snapshot as the page.
     var query=db.sql("""
         select h.source_id,h.ingestion_run_id,h.payload_json->'dataAccessLabels' _labels,
-          least(3600,greatest(5,ceil(extract(epoch from j.next_integrity_check_at-transaction_timestamp()))))::int poll_after
+          least(3600,greatest(5,ceil(extract(epoch from coalesce(j.next_integrity_check_at,j.api_delta_dispatch_at)-transaction_timestamp()))))::int poll_after
         from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
         join ouf_udp.lake_object raw on raw.lake_object_id=h.raw_lake_object_id
         where raw.tenant_id=:tenant and raw.tier='RAW' and raw.source_id=h.source_id and raw.type_code=h.type_code
           and h.state in ('DURABLE','PROCESSING') and btrim(h.receipt_ref)<>''
           and (j.state in ('READY','RUNNING','ROW_READY','ROW_RUNNING') and (j.safe_failure_code is null
               or j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID'))
-            or (j.state in ('PAUSED','ROW_PAUSED') and j.next_integrity_check_at is not null
-            and j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID')))
+            or (j.state in ('PAUSED','ROW_PAUSED') and coalesce(j.next_integrity_check_at,j.api_delta_dispatch_at) is not null
+            and j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID'))
+            or (j.api_semantics and j.state='PAUSED' and j.safe_failure_code is null and not exists(select 1
+              from ouf_udp.api_source_block b where b.source_id=h.source_id and b.tenant_id=coalesce(j.api_tenant_id,:tenant))
+              and not """+OCCURRENCE_BLOCK+"""
+            ))
           and not exists(select 1 from ouf_udp.materialization_observation o where o.handoff_id=h.handoff_id)
           and
         """+(scope==null?"""
@@ -119,7 +130,7 @@ public class AcquisitionEvidenceService {
         """:"""
         h.source_id=:source and h.ingestion_run_id=:run
         """)+"""
-        order by j.next_integrity_check_at nulls first,h.handoff_id limit 100
+        order by coalesce(j.next_integrity_check_at,j.api_delta_dispatch_at) nulls first,h.handoff_id limit 100
         """).param("tenant",actor.tenantId());
     var scoped=scope==null?query.param("type",canonicalType):
       query.param("source",scope.sourceId()).param("run",scope.runId().toString());

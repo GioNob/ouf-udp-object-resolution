@@ -150,6 +150,46 @@ class GovernedServingRuntimeTest {
       .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(f.objectId.toString()))));
   }
 
+  @Test void postSearchOmitsUnverifiedPublicationRefWithoutFallingBackToOtherObjects()throws Exception{
+    Fixture asset=materialize("post-scope","legacy-asset","Visible","classified",null);
+    db.sql("update ouf_udp.urban_object set tenant_id='tenant-a' where urban_object_id=:id").param("id",asset.objectId).update();
+    var json=new ObjectMapper();
+    String publicationRef="fixture-bundle:1:sha256:"+"a".repeat(64);
+    var body=Map.of("type","ouf:Asset","publicationRef",publicationRef,"practiceRef","practice-1");
+    var response=http.perform(searchPost(json.writeValueAsString(body))
+        .with(request->{it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,"reader","HUMAN",Set.of("urban.object.search"));return request;}))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string(
+            org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(publicationRef)))).andReturn();
+    var page=json.readTree(response.getResponse().getContentAsString());
+    assertThat(page.has("publicationRef")).isFalse();
+    assertThat(page.path("items").size()).isZero();
+    assertThat(page.path("outcome").asText()).isEqualTo("NO_OBJECTS");
+    assertThat(page.has("practiceRef")).isFalse();
+    assertThat(page.has("pollAfterSeconds")).isFalse();
+
+    for(var invalid:List.of(Map.of("type","ouf:Asset","practiceRef","practice-1"),
+        Map.of("type","ouf:Asset","publicationRef","invalid ref"),
+        Map.of("type","ouf:Asset","publicationRef",publicationRef,"credential",UUID.randomUUID().toString()))){
+      http.perform(searchPost(json.writeValueAsString(invalid))
+          .with(request->{it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,"reader","HUMAN",Set.of("urban.object.search"));return request;}))
+          .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest())
+          .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string(
+              org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(invalid.getOrDefault("credential","practice-1")))));
+    }
+  }
+
+  @Test void postSearchRejectsOpaquePublicationRefWithoutEchoingIt()throws Exception{
+    String token="fixture-token-09dcbb5b4fe54ff8ab52ba440563db05";
+    String body=new ObjectMapper().writeValueAsString(Map.of("type","ouf:Asset","publicationRef",token));
+    http.perform(searchPost(body)
+        .with(request->{it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,"reader","HUMAN",Set.of("urban.object.search"));return request;}))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest())
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().reason("ONB_API_PLAINTEXT_FORBIDDEN"))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string(
+            org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(token))));
+  }
+
   @Test void postSearchUsesOpaqueCursorAcrossPages()throws Exception{
     Fixture first=materialize("post-page-a","post-page-a","First","secret-a",null);
     Fixture second=materialize("post-page-b","post-page-b","Second","secret-b",null);

@@ -18,17 +18,18 @@ for path in files:
         raise SystemExit(f"MIGRATION_VERSION_REUSED={version}")
     versions[version] = path
 
-latest = 41
+latest = 45
 if set(versions) != set(range(1, latest + 1)):
     raise SystemExit("MIGRATION_SEQUENCE_INCOMPLETE")
 if versions[40].name != "V40__identity_category_scope.sql":
     raise SystemExit("V40_RESERVED_FOR_78C")
-if versions[latest].name != "V41__row_provenance_rollback.sql":
+if versions[41].name != "V41__row_provenance_rollback.sql":
     raise SystemExit("V41_RESERVED_FOR_79C")
 
 # V22 is pinned to the live image 944c2f5. V23–V26 were also checked
 # against the applied flyway_schema_history on 2026-09-29.
-deployed = {
+# Pin the accepted train migrations as well as the deployed baseline.
+pinned = {
     22: ("V22__weighted_identity_evidence.sql", -252379595),
     23: ("V23__geometry_authority_conflict.sql", 561679179),
     24: ("V24__human_geometry_decisions.sql", -835784960),
@@ -48,8 +49,14 @@ deployed = {
     37: ("V37__repeatable_materialization.sql", 1985595747),  # Bridge 7809a0fd
     38: ("V38__lake_copy_and_active_identity_contract.sql", -81279437),  # D-080 ebc5a322
     39: ("V39__lake_failed_restage.sql", -1862540699),  # D-080 e18f7032
+    40: ("V40__identity_category_scope.sql", -53658358),
+    41: ("V41__row_provenance_rollback.sql", -674734382),
+    42: ("V42__api_source_object_state.sql", 1427640745),
+    43: ("V43__api_quarantine_decisions.sql", -1814986166),
+    44: ("V44__api_current_conflict_outcomes.sql", -941352826),
+    45: ("V45__api_delta_rev4.sql", -997527096),
 }
-for version, (filename, expected) in deployed.items():
+for version, (filename, expected) in pinned.items():
     path = versions[version]
     # Flyway's SQL checksum calculates CRC32 across decoded lines without
     # line separators. The checked-in migrations are UTF-8 without a BOM.
@@ -59,5 +66,5 @@ for version, (filename, expected) in deployed.items():
     if path.name != filename or signed != expected:
         raise SystemExit(f"DEPLOYED_MIGRATION_CHANGED={version}")
 
-print(f"LIVE_MIGRATIONS_V22_TO_V39_IMMUTABLE=PASS LATEST=V{latest}")
+print(f"LIVE_MIGRATIONS_V22_TO_V41_IMMUTABLE=PASS TRAIN_V42_TO_V45_IMMUTABLE=PASS LATEST=V{latest}")
 

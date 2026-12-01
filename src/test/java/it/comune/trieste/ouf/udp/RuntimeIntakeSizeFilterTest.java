@@ -28,7 +28,7 @@ class RuntimeIntakeSizeFilterTest {
           @Override public int getContentLength() { return -1; }
           @Override public long getContentLengthLong() { return -1; }
         }, response);
-    var mvc = MockMvcBuilders.standaloneSetup(new HandoffApi(service, authorization))
+    var mvc = MockMvcBuilders.standaloneSetup(new HandoffApi(service, authorization, mock(ApiConflictOccurrences.class)))
         .addFilters(unknownLength, new RuntimeIntakeSizeFilter())
         .build();
     byte[] body = new byte[10_485_761];
