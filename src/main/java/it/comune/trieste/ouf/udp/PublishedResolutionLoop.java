@@ -28,6 +28,7 @@ public class PublishedResolutionLoop {
       if(!gate.verify(claim))return;
       var refs=HandoffIntakeService.object(claim.payload(),"contractRefs");
       var profiles=configuration.resolve(HandoffIntakeService.text(refs,"bundleRef"),claim.typeCode());
+      var editorialEvidence=RowPropertyProvenance.verify(claim.payload(),profiles.bundle());
       gate.profilesReady(claim);
       materializer.validatePayload(claim.payload(),profiles.materialization());
       jobs.recordMaterializationType(claim,profiles.canonicalType());
@@ -59,7 +60,7 @@ public class PublishedResolutionLoop {
             if("HISTORICAL_ONLY".equals(action)){jobs.complete(claim);return;}
             if("ADVANCE".equals(action))spatial.materializePrepared(claim.handoffId(),target,claim.payload(),profiles.spatial(),geometry);
           }
-          materializer.materialize(claim.handoffId(),target,claim.payload(),profiles.materialization());
+          materializer.materialize(claim.handoffId(),target,claim.payload(),profiles.materialization(),editorialEvidence);
           if(identity!=null){
             // A pre-upgrade suspended NEW_OBJECT can itself have invalidated coverage.
             // Re-certify from current revisions before committing this resumed job.
@@ -72,6 +73,7 @@ public class PublishedResolutionLoop {
       });
     }catch(SemanticReferenceFailure failure){gate.reject(claim,failure);
     }catch(PublicationAccessFailure failure){gate.transportFailure(claim,failure);
+    }catch(RowPropertyProvenance.Failure failure){jobs.quarantine(claim,failure.getMessage());
     }catch(RuntimeException failure){if(!"UDP_RESOLUTION_LEASE_LOST".equals(failure.getMessage()))jobs.fail(claim,failure.getMessage());LOG.warn("UDP_AUTOMATIC_RESOLUTION_INCOMPLETE");}
   }
   private boolean spatiallySuspended(String handoff){

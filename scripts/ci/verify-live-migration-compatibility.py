@@ -18,8 +18,13 @@ for path in files:
         raise SystemExit(f"MIGRATION_VERSION_REUSED={version}")
     versions[version] = path
 
-if set(versions) != set(range(1, 41)):
+latest = 41
+if set(versions) != set(range(1, latest + 1)):
     raise SystemExit("MIGRATION_SEQUENCE_INCOMPLETE")
+if versions[40].name != "V40__identity_category_scope.sql":
+    raise SystemExit("V40_RESERVED_FOR_78C")
+if versions[latest].name != "V41__row_provenance_rollback.sql":
+    raise SystemExit("V41_RESERVED_FOR_79C")
 
 # V22 is pinned to the live image 944c2f5. V23–V26 were also checked
 # against the applied flyway_schema_history on 2026-09-29.
@@ -54,5 +59,5 @@ for version, (filename, expected) in deployed.items():
     if path.name != filename or signed != expected:
         raise SystemExit(f"DEPLOYED_MIGRATION_CHANGED={version}")
 
-print("LIVE_MIGRATIONS_V22_TO_V39_IMMUTABLE=PASS LATEST=V40")
+print(f"LIVE_MIGRATIONS_V22_TO_V39_IMMUTABLE=PASS LATEST=V{latest}")
 

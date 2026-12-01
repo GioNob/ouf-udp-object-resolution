@@ -25,7 +25,7 @@ public class AcquisitionEvidenceService {
     var rows=db.sql("""
       select h.handoff_id,h.ingestion_run_id,h.state intake_state,h.content_hash,h.received_at,h.processed_at,h.failure_code,
         h.receipt_ref _receipt,h.payload_json->>'lineageId' lineage_id,
-        h.payload_json->'dataAccessLabels' _labels,j.state job_state,j.attempts job_attempts,
+        h.payload_json->'dataAccessLabels' _labels,regexp_replace(j.state,'^ROW_','') job_state,j.attempts job_attempts,
         d.outcome resolution_outcome,d.resolution_decision_id,
         o.observation_id,o.urban_object_id,o.revision_id,o.material_change,
         u.revision current_revision,u.status object_status,
@@ -107,9 +107,9 @@ public class AcquisitionEvidenceService {
         join ouf_udp.lake_object raw on raw.lake_object_id=h.raw_lake_object_id
         where raw.tenant_id=:tenant and raw.tier='RAW' and raw.source_id=h.source_id and raw.type_code=h.type_code
           and h.state in ('DURABLE','PROCESSING') and btrim(h.receipt_ref)<>''
-          and (j.state in ('READY','RUNNING') and (j.safe_failure_code is null
+          and (j.state in ('READY','RUNNING','ROW_READY','ROW_RUNNING') and (j.safe_failure_code is null
               or j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID'))
-            or (j.state='PAUSED' and j.next_integrity_check_at is not null
+            or (j.state in ('PAUSED','ROW_PAUSED') and j.next_integrity_check_at is not null
             and j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID')))
           and not exists(select 1 from ouf_udp.materialization_observation o where o.handoff_id=h.handoff_id)
           and
