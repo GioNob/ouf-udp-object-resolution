@@ -60,11 +60,18 @@ class RowPropertyProvenanceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"authorization_code", "Authorization-Code", "authorization%255Fcode"})
-  void rejectsOAuthAuthorizationCodes(String parameter) {
-    String url = "https://example.org/catalogo?" + parameter + "=segnaposto";
+  @ValueSource(strings = {"?authorization_code", "?Authorization-Code", "?authorization%255Fcode",
+      "?code", "?state=fixture&%2563ode", "#code", "#state=fixture&%63ode"})
+  void rejectsOAuthAuthorizationCodes(String parameters) {
+    String url = "https://example.org/catalogo" + parameters + "=segnaposto";
     assertThatThrownBy(() -> RowPropertyProvenance.read(handoff(row(url,DAY))))
         .isInstanceOf(RowPropertyProvenance.Failure.class).hasMessage("UDP_PROPERTY_PROVENANCE_INVALID").hasNoCause();
+  }
+
+  @Test void acceptsCodeInThePathAndAsPartOfAnotherParameterName() {
+    String url = "https://example.org/catalogo/code/record?status_code=published";
+    assertThat(RowPropertyProvenance.read(handoff(row(url,DAY)))).containsEntry(
+        RowPropertyProvenance.Kind.SOURCE_URL, new RowPropertyProvenance.Field(url,"fonte_struttura"));
   }
 
   @ParameterizedTest

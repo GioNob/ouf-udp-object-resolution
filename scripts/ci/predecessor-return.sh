@@ -5,6 +5,7 @@ set -euo pipefail
 candidate=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$PREDECESSOR" "$candidate"
 [[ "$candidate" != "$PREDECESSOR" ]]
+python3 scripts/ci/verify-live-migration-compatibility.py
 
 export FIXTURE_DIR
 FIXTURE_DIR=$(mktemp -d)
@@ -155,10 +156,7 @@ docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c 
   "insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type,canonical_key,match_key,status)
    values(gen_random_uuid(),'tenant-ci','ci:Worksite','ci-reused','ci-reused','RETIRED')" >/dev/null
 start "$candidate" "$CANDIDATE_SCHEMA" 1000
-expected_migrations='41|V41__row_provenance_rollback.sql'
-if [[ -f src/main/resources/db/migration/V40__identity_category_scope.sql ]]; then
-  expected_migrations=$'40|V40__identity_category_scope.sql\n'"$expected_migrations"
-fi
+expected_migrations=$'40|V40__identity_category_scope.sql\n41|V41__row_provenance_rollback.sql'
 test "$(sql "select version,script from ouf_udp.flyway_schema_history
   where version in ('40','41') and success order by installed_rank")" = "$expected_migrations"
 for attempt in {1..30}; do

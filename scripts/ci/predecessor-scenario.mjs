@@ -114,6 +114,8 @@ async function rejectInvalidRows() {
     ['userinfo', p => {p.propertyProvenance.row.sourceUrl.value = 'https://' + redactionMarker + '@example.org/';}, invalid],
     ['query', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/?authorization_code=' + redactionMarker;}, invalid],
     ['encoded-query', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/?authorization%255Fcode=' + encodedMarker;}, invalid],
+    ['oauth-code', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/?code=' + redactionMarker;}, invalid],
+    ['encoded-oauth-code', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/#%2563ode%3D' + encodedMarker;}, invalid],
     ['fragment', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/#access_token=' + redactionMarker;}, invalid],
     ['encoded-fragment', p => {p.propertyProvenance.row.sourceUrl.value = 'https://example.org/#access%5Ftoken%3D' + encodedMarker;}, invalid],
     ['unknown-reference', p => {p.publicationRef = p.contractRefs.bundleRef = 'bundle://ci/unknown';}, 'UDP_PUBLICATION_REFERENCE_NOT_FOUND'],

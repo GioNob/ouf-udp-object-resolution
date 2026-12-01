@@ -25,6 +25,7 @@ final class RowPropertyProvenance {
       "(?i)(?:\\b(?:basic|bearer)\\s+\\S|\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|"
           + "\\b(?:gh[pousr]_|github_pat_|sk_(?:live|test)_|sk-|xox[baprs]-)[A-Za-z0-9_-]+|"
           + "://[^/?#\\s]+@)");
+  private static final Pattern OAUTH_CODE_PARAMETER = Pattern.compile("(?i)(?:^|[?&#;])code\\s*=");
 
   private RowPropertyProvenance() {}
 
@@ -155,7 +156,8 @@ final class RowPropertyProvenance {
     String decoded = component;
     for (int pass=0;pass<MAX_DECODING_PASSES;pass++) {
       if (decoded.codePoints().anyMatch(c -> Character.isISOControl(c) || c == '\uFFFD')
-          || CREDENTIAL_LABEL.matcher(decoded).find() || CREDENTIAL_VALUE.matcher(decoded).find()) return false;
+          || CREDENTIAL_LABEL.matcher(decoded).find() || CREDENTIAL_VALUE.matcher(decoded).find()
+          || OAUTH_CODE_PARAMETER.matcher(decoded).find()) return false;
       // Un percento letterale decodificato può convivere con sequenze ancora codificate.
       String next = URLDecoder.decode(LITERAL_PERCENT.matcher(decoded).replaceAll("%25"), StandardCharsets.UTF_8);
       if (next.equals(decoded)) return true;

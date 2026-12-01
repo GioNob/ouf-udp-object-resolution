@@ -60,7 +60,9 @@ jobs:
       - name: Validate PET traceability overlay
         run: python3 scripts/ci/verify-pet-traceability.py
       - name: Validate deployed Flyway history
-        run: python3 scripts/ci/verify-live-migration-compatibility.py
+        run: |
+          python3 -B -m unittest discover -s tests -p test_live_migration_compatibility.py
+          python3 scripts/ci/verify-live-migration-compatibility.py
       - name: Validate MCP capability manifest
         run: python3 scripts/ci/verify-mcp-capability-manifest.py
       - name: Run agent tool-selection regression

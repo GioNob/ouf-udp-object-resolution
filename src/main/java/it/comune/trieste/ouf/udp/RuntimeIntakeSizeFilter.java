@@ -3,17 +3,25 @@ package it.comune.trieste.ouf.udp;
 import jakarta.servlet.*;
 import jakarta.servlet.http.*;
 import java.io.IOException;
+import java.util.List;
+import java.util.stream.Stream;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.ServletRequestPathUtils;
+import org.springframework.web.util.pattern.PathPattern;
+import org.springframework.web.util.pattern.PathPatternParser;
 
 /** Bounds chunked as well as declared-length bodies before JSON allocation. */
 @Component @Order(0)
 public class RuntimeIntakeSizeFilter extends OncePerRequestFilter {
   private static final long LIMIT=10_485_760;
+  private static final List<PathPattern> INTAKE_PATHS = Stream.of(HandoffApi.LEGACY_PATH, HandoffApi.ROW_V1_PATH,
+      "/api/internal/v1/lake/objects").map(PathPatternParser.defaultInstance::parse).toList();
+
   @Override protected boolean shouldNotFilter(HttpServletRequest request){
-    String path=request.getRequestURI().substring(request.getContextPath().length());
-    return !(path.equals(HandoffApi.LEGACY_PATH)||path.equals(HandoffApi.ROW_V1_PATH)||path.equals("/api/internal/v1/lake/objects"));
+    var path = ServletRequestPathUtils.parse(request).pathWithinApplication();
+    return INTAKE_PATHS.stream().noneMatch(pattern -> pattern.matches(path));
   }
   @Override protected void doFilterInternal(HttpServletRequest request,HttpServletResponse response,FilterChain chain)throws ServletException,IOException{
     if(request.getContentLengthLong()>LIMIT){response.sendError(413);return;}
