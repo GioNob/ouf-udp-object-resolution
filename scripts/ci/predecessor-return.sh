@@ -91,6 +91,7 @@ start(){
     -e OUF_AUTHORIZATION_BUNDLE_FILE=/tmp/policy.json -e OUF_AUTHORIZATION_BUNDLE_ID=return-fixture \
     -e OUF_AUTHORIZATION_BUNDLE_VERSION=1 -e OUF_AUTHORIZATION_BUNDLE_SHA256="$(sha256sum "$FIXTURE_DIR/policy.json" | cut -d' ' -f1)" \
     -v "$FIXTURE_DIR/policy.json:/tmp/policy.json:ro" -v "$FIXTURE_DIR/gateway-token:/tmp/gateway-token:ro" \
+    -e OUF_UDP_PROPERTY_PROVENANCE_ENABLED=true \
     -e OUF_UDP_EXECUTION_ENABLED=true -e OUF_UDP_EXECUTION_GATEWAY_URL=http://127.0.0.1:18083 \
     -e OUF_UDP_EXECUTION_INITIAL_DELAY_MS="$execution_delay" -e OUF_UDP_INGESTION_WORKLOAD=ci-ingestion \
     -e OUF_UDP_EXECUTION_TOKEN_FILE=/tmp/gateway-token "udp-return:$sha" \
@@ -178,6 +179,10 @@ admit_api_during_return(){
   test "$(sql "select count(*) from ouf_udp.api_handoff_outcome where handoff_id='pending-api'")" = 0
   node scripts/ci/predecessor-scenario.mjs admit
   case "$PREDECESSOR_SCHEMA" in
+    45)
+      test "$(sql "select count(*) from ouf_udp.api_handoff_outcome
+        where handoff_id='return-api' and outcome='APPLIED'")" = 1
+      return ;;
     39|41) expected_tenant_null=true ;;
     44) expected_tenant_null=false ;;
     *) exit 1 ;;
@@ -208,9 +213,10 @@ start "$candidate" "$CANDIDATE_SCHEMA" 1000
 expected_migrations=$(printf '%s\n' \
   '40|V40__identity_category_scope.sql' '41|V41__row_provenance_rollback.sql' \
   '42|V42__api_source_object_state.sql' '43|V43__api_quarantine_decisions.sql' \
-  '44|V44__api_current_conflict_outcomes.sql' '45|V45__api_delta_rev4.sql')
+  '44|V44__api_current_conflict_outcomes.sql' '45|V45__api_delta_rev4.sql' \
+  '46|V46__api_property_retirement.sql')
 test "$(sql "select version,script from ouf_udp.flyway_schema_history
-  where version::int between 40 and 45 and success order by installed_rank")" = "$expected_migrations"
+  where version::int between 40 and 46 and success order by installed_rank")" = "$expected_migrations"
 for attempt in {1..30}; do
   [[ "$(source_raw return-seed state)" == QUARANTINED ]] && break
   sleep 1
@@ -282,8 +288,10 @@ if "$legacy_bridge"; then
 fi
 node scripts/ci/predecessor-scenario.mjs pending
 api_return_jobs > "$evidence/api-jobs-before-return.txt"
+pending_api_state=PAUSED
+if [[ "$PREDECESSOR_SCHEMA" == 45 ]]; then pending_api_state=ROW_PAUSED; fi
 cut -d'|' -f1,2,5 "$evidence/api-jobs-before-return.txt" | diff -u <(printf '%s\n' \
-  'candidate-api|SUCCEEDED|APPLIED' 'pending-api|PAUSED|-') -
+  'candidate-api|SUCCEEDED|APPLIED' "pending-api|$pending_api_state|-") -
 stop
 if [[ "$PREDECESSOR_SCHEMA" == 44 ]]; then
   # The API predecessor must still read quarantines without a release decision.
@@ -394,6 +402,12 @@ if "$legacy_bridge"; then
 fi
 start "$candidate" "$CANDIDATE_SCHEMA"
 node scripts/ci/predecessor-scenario.mjs resume-api
+if [[ "$PREDECESSOR_SCHEMA" == 45 ]]; then
+  test "$(row_provenance pending-api | jq -r '.sourceUrl.sourceField + "/" + .sourceUrl.dataAccessLabel')" = cap/SENSITIVE
+  test "$(sql "select attempts from ouf_udp.materialization_job where handoff_id='pending-api'")" = 1
+  test "$(sql "select count(*) from ouf_udp.materialization_observation where handoff_id='pending-api'")" = 1
+  echo 'PASS: V45 leaves queued API ROW on its original publication, V46 resumes once with D-081 lineage' >> "$evidence/result.txt"
+fi
 sql "select handoff_id,outcome from ouf_udp.api_handoff_outcome order by position" > "$evidence/api-outcomes.txt"
 history | diff -u "$evidence/flyway-candidate.txt" -
-echo 'PASS: fenced API jobs admitted before and during return, V45 resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key and Flyway history' >> "$evidence/result.txt"
+echo 'PASS: fenced API jobs admitted before and during return, V46 resume and adoption, A/B/A history, B8 copies and lineage, scoped canonical key and Flyway history' >> "$evidence/result.txt"

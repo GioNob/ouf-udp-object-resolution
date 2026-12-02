@@ -83,3 +83,5 @@ ouf.udp.publication-recovery:
   max-elapsed-ms: ${OUF_UDP_PUBLICATION_RECOVERY_MAX_ELAPSED_MS:86400000}
 
 ouf.udp.ingestion-workload: ${OUF_UDP_INGESTION_WORKLOAD:}
+ouf.udp.schema-change.enabled: ${OUF_UDP_SCHEMA_CHANGE_ENABLED:false}
+ouf.udp.property-provenance.enabled: ${OUF_UDP_PROPERTY_PROVENANCE_ENABLED:false}

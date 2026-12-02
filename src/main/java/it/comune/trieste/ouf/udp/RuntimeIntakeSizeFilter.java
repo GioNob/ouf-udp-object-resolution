@@ -17,7 +17,7 @@ import org.springframework.web.util.pattern.PathPatternParser;
 public class RuntimeIntakeSizeFilter extends OncePerRequestFilter {
   private static final long LIMIT=10_485_760;
   private static final List<PathPattern> INTAKE_PATHS = Stream.of(HandoffApi.LEGACY_PATH, HandoffApi.ROW_V1_PATH,
-      "/api/internal/v1/lake/objects").map(PathPatternParser.defaultInstance::parse).toList();
+      ApiPropertyRetirement.PATH, "/api/internal/v1/lake/objects").map(PathPatternParser.defaultInstance::parse).toList();
 
   @Override protected boolean shouldNotFilter(HttpServletRequest request){
     var path = ServletRequestPathUtils.parse(request).pathWithinApplication();

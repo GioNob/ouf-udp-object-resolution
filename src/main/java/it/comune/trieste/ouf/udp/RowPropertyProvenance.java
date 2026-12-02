@@ -59,9 +59,12 @@ final class RowPropertyProvenance {
   static Map<String,Object> verify(Map<String,Object> handoff, Map<String,Object> bundle) {
     var fields = read(handoff);
     if (fields.isEmpty()) return Map.of();
-    publicationRef(handoff);
-    if (!(bundle.get("provenanceMappings") instanceof List<?> mappings) || mappings.isEmpty())
-      throw unverified();
+    boolean api = handoff.containsKey("apiObservation");
+    if (api) requireApiConstraints(handoff);
+    else publicationRef(handoff);
+    List<?> mappings = mappings(bundle.get("provenanceMappings"), api);
+    String labelKey = api ? "accessLabel" : "dataAccessLabel";
+    Set<String> ruleKeys = Set.of("sourceField", "type", "target", labelKey);
     var source = HandoffIntakeService.object(handoff,"sourceIdentity");
     if (source == null) throw unverified();
     if (!(bundle.get("semanticMapping") instanceof Map<?,?> semantic)
@@ -72,11 +75,11 @@ final class RowPropertyProvenance {
     var rules = new EnumMap<Kind,Map<?,?>>(Kind.class);
     for (Object item : mappings) {
       if (!(item instanceof Map<?,?> rule)
-          || !rule.keySet().equals(Set.of("sourceField", "type", "target", "dataAccessLabel"))
+          || !rule.keySet().equals(ruleKeys)
           || !"ROW".equals(rule.get("target"))
           || !(rule.get("sourceField") instanceof String field) || !length(field, 256)
           || !(rule.get("type") instanceof String type)
-          || !(rule.get("dataAccessLabel") instanceof String label) || !LABELS.contains(label)) throw unverified();
+          || !(rule.get(labelKey) instanceof String label) || !LABELS.contains(label)) throw unverified();
       Kind kind;
       try { kind = Kind.valueOf(type); }
       catch (IllegalArgumentException unknown) { throw unverified(); }
@@ -87,9 +90,31 @@ final class RowPropertyProvenance {
       var rule = rules.get(kind);
       if (rule == null || !field.sourceField().equals(rule.get("sourceField"))) throw unverified();
       verified.put(kind.field, Map.of("value", field.value(), "sourceField", field.sourceField(),
-          "scope", "ROW", "dataAccessLabel", rule.get("dataAccessLabel")));
+          "scope", "ROW", "dataAccessLabel", rule.get(labelKey)));
     });
     return Collections.unmodifiableMap(verified);
+  }
+
+  private static List<?> mappings(Object published, boolean api) {
+    if (api) {
+      if (!(published instanceof Map<?,?> versioned)
+          || !versioned.keySet().equals(Set.of("version", "mappings"))
+          || !Integer.valueOf(1).equals(versioned.get("version"))) throw unverified();
+      published = versioned.get("mappings");
+    }
+    if (!(published instanceof List<?> mappings) || mappings.isEmpty()) throw unverified();
+    return mappings;
+  }
+
+  static void validateApiHandoff(Map<String,Object> handoff) {
+    if (!handoff.containsKey(KEY)) return;
+    requireApiConstraints(handoff);
+    read(handoff);
+  }
+
+  private static void requireApiConstraints(Map<String,Object> handoff) {
+    if (!"UPSERT".equals(handoff.get("operation"))) throw invalid();
+    if (handoff.containsKey("publicationRef")) publicationRef(handoff);
   }
 
   static String publicationRef(Map<String,Object> handoff) {

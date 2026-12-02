@@ -25,10 +25,12 @@ jobs:
             revision: 482eff9c6e2b228b449e275794c369bdff95c735
           - schema: '44'
             revision: 149f9aa8f6481ffe2dedc0c98bdf7e0a4dc4ae78
+          - schema: '45'
+            revision: d3fc066eb18f4c0ee86d7b67e0c9bdf1dfc6ba09
     env:
       PREDECESSOR: ${{ matrix.schema == '39' && inputs.predecessor || matrix.revision }}
       PREDECESSOR_SCHEMA: ${{ matrix.schema }}
-      CANDIDATE_SCHEMA: '45'
+      CANDIDATE_SCHEMA: '46'
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}

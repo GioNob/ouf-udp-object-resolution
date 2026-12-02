@@ -415,7 +415,10 @@
   },
   "allOf": [
     {
-      "if": { "required": ["propertyProvenance"] },
+      "if": {
+        "required": ["propertyProvenance"],
+        "not": { "required": ["apiObservation"] }
+      },
       "then": {
         "required": ["publicationRef"],
         "properties": {

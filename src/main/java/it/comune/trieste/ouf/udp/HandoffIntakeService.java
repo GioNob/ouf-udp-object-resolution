@@ -21,12 +21,13 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class HandoffIntakeService {
   @Value("${ouf.udp.execution.enabled:false}") private boolean executionEnabled;
+  @Value("${ouf.udp.property-provenance.enabled:false}") private boolean apiProvenanceEnabled;
   @org.springframework.beans.factory.annotation.Autowired private LakeCatalogRepository lakeCatalog;
   @org.springframework.beans.factory.annotation.Autowired(required=false) private PublishedRuntimeConfiguration publications;
   private final JdbcClient db;private final ObjectMapper json;private final FrozenContractValidator contracts;private final LakeLifecycleService lake;private final TransactionTemplate transactions;private final boolean lakeRequired;private final int rawRetentionDays;private final String rawRetentionClass;private final String rawAccessLabel;private final String tenantId;
   public HandoffIntakeService(JdbcClient db,ObjectMapper json,FrozenContractValidator contracts,LakeLifecycleService lake,TransactionTemplate transactions,@Value("${ouf.udp.lake.required:true}") boolean lakeRequired,@Value("${ouf.udp.lake.raw-retention-days:0}") int rawRetentionDays,@Value("${ouf.udp.lake.raw-retention-class:}") String rawRetentionClass,@Value("${ouf.udp.lake.raw-access-label:}") String rawAccessLabel,@Value("${ouf.udp.lake.tenant-id:}") String tenantId){this.db=db;this.json=json;this.contracts=contracts;this.lake=lake;this.transactions=transactions;this.lakeRequired=lakeRequired;this.rawRetentionDays=rawRetentionDays;this.rawRetentionClass=rawRetentionClass;this.rawAccessLabel=rawAccessLabel;this.tenantId=tenantId;}
   public Receipt accept(Map<String,Object> payload){
-    if(payload.containsKey(RowPropertyProvenance.KEY))
+    if(payload.containsKey(RowPropertyProvenance.KEY) && !payload.containsKey("apiObservation"))
       throw new RowPropertyProvenance.Failure("UDP_PROPERTY_PROVENANCE_ROUTE_REQUIRED",
           "La provenienza della riga richiede il percorso rc3-row-v1.");
     return acceptValidatedRoute(payload,false);
@@ -50,6 +51,7 @@ public class HandoffIntakeService {
     String encoded=encodeHandoff(payload,rowV1);
     var prior=storedHandoff(id,encoded,api);
     if(prior.isPresent())return duplicate(hash,prior.get());
+    if(api)validateApiProvenance(payload);
     if(rowV1){
       if(publications==null)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_RC3_ROW_V1_UNAVAILABLE");
       publications.resolveProvenance(payload);
@@ -139,7 +141,7 @@ public class HandoffIntakeService {
           coalesce((select outcome from ouf_udp.api_conflict_resolution r where r.handoff_id=h.handoff_id),
             (select outcome from ouf_udp.api_handoff_outcome a where a.handoff_id=h.handoff_id)) as outcome,
           j.job_id,j.state job_state,j.api_semantics,
-          j.safe_failure_code job_code,
+          coalesce(j.api_provenance_quarantine_code,j.safe_failure_code) job_code,
         """+SemanticReferenceFailure.RETAINED_DETAIL_SQL+"""
           reference_failure from ouf_udp.handoff_intake h left join ouf_udp.materialization_job j using(handoff_id)
           where h.handoff_id=:id and (j.api_semantics is not true or coalesce(j.api_tenant_id,:tenant)=:tenant)
@@ -225,9 +227,18 @@ public class HandoffIntakeService {
 
   void validateApiEnvelope(Map<String,Object> payload){
     contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+    validateApiProvenance(payload);
     ApiObservation.parse(payload);
     if (payload.containsKey("tenantId") && !tenantId.equals(payload.get("tenantId")))
       throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_API_TENANT_MISMATCH");
+  }
+
+  private void validateApiProvenance(Map<String,Object> payload){
+    if(!payload.containsKey(RowPropertyProvenance.KEY))return;
+    if(!apiProvenanceEnabled)
+      throw new RowPropertyProvenance.Failure("UDP_PROPERTY_PROVENANCE_DISABLED",
+          "La provenienza API della riga non è abilitata.");
+    RowPropertyProvenance.validateApiHandoff(payload);
   }
 
   LakeCatalogRepository.LakeObject sourceRaw(Map<String,Object> payload,Map<String,Object> identity){

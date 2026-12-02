@@ -8,6 +8,7 @@ const [phase, objectId, conflictId] = process.argv.slice(2);
 const directory = process.env.FIXTURE_DIR;
 const predecessorSchema = process.env.PREDECESSOR_SCHEMA;
 const legacyBridge = predecessorSchema === '39';
+const apiRowReturn = predecessorSchema === '45';
 const bearer = readFileSync(join(directory, 'bearer'), 'utf8');
 const human = readFileSync(join(directory, 'human-bearer'), 'utf8');
 const refs = JSON.parse(readFileSync(join(directory, 'contract-refs.json')));
@@ -48,7 +49,7 @@ async function checkQuarantined(id, reason) {
 async function retryHandoff(entry) {
   const expected = {...entry.receipt, duplicate: true};
   // Both callers replay the same durable request, including its idempotency fields.
-  const route = entry.payload.propertyProvenance ? rowHandoffs : handoffs;
+  const route = entry.payload.propertyProvenance && !entry.payload.apiObservation ? rowHandoffs : handoffs;
   const [one, two] = await Promise.all([api(route, entry.payload), api(route, entry.payload)]);
   assert.deepEqual(one, expected);
   assert.deepEqual(two, expected);
@@ -60,11 +61,14 @@ async function retry(entry) {
 const rowEvidence = {
   sourceUrl: {value: 'https://example.org/catalogo/scheda', sourceField: 'fonte_struttura'},
   consultedOn: {value: '2026-11-26', sourceField: 'data_consultazione'}};
-async function submit(id, value, code, sourceObjectId, {editorialEvidence, contractRefs = refs, observation = false} = {}) {
+async function submit(id, value, code, sourceObjectId, {
+  editorialEvidence, contractRefs = refs, observation = false, sourceType = template.sourceIdentity
+} = {}) {
   const runId = randomUUID();
   const content = Buffer.from(`code,name\n${code},${value}\n`);
   const contentHash = 'sha256:' + createHash('sha256').update(content).digest('hex');
-  const upload = {runId, sourceId: template.sourceIdentity.sourceId, typeCode: template.sourceIdentity.typeCode,
+  const {sourceId, typeCode} = sourceType;
+  const upload = {runId, sourceId, typeCode,
     sourceObjectId, zone: 'RAW', contentBase64: content.toString('base64'), contentHash, idempotencyKey: runId};
   const [raw, replay] = await Promise.all([api(lake, upload), api(lake, upload)]);
   assert.equal(raw.contentHash, contentHash);
@@ -74,7 +78,7 @@ async function submit(id, value, code, sourceObjectId, {editorialEvidence, contr
 
   const timestamp = new Date().toISOString();
   const payload = {...template, handoffId: id, ingestionRunId: runId, ingestionId: 'ingestion-' + id,
-    sourceIdentity: {...template.sourceIdentity, sourceObjectId, observedAt: timestamp},
+    sourceIdentity: {sourceId, typeCode, sourceObjectId, observedAt: timestamp},
     canonicalPayload: {code, name: value}, rawObjectRef: raw.objectRef, contractRefs,
     lineageId: 'lineage-' + id, contentHash, acquiredAt: timestamp, correlationId: runId,
     changeRepresentation: {mode: 'FULL_SNAPSHOT', canonicalContentHash: contentHash}};
@@ -87,7 +91,7 @@ async function submit(id, value, code, sourceObjectId, {editorialEvidence, contr
     payload.apiObservation = {schema: 'ouf.api-observation.v1', kind: 'EVENT', epoch: 'one',
       renderedSchemaVersion: '1', itemSha256: contentHash.slice(7), generation: null, snapshotAt: null};
   }
-  const receipt = await api(editorialEvidence ? rowHandoffs : handoffs, payload);
+  const receipt = await api(editorialEvidence && !observation ? rowHandoffs : handoffs, payload);
   assert.deepEqual(receipt, {durable: true, duplicate: false, receiptRef: 'udp://handoffs/' + id});
   return {upload, raw, payload, receipt};
 }
@@ -212,7 +216,12 @@ switch (phase) {
     break;
   }
   case 'pending':
-    state.pendingApi = await submit('pending-api', 'second', 'pending-row', 'pending-row', apiOptions);
+    const pendingOptions = apiRowReturn ? {
+      observation: true,
+      ...JSON.parse(readFileSync(join(directory, 'api-row-publication.json'))),
+      editorialEvidence: {sourceUrl: {value: 'https://example.org/catalogo/scheda', sourceField: 'cap'}}
+    } : apiOptions;
+    state.pendingApi = await submit('pending-api', 'second', 'pending-row', 'pending-row', pendingOptions);
     if (predecessorSchema === '44') {
       await submit('return-epoch-quarantine', 'next', 'api-row', 'api-row', {observation: true});
       await submit('return-conflict-quarantine', 'discordant', 'api-row', 'api-row', {observation: true});
@@ -220,7 +229,12 @@ switch (phase) {
     break;
   case 'admit':
     state.admitted = await submit('return-api', 'third', 'return-row', 'return-row', apiOptions);
-    assert.equal(await checkProcessed(state.admitted), false);
+    if (apiRowReturn) {
+      await waitProcessed(state.admitted);
+      assert.equal((await api(handoffs + '/' + state.admitted.payload.handoffId)).outcome, 'APPLIED');
+    } else {
+      assert.equal(await checkProcessed(state.admitted), false);
+    }
     break;
   case 'resume-api':
     for (const entry of [state.pendingApi, state.admitted]) {
@@ -237,7 +251,11 @@ switch (phase) {
     assert.equal(await checkProcessed(state.changed), true);
     assert.equal(await checkProcessed(state.restored), true);
     await retry(state.api);
-    await retry(state.pendingApi);
+    if (apiRowReturn) {
+      await reject('api-row-on-train', handoffs, state.pendingApi.payload, 422, 'UDP_PROPERTY_PROVENANCE_ROUTE_REQUIRED');
+    } else {
+      await retry(state.pendingApi);
+    }
     assert.equal(await checkProcessed(state.pendingApi), false);
     if (legacyBridge) {
       const token = readFileSync(join(directory, 'bearer-review'), 'utf8');

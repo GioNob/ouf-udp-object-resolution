@@ -51,13 +51,20 @@ public class SpatialMaterializer {
   }
   /** Rebuild roles whose provider disappeared, using only applied, valid support. */
   void refreshWithdrawn(UUID object,String handoff,UdpPorts.MaterializationProfile profile){
+    refreshWithdrawn(object,handoff,profile,null);
+  }
+  void refreshWithdrawn(UUID object,String handoff,UdpPorts.MaterializationProfile profile,String retiredProperty){
     var roles=db.sql("""
         select r.geometry_role,r.geometry_revision_id,g.evidence_json->>'sourceField' field from ouf_udp.urban_geometry_role_current r
         join ouf_udp.urban_geometry g using(geometry_revision_id) where r.urban_object_id=:u
-        and exists(select 1 from ouf_udp.geometry_observation x join ouf_udp.api_withdrawn_support w using(handoff_id)
-          where x.geometry_revision_id=g.geometry_revision_id and w.withdrawn_by=:h)
+        and exists(select 1 from ouf_udp.geometry_observation x where x.geometry_revision_id=g.geometry_revision_id
+          and ((:property is null and exists(select 1 from ouf_udp.api_withdrawn_support w
+            where w.handoff_id=x.handoff_id and w.withdrawn_by=:h))
+            or (:property=g.evidence_json->>'sourceField' and exists(select 1
+              from ouf_udp.property_contribution c join ouf_udp.api_retired_property_contribution t using(contribution_id)
+              where c.urban_object_id=:u and c.handoff_id=x.handoff_id and c.property_iri=:property))))
         order by r.geometry_role
-        """).param("u",object).param("h",handoff).query().listOfRows();
+        """).param("u",object).param("h",handoff).param("property",retiredProperty,Types.VARCHAR).query().listOfRows();
     for(var role:roles){
       String name=(String)role.get("geometry_role");
       var rule=profile.properties().stream().filter(r->r.sourceField().equals(role.get("field"))).findFirst();
@@ -70,6 +77,10 @@ public class SpatialMaterializer {
           where g.urban_object_id=:u and g.geometry_role=:role
             and (x.handoff_id=:h or exists(select 1 from ouf_udp.materialization_observation m where m.handoff_id=x.handoff_id))
             and not exists(select 1 from ouf_udp.api_withdrawn_support w where w.handoff_id=x.handoff_id)
+            and not exists(select 1 from ouf_udp.property_contribution c
+              join ouf_udp.api_retired_property_contribution t using(contribution_id)
+              where c.handoff_id=x.handoff_id and c.urban_object_id=:u
+                and c.property_iri=g.evidence_json->>'sourceField')
             and (g.valid_from is null or g.valid_from<=transaction_timestamp()) and (g.valid_to is null or g.valid_to>transaction_timestamp())
           order by h.source_id,h.type_code,h.source_object_id,x.observed_at desc nulls last,h.received_at desc,h.handoff_id
           """)
@@ -115,8 +126,16 @@ public class SpatialMaterializer {
     db.sql("""
         with affected as (
           select r.relationship_id from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id
-          join ouf_udp.relationship_contribution c using(contribution_id) join ouf_udp.api_withdrawn_support w using(handoff_id)
-          where r.source_object_id=:u and w.withdrawn_by=:h and jsonb_exists(c.provenance_json,'geometryRevisionRef')
+          join ouf_udp.relationship_contribution c using(contribution_id)
+          where r.source_object_id=:u and jsonb_exists(c.provenance_json,'geometryRevisionRef')
+            and ((:property is null and exists(select 1 from ouf_udp.api_withdrawn_support w
+              where w.handoff_id=c.handoff_id and w.withdrawn_by=:h))
+            or (:property is not null and exists(select 1 from ouf_udp.urban_geometry g
+              join ouf_udp.geometry_observation x using(geometry_revision_id)
+              join ouf_udp.property_contribution p on p.handoff_id=x.handoff_id and p.urban_object_id=:u
+              join ouf_udp.api_retired_property_contribution t on t.contribution_id=p.contribution_id
+              where g.urban_object_id=:u and p.property_iri=:property and g.evidence_json->>'sourceField'=:property
+                and ('geometry://'||g.geometry_revision_id::text)=c.provenance_json->>'geometryRevisionRef')))
         ), replacements as (
           select a.relationship_id,(select v.relationship_revision_id from ouf_udp.relationship_revision v
             join ouf_udp.relationship_contribution c using(contribution_id)
@@ -126,7 +145,7 @@ public class SpatialMaterializer {
             order by v.revision_no desc limit 1) id from affected a
         ) update ouf_udp.urban_relationship r set status=case when x.id is null then 'SUPERSEDED' else 'ACTIVE' end,
           current_revision_id=coalesce(x.id,r.current_revision_id) from replacements x where r.relationship_id=x.relationship_id
-        """).param("u",object).param("h",handoff).update();
+        """).param("u",object).param("h",handoff).param("property",retiredProperty,Types.VARCHAR).update();
   }
   void recordWithdrawalReview(WithdrawalReview review){
     issue(review.handoff,review.object,review.property,"SPATIAL_AUTHORITY_CONFLICT",List.of(review.object),review.evidence);

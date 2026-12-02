@@ -1,6 +1,6 @@
 // External CI peers only. UDP validates the bearer, grants and publication checksums itself.
 import {createHash, generateKeyPairSync, randomBytes, randomUUID, sign} from 'node:crypto';
-import {appendFileSync, existsSync, unlinkSync, writeFileSync} from 'node:fs';
+import {appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {join} from 'node:path';
 
@@ -98,6 +98,15 @@ function publishCategory(scope, semanticMapping) {
 // V39's identity preflight indexes the uncategorized scope independently of the API jobs.
 writeFileSync(join(directory, 'api-contract-refs.json'), JSON.stringify(publishCategory('api', categoryMapping('api'))));
 
+if (process.env.PREDECESSOR_SCHEMA === '45') {
+  const {provenanceMappings, semanticMapping: {sourceType: apiRowType}} = JSON.parse(readFileSync(
+    new URL('../../src/test/resources/onboarding-v4-approved-bundle.json', import.meta.url), 'utf8'));
+  const apiRowPublication = {...basePublication, bundleVersion: '3', provenanceMappings,
+    semanticMapping: {...basePublication.semanticMapping, sourceType: apiRowType}};
+  writeFileSync(join(directory, 'api-row-publication.json'),
+    JSON.stringify({sourceType: apiRowType, contractRefs: publish(apiRowPublication)}));
+}
+
 const identity = {};
 for (const scope of ['legacy', 'kiosk', 'sensor']) {
   const semanticMapping = categoryMapping(scope);
@@ -137,7 +146,8 @@ createServer(async (request, response) => {
       return;
     }
     const publication = publications.get(url.searchParams.get('bundleRef'));
-    body = {tenantId: tenant, sourceId: sourceType.sourceId, checksum: publication.checksum, bundle: publication};
+    body = {tenantId: tenant, sourceId: publication.semanticMapping.sourceType.sourceId,
+      checksum: publication.checksum, bundle: publication};
   } else if (request.method === 'POST' && url.pathname === '/api/semantic/v1/references:resolve-batch') {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);

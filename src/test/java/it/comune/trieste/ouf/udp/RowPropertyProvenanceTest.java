@@ -22,6 +22,43 @@ class RowPropertyProvenanceTest {
     assertThat(RowPropertyProvenance.verify(handoff,bundle(defaultRules()))).containsOnlyKeys("sourceUrl");
   }
 
+  @Test void apiProvenanceUsesTheColumnLabelApprovedInOnboarding() {
+    var handoff = apiHandoff();
+    var approved = OnboardingV4ProvenanceFixture.bundle(new ObjectMapper());
+    assertThat(RowPropertyProvenance.verify(handoff,approved)).containsExactlyEntriesOf(Map.of(
+        "sourceUrl",Map.of("value",URL,"sourceField","cap","scope","ROW","dataAccessLabel","SENSITIVE")));
+  }
+
+  @Test void apiProvenanceRejectsMissingInvalidAndDuplicateApprovedRules() {
+    var handoff = apiHandoff();
+    var fixture = OnboardingV4ProvenanceFixture.bundle(new ObjectMapper());
+    @SuppressWarnings("unchecked")
+    var approved = ((List<Map<String,Object>>)HandoffIntakeService.object(fixture,"provenanceMappings")
+        .get("mappings")).getFirst();
+    var withoutLabel = new LinkedHashMap<>(approved);
+    withoutLabel.remove("accessLabel");
+    var rules = new ArrayList<List<?>>();
+    rules.add(List.of(approved,approved));
+    rules.add(List.of(withoutLabel));
+    for (String invalid : List.of("","PUBLIC","sensitive")) {
+      var wrongLabel = new LinkedHashMap<>(approved);
+      wrongLabel.put("accessLabel",invalid);
+      rules.add(List.of(wrongLabel));
+    }
+    for (var mappings : rules) {
+      var invalidBundle = new LinkedHashMap<>(fixture);
+      invalidBundle.put("provenanceMappings",Map.of("version",1,"mappings",mappings));
+      assertThatThrownBy(() -> RowPropertyProvenance.verify(handoff,invalidBundle))
+          .hasMessage("UDP_PROPERTY_PROVENANCE_UNVERIFIED");
+    }
+  }
+
+  private static Map<String,Object> apiHandoff() {
+    return Map.of("operation","UPSERT","apiObservation",Map.of(),
+        "sourceIdentity",Map.of("sourceId","s","typeCode","COLLECTION"),"contractRefs",Map.of("bundleRef",REF),
+        RowPropertyProvenance.KEY,Map.of("version",1,"row",Map.of("sourceUrl",field(URL,"cap"))));
+  }
+
   @Test void closedRowSchemaAcceptsLimitsAndRejectsOverflow() {
     String prefix = "https://example.org/";
     String url = prefix + "a".repeat(2048-prefix.length());

@@ -1,0 +1,156 @@
+{
+  "bundleId": "bundle-s",
+  "bundleVersion": "1",
+  "environment": "test",
+  "source": {"sourceId": "s", "sourceKind": "EXTERNAL_API", "acquisitionMode": "PULL"},
+  "bindingRef": "gateway://sources/lab-mock",
+  "extractionProfileRef": "onboarding://extraction-profiles/api-test/versions/1",
+  "extractionProfile": {
+    "profileId": "api-test",
+    "version": "1",
+    "sourceId": "s",
+    "selection": {
+      "apiProfileId": "840e0df5-6d49-43d9-a281-4eb9d9fefc78",
+      "unitProfileRef": {
+        "profileId": "840e0df5-6d49-43d9-a281-4eb9d9fefc78",
+        "profileVersion": 1,
+        "unitRef": "collection:0",
+        "schemaHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "bindingRef": "gateway://sources/lab-mock",
+      "collection": "edicole"
+    },
+    "projection": {"COLLECTION": ["code", "name", "surface", "cap"]},
+    "sync": {
+      "mode": "CURSOR",
+      "pageSize": 100,
+      "pollInterval": "PT1M",
+      "lookback": null,
+      "clockMargin": "PT1S",
+      "revisionFrom": "REVISION",
+      "maxInFlightPages": 1,
+      "massDeletionGuard": 10,
+      "reconcileEvery": null,
+      "bootstrap": "SNAPSHOT",
+      "deletions": "EXPLICIT",
+      "deltaModes": ["CURSOR", "SNAPSHOT"],
+      "retention": "P7D",
+      "maxLateness": "PT0S",
+      "retainedFrom": null,
+      "epoch": "first",
+      "schemaVersion": "v1",
+      "fieldsSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "runtime": {
+      "mode": "PULL",
+      "recordModel": "ONE_ITEM_ONE_SOURCE_OBJECT",
+      "unitKind": "COLLECTION",
+      "unitRef": "collection:0",
+      "readParameters": {
+        "api": {
+          "collection": "edicole",
+          "schemaVersion": "v1",
+          "fieldsSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "deltaMode": "CURSOR",
+          "pageSize": 100
+        }
+      },
+      "execution": {
+        "acquisitionMode": "VERTICAL_SOURCE_V1",
+        "adapterId": "vertical-source-v1",
+        "adapterProfileRef": "adapter://vertical-source/1",
+        "readParameters": {
+          "api": {
+            "collection": "edicole",
+            "schemaVersion": "v1",
+            "fieldsSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "deltaMode": "CURSOR",
+            "pageSize": 100
+          }
+        },
+        "sourceSchemaRef": "api-schema:v1",
+        "semanticPublicationSetRef": "5f369341-de22-497a-9b09-81b7e96bfea6",
+        "mappingRefs": ["onboarding://semantic-mappings/road"],
+        "authorityPolicyRef": "policy://road",
+        "relationshipResolutionStrategyRefs": []
+      },
+      "udp": {
+        "resolution": {
+          "strategyId": "CANONICAL_KEY",
+          "strategyVersion": "1",
+          "policyRef": "policy://test",
+          "canonicalType": "Road",
+          "canonicalKeyProperty": "code",
+          "matchProperty": "code"
+        },
+        "materialization": {
+          "policyRef": "policy://road",
+          "checkpointInterval": 1,
+          "bitemporalProperties": [],
+          "properties": [
+            {"sourceField": "name", "propertyIri": "name", "datatype": "string", "accessLabel": "OPEN", "authorityOrder": ["s", "registry"]},
+            {"sourceField": "surface", "propertyIri": "surface", "datatype": "number", "accessLabel": "OPEN", "authorityOrder": ["s", "registry"]}
+          ]
+        }
+      }
+    }
+  },
+  "syncProfile": {
+    "bootstrap": "FULL_SNAPSHOT",
+    "incremental": "CHANGE_TOKEN",
+    "pageSize": 100,
+    "pollInterval": "PT1M",
+    "operationalPolicy": {
+      "timeZone": "Europe/Rome",
+      "misfireToleranceSeconds": 60,
+      "sourceTimeoutSeconds": 20,
+      "maxRetryAttempts": 100,
+      "maxRetryElapsedSeconds": 86400,
+      "incidentDedupWindowSeconds": 3600,
+      "operationalRetentionDays": 30,
+      "operationalVisibilityClass": "TENANT_OPERATIONAL"
+    },
+    "retryBackoffSeconds": 5
+  },
+  "sourceObjectIdentityPolicy": {"strategy": "NATIVE_KEY", "sourceFields": ["code"]},
+  "changeRepresentationProfile": {"mode": "FULL_SNAPSHOT"},
+  "authorityPolicies": [{"scope": "OBJECT", "target": "Road", "authority": "AUTHORITATIVE"}],
+  "dataAccessPolicies": [
+    {"scope": "PROPERTY", "target": "name", "label": "OPEN"},
+    {"scope": "PROPERTY", "target": "surface", "label": "OPEN"}
+  ],
+  "semanticRefs": ["urn:fixture:roads@1"],
+  "semanticReferenceBindings": [
+    {
+      "semanticId": "urn:fixture:roads",
+      "semanticVersion": "1",
+      "revisionId": "cedb99ff-8d28-4dae-a859-8f8b457d3ba4",
+      "publicationSetId": "5f369341-de22-497a-9b09-81b7e96bfea6"
+    }
+  ],
+  "semanticMapping": {
+    "mappingId": "road",
+    "sourceType": {"sourceId": "s", "typeCode": "COLLECTION"},
+    "targetClasses": [{"ontologyId": "urn:fixture:roads", "ontologyVersion": "1", "classIri": "Road"}],
+    "propertyMappings": [
+      {"sourceField": "name", "targetPropertyIri": "name", "transform": "IDENTITY"},
+      {"sourceField": "surface", "targetPropertyIri": "surface", "transform": "IDENTITY"}
+    ],
+    "semanticRefs": ["urn:fixture:roads@1"]
+  },
+  "provenanceMappings": {
+    "version": 1,
+    "mappings": [
+      {"sourceField": "cap", "type": "SOURCE_URL", "target": "ROW", "accessLabel": "SENSITIVE"}
+    ]
+  },
+  "objectTypes": [
+    {"typeCode": "COLLECTION", "schemaRef": "api-schema:v1", "semanticMappingRef": "onboarding://semantic-mappings/road"}
+  ],
+  "createdFromOnboardingVersion": "c1be9be0-725f-4f37-85a3-341b9357f001",
+  "effectiveFrom": "2026-10-01T00:00:00.000000000Z",
+  "activatedAt": "2026-10-01T00:00:00.000000000Z",
+  "configurationHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "checksum": "sha256:4a3e83305be82efb4ff642c5a635e0165b1fef3b0196911476eda38cffe16783",
+  "status": "ACTIVE"
+}

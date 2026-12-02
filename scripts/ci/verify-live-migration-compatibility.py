@@ -18,7 +18,7 @@ for path in files:
         raise SystemExit(f"MIGRATION_VERSION_REUSED={version}")
     versions[version] = path
 
-latest = 45
+latest = 46
 if set(versions) != set(range(1, latest + 1)):
     raise SystemExit("MIGRATION_SEQUENCE_INCOMPLETE")
 if versions[40].name != "V40__identity_category_scope.sql":

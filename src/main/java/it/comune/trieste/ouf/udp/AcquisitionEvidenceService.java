@@ -109,16 +109,16 @@ public class AcquisitionEvidenceService {
     // The durable receipt, tenant and job state are read from the same snapshot as the page.
     var query=db.sql("""
         select h.source_id,h.ingestion_run_id,h.payload_json->'dataAccessLabels' _labels,
-          least(3600,greatest(5,ceil(extract(epoch from coalesce(j.next_integrity_check_at,j.api_delta_dispatch_at)-transaction_timestamp()))))::int poll_after
+          least(3600,greatest(5,ceil(extract(epoch from coalesce(j.next_integrity_check_at,j.api_provenance_dispatch_at,j.api_delta_dispatch_at)-transaction_timestamp()))))::int poll_after
         from ouf_udp.materialization_job j join ouf_udp.handoff_intake h using(handoff_id)
         join ouf_udp.lake_object raw on raw.lake_object_id=h.raw_lake_object_id
         where raw.tenant_id=:tenant and raw.tier='RAW' and raw.source_id=h.source_id and raw.type_code=h.type_code
           and h.state in ('DURABLE','PROCESSING') and btrim(h.receipt_ref)<>''
           and (j.state in ('READY','RUNNING','ROW_READY','ROW_RUNNING') and (j.safe_failure_code is null
               or j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID'))
-            or (j.state in ('PAUSED','ROW_PAUSED') and coalesce(j.next_integrity_check_at,j.api_delta_dispatch_at) is not null
+            or (j.state in ('PAUSED','ROW_PAUSED') and coalesce(j.next_integrity_check_at,j.api_provenance_dispatch_at,j.api_delta_dispatch_at) is not null
             and j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID'))
-            or (j.api_semantics and j.state='PAUSED' and j.safe_failure_code is null and not exists(select 1
+            or (j.api_semantics and j.state in ('PAUSED','ROW_PAUSED') and j.safe_failure_code is null and not exists(select 1
               from ouf_udp.api_source_block b where b.source_id=h.source_id and b.tenant_id=coalesce(j.api_tenant_id,:tenant))
               and not """+OCCURRENCE_BLOCK+"""
             ))
@@ -130,7 +130,7 @@ public class AcquisitionEvidenceService {
         """:"""
         h.source_id=:source and h.ingestion_run_id=:run
         """)+"""
-        order by coalesce(j.next_integrity_check_at,j.api_delta_dispatch_at) nulls first,h.handoff_id limit 100
+        order by coalesce(j.next_integrity_check_at,j.api_provenance_dispatch_at,j.api_delta_dispatch_at) nulls first,h.handoff_id limit 100
         """).param("tenant",actor.tenantId());
     var scoped=scope==null?query.param("type",canonicalType):
       query.param("source",scope.sourceId()).param("run",scope.runId().toString());
