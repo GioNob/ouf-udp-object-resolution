@@ -15,6 +15,9 @@ import it.comune.trieste.ouf.authorization.PrincipalContext;
 import it.comune.trieste.ouf.authorization.ServletAuthorization;
 import it.comune.trieste.ouf.authorization.TestAuthorization;
 import it.comune.trieste.ouf.authorization.TrustedPrincipal;
+import java.io.IOException;
+import java.net.URLEncoder;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -30,7 +33,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Real intake, claims, projections and serving. The two publication reads are fixtures. */
+/** Real intake, claims, projections and serving with fixture publications. */
 @SpringBootTest(properties={"ouf.udp.lake.tenant-id=default","ouf.udp.property-provenance.enabled=true"})
 @Import(HandoffLakeCommitRuntimeTest.Config.class)
 class ApiObservationRuntimeTest {
@@ -54,6 +57,7 @@ class ApiObservationRuntimeTest {
   private PublishedResolutionLoop loop;
   private PublishedRuntimeConfiguration config;
   private MaterializationReferenceGate gate;
+  private final Map<Integer,OnboardingV4ProvenanceFixture.Publication> provenancePublications=new HashMap<>();
   private final String objectKey=" road ";
   private int delivery;
   private final ServingAuthorizationContext reader=new ServingAuthorizationContext("HUMAN","reader","default",
@@ -75,7 +79,11 @@ class ApiObservationRuntimeTest {
         new UdpPorts.MaterializationProfile("policy://road",List.of(name,surface)),null));
     when(config.resolveForSource(eq("bundle://road/2"),eq("ROAD"),anyString())).thenReturn(new PublishedRuntimeConfiguration.Profiles(Map.of(),identity,
         new UdpPorts.MaterializationProfile("policy://road",List.of(name)),null));
-    loop=new PublishedResolutionLoop(jobs,config,gate,resolver,canonical,spatial,db,tx,relationships);
+    useLoop(config);
+  }
+
+  private void useLoop(PublishedRuntimeConfiguration configuration){
+    loop=new PublishedResolutionLoop(jobs,configuration,gate,resolver,canonical,spatial,db,tx,relationships);
     org.springframework.test.util.ReflectionTestUtils.setField(loop,"tenant","default");
   }
 
@@ -1000,9 +1008,8 @@ class ApiObservationRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.api_property_retirement").query(Long.class).single()).isZero();
   }
 
-  @Test void rowProvenanceUsesThePinnedMappingAndUpdatesOnceOnACorrection(){
-    useApprovedOnboardingBundle("bundle://road/1");
-    useApprovedOnboardingBundle("bundle://road/3");
+  @Test void rowProvenanceUsesThePinnedMappingAndUpdatesOnceOnACorrection() throws IOException {
+    useApprovedOnboardingBundles(1,3);
     var original=provenanceEvent(1,"a",1,"cap","edition-1");
     UUID id=apply(original,"APPLIED");
     UUID initialRevision=currentRevision(id);
@@ -1017,16 +1024,48 @@ class ApiObservationRuntimeTest {
         join ouf_udp.object_revision r using(revision_id)
         where r.urban_object_id=:u and v.property_iri='name' order by r.revision_no
         """).param("u",id).query((rs,n)->List.of(rs.getString(1),rs.getString(2))).list();
-    assertThat(citations).containsExactly(List.of("cap","bundle://road/1"),List.of("cap","bundle://road/3"));
+    assertThat(citations).containsExactly(List.of("cap",provenancePublications.get(1).ref()),
+        List.of("cap",provenancePublications.get(3).ref()));
     assertThat(intake.accept(original).duplicate()).isTrue();
     assertThat(intake.accept(corrected).duplicate()).isTrue();
     assertThat(db.sql("select count(*) from ouf_udp.object_revision where urban_object_id=:u")
         .param("u",id).query(Long.class).single()).isEqualTo(2);
   }
 
-  @Test void propertyLineageShowsRowProvenanceToAnAuthorizedReader(){
+  @Test void fileRecalculationPreservesTheWinningApiProvenanceAndRevision() throws IOException {
+    var configuration=useApprovedOnboardingBundles(1);
+    UUID id=apply(provenanceEvent(1,"a",1,"cap","edition-1"),"APPLIED");
+    UUID revision=currentRevision(id);
+    String digest=winningNameProvenanceHash(id);
+    assertThat(digest).startsWith("sha256:");
+
+    var file=CanonicalMaterializerRuntimeTest.handoff("file-provenance","registry","file-record","R","file name",2);
+    HandoffIntakeService.object(file,"sourceIdentity").put("typeCode","FILE");
+    String handoffId=(String)file.get("handoffId");
+    var profiles=configuration.resolveForSource(provenancePublications.get(1).ref(),"COLLECTION","s");
+    assertThat(intake.accept(file).durable()).isTrue();
+    assertThat(resolver.resolve(handoffId,file,profiles.resolution()).targetUrbanObjectId()).isEqualTo(id);
+    var result=canonical.materialize(handoffId,id,file,profiles.materialization());
+
+    assertThat(result).isEqualTo(new CanonicalMaterializer.Result(revision,false,false));
+    assertThat(db.sql("select count(*) from ouf_udp.property_contribution_record where handoff_id=:h")
+        .param("h",handoffId).query(Long.class).single()).isEqualTo(2);
+    assertThat(currentRevision(id)).isEqualTo(revision);
+    assertThat(winningNameProvenanceHash(id)).isEqualTo(digest);
+    assertThat(db.sql("select count(*) from ouf_udp.object_revision where urban_object_id=:u")
+        .param("u",id).query(Long.class).single()).isEqualTo(1);
+  }
+
+  private String winningNameProvenanceHash(UUID object){
+    return db.sql("""
+        select authority_state #>> '{name,rowProvenanceHash}'
+        from ouf_udp.urban_object_current_state where urban_object_id=:u
+        """).param("u",object).query(String.class).single();
+  }
+
+  @Test void propertyLineageShowsRowProvenanceToAnAuthorizedReader() throws IOException {
     String sourceField="cap";
-    useApprovedOnboardingBundle("bundle://road/1");
+    useApprovedOnboardingBundles(1);
     UUID id=apply(provenanceEvent(1,"a",1,sourceField,"edition-1"),"APPLIED");
     var lineageGrants=Set.of("lineage.property.read","lineage.source.read");
     var sourceReader=new ServingAuthorizationContext("HUMAN","reader","default",
@@ -1044,8 +1083,8 @@ class ApiObservationRuntimeTest {
         assertThat(item).doesNotContainKey(RowPropertyProvenance.KEY));
   }
 
-  @Test void rowProvenanceFromADifferentMappingIsQuarantinedBeforeCanonicalWrites(){
-    useApprovedOnboardingBundle("bundle://road/1");
+  @Test void rowProvenanceFromADifferentMappingIsQuarantinedBeforeCanonicalWrites() throws IOException {
+    useApprovedOnboardingBundles(1);
     var row=provenanceEvent(1,"a",1,"citation_from_other_mapping","edition-1");
     intake.accept(row);
     attachRawEvidence((String)row.get("handoffId"));
@@ -1054,8 +1093,8 @@ class ApiObservationRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.property_contribution").query(Long.class).single()).isZero();
   }
 
-  @Test void changedRowProvenanceAtTheSameSourceRevisionIsAConflict(){
-    useApprovedOnboardingBundle("bundle://road/1");
+  @Test void changedRowProvenanceAtTheSameSourceRevisionIsAConflict() throws IOException {
+    useApprovedOnboardingBundles(1);
     UUID id=apply(provenanceEvent(1,"a",1,"cap","edition-1"),"APPLIED");
     UUID revision=currentRevision(id);
     apply(provenanceEvent(1,"b",1,"cap","different-edition"),"CONFLICT");
@@ -1065,16 +1104,34 @@ class ApiObservationRuntimeTest {
   private Map<String,Object> provenanceEvent(int revision,String digest,int version,String field,String edition){
     var row=envelope("s","EVENT",revision,null,false,"v1",digest,revision,version);
     HandoffIntakeService.object(row,"sourceIdentity").put("typeCode","COLLECTION");
+    row.put("contractRefs",provenancePublications.get(version).contractRefs());
     row.put("canonicalPayload",Map.of("code","R","name","unchanged","surface",1));
     row.put(RowPropertyProvenance.KEY,Map.of("version",1,"row",
         Map.of("sourceUrl",Map.of("sourceField",field,"value","https://publication.invalid/"+edition))));
     return row;
   }
 
-  private void useApprovedOnboardingBundle(String publication){
-    var profile=config.resolveForSource("bundle://road/1","ROAD","registry");
-    when(config.resolveForSource(publication,"COLLECTION","s")).thenReturn(new PublishedRuntimeConfiguration.Profiles(
-        OnboardingV4ProvenanceFixture.publishedFields(json),profile.resolution(),profile.materialization(),null));
+  private PublishedRuntimeConfiguration useApprovedOnboardingBundles(int... versions) throws IOException {
+    var bodies=new HashMap<String,byte[]>();
+    for (int version : versions) {
+      var publication=OnboardingV4ProvenanceFixture.publication(json,version);
+      provenancePublications.put(version,publication);
+      bodies.put("/api/onboarding/v1/runtime/publications/resolve?bundleRef="
+          +URLEncoder.encode(publication.ref(),StandardCharsets.UTF_8),publication.body());
+    }
+    var settings=new ReferenceBatchSettings(262144,1000,2049,3145728,3,1,1);
+    var configuration=new PublishedRuntimeConfiguration(json,"http://gateway.invalid","unused","default",settings){
+      @Override HttpResponse<byte[]> exchange(String path,byte[] requestBody){
+        assertThat(requestBody).isNull();
+        assertThat(bodies).containsKey(path);
+        @SuppressWarnings("unchecked")
+        HttpResponse<byte[]> response=mock(HttpResponse.class);
+        when(response.body()).thenReturn(bodies.get(path));
+        return response;
+      }
+    };
+    useLoop(configuration);
+    return configuration;
   }
 
   private UUID currentRevision(UUID object){

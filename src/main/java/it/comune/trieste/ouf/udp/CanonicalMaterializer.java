@@ -109,7 +109,7 @@ public class CanonicalMaterializer {
             (property_iri=:retired and exists(select 1 from ouf_udp.api_retired_property_contribution r
               where r.contribution_id=property_bitemporal_interval.contribution_id)))
         """).param("u",urbanObjectId).param("v",write(values)).param("retired",retiredProperty,Types.VARCHAR).update();
-    if(api)recordApiProvenance(winners,authority);
+    recordWinningApiProvenance(winners,authority);
     recordGeometryVisibility(profile,values,winners,authority,current.authority);
     boolean lifecycle=retiredProperty==null && (retirement || api && db.sql("""
         select exists(select 1 from ouf_udp.api_source_object where urban_object_id=:u and state='RETIRED'
@@ -136,7 +136,7 @@ public class CanonicalMaterializer {
     db.sql("insert into ouf_udp.urban_object_current_state(urban_object_id,revision_id,canonical_hash,authority_hash,authority_state,canonical_payload,access_labels,change_fingerprint) values(:u,:r,:c,:a,cast(:z as jsonb),cast(:p as jsonb),cast(:l as jsonb),:f) on conflict(urban_object_id) do update set revision_id=excluded.revision_id,canonical_hash=excluded.canonical_hash,authority_hash=excluded.authority_hash,authority_state=excluded.authority_state,canonical_payload=excluded.canonical_payload,access_labels=excluded.access_labels,change_fingerprint=excluded.change_fingerprint,updated_at=transaction_timestamp()").param("u",urbanObjectId).param("r",revision).param("c",canonicalHash).param("a",authorityHash).param("z",write(authority)).param("p",write(values)).param("l",write(labels)).param("f",changeFingerprint,Types.VARCHAR).update();
     db.sql("update ouf_udp.urban_object_record set current_revision_id=:r,revision=:n,updated_at=transaction_timestamp() where urban_object_id=:u").param("r",revision).param("n",number).param("u",urbanObjectId).update();if(recordObservation)observe(handoffId,urbanObjectId,revision,true,canonicalHash,changeFingerprint);return new Result(revision,true,false);
   }
-  private void recordApiProvenance(Map<String,UUID> winners,Map<String,Object> authority){
+  private void recordWinningApiProvenance(Map<String,UUID> winners,Map<String,Object> authority){
     if(winners.isEmpty())return;
     var evidence=db.sql("""
         select c.property_iri,c.row_property_provenance::text evidence
@@ -171,7 +171,7 @@ public class CanonicalMaterializer {
       }else if(previous.get(iri) instanceof Map<?,?> retained)contains=retained.get("containsGeometry");
       if(contains instanceof Boolean){
         var updated=new LinkedHashMap<>(state.size()+1);
-        updated.putAll(prior);updated.put("containsGeometry",contains);authority.put(iri,updated);
+        updated.putAll(state);updated.put("containsGeometry",contains);authority.put(iri,updated);
       }
     }
   }

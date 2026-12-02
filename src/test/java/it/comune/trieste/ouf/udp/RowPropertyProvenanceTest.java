@@ -24,14 +24,14 @@ class RowPropertyProvenanceTest {
 
   @Test void apiProvenanceUsesTheColumnLabelApprovedInOnboarding() {
     var handoff = apiHandoff();
-    var approved = OnboardingV4ProvenanceFixture.publishedFields(new ObjectMapper());
+    var approved = OnboardingV4ProvenanceFixture.bundle(new ObjectMapper());
     assertThat(RowPropertyProvenance.verify(handoff,approved)).containsExactlyEntriesOf(Map.of(
         "sourceUrl",Map.of("value",URL,"sourceField","cap","scope","ROW","dataAccessLabel","SENSITIVE")));
   }
 
   @Test void apiProvenanceRejectsMissingInvalidAndDuplicateApprovedRules() {
     var handoff = apiHandoff();
-    var fixture = OnboardingV4ProvenanceFixture.publishedFields(new ObjectMapper());
+    var fixture = OnboardingV4ProvenanceFixture.bundle(new ObjectMapper());
     @SuppressWarnings("unchecked")
     var approved = ((List<Map<String,Object>>)HandoffIntakeService.object(fixture,"provenanceMappings")
         .get("mappings")).getFirst();
