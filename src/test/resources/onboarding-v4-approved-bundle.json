@@ -3,7 +3,7 @@
   "bundleVersion": "1",
   "environment": "test",
   "source": {"sourceId": "s", "sourceKind": "EXTERNAL_API", "acquisitionMode": "PULL"},
-  "bindingRef": "binding://vertical-source/test",
+  "bindingRef": "gateway://sources/lab-mock",
   "extractionProfileRef": "onboarding://extraction-profiles/api-test/versions/1",
   "extractionProfile": {
     "profileId": "api-test",
@@ -17,7 +17,7 @@
         "unitRef": "collection:0",
         "schemaHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
-      "bindingRef": "binding://vertical-source/test",
+      "bindingRef": "gateway://sources/lab-mock",
       "collection": "edicole"
     },
     "projection": {"COLLECTION": ["code", "name", "surface", "cap"]},
@@ -95,7 +95,23 @@
       }
     }
   },
-  "syncProfile": {"bootstrap": "FULL_SNAPSHOT", "incremental": "CHANGE_TOKEN", "pageSize": 100, "pollInterval": "PT1M"},
+  "syncProfile": {
+    "bootstrap": "FULL_SNAPSHOT",
+    "incremental": "CHANGE_TOKEN",
+    "pageSize": 100,
+    "pollInterval": "PT1M",
+    "operationalPolicy": {
+      "timeZone": "Europe/Rome",
+      "misfireToleranceSeconds": 60,
+      "sourceTimeoutSeconds": 20,
+      "maxRetryAttempts": 100,
+      "maxRetryElapsedSeconds": 86400,
+      "incidentDedupWindowSeconds": 3600,
+      "operationalRetentionDays": 30,
+      "operationalVisibilityClass": "TENANT_OPERATIONAL"
+    },
+    "retryBackoffSeconds": 5
+  },
   "sourceObjectIdentityPolicy": {"strategy": "NATIVE_KEY", "sourceFields": ["code"]},
   "changeRepresentationProfile": {"mode": "FULL_SNAPSHOT"},
   "authorityPolicies": [{"scope": "OBJECT", "target": "Road", "authority": "AUTHORITATIVE"}],
@@ -135,6 +151,6 @@
   "effectiveFrom": "2026-10-01T00:00:00.000000000Z",
   "activatedAt": "2026-10-01T00:00:00.000000000Z",
   "configurationHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  "checksum": "sha256:bbadac2b51da317cda310806593e370a7b17f4dc69412f1bf774aa450a1eb6bc",
+  "checksum": "sha256:4a3e83305be82efb4ff642c5a635e0165b1fef3b0196911476eda38cffe16783",
   "status": "ACTIVE"
 }

@@ -28,7 +28,7 @@ final class OnboardingV4ProvenanceFixture {
       bundle.put("createdFromOnboardingVersion","c1be9be0-725f-4f37-85a3-341b9357f003");
       bundle.put("effectiveFrom","2026-10-03T00:00:00.000000000Z");
       bundle.put("activatedAt","2026-10-03T00:00:00.000000000Z");
-      bundle.put("checksum","sha256:4933a67fd27419831d434e0a3da6f54bbe6ff2ed8057a51aa4a66dc98e8579ab");
+      bundle.put("checksum","sha256:bb4915d8726551ec7cb1e4b6063d15ad11b21c12905553e63f7179482b7c84d7");
     } else if (version!=1) {
       throw new IllegalArgumentException("Unknown fixture publication version "+version);
     }

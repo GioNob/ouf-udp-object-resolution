@@ -100,7 +100,7 @@ writeFileSync(join(directory, 'api-contract-refs.json'), JSON.stringify(publishC
 
 if (process.env.PREDECESSOR_SCHEMA === '45') {
   const {provenanceMappings, semanticMapping: {sourceType: apiRowType}} = JSON.parse(readFileSync(
-    'src/test/resources/onboarding-v4-approved-provenance.json', 'utf8'));
+    new URL('../../src/test/resources/onboarding-v4-approved-bundle.json', import.meta.url), 'utf8'));
   const apiRowPublication = {...basePublication, bundleVersion: '3', provenanceMappings,
     semanticMapping: {...basePublication.semanticMapping, sourceType: apiRowType}};
   writeFileSync(join(directory, 'api-row-publication.json'),
