@@ -62,7 +62,7 @@ class ApiObservationRuntimeTest {
       Set.of(ApiQuarantineService.READ,ApiQuarantineService.APPROVE,"authority.override"),"test-decision","test-correlation");
 
   @BeforeEach void setup(){
-    db.sql("truncate ouf_udp.handoff_intake,ouf_udp.urban_object,ouf_udp.api_property_retirement restart identity cascade").update();
+    db.sql("truncate ouf_udp.handoff_intake,ouf_udp.urban_object_record,ouf_udp.api_property_retirement restart identity cascade").update();
     gate=mock(MaterializationReferenceGate.class);
     when(gate.verify(any())).thenReturn(true);
     config=mock(PublishedRuntimeConfiguration.class);
@@ -374,9 +374,9 @@ class ApiObservationRuntimeTest {
         """).param("job",claim.jobId()).param("decision",command.decisionId()).query(Boolean.class).single()).isTrue();
 
     if (predecessorIntake) {
-      // V42's early-wake update cannot acquire an API lease, even after the epoch is approved.
+      // V44's early-wake update cannot acquire an API lease, even after the epoch is approved.
       assertThat(db.sql("""
-          update ouf_udp.materialization_job set state='RUNNING',state_version=state_version+1,claimed_by='v42',
+          update ouf_udp.materialization_job set state='RUNNING',state_version=state_version+1,claimed_by='v44',
             lease_until=transaction_timestamp()+interval '2 minutes',attempts=attempts+1,
             safe_failure_code=null,updated_at=transaction_timestamp() where job_id=:job
           returning state,claimed_by,attempts,safe_failure_code,lease_until<=transaction_timestamp() expired
@@ -647,7 +647,7 @@ class ApiObservationRuntimeTest {
   @Test void r14FirstSnapshotDeleteCreatesOnlyAnOrderingFloor(){
     assertThat(apply(envelope("registry","SNAPSHOT_DELETE",4,1L,true,"v1","a",5,1),"RETIRED")).isNull();
     assertThat(event("registry",2,false,"SUPERSEDED")).isNull();
-    assertThat(db.sql("select count(*) from ouf_udp.urban_object").query(Integer.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.urban_object_record").query(Integer.class).single()).isZero();
     assertThat(event("registry",5,false,"APPLIED")).isNotNull();
   }
   @Test void twoSourcesRetirementAndMappingChangeAreVisibleThroughServing(){
@@ -722,7 +722,7 @@ class ApiObservationRuntimeTest {
     intake.accept(withdrawal);loop.tick();
     assertThat(receipt(withdrawal)).containsEntry("failure_code","UDP_SPATIAL_AUTHORITY_CONFLICT").doesNotContainKey("outcome");
     assertThat(db.sql("select count(*) from ouf_udp.api_withdrawn_support").query(Integer.class).single()).isZero();
-    // Reproduce the V40 quarantine, where the job persisted but the issue did not.
+    // Reproduce the V42 quarantine, where the job persisted but the issue did not.
     db.sql("delete from ouf_udp.spatial_resolution_issue where handoff_id=:h")
         .param("h",withdrawal.get("handoffId")).update();
     UUID job=job(withdrawal);
@@ -826,7 +826,7 @@ class ApiObservationRuntimeTest {
     var row=envelope("registry","EVENT",1,null,false,"v1","a",1,1);
     intake.accept(row);loop.tick();
     assertThat(intake.handoff((String)row.get("handoffId"))).containsEntry("state","FAILED").doesNotContainKey("outcome");
-    for(String table:List.of("urban_object","source_binding","api_source_object","property_contribution","object_revision","api_handoff_outcome"))
+    for(String table:List.of("urban_object_record","source_binding","api_source_object","property_contribution","object_revision","api_handoff_outcome"))
       assertThat(db.sql("select count(*) from ouf_udp."+table).query(Integer.class).single()).as(table).isZero();
   }
 
@@ -1001,23 +1001,23 @@ class ApiObservationRuntimeTest {
   }
 
   @Test void rowProvenanceUsesThePinnedMappingAndUpdatesOnceOnACorrection(){
-    stubProvenanceMapping("bundle://road/1","citation_v1");
-    stubProvenanceMapping("bundle://road/3","citation_v1");
-    var original=provenanceEvent(1,"a",1,"citation_v1","edition-1");
+    useApprovedOnboardingBundle("bundle://road/1");
+    useApprovedOnboardingBundle("bundle://road/3");
+    var original=provenanceEvent(1,"a",1,"cap","edition-1");
     UUID id=apply(original,"APPLIED");
     UUID initialRevision=currentRevision(id);
-    var corrected=provenanceEvent(2,"b",3,"citation_v1","edition-2");
+    var corrected=provenanceEvent(2,"b",3,"cap","edition-2");
     assertThat(apply(corrected,"APPLIED")).isEqualTo(id);
     assertThat(serving.current(id,reader)).containsEntry("properties",Map.of("name","unchanged","surface",1));
     assertThat(currentRevision(id)).isNotEqualTo(initialRevision);
     var citations=db.sql("""
-        select c.provenance_json #>> '{propertyProvenance,row,sourceUrl,sourceField}',
+        select c.provenance_json #>> '{propertyProvenance,sourceUrl,sourceField}',
           c.provenance_json #>> '{contractRefs,bundleRef}'
-        from ouf_udp.property_value v join ouf_udp.property_contribution c using(contribution_id)
+        from ouf_udp.property_value v join ouf_udp.property_contribution_record c using(contribution_id)
         join ouf_udp.object_revision r using(revision_id)
         where r.urban_object_id=:u and v.property_iri='name' order by r.revision_no
         """).param("u",id).query((rs,n)->List.of(rs.getString(1),rs.getString(2))).list();
-    assertThat(citations).containsExactly(List.of("citation_v1","bundle://road/1"),List.of("citation_v1","bundle://road/3"));
+    assertThat(citations).containsExactly(List.of("cap","bundle://road/1"),List.of("cap","bundle://road/3"));
     assertThat(intake.accept(original).duplicate()).isTrue();
     assertThat(intake.accept(corrected).duplicate()).isTrue();
     assertThat(db.sql("select count(*) from ouf_udp.object_revision where urban_object_id=:u")
@@ -1025,62 +1025,56 @@ class ApiObservationRuntimeTest {
   }
 
   @Test void propertyLineageShowsRowProvenanceToAnAuthorizedReader(){
-    String sourceField="citation_v1";
-    stubProvenanceMapping("bundle://road/1",sourceField,"RESTRICTED");
+    String sourceField="cap";
+    useApprovedOnboardingBundle("bundle://road/1");
     UUID id=apply(provenanceEvent(1,"a",1,sourceField,"edition-1"),"APPLIED");
     var lineageGrants=Set.of("lineage.property.read","lineage.source.read");
     var sourceReader=new ServingAuthorizationContext("HUMAN","reader","default",
-        lineageGrants,Set.of("OPEN","RESTRICTED"),"authz://test","read");
+        lineageGrants,Set.of("OPEN","SENSITIVE"),"authz://test","read");
     var openOnlyReader=new ServingAuthorizationContext("HUMAN","reader","default",
         lineageGrants,Set.of("OPEN"),"authz://test","read");
     var propertyReader=new ServingAuthorizationContext("HUMAN","reader","default",
-        Set.of("lineage.property.read"),Set.of("OPEN","RESTRICTED"),"authz://test","read");
+        Set.of("lineage.property.read"),Set.of("OPEN","SENSITIVE"),"authz://test","read");
 
     assertThat(serving.lineage(id,"name",sourceReader)).singleElement().satisfies(item ->
-        assertThat(item).containsEntry(RowPropertyProvenance.FIELD,Map.of("version",1,"row",Map.of(
-            "sourceUrl",Map.of("value","https://publication.invalid/edition-1","sourceField",sourceField,"scope","ROW")))));
+        assertThat(item).containsEntry(RowPropertyProvenance.KEY,Map.of("sourceUrl",Map.of("value","https://publication.invalid/edition-1","sourceField",sourceField,"scope","ROW"))));
     assertThat(serving.lineage(id,"name",openOnlyReader)).singleElement().satisfies(item ->
-        assertThat(item).doesNotContainKey(RowPropertyProvenance.FIELD));
+        assertThat(item).doesNotContainKey(RowPropertyProvenance.KEY));
     assertThat(serving.lineage(id,"name",propertyReader)).singleElement().satisfies(item ->
-        assertThat(item).doesNotContainKey(RowPropertyProvenance.FIELD));
+        assertThat(item).doesNotContainKey(RowPropertyProvenance.KEY));
   }
 
   @Test void rowProvenanceFromADifferentMappingIsQuarantinedBeforeCanonicalWrites(){
-    stubProvenanceMapping("bundle://road/1","citation_v1");
+    useApprovedOnboardingBundle("bundle://road/1");
     var row=provenanceEvent(1,"a",1,"citation_from_other_mapping","edition-1");
     intake.accept(row);
     attachRawEvidence((String)row.get("handoffId"));
     loop.tick();
-    assertThat(receipt(row)).containsEntry("failure_code","UDP_PROPERTY_PROVENANCE_UNAPPROVED").doesNotContainKey("outcome");
+    assertThat(receipt(row)).containsEntry("failure_code","UDP_PROPERTY_PROVENANCE_UNVERIFIED").doesNotContainKey("outcome");
     assertThat(db.sql("select count(*) from ouf_udp.property_contribution").query(Long.class).single()).isZero();
   }
 
   @Test void changedRowProvenanceAtTheSameSourceRevisionIsAConflict(){
-    stubProvenanceMapping("bundle://road/1","citation_v1");
-    UUID id=apply(provenanceEvent(1,"a",1,"citation_v1","edition-1"),"APPLIED");
+    useApprovedOnboardingBundle("bundle://road/1");
+    UUID id=apply(provenanceEvent(1,"a",1,"cap","edition-1"),"APPLIED");
     UUID revision=currentRevision(id);
-    apply(provenanceEvent(1,"b",1,"citation_v1","different-edition"),"CONFLICT");
+    apply(provenanceEvent(1,"b",1,"cap","different-edition"),"CONFLICT");
     assertThat(currentRevision(id)).isEqualTo(revision);
   }
 
   private Map<String,Object> provenanceEvent(int revision,String digest,int version,String field,String edition){
-    var row=envelope("registry","EVENT",revision,null,false,"v1",digest,revision,version);
+    var row=envelope("s","EVENT",revision,null,false,"v1",digest,revision,version);
+    HandoffIntakeService.object(row,"sourceIdentity").put("typeCode","COLLECTION");
     row.put("canonicalPayload",Map.of("code","R","name","unchanged","surface",1));
-    row.put(RowPropertyProvenance.FIELD,Map.of("version",1,"row",
+    row.put(RowPropertyProvenance.KEY,Map.of("version",1,"row",
         Map.of("sourceUrl",Map.of("sourceField",field,"value","https://publication.invalid/"+edition))));
     return row;
   }
 
-  private void stubProvenanceMapping(String publication,String field){
-    stubProvenanceMapping(publication,field,"OPEN");
-  }
-
-  private void stubProvenanceMapping(String publication,String field,String label){
+  private void useApprovedOnboardingBundle(String publication){
     var profile=config.resolveForSource("bundle://road/1","ROAD","registry");
-    when(config.resolveForSource(publication,"ROAD","registry")).thenReturn(new PublishedRuntimeConfiguration.Profiles(
-        Map.of("provenanceMappings",Map.of("version",1,"mappings",
-            List.of(Map.of("type","SOURCE_URL","target","ROW","sourceField",field,"accessLabel",label)))),
-        profile.resolution(),profile.materialization(),null));
+    when(config.resolveForSource(publication,"COLLECTION","s")).thenReturn(new PublishedRuntimeConfiguration.Profiles(
+        OnboardingV4ProvenanceFixture.publishedFields(json),profile.resolution(),profile.materialization(),null));
   }
 
   private UUID currentRevision(UUID object){
@@ -1116,19 +1110,19 @@ class ApiObservationRuntimeTest {
     String job="select state||':'||(next_integrity_check_at is null)||':'||(api_dispatch_at is null)||':'||(api_governed_dispatch_at is null)||':'||(api_delta_dispatch_at is not null)||':'||api_semantics from ouf_udp.materialization_job where handoff_id=:h";
     assertThat(db.sql(job).param("h",id).query(String.class).single()).isEqualTo("PAUSED:true:true:true:true:true");
     assertThat(db.sql(V39_CLAIM).query(String.class).list()).isEmpty();
-    String v40ApiClaim="select handoff_id from ouf_udp.materialization_job where api_semantics and state in ('PAUSED','RUNNING') and api_dispatch_at<=transaction_timestamp()";
-    assertThat(db.sql(v40ApiClaim).query(String.class).list()).isEmpty();
-    assertThat(db.sql(v40ApiClaim.replace("api_dispatch_at","api_governed_dispatch_at"))
+    String v42ApiClaim="select handoff_id from ouf_udp.materialization_job where api_semantics and state in ('PAUSED','RUNNING') and api_dispatch_at<=transaction_timestamp()";
+    assertThat(db.sql(v42ApiClaim).query(String.class).list()).isEmpty();
+    assertThat(db.sql(v42ApiClaim.replace("api_dispatch_at","api_governed_dispatch_at"))
         .query(String.class).list()).isEmpty();
     assertThat(jobs.claim("legacy",java.time.Duration.ofMinutes(2))).isEmpty(); // candidate ResolutionWorker
     var claim=jobs.claimPublished("candidate",java.time.Duration.ofMinutes(2)).orElseThrow();
     assertThat(claim.handoffId()).isEqualTo(id);
-    // A RUNNING API job keeps an infinite V39 lease; V43 owns the actual lease.
+    // A RUNNING API job keeps an infinite V39 lease; V45 owns the actual lease.
     assertThat(db.sql("select lease_until='infinity'::timestamptz from ouf_udp.materialization_job where handoff_id=:h").param("h",id).query(Boolean.class).single()).isTrue();
     db.sql("update ouf_udp.materialization_job set api_dispatch_at=transaction_timestamp()-interval '1 second' where handoff_id=:h").param("h",id).update();
     assertThat(db.sql(V39_CLAIM).query(String.class).list()).isEmpty();
-    assertThat(db.sql(v40ApiClaim).query(String.class).list()).isEmpty();
-    assertThat(db.sql(v40ApiClaim.replace("api_dispatch_at","api_governed_dispatch_at"))
+    assertThat(db.sql(v42ApiClaim).query(String.class).list()).isEmpty();
+    assertThat(db.sql(v42ApiClaim.replace("api_dispatch_at","api_governed_dispatch_at"))
         .query(String.class).list()).isEmpty();
     assertThat(jobs.claimPublished("candidate-2",java.time.Duration.ofMinutes(2)).orElseThrow().handoffId()).isEqualTo(id);
     // File handoffs keep the V39 semantics.
@@ -1140,7 +1134,7 @@ class ApiObservationRuntimeTest {
     var row=envelope("registry","EVENT",1,null,false,"v1","a",1,1);
     String id=(String)row.get("handoffId");
     intake.accept(row);
-    // V39 intake does not know api_tenant_id; the V40 trigger still fences the job.
+    // V39 intake does not know api_tenant_id; the V42 trigger still fences the job.
     db.sql("update ouf_udp.materialization_job set api_tenant_id=null where handoff_id=:h").param("h",id).update();
     assertThat(intake.handoff(id)).doesNotContainKey("outcome");
     assertThat(intake.accept(row).duplicate()).isTrue();

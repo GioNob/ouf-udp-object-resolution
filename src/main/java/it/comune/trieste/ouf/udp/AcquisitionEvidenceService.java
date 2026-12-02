@@ -28,11 +28,11 @@ public class AcquisitionEvidenceService {
       select h.handoff_id,h.ingestion_run_id,h.state intake_state,h.content_hash,h.received_at,h.processed_at,h.failure_code,
         h.receipt_ref _receipt,h.payload_json->>'lineageId' lineage_id,
         h.payload_json->'dataAccessLabels' _labels,
-        -- V40 parks a queued API job as PAUSED without a failure code (D-080 fence): it is READY, not blocked.
+        -- V42 parks a queued API job as PAUSED without a failure code (D-080 fence): it is READY, not blocked.
         case when j.api_semantics and j.state='PAUSED' and j.safe_failure_code is null and not exists(select 1
           from ouf_udp.api_source_block b where b.source_id=h.source_id and b.tenant_id=coalesce(j.api_tenant_id,:tenant))
           and not """+OCCURRENCE_BLOCK+"""
-          then 'READY' else j.state end job_state,j.attempts job_attempts,
+          then 'READY' else regexp_replace(j.state,'^ROW_','') end job_state,j.attempts job_attempts,
         d.outcome resolution_outcome,d.resolution_decision_id,
         o.observation_id,o.urban_object_id,o.revision_id,o.material_change,
         u.revision current_revision,u.status object_status,
@@ -44,7 +44,7 @@ public class AcquisitionEvidenceService {
       from ouf_udp.handoff_intake h left join ouf_udp.materialization_job j using(handoff_id)
         left join ouf_udp.resolution_decision d using(handoff_id)
         left join ouf_udp.materialization_observation o using(handoff_id)
-        left join ouf_udp.urban_object u on u.urban_object_id=o.urban_object_id
+        left join ouf_udp.urban_object_record u on u.urban_object_id=o.urban_object_id
         left join ouf_udp.lake_object raw on raw.lake_object_id=h.raw_lake_object_id
       where h.source_id=:s and h.ingestion_run_id=:r and (cast(:a as text) is null or h.handoff_id>cast(:a as text))
       order by h.handoff_id limit :n
@@ -78,9 +78,9 @@ public class AcquisitionEvidenceService {
           case when c.value_json='null'::jsonb then 'NULL' when c.value_json='""'::jsonb then 'EMPTY_STRING'
             when jsonb_typeof(c.value_json)='string' and btrim(c.value_json#>>'{}')='' then 'WHITESPACE_ONLY' else 'VALUE' end value_state,
           exists(select 1 from ouf_udp.property_value v where v.contribution_id=c.contribution_id and v.revision_id=:revision) selected_in_observed_revision,
-          exists(select 1 from ouf_udp.property_value v join ouf_udp.urban_object current_object on current_object.current_revision_id=v.revision_id
+          exists(select 1 from ouf_udp.property_value v join ouf_udp.urban_object_record current_object on current_object.current_revision_id=v.revision_id
             where v.contribution_id=c.contribution_id and current_object.urban_object_id=:object) selected_in_current_revision
-        from ouf_udp.property_contribution c join ouf_udp.urban_object u using(urban_object_id)
+        from ouf_udp.property_contribution_record c join ouf_udp.urban_object_record u using(urban_object_id)
         where c.handoff_id=:h and u.tenant_id=:t and c.source_id=:s and c.urban_object_id=:object
         order by c.property_iri limit 201
         """).param("h",row.get("handoff_id")).param("t",actor.tenantId()).param("s",q.sourceId())
@@ -114,11 +114,11 @@ public class AcquisitionEvidenceService {
         join ouf_udp.lake_object raw on raw.lake_object_id=h.raw_lake_object_id
         where raw.tenant_id=:tenant and raw.tier='RAW' and raw.source_id=h.source_id and raw.type_code=h.type_code
           and h.state in ('DURABLE','PROCESSING') and btrim(h.receipt_ref)<>''
-          and (j.state in ('READY','RUNNING') and (j.safe_failure_code is null
+          and (j.state in ('READY','RUNNING','ROW_READY','ROW_RUNNING') and (j.safe_failure_code is null
               or j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID'))
-            or (j.state='PAUSED' and coalesce(j.next_integrity_check_at,j.api_provenance_dispatch_at,j.api_delta_dispatch_at) is not null
+            or (j.state in ('PAUSED','ROW_PAUSED') and coalesce(j.next_integrity_check_at,j.api_provenance_dispatch_at,j.api_delta_dispatch_at) is not null
             and j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID'))
-            or (j.api_semantics and j.state='PAUSED' and j.safe_failure_code is null and not exists(select 1
+            or (j.api_semantics and j.state in ('PAUSED','ROW_PAUSED') and j.safe_failure_code is null and not exists(select 1
               from ouf_udp.api_source_block b where b.source_id=h.source_id and b.tenant_id=coalesce(j.api_tenant_id,:tenant))
               and not """+OCCURRENCE_BLOCK+"""
             ))

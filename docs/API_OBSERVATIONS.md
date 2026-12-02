@@ -1,4 +1,4 @@
-# Osservazioni delle sorgenti API (V40, `ouf.delta-position.v1`)
+# Osservazioni delle sorgenti API (V42, `ouf.delta-position.v1`)
 
 Task-61i. Contratto vincolante: `ouf.delta-position.v1` (revisione 2, §2, §7, §9, §10; revisione 3, §14). Le sorgenti file non cambiano: senza `apiObservation` intake, claim, materializzazione e serving restano quelli della V39.
 
@@ -40,16 +40,17 @@ Il worker pubblicato (`PublishedResolutionLoop`) valuta l'osservazione **prima**
 
 ## Esiti per handoff (§14)
 - `GET /api/internal/v1/handoffs/{handoffId}`: `outcome` solo quando definitivo.
-- `GET /api/internal/v1/handoffs/outcomes?sourceId=&ingestionRunId=&after=&limit=`: pagina `ouf.udp-handoff-outcomes.v1`, `limit` 1–200, ordinata per `position`.
+- `GET /api/internal/v1/handoff-outcomes?sourceId=&ingestionRunId=&after=&limit=`: pagina `ouf.udp-handoff-outcomes.v1`, `limit` 1–200, ordinata per `position`.
 - Autorizzazione: `SERVICE` del tenant con `udp.candidate.write` sullo scope sorgente e run, e principal = `ouf.udp.ingestion-workload`.
 
-## D-080: rilascio ponte V39 ↔ V40
-- **Additivo:** solo tabelle, una vista, colonne con default e un trigger. Nessuna colonna esistente cambia.
-- **Quando i worker vecchi smettono di reclamare i job nuovi:** subito, dal commit della V40. Il trigger `fence_api_dispatch` porta ogni job con `apiObservation` fuori dal predicato di claim della V39: `READY` diventa `PAUSED` senza `next_integrity_check_at`, un `RUNNING` ha `lease_until = infinity`; la scadenza vera sta in `api_dispatch_at`, che legge solo `claimPublished` della V40. Vale anche per gli handoff ammessi da un'immagine V39 dopo un ritorno: restano parcheggiati e la V40 li adotta al ritorno (`api_tenant_id` del tenant dell'installazione).
-- **Cosa ignora il predecessore:** `apiObservation` e le tabelle `api_*`. Su un database V40 non processa mai un job API; i job file restano suoi.
-- **Storia esistente:** gli handoff già processati con `apiObservation` prima della V40 restano con semantica file (`api_semantics=false`).
-- **Prova:** `scripts/ci/predecessor-return.sh` (V39 → V40 → V39 → V40 sullo stesso database, job pendente, job ammesso dalla V39, ripresa) e `ApiObservationRuntimeTest#d080*` con il predicato di claim letterale della V39.
+## D-080 e ritorno al predecessore
 
-## Limiti dichiarati (fuori da questo task)
-- La decisione HUMAN che sblocca `EVENT_CONFLICT` e quella su `SOURCE_EPOCH_CHANGED` (archivio dello stato della vecchia epoca) non hanno ancora un'operazione governata: i job restano in quarantena.
-- Il ritiro governato degli oggetti che la fonte non invierà più dopo un cambio di mapping è un'operazione della pubblicazione (V4).
+V42 introduce `fence_api_dispatch`. I job API in attesa escono dalla coda legacy (`PAUSED` senza `next_integrity_check_at`). I job API in esecuzione mantengono `lease_until = infinity` per i worker legacy. Il dispatcher API usa `api_dispatch_at` in V42, `api_governed_dispatch_at` da V43 e `api_delta_dispatch_at` da V45. Gli handoff precedenti a V42 mantengono `api_semantics=false`. Gli handoff API ammessi al ritorno a V39 o V41 rimangono in attesa e V45 li adotta nel tenant dell'installazione.
+
+V43 aggiunge le decisioni HUMAN per conflitti ed epoche. V44 aggiorna gli esiti correnti dei conflitti. V45 aggiunge le occorrenze di conflitto della revisione 4. Il percorso API usa l'intake legacy e il percorso RC3 ROW conserva la verifica della provenienza editoriale prima della RAW. Un handoff che combina le due estensioni viene rifiutato prima della scrittura RAW.
+
+Il drill `scripts/ci/predecessor-return.sh` verifica il passaggio a V45 e il ritorno alle immagini V39 e V41 e alla fixture V44. La fixture usa il codice 73e con le migrazioni del treno fino a V44. Il drill controlla history Flyway, job pendenti e ammessi durante il ritorno, ripresa al candidato e, con V39, isolamento ROW e categorie. I test `ApiObservationRuntimeTest#d080*` usano anche il predicato di claim letterale di V39.
+
+Il contenuto SQL del treno conserva i byte della pila approvata. Le foreign key di V42 e V43 puntano a `ouf_udp.urban_object`, che V40 di main espone come vista. PostgreSQL richiede una tabella come destinazione della foreign key. Serve autorizzare il cambio di destinazione a `ouf_udp.urban_object_record` prima di poter qualificare l'upgrade con Flyway.
+
+Il ritiro governato degli oggetti che la fonte non invierà più dopo un cambio di mapping resta un'operazione della pubblicazione (V4).

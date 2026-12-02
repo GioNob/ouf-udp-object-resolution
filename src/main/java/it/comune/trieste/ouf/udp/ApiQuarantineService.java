@@ -158,7 +158,7 @@ public class ApiQuarantineService {
       }
       case "RESUME_REACTIVATION" -> {
         var key = keyEvidence(job.handoff());
-        var type = db.sql("select canonical_type from ouf_udp.urban_object where urban_object_id=:id and tenant_id=:t")
+        var type = db.sql("select canonical_type from ouf_udp.urban_object_record where urban_object_id=:id and tenant_id=:t")
             .param("id",key.get("binding")).param("t",job.tenant()).query(String.class).optional().orElseThrow(ApiQuarantineService::stale);
         new GovernedIdentityScopeLock(db).acquire(job.tenant(),type);
         if (ApiSourceObjects.keyOccupant(db,(UUID)key.get("binding")) != null)
@@ -277,8 +277,8 @@ public class ApiQuarantineService {
 
   private Map<String,Object> keyEvidence(String handoff) {
     return db.sql("""
-        select u.urban_object_id binding,(e.safe_detail->>'occupant')::uuid occupant,u.canonical_key
-        from ouf_udp.handoff_event e join ouf_udp.urban_object u on u.urban_object_id=(e.safe_detail->>'binding')::uuid
+        select u.urban_object_id binding,(e.safe_detail->>'occupant')::uuid occupant,coalesce(u.category_canonical_key,u.canonical_key) canonical_key
+        from ouf_udp.handoff_event e join ouf_udp.urban_object_record u on u.urban_object_id=(e.safe_detail->>'binding')::uuid
         where e.handoff_id=:h and e.safe_detail->>'safeFailureCode'=:code
         order by e.created_at desc,e.event_id desc limit 1
         """).param("h",handoff).param("code",KEY_COLLISION).query().listOfRows().stream().findFirst()

@@ -2,6 +2,10 @@ package it.comune.trieste.ouf.udp;
 
 import static org.assertj.core.api.Assertions.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -31,7 +35,12 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
   @Autowired JdbcClient db;
   @Autowired org.springframework.transaction.support.TransactionTemplate tx;
   @org.junit.jupiter.api.BeforeEach void clean(){
-    db.sql("truncate table ouf_udp.identity_lookup_token,ouf_udp.identity_lookup_shape,ouf_udp.identity_lookup_shape_catalog,ouf_udp.identity_lookup_coverage").update();
+    db.sql("""
+        truncate table ouf_udp.identity_lookup_token,ouf_udp.identity_lookup_shape,
+          ouf_udp.identity_lookup_shape_catalog,ouf_udp.identity_lookup_coverage,
+          ouf_udp.category_identity_lookup_token,ouf_udp.category_identity_lookup_shape,
+          ouf_udp.category_identity_lookup_shape_catalog,ouf_udp.category_identity_lookup_coverage
+        """).update();
   }
 
   @Test void neverInfersCompletenessFromClassSizeOrEmptyResults(){
@@ -109,7 +118,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     assertThat(old.candidateRefs()).isEmpty();
     assertThat(old.reevaluation().action()).isEqualTo("REEVALUATE");
     assertThat(old.reevaluation().prerequisite()).isEqualTo(overflow?"NARROW_CANDIDATE_SCOPE":"IDENTITY_PREFLIGHT");
-    if(overflow)db.sql("update ouf_udp.urban_object set status='RETIRED' where urban_object_id=:id").param("id",extra).update();
+    if(overflow)db.sql("update ouf_udp.urban_object_record set status='RETIRED' where urban_object_id=:id").param("id",extra).update();
     backfill.rebuild(policy);
     packages.confirm(before.snapshotHash(),List.of(new ResolutionReviewPackageService.Choice(old.issueId(),old.version(),"REEVALUATE",null,null,old.reviewHash())),human);
     loop.tick();
@@ -205,14 +214,14 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     var human=new TrustedHumanContext("HUMAN_USER","reviewer","default",
         Set.of("resolution.match.approve"),"authz://review","corr-distinct");
     governance.decideResolutionIssue(issue,0,"CREATE_NEW","verified distinct physical object",null,human);
-    assertThat(db.sql("select count(*) from ouf_udp.urban_object").query(Long.class).single()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.urban_object_record").query(Long.class).single()).isOne();
     backfill.rebuild(policy);
     loop.tick();
     assertThat(db.sql("select state from ouf_udp.resolution_issue where issue_id=:i").param("i",issue)
         .query(String.class).single()).isEqualTo("OPEN");
     assertThat(db.sql("select version from ouf_udp.resolution_issue where issue_id=:i").param("i",issue)
         .query(Long.class).single()).isEqualTo(2L);
-    assertThat(db.sql("select count(*) from ouf_udp.urban_object").query(Long.class).single()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.urban_object_record").query(Long.class).single()).isOne();
     governance.decideResolutionIssue(issue,2,"CREATE_NEW","rechecked distinct physical object",null,human);
     loop.tick();
     assertThat(db.sql("select state from ouf_udp.materialization_job where handoff_id='candidate-distinct-reviewed'")
@@ -329,6 +338,22 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
       assertThat(first.get(10,java.util.concurrent.TimeUnit.SECONDS).attestationId()).isEqualTo(attestation.attestationId());
       assertThat(second.get(10,java.util.concurrent.TimeUnit.SECONDS).coverageRef()).isEqualTo(attestation.coverageRef());
     }
+    String concept="urn:example:kiosk:"+UUID.randomUUID();
+    var categorized=new LinkedHashMap<>(configuration);
+    var semantic=new LinkedHashMap<>(PublishedRuntimeConfiguration.object(configuration,"semanticMapping"));
+    semantic.put("targetClasses",List.of(Map.of("classIri",policy.canonicalClass(),"category",
+        Map.of("schemeIri","urn:example:scheme","conceptIri",concept))));
+    categorized.put("semanticMapping",semantic);
+    String changedHash="sha256:"+java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+        .digest(json.copy().configure(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS,true)
+            .writeValueAsBytes(categorized)));
+    assertThatThrownBy(()->preflight.latest(changedHash,"registry",admin.tenantId())).hasMessage("UDP_IDENTITY_PREFLIGHT_NOT_FOUND");
+    var separate=preflight.prepare("registry",changedHash,categorized,admin);
+    assertThat(separate.valid()).isTrue();
+    assertThat(separate.categoryIri()).isEqualTo(concept);
+    assertThat(separate.indexedObjects()).isZero();
+    assertThat(separate.coverageRef()).isNotEqualTo(attestation.coverageRef());
+    assertThat(separate.policyFingerprint()).isNotEqualTo(attestation.policyFingerprint());
     db.sql("update ouf_udp.urban_object_current_state set updated_at=transaction_timestamp()")
         .update();
     assertThat(preflight.status(attestation.attestationId(),admin).valid()).isFalse();
@@ -336,11 +361,20 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     var mapping=new UdpPorts.MaterializationProfile("policy://authority/1",List.of(new UdpPorts.PropertyRule("name","ouf:name","string","OPEN",List.of("registry"))));
     assertThat(governed.resolve("candidate-waiting-for-preflight",paused,mapping,policy).outcome()).isEqualTo("REVIEW_REQUIRED");
     db.sql("update ouf_udp.materialization_job set state='QUARANTINED',safe_failure_code='UDP_RESOLUTION_REVIEW_REQUIRED' where handoff_id='candidate-waiting-for-preflight'").update();
+    assertThat(preflight.status(separate.attestationId(),admin).valid()).isTrue();
     var refreshed=preflight.prepare("registry",hash,configuration,admin);
     assertThat(db.sql("select j.state from ouf_udp.materialization_job j join ouf_udp.resolution_issue i using(handoff_id) where j.handoff_id='candidate-waiting-for-preflight' and i.reevaluation_pending").query(String.class).single()).isEqualTo("READY");
     assertThat(refreshed.valid()).isTrue();
     assertThat(refreshed.attestationId()).isNotEqualTo(attestation.attestationId());
     assertThat(refreshed.coverageRef()).isNotEqualTo(attestation.coverageRef());
+    db.sql("""
+        update ouf_udp.urban_object_record set category_iri=:category,
+          category_canonical_key=canonical_key,category_match_key=match_key,
+          canonical_key=null,match_key=null where canonical_type=:type
+        """)
+        .param("category",concept).param("type",policy.canonicalClass()).update();
+    assertThat(preflight.status(refreshed.attestationId(),admin).valid()).isFalse();
+    assertThat(preflight.status(separate.attestationId(),admin).valid()).isFalse();
   }
   @Test void indexedSeedFindsOnlyMatchingCurrentObjectAndMutationInvalidatesCoverage(){
     clearObjects();
@@ -371,7 +405,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
         .param("id",matching).update();
     assertThat(candidates.retrieve(policy(),subject("ALPHA")).complete()).isFalse();
     assertThat(backfill.rebuild(policy()).indexedObjects()).isEqualTo(2);
-    db.sql("insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type) values(gen_random_uuid(),'default','ouf:Road')").update();
+    db.sql("insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type) values(gen_random_uuid(),'default','ouf:Road')").update();
     assertThat(candidates.retrieve(policy(),subject("ALPHA")).complete()).isFalse();
     assertThatThrownBy(()->backfill.rebuild(policy())).hasMessageContaining("UNMATERIALIZED_OBJECT");
     assertThat(candidates.retrieve(policy(),subject("ALPHA")).complete()).isFalse();
@@ -422,7 +456,7 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     assertThat(result.rows()).isEmpty();
     assertThat(new GovernedIdentityEngine().decide(two,subject("Alpha"),result).outcome())
         .isEqualTo(GovernedIdentityEngine.Outcome.NEW_OBJECT);
-    db.sql("insert into ouf_udp.urban_object(urban_object_id,tenant_id,canonical_type) values(gen_random_uuid(),'default','ouf:Road')").update();
+    db.sql("insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type) values(gen_random_uuid(),'default','ouf:Road')").update();
     assertThat(candidates.retrieve(two,subject("Alpha")).complete()).isFalse();
   }
   @Test void differentFieldShapesAreIndexedAsPotentiallyUncertainCandidates(){
@@ -495,9 +529,9 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
   @Test void governedLookupExcludesIdenticalValuesFromOtherNaturesAndTenants(){
     clearObjects();
     UUID foreignNature=materialize("address","Same address"),foreignTenant=materialize("foreign","Same address");
-    db.sql("update ouf_udp.urban_object set canonical_type='ouf:PostalAddress' where urban_object_id=:u")
+    db.sql("update ouf_udp.urban_object_record set canonical_type='ouf:PostalAddress' where urban_object_id=:u")
         .param("u",foreignNature).update();
-    db.sql("update ouf_udp.urban_object set tenant_id='another-ente' where urban_object_id=:u")
+    db.sql("update ouf_udp.urban_object_record set tenant_id='another-ente' where urban_object_id=:u")
         .param("u",foreignTenant).update();
     UUID eligible=materialize("cinema","Same address");
     assertThat(backfill.rebuild(policy()).indexedObjects()).isOne();
@@ -509,28 +543,58 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
     assertThat(decision.objectId()).isEqualTo(eligible);
   }
 
-  @Test void governedSourceBindingCannotCrossNatureOrTenantEvenWithIdenticalProperties(){
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.NullSource
+  @org.junit.jupiter.params.provider.ValueSource(strings="urn:example:foreign-category")
+  void unusableBindingKeepsBothWorkersInHumanReview(String objectCategory){
     clearObjects();
-    UUID original=materialize("existing","Same address");
+    UUID original=materialize("existing","Same address",objectCategory);
+    db.sql("update ouf_udp.materialization_job set state='SUCCEEDED' where handoff_id='candidate-existing'").update();
     var mapping=new UdpPorts.MaterializationProfile("policy://authority/1",
         List.of(new UdpPorts.PropertyRule("name","ouf:name","string","OPEN",List.of("registry"))));
-    for(String drift:List.of("nature","tenant")){
-      db.sql("update ouf_udp.urban_object set tenant_id=:tenant,canonical_type=:type where urban_object_id=:u")
-          .param("tenant",drift.equals("tenant")?"another-ente":"default")
-          .param("type",drift.equals("nature")?"ouf:PostalAddress":"ouf:Road").param("u",original).update();
-      Map<String,Object> incoming=envelope("drift-"+drift,"Same address");
-      incoming.put("sourceIdentity",Map.of("sourceId","registry","typeCode","ROAD","sourceObjectId","existing",
-          "observedAt","2026-09-12T00:00:00Z"));
-      intake.accept(incoming);
-      var result=governed.resolve("candidate-drift-"+drift,incoming,mapping,policy());
-      assertThat(result.outcome()).isEqualTo("REVIEW_REQUIRED");
-      assertThat(result.targetUrbanObjectId()).isNull();
-      assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_id='registry' and source_object_id='existing'")
-          .query(UUID.class).single()).isEqualTo(original);
-      assertThat(db.sql("select count(*) from ouf_udp.urban_object").query(Long.class).single()).isOne();
+    var legacy=new UdpPorts.ResolutionProfile("ATTRIBUTE_EXACT","1","urn:example:policy","ouf:Road","code","name");
+    var configuration=org.mockito.Mockito.mock(PublishedRuntimeConfiguration.class);
+    var gate=org.mockito.Mockito.mock(MaterializationReferenceGate.class);
+    org.mockito.Mockito.when(gate.verify(org.mockito.ArgumentMatchers.any())).thenReturn(true);
+    var loop=new PublishedResolutionLoop(jobs,configuration,gate,resolver,materializer,null,db,tx,null,governed,backfill);
+    for(String drift:List.of("nature","tenant","inactive")){
+      db.sql("update ouf_udp.urban_object_record set tenant_id=:tenant,canonical_type=:type,status=:status where urban_object_id=:u")
+          .param("tenant",drift.equals("tenant")?"another-ente":policy().tenantId())
+          .param("type",drift.equals("nature")?"ouf:PostalAddress":policy().canonicalClass())
+          .param("status",drift.equals("inactive")?"RETIRED":"ACTIVE")
+          .param("u",original).update();
+      for(boolean indexed:List.of(true,false)){
+        var profiles=new PublishedRuntimeConfiguration.Profiles(Map.of(),legacy,mapping,null,null,indexed?policy():null);
+        org.mockito.Mockito.when(configuration.resolve("bundle://road/1","ROAD")).thenReturn(profiles);
+        String id="drift-"+drift+"-"+indexed;
+        var incoming=envelope(id,"Same address");
+        incoming.put("sourceIdentity",Map.of("sourceId","registry","typeCode","ROAD","sourceObjectId","existing",
+            "observedAt","2026-09-12T00:00:00Z"));
+        intake.accept(incoming);
+        loop.tick();
+        String handoff="candidate-"+id;
+        assertThat(db.sql("select state from ouf_udp.materialization_job where handoff_id=:h")
+            .param("h",handoff).query(String.class).single()).isEqualTo("QUARANTINED");
+        assertThat(db.sql("select reason_code from ouf_udp.resolution_issue where handoff_id=:h and state='OPEN'")
+            .param("h",handoff).query(String.class).single())
+            .isEqualTo(indexed?"SOURCE_BINDING_CONFLICT":"UDP_SOURCE_BINDING_SCOPE_MISMATCH");
+        if(indexed){
+          var replay=governed.resolve(handoff,incoming,mapping,policy());
+          assertThat(replay.outcome()).isEqualTo("REVIEW_REQUIRED");
+          assertThat(replay.targetUrbanObjectId()).isNull();
+          assertThat(replay.duplicate()).isTrue();
+        }else{
+          var replay=resolver.resolve(handoff,incoming,legacy);
+          assertThat(replay.outcome()).isEqualTo("REVIEW_REQUIRED");
+          assertThat(replay.targetUrbanObjectId()).isNull();
+          assertThat(replay.duplicate()).isTrue();
+        }
+      }
     }
+    assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='existing'")
+        .query(UUID.class).single()).isEqualTo(original);
+    assertThat(db.sql("select count(*) from ouf_udp.urban_object_record").query(Long.class).single()).isOne();
   }
-
 
   @Test void approvedExistingObjectContinuesThroughPinnedPropertiesToCommit(){
     propertyContinuation("APPROVE");
@@ -616,7 +680,121 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
         .param("i",card.issueId()).query(Long.class).single()).isOne();
   }
 
-  private void clearObjects(){db.sql("truncate table ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
+  @Test void writerLockBlocksOnlyTheSameScopeOnAnotherConnection(){
+    var policy=categoryPolicy("registry","urn:example:kiosk");
+    var second=new org.springframework.transaction.support.TransactionTemplate(transactions);
+    second.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    tx.executeWithoutResult(outer->{
+      db.sql("insert into ouf_udp.urban_object_record(urban_object_id,tenant_id,canonical_type,category_iri) values(gen_random_uuid(),:tenant,:type,:category)")
+          .param("tenant",policy.tenantId()).param("type",policy.canonicalClass()).param("category",policy.categoryIri()).update();
+      second.executeWithoutResult(inner->{
+        for(String category:Arrays.asList(policy.categoryIri(),null,"urn:example:pharmacy")){
+          boolean acquired=db.sql("select pg_try_advisory_xact_lock(ouf_udp.identity_scope_lock_id(:tenant,:type,:category))")
+              .param("tenant",policy.tenantId()).param("type",policy.canonicalClass())
+              .param("category",category,java.sql.Types.VARCHAR).query(Boolean.class).single();
+          assertThat(acquired).isEqualTo(!Objects.equals(category,policy.categoryIri()));
+        }
+      });
+      outer.setRollbackOnly();
+    });
+  }
+
+  @Test void governedCreationAndIncrementalRefreshStayInTheObservedCategory(){
+    clearObjects();
+    var kiosk=categoryPolicy("registry","urn:example:kiosk");
+    var legacy=policy();
+    var mapping=new UdpPorts.MaterializationProfile("urn:example:authority",List.of(
+        new UdpPorts.PropertyRule("ouf:name","ouf:name","string","OPEN",List.of("registry"))));
+    backfill.rebuild(legacy);
+    backfill.rebuild(kiosk);
+    var record=identityRecord("created","registry","created");
+    tx.executeWithoutResult(status->{
+      var created=governed.resolve("candidate-created",record,mapping,kiosk);
+      assertThat(created.outcome()).isEqualTo("NEW_OBJECT");
+      materializer.materialize("candidate-created",created.targetUrbanObjectId(),record,mapping);
+      backfill.refreshOne(kiosk,created.targetUrbanObjectId(),created.coverageRef());
+      var subject=new GovernedIdentitySubjectMapper().map("candidate-created",record,mapping,kiosk);
+      assertThat(candidates.retrieve(kiosk,subject).rows()).extracting(GovernedIdentityEngine.Candidate::objectId)
+          .containsExactly(created.targetUrbanObjectId());
+      assertThatThrownBy(()->candidates.retrieve(legacy,subject)).hasMessage("UDP_IDENTITY_SCOPE_INVALID");
+      var legacyRows=candidates.retrieve(legacy,subject("Shared name"));
+      assertThat(legacyRows.complete()).isTrue();
+      assertThat(legacyRows.rows()).isEmpty();
+    });
+  }
+
+  @Test void equalValuesAcrossSourcesConvergeOnlyWithinTheirCategory(){
+    clearObjects();
+    var base=policy();
+    var mapping=new UdpPorts.MaterializationProfile("urn:example:authority",List.of(
+        new UdpPorts.PropertyRule("ouf:name","ouf:name","string","OPEN",List.of("registry","survey"))));
+    var weighted=new WeightedIdentity.Policy(List.of(new WeightedIdentity.Signal("ouf:name","EXACT",1,null)),
+        List.of("ouf:name"),null,1,0.9,0.5,0.1,false);
+    List<String> categories=Arrays.asList(null,"urn:example:kiosk","urn:example:pharmacy");
+    List<UUID> ids=new ArrayList<>();
+    for(int n=0;n<categories.size();n++){
+      String id="seed-"+n;
+      var seed=identityRecord(id,"registry",id);
+      // The direct lookup and canonical uniqueness both see the same key in every scope.
+      var profile=new UdpPorts.ResolutionProfile("ATTRIBUTE_EXACT","1",base.ref(),base.canonicalClass(),
+          "ouf:name","ouf:name",null,categories.get(n));
+      var result=resolver.resolve("candidate-"+id,seed,profile);
+      assertThat(result.outcome()).isEqualTo("NEW_OBJECT");
+      ids.add(result.targetUrbanObjectId());
+      materializer.materialize("candidate-"+id,ids.get(n),seed,mapping);
+    }
+    assertThat(ids).doesNotHaveDuplicates();
+    for(int n=0;n<categories.size();n++){
+      var policy=categoryPolicy("survey",categories.get(n));
+      var incoming=identityRecord("governed-"+n,"survey","g-"+n);
+      var subject=new GovernedIdentitySubjectMapper().map("candidate-governed-"+n,incoming,mapping,policy);
+      // All categories reuse the same policy ref/version. Another scope cannot vouch for this one.
+      assertThat(candidates.retrieve(policy,subject).complete()).isFalse();
+      assertThat(backfill.rebuild(policy).indexedObjects()).isOne();
+      var retrieved=candidates.retrieve(policy,subject);
+      assertThat(retrieved.complete()).isTrue();
+      assertThat(retrieved.rows()).extracting(GovernedIdentityEngine.Candidate::objectId).containsExactly(ids.get(n));
+      var match=governed.resolve("candidate-governed-"+n,incoming,mapping,policy);
+      assertThat(match.outcome()).isEqualTo("MATCH");
+      assertThat(match.targetUrbanObjectId()).isEqualTo(ids.get(n));
+
+      // No direct match key. The JSON blocking query must isolate the scope before LIMIT 2.
+      var profile=new UdpPorts.ResolutionProfile("WEIGHTED","1",base.ref(),base.canonicalClass(),
+          "key","missing",weighted,categories.get(n));
+      var other=identityRecord("weighted-"+n,"survey","w-"+n);
+      var scored=resolver.resolve("candidate-weighted-"+n,other,profile);
+      assertThat(scored.outcome()).isEqualTo("MATCH");
+      assertThat(scored.targetUrbanObjectId()).isEqualTo(ids.get(n));
+    }
+    assertThat(db.sql("select count(*) from ouf_udp.identity_lookup_coverage_all where complete").query(Long.class).single()).isEqualTo(3);
+    var changed=identityRecord("changed","survey","g-1");
+    assertThatThrownBy(()->governed.resolve("candidate-changed",changed,mapping,categoryPolicy("survey",categories.get(2))))
+        .hasMessage("UDP_IDENTITY_CATEGORY_DRIFT");
+    var uncategorized=new UdpPorts.ResolutionProfile("ATTRIBUTE_EXACT","1",base.ref(),base.canonicalClass(),"key","ouf:name");
+    assertThatThrownBy(()->resolver.resolve("candidate-changed",changed,uncategorized)).hasMessage("UDP_IDENTITY_CATEGORY_DRIFT");
+    assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='g-1'").query(UUID.class).single())
+        .isEqualTo(ids.get(1));
+    assertThat(db.sql("select category_iri from ouf_udp.urban_object_record where urban_object_id=:id")
+        .param("id",ids.get(1)).query(String.class).single()).isEqualTo(categories.get(1));
+  }
+
+  private Map<String,Object> identityRecord(String id,String source,String sourceObject){
+    var record=envelope(id,"Shared name");
+    record.put("sourceIdentity",Map.of("sourceId",source,"typeCode","ROAD","sourceObjectId",sourceObject,
+        "observedAt","2026-09-12T00:00:00Z"));
+    record.put("canonicalPayload",Map.of("ouf:name","Shared name"));
+    intake.accept(record);
+    return record;
+  }
+
+  private GovernedIdentityEngine.Policy categoryPolicy(String source,String concept){
+    var base=policy();
+    var category=concept==null?null:new IdentityCategory("urn:example:scheme",concept);
+    return new GovernedIdentityEngine.Policy(base.ref(),base.version(),base.tenantId(),base.canonicalClass(),
+        source,base.maxCandidates(),base.allowAutoNew(),base.signals(),base.sufficientRules(),base.distinctRules(),category);
+  }
+
+  private void clearObjects(){db.sql("truncate table ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution_record,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object_record,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
   private GovernedIdentityEngine.Policy policy(){return new GovernedIdentityEngine.Policy("policy://identity/1","1","default","ouf:Road","registry",1,true,
         List.of(new GovernedIdentityEngine.Signal("ouf:name","ouf:name@semantic://publication/1",
             GovernedIdentityEngine.ComparatorKind.TEXT_V1,false,false,"assertion://name/1")),
@@ -624,9 +802,13 @@ class ScopedIdentityCandidateRepositoryRuntimeTest {
   private GovernedIdentityEngine.Subject subject(String value){return new GovernedIdentityEngine.Subject("default","ouf:Road","registry",Map.of("ouf:name",
       new GovernedIdentityEngine.Value("ouf:name@semantic://publication/1",value,"handoff://probe")));}
   private UUID materialize(String id,String name){
+    return materialize(id,name,null);
+  }
+  private UUID materialize(String id,String name,String categoryIri){
     Map<String,Object> envelope=envelope(id,name);
     intake.accept(envelope);
-    UUID object=resolver.resolve("candidate-"+id,envelope,new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://resolution/1","ouf:Road","code","code")).targetUrbanObjectId();
+    var profile=new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://resolution/1","ouf:Road","code","code",null,categoryIri);
+    UUID object=resolver.resolve("candidate-"+id,envelope,profile).targetUrbanObjectId();
     materializer.materialize("candidate-"+id,object,envelope,new UdpPorts.MaterializationProfile("policy://authority/1",
         List.of(new UdpPorts.PropertyRule("name","ouf:name","string","OPEN",List.of("registry")))));
     return object;

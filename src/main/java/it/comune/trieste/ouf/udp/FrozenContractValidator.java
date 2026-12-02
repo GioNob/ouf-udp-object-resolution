@@ -21,14 +21,20 @@ public final class FrozenContractValidator {
     if(schema.has("oneOf")){int valid=0;for(JsonNode option:schema.get("oneOf"))if(isValid(option,value,path,base))valid++;if(valid!=1)fail(path);return;}
     if(schema.has("type")&&!matchesType(schema.get("type"),value))fail(path);
     if(schema.has("not")&&isValid(schema.get("not"),value,path,base))fail(path);
-    if(value.isTextual()&&schema.has("maxLength")&&value.textValue().codePointCount(0,value.textValue().length())>schema.get("maxLength").intValue())fail(path);
-    if(value.isTextual()&&schema.has("pattern")&&!java.util.regex.Pattern.compile(schema.get("pattern").asText()).matcher(value.textValue()).find())fail(path);
     if(value.isNumber()&&schema.has("maximum")&&value.decimalValue().compareTo(schema.get("maximum").decimalValue())>0)fail(path);
     if(schema.has("const")&&!schema.get("const").equals(value))fail(path);
     if(schema.has("enum")){boolean found=false;for(JsonNode item:schema.get("enum"))found|=item.equals(value);if(!found)fail(path);}
-    if(value.isTextual()&&schema.path("minLength").isInt()&&value.textValue().length()<schema.get("minLength").intValue())fail(path);
+    if(value.isTextual()){
+      String text=value.textValue();
+      int length=text.codePointCount(0,text.length());
+      if(schema.has("minLength")&&length<schema.get("minLength").intValue()
+          ||schema.has("maxLength")&&length>schema.get("maxLength").intValue()
+          ||schema.has("pattern")&&!java.util.regex.Pattern.compile(schema.get("pattern").asText()).matcher(text).find())fail(path);
+    }
     if(value.isNumber()&&schema.has("minimum")&&value.decimalValue().compareTo(schema.get("minimum").decimalValue())<0)fail(path);
     if(value.isTextual()&&"date-time".equals(schema.path("format").asText()))try{OffsetDateTime.parse(value.textValue());}catch(Exception e){fail(path);}
+    if(value.isTextual()&&"date".equals(schema.path("format").asText()))try{java.time.LocalDate.parse(value.textValue());}catch(java.time.format.DateTimeParseException e){fail(path);}
+    if(value.isObject()&&schema.has("minProperties")&&value.size()<schema.get("minProperties").intValue())fail(path);
     if(value.isObject())validateObject(schema,value,path,base);if(value.isArray())validateArray(schema,value,path,base);
     if(schema.has("allOf"))for(JsonNode item:schema.get("allOf"))validateNode(item,value,path,base);
     if(schema.has("if")&&isValid(schema.get("if"),value,path,base)&&schema.has("then"))validateNode(schema.get("then"),value,path,base);

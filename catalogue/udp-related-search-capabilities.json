@@ -1,0 +1,22 @@
+[
+  {
+    "revision": 1,
+    "ownerRef": "udp",
+    "descriptor": {
+      "capabilityId": "urban.object.related_search",
+      "operation": "SEARCH",
+      "requiredScope": "urban.object.related_search",
+      "allowedActors": ["SERVICE", "AI_AGENT"]
+    }
+  },
+  {
+    "revision": 2,
+    "ownerRef": "udp",
+    "descriptor": {
+      "capabilityId": "urban.object.related_search",
+      "operation": "SEARCH",
+      "requiredScope": "urban.object.related_search",
+      "allowedActors": ["SERVICE", "AI_AGENT", "HUMAN"]
+    }
+  }
+]

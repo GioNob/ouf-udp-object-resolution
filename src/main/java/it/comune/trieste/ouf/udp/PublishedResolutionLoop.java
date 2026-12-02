@@ -38,7 +38,7 @@ public class PublishedResolutionLoop {
       var profiles=api?configuration.resolveForSource(bundle,claim.typeCode(),
           HandoffIntakeService.text(HandoffIntakeService.object(claim.payload(),"sourceIdentity"),"sourceId"))
           :configuration.resolve(bundle,claim.typeCode());
-      var provenance=RowPropertyProvenance.approved(claim.payload(),profiles.bundle());
+      var editorialEvidence=RowPropertyProvenance.verify(claim.payload(),profiles.bundle());
       var publishedAt=api?PublishedRuntimeConfiguration.publicationActivatedAt(profiles.bundle()):null;
       gate.profilesReady(claim);
       if(!api)materializer.validatePayload(claim.payload(),profiles.materialization());
@@ -101,7 +101,7 @@ public class PublishedResolutionLoop {
           if(reconcileIndex&&coverage==null&&(!governedDecision.resumed()||profiles.spatial()==null||!spatiallySuspended(claim.handoffId())))
             throw new IllegalStateException("UDP_IDENTITY_COVERAGE_UNVERIFIED");
           UUID target=identity==null?legacyDecision.targetUrbanObjectId():governedDecision.targetUrbanObjectId();
-          db.sql("select urban_object_id from ouf_udp.urban_object where urban_object_id=:u for update").param("u",target).query(UUID.class).single();
+          db.sql("select urban_object_id from ouf_udp.urban_object_record where urban_object_id=:u for update").param("u",target).query(UUID.class).single();
           if(api && state.binding()!=null && !target.equals(state.binding()))throw new IllegalStateException("UDP_API_BINDING_DRIFT");
           if(spatialProfile!=null){
             String action=spatial.currentAction(claim.handoffId(),target,claim.payload(),spatialProfile,profiles.materialization(),geometry);
@@ -126,7 +126,7 @@ public class PublishedResolutionLoop {
             state.withdrawPrevious(target);
             spatial.refreshWithdrawn(target,claim.handoffId(),profiles.materialization());
           }
-          materializer.materialize(claim.handoffId(),target,claim.payload(),profiles.materialization(),provenance,publishedAt);
+          materializer.materialize(claim.handoffId(),target,claim.payload(),profiles.materialization(),editorialEvidence,publishedAt);
           if(identity!=null){
             // A pre-upgrade suspended NEW_OBJECT can itself have invalidated coverage.
             // Re-certify from current revisions before committing this resumed job.
@@ -147,9 +147,10 @@ public class PublishedResolutionLoop {
       });
     }catch(SemanticReferenceFailure failure){gate.reject(claim,failure);
     }catch(PublicationAccessFailure failure){gate.transportFailure(claim,failure);
+    }catch(RowPropertyProvenance.Failure failure){jobs.quarantine(claim,failure.getMessage());
     }catch(RuntimeException failure){
       String code=Objects.toString(failure.getMessage(),"UDP_RESOLUTION_FAILED");
-      if(Set.of("UDP_API_BINDING_DRIFT","UDP_SOURCE_EPOCH_CHANGED","UDP_SPATIAL_AUTHORITY_CONFLICT","UDP_API_PUBLICATION_SOURCE_MISMATCH","UDP_PROPERTY_PROVENANCE_UNAPPROVED").contains(code))
+      if(Set.of("UDP_API_BINDING_DRIFT","UDP_SOURCE_EPOCH_CHANGED","UDP_SPATIAL_AUTHORITY_CONFLICT","UDP_API_PUBLICATION_SOURCE_MISMATCH").contains(code))
         jobs.quarantine(claim,code);
       else if(!"UDP_RESOLUTION_LEASE_LOST".equals(code))jobs.fail(claim,code);
       LOG.warn("UDP_AUTOMATIC_RESOLUTION_INCOMPLETE");

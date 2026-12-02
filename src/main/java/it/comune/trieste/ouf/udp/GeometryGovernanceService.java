@@ -16,7 +16,7 @@ public class GeometryGovernanceService {
   public GeometryGovernanceService(JdbcClient db,ObjectMapper json){this.db=db;this.json=json;}
 
   @Transactional(readOnly=true) public List<Map<String,Object>> open(ServingAuthorizationContext auth){
-    auth.require("resolution.issue.read");var ids=db.sql("select i.issue_id from ouf_udp.spatial_resolution_issue i join ouf_udp.urban_object o on o.urban_object_id=i.source_object_id where i.state='OPEN' and i.reason_code='SPATIAL_AUTHORITY_CONFLICT' and o.tenant_id=:tenant and o.status='ACTIVE' order by i.created_at,i.issue_id limit 100").param("tenant",auth.tenantId()).query(UUID.class).list();
+    auth.require("resolution.issue.read");var ids=db.sql("select i.issue_id from ouf_udp.spatial_resolution_issue i join ouf_udp.urban_object_record o on o.urban_object_id=i.source_object_id where i.state='OPEN' and i.reason_code='SPATIAL_AUTHORITY_CONFLICT' and o.tenant_id=:tenant and o.status='ACTIVE' order by i.created_at,i.issue_id limit 100").param("tenant",auth.tenantId()).query(UUID.class).list();
     var result=new ArrayList<Map<String,Object>>();for(var id:ids)try{var card=review(id,auth);result.add(Map.of("id",id,"objectId",card.get("objectId"),"propertyIri",card.get("propertyIri"),"reviewUrl","/trusted-human/r2f?kind=geometry&id="+id));}catch(ResponseStatusException denied){if(!Set.of(403,404,409).contains(denied.getStatusCode().value()))throw denied;}
     return result;
   }
@@ -44,12 +44,12 @@ public class GeometryGovernanceService {
     // Reassessment also locks the job before changing its issue.
     db.sql("""
         select j.job_id from ouf_udp.materialization_job j join ouf_udp.spatial_resolution_issue i using(handoff_id)
-        join ouf_udp.urban_object o on o.urban_object_id=i.source_object_id
+        join ouf_udp.urban_object_record o on o.urban_object_id=i.source_object_id
         where i.issue_id=:i and o.tenant_id=:tenant for update of j
         """).param("i",issueId).param("tenant",auth.tenantId()).query(UUID.class).optional();
     var issue=issue(issueId,true);UUID object=(UUID)issue.get("source_object_id");authorizeObject(object,auth);
     // Serialize decisions and current-view materialization on this object.
-    db.sql("select urban_object_id from ouf_udp.urban_object where urban_object_id=:u for update").param("u",object).query(UUID.class).single();
+    db.sql("select urban_object_id from ouf_udp.urban_object_record where urban_object_id=:u for update").param("u",object).query(UUID.class).single();
     var evidence=read(String.valueOf(issue.get("evidence")));
     UUID previous=UUID.fromString(String.valueOf(evidence.get("currentGeometryRevision"))),candidate=UUID.fromString(String.valueOf(evidence.get("candidateGeometryRevision")));
     geometry(previous,object,auth,"authority.override");geometry(candidate,object,auth,"authority.override");
@@ -77,7 +77,7 @@ public class GeometryGovernanceService {
   }
   private Map<String,Object> issue(UUID id,boolean lock){return db.sql("select issue_id,handoff_id,source_object_id,state,evidence_json::text evidence from ouf_udp.spatial_resolution_issue where issue_id=:i and reason_code='SPATIAL_AUTHORITY_CONFLICT'"+(lock?" for update":"")).param("i",id).query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_GEOMETRY_ISSUE_NOT_FOUND"));}
   private void authorizeObject(UUID id,ServingAuthorizationContext auth){
-    if(db.sql("select 1 from ouf_udp.urban_object where urban_object_id=:u and tenant_id=:t and status='ACTIVE'").param("u",id).param("t",auth.tenantId()).query(Integer.class).optional().isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_FOUND");
+    if(db.sql("select 1 from ouf_udp.urban_object_record where urban_object_id=:u and tenant_id=:t and status='ACTIVE'").param("u",id).param("t",auth.tenantId()).query(Integer.class).optional().isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_FOUND");
   }
   private Map<String,Object> geometry(UUID revision,UUID object,ServingAuthorizationContext auth,String capability){
     var row=db.sql("select g.geometry_role,g.valid_from,g.valid_to,g.access_label,h.source_id,h.ingestion_run_id,ST_AsGeoJSON(g.geometry) geojson,g.source_geometry_json::text original,g.evidence_json::text provenance from ouf_udp.urban_geometry g join ouf_udp.handoff_intake h on h.handoff_id=g.handoff_id where g.geometry_revision_id=:r and g.urban_object_id=:u").param("r",revision).param("u",object).query().singleRow();

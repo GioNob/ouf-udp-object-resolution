@@ -19,11 +19,12 @@ import org.springframework.web.server.ResponseStatusException;
 @RestController
 @ConditionalOnExpression("${ouf.udp.execution.enabled:false} && ${ouf.udp.schema-change.enabled:false}")
 class ApiPropertyRetirement {
+  static final String PATH=HandoffApi.LEGACY_PATH+"/property-retirements";
   private static final int BATCH_SIZE=32;
   private static final String SUPPORT = """
       from ouf_udp.current_property_contribution c
       join ouf_udp.handoff_intake h using(handoff_id)
-      join ouf_udp.urban_object u using(urban_object_id)
+      join ouf_udp.urban_object_record u using(urban_object_id)
       left join ouf_udp.api_property_profile pin using(handoff_id)
       join ouf_udp.api_property_retirement r on r.tenant_id=:tenant and r.source_id=:source
         and r.type_code=:type and r.canonical_type=:canonical and r.property_iri=:property and r.publication_ref=:publication
@@ -61,7 +62,7 @@ class ApiPropertyRetirement {
   record Command(String sourceId,String typeCode,String publicationRef,String propertyIri) {}
   record Result(int processedObjects,boolean done) {}
 
-  @PostMapping("/api/internal/v1/handoffs/property-retirements")
+  @PostMapping(PATH)
   ResponseEntity<Result> retire(@RequestBody Command command,HttpServletRequest request) {
     if(command==null || !valid(command.sourceId()) || !valid(command.typeCode())
         || !valid(command.publicationRef()) || !valid(command.propertyIri()))
@@ -105,7 +106,6 @@ class ApiPropertyRetirement {
         .param("key","resolution:"+canonicalType).query(Boolean.class).single();
     if(!acquired)throw PublicationAccessFailure.deferred(java.time.Instant.now().plusSeconds(5));
     ApiQuarantineService.lockSource(db,tenant,command.sourceId());
-    identityScope.acquire(tenant,canonicalType);
     var params=Map.of("tenant",tenant,"source",command.sourceId(),"type",command.typeCode(),
         "canonical",canonicalType,"property",command.propertyIri(),
         "publication",command.publicationRef());
@@ -116,16 +116,30 @@ class ApiPropertyRetirement {
         """).params(params).param("activated",activatedAt).param("verifiedBefore",verifiedBefore).update();
     var targets=db.sql("select distinct c.urban_object_id "+SUPPORT+" order by c.urban_object_id limit :limit")
         .params(params).param("limit",BATCH_SIZE+1).query(UUID.class).list();
-    for(UUID object:targets.stream().limit(BATCH_SIZE).toList()) {
-      db.sql("select urban_object_id from ouf_udp.urban_object where urban_object_id=:object for update")
-          .param("object",object).query(UUID.class).single();
+    var batch=targets.stream().limit(BATCH_SIZE).toList();
+    if(batch.isEmpty())return new Result(0,true);
+    var scopes=db.sql("""
+        select distinct tenant_id,canonical_type,category_iri from ouf_udp.urban_object_record
+        where urban_object_id in (:objects)
+        """).param("objects",batch).query().listOfRows().stream()
+        .map(GovernedIdentityScopeLock.Scope::object).collect(java.util.stream.Collectors.toSet());
+    var identity=published.identity();
+    if(identity!=null)scopes.add(new GovernedIdentityScopeLock.Scope(tenant,canonicalType,identity.categoryIri()));
+    identityScope.acquireAll(scopes);
+    for(UUID object:batch) {
+      var locked=db.sql("""
+          select tenant_id,canonical_type,category_iri from ouf_udp.urban_object_record
+          where urban_object_id=:object for update
+          """).param("object",object).query().singleRow();
+      var scope=GovernedIdentityScopeLock.Scope.object(locked);
+      if(!scopes.contains(scope))throw PublicationAccessFailure.deferred(java.time.Instant.now().plusSeconds(5));
       var cause=db.sql("""
           select h.handoff_id,h.payload_json::text payload,pin.profile::text profile
           """+SUPPORT+" and c.urban_object_id=:object order by c.created_at desc,c.contribution_id limit 1")
           .params(params).param("object",object).query().singleRow();
       var profile=json.convertValue(read((String)cause.get("profile")),UdpPorts.MaterializationProfile.class);
-      var identity=published.identity();
-      var coverage=identity==null?null:identityIndex.beforeBindingChange(identity);
+      var coverage=identity==null || !Objects.equals(identity.categoryIri(),scope.categoryIri())
+          ?null:identityIndex.beforeBindingChange(identity);
       db.sql("""
           insert into ouf_udp.api_retired_property_contribution(contribution_id,publication_ref)
           select c.contribution_id,:publication
@@ -137,7 +151,7 @@ class ApiPropertyRetirement {
           read((String)cause.get("payload")),profile,command.propertyIri());
       if(coverage!=null)identityIndex.refreshBindingChange(identity,object,coverage);
     }
-    return new Result(Math.min(BATCH_SIZE,targets.size()),targets.size()<=BATCH_SIZE);
+    return new Result(batch.size(),targets.size()<=BATCH_SIZE);
   }
 
   private Map<String,Object> read(String value) {

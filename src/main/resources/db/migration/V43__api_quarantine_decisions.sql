@@ -74,7 +74,7 @@ create table ouf_udp.api_conflict_resolution (
   position bigint not null unique,
   chosen_handoff text not null references ouf_udp.api_handoff_outcome,
   outcome text not null check(outcome='SUPERSEDED'),
-  urban_object_id uuid references ouf_udp.urban_object
+  urban_object_id uuid references ouf_udp.urban_object_record(urban_object_id)
 );
 create trigger api_conflict_resolution_immutable before update or delete on ouf_udp.api_conflict_resolution
   for each row execute function ouf_udp.reject_append_only_mutation();

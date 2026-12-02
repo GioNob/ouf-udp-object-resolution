@@ -110,7 +110,7 @@ public class MaterializationRecoveryService {
 
   private Map<String,Object> load(UUID id,String tenant,boolean lock){
     if(id==null||tenant==null||tenant.isBlank())throw new SecurityException("UDP_MATERIALIZATION_RECOVERY_TENANT_REQUIRED");
-    List<Map<String,Object>> rows=db.sql("select j.job_id,j.handoff_id,j.state,j.state_version,j.attempts,"
+    List<Map<String,Object>> rows=db.sql("select j.job_id,j.handoff_id,regexp_replace(j.state,'^ROW_','') state,j.state_version,j.attempts,"
         +"j.integrity_attempts,j.integrity_baseline_hash,coalesce(j.api_provenance_quarantine_code,j.safe_failure_code) safe_failure_code,j.claimed_by,j.lease_until,"
         +"h.state intake_state,h.payload_json#>>'{contractRefs,bundleRef}' bundle_ref,h.ingestion_run_id,h.source_id,h.type_code,h.source_object_id,h.content_hash,h.payload_json::text payload,"
         +"l.lake_object_id,l.state lake_state,l.state_version lake_version,l.access_label,"
@@ -143,7 +143,7 @@ public class MaterializationRecoveryService {
                          where r.urban_object_id=o.urban_object_id and r.bundle_ref=:bundle and d.handoff_id=b.first_handoff_id
                            and (jsonb_exists(d.evidence_refs,'scope:canonical-type:'||o.canonical_type)
                                 or d.evidence_refs->0->>'canonicalClass'=o.canonical_type)) same_profile
-        from ouf_udp.source_binding b join ouf_udp.urban_object o using(urban_object_id)
+        from ouf_udp.source_binding b join ouf_udp.urban_object_record o using(urban_object_id)
         where b.source_id=:s and b.type_code=:t and b.source_object_id=:o
         """+(lock?" for update of b,o":""))
         .param("bundle",row.get("bundle_ref"),java.sql.Types.VARCHAR)

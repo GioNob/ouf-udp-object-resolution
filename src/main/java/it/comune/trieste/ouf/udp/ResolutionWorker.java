@@ -15,6 +15,10 @@ public class ResolutionWorker {
     if(claimed.isEmpty())return Optional.empty();
     var claim=claimed.orElseThrow();
     try(var window=GatewayReadPacing.forClaim(claim)){
+      if(claim.payload().containsKey(RowPropertyProvenance.KEY)){
+        jobs.quarantine(claim,RowPropertyProvenance.unverified().getMessage());
+        return Optional.of(claim.handoffId());
+      }
       if(!referenceGate.verify(claim))return Optional.of(claim.handoffId());
       var refs=HandoffIntakeService.object(claim.payload(),"contractRefs");
       String bundle=HandoffIntakeService.text(refs,"bundleRef");

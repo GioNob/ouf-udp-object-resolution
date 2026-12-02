@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.udp;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.*;
 import java.net.*;
 import java.net.http.*;
@@ -48,14 +49,42 @@ public class PublishedRuntimeConfiguration {
   private Map<String,Object> publication(String ref){
     return read(exchange("/api/onboarding/v1/runtime/publications/resolve?bundleRef="+escape(ref),null));
   }
-  private Profiles resolve(String ref,String type,Map<String,Object> envelope,Map<String,Object> refs){
+  private Map<String,Object> verifiedPublication(String ref,String type,Map<String,Object> envelope){
     var bundle=object(envelope,"bundle");var unsigned=new TreeMap<>(bundle);unsigned.remove("checksum");
     Object rawBindings=bundle.get("semanticReferenceBindings");
     if(rawBindings instanceof List<?> pins && pins.size()>limits.references())throw invalid();
     String hash=canonicalPublicationHash(json,unsigned);
     if(!tenant.equals(envelope.get("tenantId"))||!hash.equals(bundle.get("checksum"))||!hash.equals(envelope.get("checksum"))||!ref.equals(text(bundle,"bundleId")+":"+text(bundle,"bundleVersion")+":"+hash))throw invalid();
     var semantic=object(bundle,"semanticMapping");var source=object(semantic,"sourceType");
-    if(!type.equals(source.get("typeCode"))||!envelope.get("sourceId").equals(source.get("sourceId")))throw invalid();
+    if(!type.equals(source.get("typeCode"))||!text(source,"sourceId").equals(envelope.get("sourceId")))throw invalid();
+    return bundle;
+  }
+  Map<String,Object> resolveProvenance(Map<String,Object> handoff){
+    var refs=HandoffIntakeService.object(handoff,"contractRefs");
+    var identity=HandoffIntakeService.object(handoff,"sourceIdentity");
+    String ref=RowPropertyProvenance.publicationRef(handoff);
+    String type=HandoffIntakeService.text(identity,"typeCode");
+    Map<String,Object> bundle;
+    try {
+      bundle=verifiedPublication(ref,type,publication(ref));
+      verifyExecutionRefs(bundle,refs);
+    }catch(IllegalArgumentException invalid){
+      throw RowPropertyProvenance.unverified();
+    }
+    return RowPropertyProvenance.verify(handoff,bundle);
+  }
+
+  private static void verifyExecutionRefs(Map<String,Object> bundle,Map<String,Object> refs){
+    var execution=object(object(object(bundle,"extractionProfile"),"runtime"),"execution");
+    for(String key:List.of("sourceSchemaRef","semanticPublicationSetRef","adapterProfileRef"))
+      if(!text(execution,key).equals(text(refs,key)))throw invalid();
+    for(String key:List.of("mappingRefs","authorityPolicyRef","relationshipResolutionStrategyRefs"))
+      if(!Objects.equals(execution.get(key),refs.get(key)))throw invalid();
+  }
+  private Profiles resolve(String ref,String type,Map<String,Object> envelope,Map<String,Object> refs){
+    var bundle=verifiedPublication(ref,type,envelope);
+    Object rawBindings=bundle.get("semanticReferenceBindings");
+    var semantic=object(bundle,"semanticMapping");var source=object(semantic,"sourceType");
     var profile=object(object(object(bundle,"extractionProfile"),"runtime"),"udp");
     var resolutionDefinition=object(profile,"resolution");
     boolean governed=resolutionDefinition.containsKey("governedIdentity");
@@ -69,11 +98,7 @@ public class PublishedRuntimeConfiguration {
     if(!(rawMaterialization.get("properties") instanceof List<?> rawProperties))throw invalid();
     boolean structured=rawProperties.stream().map(PublishedValueTypes::object).map(p->text(p,"datatype"))
         .anyMatch(d->CanonicalValueType.absolute(d)&&!CanonicalValueType.BASE.containsKey(d));
-    if(refs!=null){
-      var execution=object(object(object(bundle,"extractionProfile"),"runtime"),"execution");
-      for(String key:List.of("sourceSchemaRef","semanticPublicationSetRef","adapterProfileRef"))if(!text(execution,key).equals(text(refs,key)))throw invalid();
-      for(String key:List.of("mappingRefs","authorityPolicyRef","relationshipResolutionStrategyRefs"))if(!Objects.equals(execution.get(key),refs.get(key)))throw invalid();
-    }
+    if(refs!=null)verifyExecutionRefs(bundle,refs);
     boolean embeddedDefinitions=rawBindings instanceof List<?> bindings
         && bindings.stream().anyMatch(b->b instanceof Map<?,?> pin && PublishedValueTypes.hasEmbeddedDefinition(pin));
     var types = refs!=null || structured || embeddedDefinitions ? verifyBindings(bundle,structured) : new PublishedValueTypes();
@@ -84,6 +109,8 @@ public class PublishedRuntimeConfiguration {
     if(materialization.properties().isEmpty())throw invalid();
     String canonicalClass=governed?text(object(resolutionDefinition,"governedIdentity"),"canonicalClass"):resolution.canonicalType();
     if(!(semantic.get("targetClasses") instanceof List<?> classes)||classes.stream().noneMatch(c->c instanceof Map<?,?> target&&canonicalClass.equals(target.get("classIri"))))throw invalid();
+    IdentityCategory category=IdentityCategory.forClass(classes,canonicalClass);
+    if(!governed)resolution=resolution.withCategory(category);
     var labels=new HashMap<String,String>();
     if(!(bundle.get("dataAccessPolicies") instanceof List<?> policies)||policies.isEmpty())throw invalid();
     for(Object p:policies){if(!(p instanceof Map<?,?> policy)||!Set.of("PROPERTY","RELATIONSHIP").contains(policy.get("scope")))throw invalid();labels.put(String.valueOf(policy.get("scope"))+":"+policy.get("target"),String.valueOf(policy.get("label")));}
@@ -95,7 +122,7 @@ public class PublishedRuntimeConfiguration {
     if(!targets.isEmpty())throw invalid();
     GovernedIdentityEngine.Policy identity=governed?PublishedIdentityPolicy.decode(json,resolutionDefinition,
         tenant,text(source,"sourceId"),canonicalClass,Set.copyOf(materialization.properties().stream()
-            .map(UdpPorts.PropertyRule::propertyIri).toList())):null;
+            .map(UdpPorts.PropertyRule::propertyIri).toList()),category):null;
     if(identity!=null) validateComparators(identity,materialization);
     UdpPorts.SpatialProfile spatial=null;
     if(profile.containsKey("spatial")){
@@ -238,7 +265,10 @@ public class PublishedRuntimeConfiguration {
   GatewayReadPacing pacing(){return pacing;}
   @SuppressWarnings("unchecked") Map<String,Object> read(HttpResponse<byte[]> response){
     try{
-      Map<String,Object> result=json.readValue(response.body(),Map.class);
+      Map<String,Object> result=json.readerFor(Map.class)
+          .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+          .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+          .readValue(response.body());
       if(result==null)throw PublicationAccessFailure.invalid();
       return result;
     }

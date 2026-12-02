@@ -18,7 +18,7 @@ public class PropertyGovernanceService {
   public PropertyGovernanceService(JdbcClient db,ObjectMapper json,CanonicalMaterializer materializer){this.db=db;this.json=json;this.materializer=materializer;}
 
   @Transactional(readOnly=true) public List<Map<String,Object>> open(ServingAuthorizationContext auth){
-    auth.require("resolution.issue.read");var ids=db.sql("select i.conflict_id from ouf_udp.property_conflict i join ouf_udp.urban_object o on o.urban_object_id=i.urban_object_id where i.state='OPEN' and i.evidence_hash is not null and o.tenant_id=:tenant and o.status='ACTIVE' order by i.created_at,i.conflict_id limit 100").param("tenant",auth.tenantId()).query(UUID.class).list();
+    auth.require("resolution.issue.read");var ids=db.sql("select i.conflict_id from ouf_udp.property_conflict i join ouf_udp.urban_object_record o on o.urban_object_id=i.urban_object_id where i.state='OPEN' and i.evidence_hash is not null and o.tenant_id=:tenant and o.status='ACTIVE' order by i.created_at,i.conflict_id limit 100").param("tenant",auth.tenantId()).query(UUID.class).list();
     var result=new ArrayList<Map<String,Object>>();for(var id:ids)try{var card=review(id,auth);result.add(Map.of("id",id,"objectId",card.get("objectId"),"propertyIri",card.get("propertyIri"),"reviewUrl","/trusted-human/r2f?kind=property&id="+id));}catch(ResponseStatusException denied){if(!Set.of(403,404,409).contains(denied.getStatusCode().value()))throw denied;}
     return result;
   }
@@ -80,7 +80,7 @@ public class PropertyGovernanceService {
   }
 
   private Map<String,Object> issue(UUID id,boolean lock){return db.sql("select *,materialization_profile::text profile,contribution_refs::text refs from ouf_udp.property_conflict where conflict_id=:i and evidence_hash is not null"+(lock?" for update":"")).param("i",id).query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_PROPERTY_CONFLICT_NOT_FOUND"));}
-  private UUID object(UUID id,ServingAuthorizationContext auth,boolean lock){return db.sql("select current_revision_id from ouf_udp.urban_object where urban_object_id=:u and tenant_id=:t and status='ACTIVE'"+(lock?" for update":"")).param("u",id).param("t",auth.tenantId()).query(UUID.class).optional().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_FOUND"));}
+  private UUID object(UUID id,ServingAuthorizationContext auth,boolean lock){return db.sql("select current_revision_id from ouf_udp.urban_object_record where urban_object_id=:u and tenant_id=:t and status='ACTIVE'"+(lock?" for update":"")).param("u",id).param("t",auth.tenantId()).query(UUID.class).optional().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_FOUND"));}
   private List<Map<String,Object>> candidates(Map<String,Object> issue,ServingAuthorizationContext auth,String capability){
     var rows=db.sql("select c.contribution_id,c.source_id,c.access_label,c.value_json::text value,c.provenance_json::text provenance from ouf_udp.property_contribution c where c.urban_object_id=:u and c.property_iri=:p and c.contribution_id in (select value::uuid from jsonb_array_elements_text(cast(:refs as jsonb))) order by c.source_id,c.contribution_id")
       .param("u",issue.get("urban_object_id")).param("p",issue.get("property_iri")).param("refs",issue.get("refs")).query().listOfRows();
@@ -91,7 +91,7 @@ public class PropertyGovernanceService {
       auth.requireResource(capability,"object",issue.get("urban_object_id"),label,scope);auth.requireResource("urban.object.read","object",issue.get("urban_object_id"),label,scope);
       Object value=read(String.valueOf(row.get("value")),Object.class);
       if(value instanceof Map<?,?> m&&m.containsKey("geoJson")&&m.containsKey("crs"))throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_GEOMETRY_REVIEW_REQUIRED");
-      var item=new LinkedHashMap<String,Object>();item.put("contributionId",row.get("contribution_id"));item.put("sourceId",row.get("source_id"));item.put("value",value);item.put("provenance",RowPropertyProvenance.withoutEvidence(map(String.valueOf(row.get("provenance")))));result.add(item);
+      var item=new LinkedHashMap<String,Object>();item.put("contributionId",row.get("contribution_id"));item.put("sourceId",row.get("source_id"));item.put("value",value);item.put("provenance",RowPropertyProvenance.withoutEditorialEvidence(map(String.valueOf(row.get("provenance")))));result.add(item);
     }
     return result;
   }

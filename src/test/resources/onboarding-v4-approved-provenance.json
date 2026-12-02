@@ -1,0 +1,11 @@
+{
+  "semanticMapping": {
+    "sourceType": {"sourceId": "s", "typeCode": "COLLECTION"}
+  },
+  "provenanceMappings": {
+    "version": 1,
+    "mappings": [
+      {"sourceField": "cap", "type": "SOURCE_URL", "target": "ROW", "accessLabel": "SENSITIVE"}
+    ]
+  }
+}

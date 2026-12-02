@@ -138,7 +138,7 @@ final class ApiSourceObjects {
       args.put("oldTarget",previousHistoryTarget);
       args.put("type",canonicalType);
       if(sql("""
-          select 1 from ouf_udp.urban_object where urban_object_id=:oldTarget and tenant_id=:tenant
+          select 1 from ouf_udp.urban_object_record where urban_object_id=:oldTarget and tenant_id=:tenant
             and canonical_type=:type and status in ('ACTIVE','RETIRED') for update
           """).query(Integer.class).optional().isEmpty())throw new IllegalStateException("UDP_API_BINDING_DRIFT");
     }
@@ -161,7 +161,7 @@ final class ApiSourceObjects {
   void retireUnsupported(UUID target){
     args.put("target",target);
     sql("""
-        update ouf_udp.urban_object set status='RETIRED' where urban_object_id=:target and status='ACTIVE'
+        update ouf_udp.urban_object_record set status='RETIRED' where urban_object_id=:target and status='ACTIVE'
           and not exists(select 1 from ouf_udp.source_binding where urban_object_id=:target and state='ACTIVE')
         """).update();
   }
@@ -183,9 +183,11 @@ final class ApiSourceObjects {
   static UUID keyOccupant(JdbcClient db,UUID binding){
     return db.sql("""
         select occupant.urban_object_id
-        from ouf_udp.urban_object retired join ouf_udp.urban_object occupant
+        from ouf_udp.urban_object_record retired join ouf_udp.urban_object_record occupant
           on occupant.tenant_id=retired.tenant_id and occupant.canonical_type=retired.canonical_type
-          and occupant.canonical_key=retired.canonical_key and occupant.urban_object_id<>retired.urban_object_id
+          and occupant.category_iri is not distinct from retired.category_iri
+          and coalesce(occupant.category_canonical_key,occupant.canonical_key)=coalesce(retired.category_canonical_key,retired.canonical_key)
+          and occupant.urban_object_id<>retired.urban_object_id
         where retired.urban_object_id=:target and retired.status='RETIRED' and occupant.status='ACTIVE'
         """).param("target",binding).query(UUID.class).optional().orElse(null);
   }
@@ -194,7 +196,7 @@ final class ApiSourceObjects {
     args.put("target",binding());
     args.put("type",type);
     var rows=sql("""
-        select b.state binding_state,u.status from ouf_udp.source_binding b join ouf_udp.urban_object u using(urban_object_id)
+        select b.state binding_state,u.status from ouf_udp.source_binding b join ouf_udp.urban_object_record u using(urban_object_id)
         where b.source_id=:s and b.type_code=:t and b.source_object_id=:o and u.urban_object_id=:target
           and u.tenant_id=:tenant and u.canonical_type=:type for update of u,b
         """).query().listOfRows();
@@ -206,7 +208,7 @@ final class ApiSourceObjects {
   void changeBinding(boolean active) {
     args.put("bindingState",active?"ACTIVE":"RETIRED");
     sql("update ouf_udp.source_binding set state=:bindingState where source_id=:s and type_code=:t and source_object_id=:o and urban_object_id=:target").update();
-    if(active) sql("update ouf_udp.urban_object set status='ACTIVE' where urban_object_id=:target and status='RETIRED'").update();
+    if(active) sql("update ouf_udp.urban_object_record set status='ACTIVE' where urban_object_id=:target and status='RETIRED'").update();
     else retireUnsupported(binding());
   }
 
@@ -260,7 +262,7 @@ final class ApiSourceObjects {
         insert into ouf_udp.api_handoff_outcome(handoff_id,tenant_id,source_id,type_code,source_object_id,ingestion_run_id,
           epoch,kind,revision,generation,rendering,item_sha256,operation,outcome,urban_object_id,object_status,conflict_with)
         values(:h,:tenant,:s,:t,:o,:run,:epoch,:kind,:rev,:gen,:render,:hash,:op,:result,:target,
-          (select status from ouf_udp.urban_object where urban_object_id=:target),:conflict)
+          (select status from ouf_udp.urban_object_record where urban_object_id=:target),:conflict)
         """).update();
     if(outcome==Outcome.CONFLICT) sql("insert into ouf_udp.api_source_block values(:tenant,:s,:h)").update();
   }

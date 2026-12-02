@@ -5,7 +5,7 @@ create table ouf_udp.api_source_object (
   retired_by text check (retired_by in ('EVENT','SNAPSHOT_DELETE','ABSENCE')),
   absence_snapshot_at text, -- preserve the source cut including sub-microsecond precision
   generation bigint,
-  urban_object_id uuid references ouf_udp.urban_object,
+  urban_object_id uuid references ouf_udp.urban_object_record(urban_object_id),
   current_handoff text references ouf_udp.handoff_intake,
   primary key (tenant_id,source_id,type_code,source_object_id),
   check ((state='RETIRED') = (retired_by is not null)),
@@ -23,7 +23,7 @@ create table ouf_udp.api_handoff_outcome (
   generation bigint, rendering text not null, item_sha256 text not null, operation text not null,
   outcome text not null check (outcome in ('APPLIED','DUPLICATE','DUPLICATE_REPUBLISHED','CONFLICT',
     'SUPERSEDED','RETIRED','REACTIVATED','SEEN')),
-  urban_object_id uuid references ouf_udp.urban_object,
+  urban_object_id uuid references ouf_udp.urban_object_record(urban_object_id),
   object_status text,
   conflict_with text references ouf_udp.api_handoff_outcome,
   check ((outcome='CONFLICT') = (conflict_with is not null))

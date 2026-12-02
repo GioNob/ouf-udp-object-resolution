@@ -167,7 +167,7 @@ class SearchOutcomeRuntimeTest {
   @Test void task61iQueuedApiJobIsPendingUntilItsSourceIsBlocked() {
     var scope=scope(50);
     var job=handoff(scope,"a","tenant-a","OPEN","READY",true);
-    // The V40 fence parks a queued API job outside the V39 claim; the evidence still reports it as queued.
+    // The V42 fence parks a queued API job outside the V39 claim; the evidence still reports it as queued.
     assertThat(db.sql("select state||':'||api_semantics from ouf_udp.materialization_job where handoff_id=:h")
         .param("h",job.handoffId()).query(String.class).single()).isEqualTo("PAUSED:true");
     var actor=actor(scope.sourceId());
