@@ -21,7 +21,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
-@SpringBootTest
+@SpringBootTest(properties = "ouf.udp.execution.enabled=false")
 class VerticalV5OracleRuntimeTest {
   private static final String FIXTURE = "urn:ouf:fixture:v5:";
   private static final String CADASTRAL_REF = "ouf:cadastralRef";
@@ -34,10 +34,8 @@ class VerticalV5OracleRuntimeTest {
   private static final String RELATION = "ouf:concernsPremises";
 
   // Fixed-clock mock snapshots and expected-v5.json come from seed 73.
-  // Test profiles project SUAP as a practice for the relationship and as
-  // a premises contribution for object resolution, in separate test runs.
-  // The TARI records describe distinct candidates. A cadastral reference is
-  // evidence for matching, even when it is shared by multiple candidates.
+  // Every SUAP row describes a practice and supplies evidence about its premises.
+  // TARI rows identify distinct premises candidates, even when they share cadastral evidence.
   private static final UdpPorts.ResolutionProfile TARI_IDENTITY = nativeIdentity(PREMISES);
   private static final UdpPorts.ResolutionProfile SCIA_IDENTITY = nativeIdentity(PRACTICE);
   private static final UdpPorts.ResolutionProfile PREMISES_MATCH = new UdpPorts.ResolutionProfile(
@@ -74,7 +72,6 @@ class VerticalV5OracleRuntimeTest {
   @Autowired PropertyGovernanceService propertyGovernance;
   @Autowired RelationshipReconciliation reconciliation;
 
-  private Oracle oracle;
   private Snapshots snapshots;
 
   @BeforeEach
@@ -88,39 +85,76 @@ class VerticalV5OracleRuntimeTest {
           ouf_udp.source_binding, ouf_udp.urban_object_record, ouf_udp.materialization_job,
           ouf_udp.handoff_event, ouf_udp.handoff_intake restart identity cascade
         """).update();
-    oracle = read("expected-v5.json", Oracle.class);
     snapshots = read("snapshots.json", Snapshots.class);
   }
 
   @Test
-  void soloSuapKeepsTheOriginalOpenThreadUntilTheTargetArrives() {
-    var scenario = scenario("solo_suap");
+  void mapsTheWholeSuapSnapshotBeforeComparingResultsWithTheOracle() throws IOException {
     var tari = loadTariSnapshot();
+    Map<String, Materialized> practices = new LinkedHashMap<>();
+    for (var item : snapshots.suap()) {
+      practices.put(item.id(), mapSuap(item));
+    }
+
+    var oracle = read("expected-v5.json", Oracle.class);
+    assertThat(practices.keySet()).containsExactlyInAnyOrderElementsOf(
+        oracle.cases().stream().map(OracleCase::suapId).toList());
+    for (var scenario : oracle.cases()) {
+      var practice = practices.get(scenario.suapId());
+      assertThat(currentValue(practice.objectId(), CADASTRAL_REF))
+          .isEqualTo(scenario.foglio() + "/" + scenario.particella());
+      var expectedTargets = scenario.tributiIds().stream().map(tari::get).toList();
+      switch (scenario.kind()) {
+        case "solo_suap" -> assertOpenThread(scenario, practice);
+        case "concorde" -> assertConcordantMerge(scenario, practice, expectedTargets);
+        case "discordante" -> assertVatConflict(scenario, practice, expectedTargets);
+        case "ambiguo" -> assertAmbiguousReference(scenario, practice, expectedTargets);
+        default -> throw new AssertionError("Unexpected V5 oracle case: " + scenario.kind());
+      }
+    }
+    assertThat(premises()).containsExactlyInAnyOrderElementsOf(tari.values());
+
+    var pending = oracle.cases().stream().filter(entry -> entry.kind().equals("solo_suap")).findFirst().orElseThrow();
+    var practice = practices.get(pending.suapId());
+    var original = relationshipIssue(practice.handoffId());
+    // This follow-up UPSERT is outside the initial V5 seed.
+    var lateTarget = materialize(handoff(Source.TRIBUTI, snapshots.lateTari()), TARI_IDENTITY, "NEW_OBJECT");
+    for (var item : snapshots.suap()) {
+      var source = practices.get(item.id());
+      reconcileNow(source);
+      contributeToPremises(source, handoff(Source.SUAP, item));
+    }
+
+    assertLateTargetClosedOriginalThread(practice, original, lateTarget.objectId());
+    assertThat(identityOutcomes(pending.suapId())).containsExactly("MATCH");
+    assertBindings(lateTarget.objectId(), suapItem(pending), snapshots.lateTari());
+    assertThat(premises()).contains(lateTarget.objectId()).containsAll(tari.values()).hasSize(tari.size() + 1);
+  }
+
+  private void assertOpenThread(OracleCase scenario, Materialized suap) {
     assertThat(scenario.tributiIds()).isEmpty();
-    var suap = practice(scenario);
     var original = relationshipIssue(suap.handoffId());
     assertThat(original.state()).isEqualTo("OPEN");
     assertThat(original.reason()).isEqualTo("NO_MATCH");
-    assertThat(relationshipTargets(suap.objectId())).isEmpty();
+    assertThat(relationshipEdges(suap.objectId())).isEmpty();
     assertThat(relationshipCandidates(original.id())).isEmpty();
     assertThat(db.sql("""
         select source_value #>> '{}' from ouf_udp.relationship_contribution
         where contribution_id=:contribution
         """).param("contribution", original.contributionId()).query(String.class).single())
         .isEqualTo(scenario.foglio() + "/" + scenario.particella());
+    assertThat(identityOutcomes(scenario.suapId())).isEmpty();
+    assertNoPremisesBinding(scenario.suapId());
 
     reconcileNow(suap);
     assertThat(relationshipIssue(suap.handoffId())).isEqualTo(original);
-    assertThat(relationshipTargets(suap.objectId())).isEmpty();
+    assertThat(relationshipEdges(suap.objectId())).isEmpty();
+  }
 
-    // This follow-up UPSERT is outside the initial V5 seed.
-    var lateTarget = materialize(handoff(Source.TRIBUTI, snapshots.lateTari()), TARI_IDENTITY, "NEW_OBJECT");
-    assertThat(tari.values()).doesNotContain(lateTarget.objectId());
-    reconcileNow(suap);
-
+  private void assertLateTargetClosedOriginalThread(Materialized suap, RelationshipIssue original, UUID lateTarget) {
     assertThat(relationshipIssue(suap.handoffId())).isEqualTo(
         new RelationshipIssue(original.id(), original.contributionId(), "RESOLVED", "NO_MATCH"));
-    assertThat(relationshipTargets(suap.objectId())).containsExactly(lateTarget.objectId());
+    assertThat(relationshipEdges(suap.objectId())).containsExactly(new RelationshipEdge(lateTarget, "ACTIVE"));
     assertThat(db.sql("""
         select r.status, v.contribution_id from ouf_udp.urban_relationship r
         join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id
@@ -129,16 +163,13 @@ class VerticalV5OracleRuntimeTest {
         .containsEntry("status", "ACTIVE").containsEntry("contribution_id", original.contributionId());
   }
 
-  @Test
-  void concordeMergesBothSourceBindingsAndRetainsProvenancePerProperty() {
-    var scenario = scenario("concorde");
-    var tari = loadTariSnapshot();
+  private void assertConcordantMerge(OracleCase scenario, Materialized practice, List<UUID> expectedTargets) {
     var suap = suapItem(scenario);
-    var merged = materialize(handoff(Source.SUAP, suap), PREMISES_MATCH, "MATCH");
     var tax = onlyTariItem(scenario);
-    UUID object = merged.objectId();
-
-    assertThat(object).isEqualTo(tari.get(tax.id()));
+    assertThat(relationshipEdges(practice.objectId()))
+        .containsExactly(new RelationshipEdge(expectedTargets.getFirst(), "ACTIVE"));
+    assertThat(identityOutcomes(suap.id())).containsExactly("MATCH");
+    UUID object = expectedTargets.getFirst();
     assertBindings(object, suap, tax);
     assertThat(currentValue(object, CADASTRAL_REF)).isEqualTo(scenario.foglio() + "/" + scenario.particella());
     assertThat(currentValue(object, VAT)).isEqualTo(suap.properties().get("piva_dichiarante"));
@@ -153,23 +184,19 @@ class VerticalV5OracleRuntimeTest {
         origin(Source.SUAP, suap, "piva_dichiarante"), origin(Source.TRIBUTI, tax, "piva_intestatario"));
     assertThat(contributions(object, SALES_AREA)).containsExactly(origin(Source.SUAP, suap, "superficie_vendita_mq"));
     assertThat(contributions(object, TAXABLE_AREA)).containsExactly(origin(Source.TRIBUTI, tax, "superficie_tassabile_mq"));
-    assertThat(propertyGovernance.open(REVIEWER)).isEmpty();
+    assertThat(propertyGovernance.open(REVIEWER)).noneMatch(card -> object.equals(card.get("objectId")));
   }
 
-  @Test
-  void discordanteKeepsThePublishedVatAndExposesBothValuesForReview() {
-    var scenario = scenario("discordante");
-    var tari = loadTariSnapshot();
+  private void assertVatConflict(OracleCase scenario, Materialized practice, List<UUID> expectedTargets) {
     var tax = onlyTariItem(scenario);
     var suap = suapItem(scenario);
-    UUID object = tari.get(tax.id());
+    assertThat(relationshipEdges(practice.objectId()))
+        .containsExactly(new RelationshipEdge(expectedTargets.getFirst(), "ACTIVE"));
+    assertThat(identityOutcomes(suap.id())).containsExactly("MATCH");
+    UUID object = expectedTargets.getFirst();
     Object publishedVat = tax.properties().get("piva_intestatario");
     Object incomingVat = suap.properties().get("piva_dichiarante");
     assertThat(incomingVat).isNotEqualTo(publishedVat);
-    assertThat(currentValue(object, VAT)).isEqualTo(publishedVat);
-
-    var merged = materialize(handoff(Source.SUAP, suap), PREMISES_MATCH, "MATCH");
-    assertThat(merged.objectId()).isEqualTo(object);
     assertBindings(object, suap, tax);
     assertThat(currentValue(object, VAT)).isEqualTo(publishedVat);
     assertThat(contributions(object, VAT)).containsExactlyInAnyOrder(
@@ -184,60 +211,69 @@ class VerticalV5OracleRuntimeTest {
     });
   }
 
-  @Test
-  void ambiguoKeepsBothCandidatesForRelationshipReviewWithoutCreatingAnEdge() {
-    var scenario = scenario("ambiguo");
-    var tari = loadTariSnapshot();
-    var suap = practice(scenario);
-    var expectedCandidates = scenario.tributiIds().stream().map(id -> "urban-object://" + tari.get(id)).toList();
+  private void assertAmbiguousReference(OracleCase scenario, Materialized suap, List<UUID> expectedTargets) {
+    assertThat(expectedTargets).hasSize(2).doesNotHaveDuplicates();
+    var expectedCandidates = expectedTargets.stream().map(id -> "urban-object://" + id).toList();
 
     var issue = relationshipIssue(suap.handoffId());
     assertThat(issue.state()).isEqualTo("OPEN");
     assertThat(issue.reason()).isEqualTo("MULTIPLE_MATCHES");
     assertThat(relationshipCandidates(issue.id())).containsExactlyInAnyOrderElementsOf(expectedCandidates);
-    assertThat(relationshipTargets(suap.objectId())).isEmpty();
+    assertThat(relationshipEdges(suap.objectId())).isEmpty();
 
     reconcileNow(suap);
     assertThat(relationshipIssue(suap.handoffId())).isEqualTo(issue);
     assertThat(relationshipCandidates(issue.id())).containsExactlyInAnyOrderElementsOf(expectedCandidates);
-    assertThat(relationshipTargets(suap.objectId())).isEmpty();
-  }
+    assertThat(relationshipEdges(suap.objectId())).isEmpty();
 
-  @Test
-  void ambiguoAlsoBlocksAnArbitraryObjectBinding() {
-    var scenario = scenario("ambiguo");
-    var tari = loadTariSnapshot();
-    var suap = suapItem(scenario);
-    var payload = handoff(Source.SUAP, suap);
-    intake.accept(payload);
-
-    var decision = resolution.resolve(suap.id(), payload, PREMISES_MATCH);
-    assertThat(decision.outcome()).isEqualTo("REVIEW_REQUIRED");
-    assertThat(decision.targetUrbanObjectId()).isNull();
+    assertThat(identityOutcomes(scenario.suapId())).containsExactly("REVIEW_REQUIRED");
     assertThat(db.sql("""
         select candidate::uuid from ouf_udp.resolution_issue i
+        join ouf_udp.resolution_decision d using (resolution_decision_id)
         cross join lateral jsonb_array_elements_text(i.candidate_refs) as refs(candidate)
         where i.handoff_id=:handoff and i.state='OPEN' and i.reason_code='AMBIGUOUS_OR_POLICY_REVIEW'
-        """).param("handoff", suap.id()).query(UUID.class).list())
-        .containsExactlyInAnyOrderElementsOf(scenario.tributiIds().stream().map(tari::get).toList());
-    assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_id=:source")
-        .param("source", Source.SUAP.id).query(UUID.class).list()).isEmpty();
+          and d.target_urban_object_id is null
+        """).param("handoff", scenario.suapId()).query(UUID.class).list())
+        .containsExactlyInAnyOrderElementsOf(expectedTargets);
+    assertNoPremisesBinding(scenario.suapId());
   }
 
   private Map<String, UUID> loadTariSnapshot() {
     Map<String, UUID> objects = new LinkedHashMap<>();
     for (var item : snapshots.tributi()) {
-      objects.put(item.id(), materialize(handoff(Source.TRIBUTI, item), TARI_IDENTITY, "NEW_OBJECT").objectId());
+      var target = materialize(handoff(Source.TRIBUTI, item), TARI_IDENTITY, "NEW_OBJECT").objectId();
+      assertThat(currentValue(target, VAT)).isEqualTo(item.properties().get("piva_intestatario"));
+      objects.put(item.id(), target);
     }
     assertThat(objects.values()).doesNotHaveDuplicates();
     return objects;
   }
 
-  private Materialized practice(OracleCase scenario) {
-    var payload = handoff(Source.SUAP, suapItem(scenario));
-    var practice = materialize(payload, SCIA_IDENTITY, "NEW_OBJECT");
-    reconciliation.accept(practice.handoffId(), practice.objectId(), payload, RELATIONSHIPS);
+  private Materialized mapSuap(Item item) {
+    var premisesPayload = handoff(Source.SUAP, item);
+    intake.accept(premisesPayload);
+    // The test adapter gives the practice its own binding while preserving native provenance
+    // on the premises contribution. Both handoffs refer to the same raw observation.
+    var practicePayload = handoff(Source.SUAP, item, "scia_vicinato_practice", item.id() + "-practice");
+    var practice = materialize(practicePayload, SCIA_IDENTITY, "NEW_OBJECT");
+    reconciliation.accept(practice.handoffId(), practice.objectId(), practicePayload, RELATIONSHIPS);
+    contributeToPremises(practice, premisesPayload);
     return practice;
+  }
+
+  private void contributeToPremises(Materialized practice, Map<String, Object> payload) {
+    // A reference with no target stays pending. With candidates the same identity
+    // policy either links the contribution or records an identity review.
+    if (relationshipEdges(practice.objectId()).stream().noneMatch(edge -> edge.state().equals("ACTIVE"))
+        && !relationshipIssue(practice.handoffId()).reason().equals("MULTIPLE_MATCHES")) {
+      return;
+    }
+    String id = (String) payload.get("handoffId");
+    var decision = resolution.resolve(id, payload, PREMISES_MATCH);
+    assertThat(decision.outcome()).as("premises contribution for %s", id).isIn("MATCH", "REVIEW_REQUIRED");
+    if (decision.outcome().equals("MATCH")) {
+      canonical.materialize(id, decision.targetUrbanObjectId(), payload, PROPERTIES);
+    }
   }
 
   private Materialized materialize(Map<String, Object> payload, UdpPorts.ResolutionProfile profile, String outcome) {
@@ -251,6 +287,10 @@ class VerticalV5OracleRuntimeTest {
   }
 
   private static Map<String, Object> handoff(Source source, Item item) {
+    return handoff(source, item, source.collection, item.id());
+  }
+
+  private static Map<String, Object> handoff(Source source, Item item, String collection, String handoffId) {
     var fields = item.properties();
     var canonical = Map.of(
         "nativeKey", source.id + "/" + item.id(),
@@ -259,25 +299,43 @@ class VerticalV5OracleRuntimeTest {
         VAT, fields.get(source.vat),
         source.areaProperty, fields.get(source.area));
     return Map.ofEntries(
-        Map.entry("handoffId", item.id()),
-        Map.entry("ingestionId", "ingestion-" + item.id()),
+        Map.entry("handoffId", handoffId),
+        Map.entry("ingestionId", "ingestion-" + handoffId),
         Map.entry("ingestionRunId", "v5-fixture-run"),
         Map.entry("sourceIdentity", Map.of(
-            "sourceId", source.id, "typeCode", source.collection, "sourceObjectId", item.id(),
+            "sourceId", source.id, "typeCode", collection, "sourceObjectId", item.id(),
             "sourceRevision", Integer.toString(item.revision()), "observedAt", item.changedAt())),
         Map.entry("operation", item.op()),
         Map.entry("canonicalPayload", canonical),
         Map.entry("rawObjectRef", FIXTURE + "raw:" + item.id()),
         Map.entry("lineageId", "lineage-" + item.id()),
-        Map.entry("contentHash", "sha256:" + item.id()),
+        Map.entry("contentHash", "sha256:" + handoffId),
         Map.entry("acquiredAt", item.changedAt()),
         Map.entry("contractRefs", Map.of(
             "sourceSchemaRef", FIXTURE + "schema:" + source.collection,
-            "bundleRef", FIXTURE + "bundle:" + source.collection,
+            "bundleRef", FIXTURE + "bundle:" + collection,
             "semanticPublicationSetRef", FIXTURE + "semantics",
             "adapterProfileRef", FIXTURE + "adapter",
             "relationshipResolutionStrategyRefs", List.of(FIXTURE + "relationship-policy"))),
         Map.entry("changeRepresentation", Map.of("mode", "FULL_SNAPSHOT")));
+  }
+
+  private List<UUID> premises() {
+    return db.sql("select urban_object_id from ouf_udp.urban_object_record where canonical_type=:type")
+        .param("type", PREMISES).query(UUID.class).list();
+  }
+
+  private List<String> identityOutcomes(String handoff) {
+    return db.sql("select outcome from ouf_udp.resolution_decision where handoff_id=:handoff")
+        .param("handoff", handoff).query(String.class).list();
+  }
+
+  private void assertNoPremisesBinding(String nativeId) {
+    assertThat(db.sql("""
+        select urban_object_id from ouf_udp.source_binding
+        where source_id=:source and type_code=:collection and source_object_id=:id
+        """).param("source", Source.SUAP.id).param("collection", Source.SUAP.collection)
+        .param("id", nativeId).query(UUID.class).list()).isEmpty();
   }
 
   private void assertBindings(UUID object, Item suap, Item tax) {
@@ -333,22 +391,26 @@ class VerticalV5OracleRuntimeTest {
         """).param("issue", issue).query(String.class).list();
   }
 
-  private List<UUID> relationshipTargets(UUID source) {
-    return db.sql("select target_object_id from ouf_udp.urban_relationship where source_object_id=:source")
-        .param("source", source).query(UUID.class).list();
+  private List<RelationshipEdge> relationshipEdges(UUID source) {
+    return db.sql("""
+        select target_object_id, status from ouf_udp.urban_relationship
+        where source_object_id=:source and relation_iri=:relation
+        """).param("source", source).param("relation", RELATION)
+        .query((row, index) -> new RelationshipEdge(row.getObject("target_object_id", UUID.class),
+            row.getString("status"))).list();
   }
 
   private void reconcileNow(Materialized source) {
     assertThat(db.sql("""
         update ouf_udp.relationship_reconciliation
-        set next_attempt_at=transaction_timestamp()-interval '1 second'
+        set next_attempt_at='epoch'
         where handoff_id=:handoff and active
         """).param("handoff", source.handoffId()).update()).isOne();
     reconciliation.tick();
-  }
-
-  private OracleCase scenario(String name) {
-    return oracle.cases().stream().filter(entry -> entry.kind().equals(name)).findFirst().orElseThrow();
+    assertThat(db.sql("""
+        select next_attempt_at > timestamptz 'epoch' from ouf_udp.relationship_reconciliation
+        where handoff_id=:handoff and active
+        """).param("handoff", source.handoffId()).query(Boolean.class).single()).isTrue();
   }
 
   private Item suapItem(OracleCase scenario) {
@@ -392,6 +454,7 @@ class VerticalV5OracleRuntimeTest {
                            @JsonProperty("utenze_tari") List<Item> tributi, Item lateTari) {}
   private record Item(String id, int revision, String op, String changedAt, Map<String, Object> properties) {}
   private record Materialized(String handoffId, UUID objectId) {}
+  private record RelationshipEdge(UUID target, String state) {}
   private record RelationshipIssue(UUID id, UUID contributionId, String state, String reason) {}
   private record Contribution(String source, String collection, String nativeId, String rawRef,
                               String lineage, String value) {}
