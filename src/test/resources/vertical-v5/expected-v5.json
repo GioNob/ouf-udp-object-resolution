@@ -1,0 +1,40 @@
+{
+  "seed": 73,
+  "cases": [
+    {
+      "case": "solo_suap",
+      "suapId": "SCIA-FITT-000101",
+      "tributiIds": [],
+      "foglio": "FITT-F68",
+      "particella": "FITT-P301"
+    },
+    {
+      "case": "concorde",
+      "suapId": "SCIA-FITT-000102",
+      "tributiIds": [
+        "TARI-FITT-000703"
+      ],
+      "foglio": "FITT-F68",
+      "particella": "FITT-P302"
+    },
+    {
+      "case": "discordante",
+      "suapId": "SCIA-FITT-000103",
+      "tributiIds": [
+        "TARI-FITT-000701"
+      ],
+      "foglio": "FITT-F68",
+      "particella": "FITT-P303"
+    },
+    {
+      "case": "ambiguo",
+      "suapId": "SCIA-FITT-000104",
+      "tributiIds": [
+        "TARI-FITT-000702",
+        "TARI-FITT-000704"
+      ],
+      "foglio": "FITT-F68",
+      "particella": "FITT-P304"
+    }
+  ]
+}
