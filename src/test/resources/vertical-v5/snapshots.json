@@ -1,0 +1,156 @@
+{
+  "lateTari": {
+    "id": "TARI-FITT-000705",
+    "revision": 1,
+    "op": "UPSERT",
+    "changedAt": "2026-05-01T13:00:00Z",
+    "properties": {
+      "id": "TARI-FITT-000705",
+      "numero_mappale": "FITT-P301",
+      "piva_intestatario": "FITT-PIVA-862614",
+      "sezione_foglio": "FITT-F68",
+      "superficie_tassabile_mq": 60,
+      "via_utenza": "Via Fittizia delle Vetrine 90, Comune Immaginario"
+    }
+  },
+  "scia_vicinato": [
+    {
+      "id": "SCIA-FITT-000101",
+      "revision": 2,
+      "op": "UPSERT",
+      "changedAt": "2026-05-01T12:00:00.000000001Z",
+      "properties": {
+        "aggiornamento_scia": "2026-05-01T12:00:00.000000001Z",
+        "cf_impresa": "FITT-CF-884176",
+        "data_chiusura_scia": "2026-05-01",
+        "data_invio_scia": "2026-05-01",
+        "foglio_catastale": "FITT-F68",
+        "id": "SCIA-FITT-000101",
+        "indirizzo_locale": "Via Fittizia delle Vetrine 90, Comune Immaginario",
+        "particella_catastale": "FITT-P301",
+        "piva_dichiarante": "FITT-PIVA-862614",
+        "settore_merceologico": "N",
+        "stato_pratica": "EVASA",
+        "superficie_vendita_mq": 68
+      }
+    },
+    {
+      "id": "SCIA-FITT-000102",
+      "revision": 2,
+      "op": "UPSERT",
+      "changedAt": "2026-05-01T12:00:00.000000001Z",
+      "properties": {
+        "aggiornamento_scia": "2026-05-01T12:00:00.000000001Z",
+        "cf_impresa": "FITT-CF-153270",
+        "data_chiusura_scia": "2026-05-01",
+        "data_invio_scia": "2026-05-01",
+        "foglio_catastale": "FITT-F68",
+        "id": "SCIA-FITT-000102",
+        "indirizzo_locale": "Via Fittizia delle Vetrine 91, Comune Immaginario",
+        "particella_catastale": "FITT-P302",
+        "piva_dichiarante": "FITT-PIVA-862615",
+        "settore_merceologico": "N",
+        "stato_pratica": "EVASA",
+        "superficie_vendita_mq": 26
+      }
+    },
+    {
+      "id": "SCIA-FITT-000103",
+      "revision": 2,
+      "op": "UPSERT",
+      "changedAt": "2026-05-01T12:00:00.000000001Z",
+      "properties": {
+        "aggiornamento_scia": "2026-05-01T12:00:00.000000001Z",
+        "cf_impresa": "FITT-CF-493368",
+        "data_chiusura_scia": "2026-05-01",
+        "data_invio_scia": "2026-05-01",
+        "foglio_catastale": "FITT-F68",
+        "id": "SCIA-FITT-000103",
+        "indirizzo_locale": "Via Fittizia delle Vetrine 92, Comune Immaginario",
+        "particella_catastale": "FITT-P303",
+        "piva_dichiarante": "FITT-PIVA-862616",
+        "settore_merceologico": "N",
+        "stato_pratica": "EVASA",
+        "superficie_vendita_mq": 116
+      }
+    },
+    {
+      "id": "SCIA-FITT-000104",
+      "revision": 2,
+      "op": "UPSERT",
+      "changedAt": "2026-05-01T12:00:00.000000001Z",
+      "properties": {
+        "aggiornamento_scia": "2026-05-01T12:00:00.000000001Z",
+        "cf_impresa": "FITT-CF-616806",
+        "data_chiusura_scia": "2026-05-01",
+        "data_invio_scia": "2026-05-01",
+        "foglio_catastale": "FITT-F68",
+        "id": "SCIA-FITT-000104",
+        "indirizzo_locale": "Via Fittizia delle Vetrine 93, Comune Immaginario",
+        "particella_catastale": "FITT-P304",
+        "piva_dichiarante": "FITT-PIVA-862617",
+        "settore_merceologico": "N",
+        "stato_pratica": "EVASA",
+        "superficie_vendita_mq": 88
+      }
+    }
+  ],
+  "utenze_tari": [
+    {
+      "id": "TARI-FITT-000701",
+      "revision": 1,
+      "op": "UPSERT",
+      "changedAt": "2026-05-01T12:00:00Z",
+      "properties": {
+        "id": "TARI-FITT-000701",
+        "numero_mappale": "FITT-P303",
+        "piva_intestatario": "FITT-PIVA-862620",
+        "sezione_foglio": "FITT-F68",
+        "superficie_tassabile_mq": 162,
+        "via_utenza": "Via Fittizia delle Vetrine 92, Comune Immaginario"
+      }
+    },
+    {
+      "id": "TARI-FITT-000702",
+      "revision": 1,
+      "op": "UPSERT",
+      "changedAt": "2026-05-01T12:00:00Z",
+      "properties": {
+        "id": "TARI-FITT-000702",
+        "numero_mappale": "FITT-P304",
+        "piva_intestatario": "FITT-PIVA-862617",
+        "sezione_foglio": "FITT-F68",
+        "superficie_tassabile_mq": 23,
+        "via_utenza": "Via Fittizia delle Vetrine 93, Comune Immaginario"
+      }
+    },
+    {
+      "id": "TARI-FITT-000703",
+      "revision": 1,
+      "op": "UPSERT",
+      "changedAt": "2026-05-01T12:00:00Z",
+      "properties": {
+        "id": "TARI-FITT-000703",
+        "numero_mappale": "FITT-P302",
+        "piva_intestatario": "FITT-PIVA-862615",
+        "sezione_foglio": "FITT-F68",
+        "superficie_tassabile_mq": 111,
+        "via_utenza": "Via Fittizia delle Vetrine 91, Comune Immaginario"
+      }
+    },
+    {
+      "id": "TARI-FITT-000704",
+      "revision": 1,
+      "op": "UPSERT",
+      "changedAt": "2026-05-01T12:00:00Z",
+      "properties": {
+        "id": "TARI-FITT-000704",
+        "numero_mappale": "FITT-P304",
+        "piva_intestatario": "FITT-PIVA-862617",
+        "sezione_foglio": "FITT-F68",
+        "superficie_tassabile_mq": 56,
+        "via_utenza": "Via Fittizia delle Vetrine 93, Comune Immaginario"
+      }
+    }
+  ]
+}
