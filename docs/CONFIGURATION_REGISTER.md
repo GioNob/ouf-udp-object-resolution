@@ -37,3 +37,21 @@ Stato durevole nuovo (schema `ouf_udp`, da ripristinare con il database, mai da 
 - `materialization_job.api_tenant_id`, `api_semantics`, `api_dispatch_at`: recinto D-080 verso i worker V39 (trigger `fence_api_dispatch`).
 
 Prove del modulo: `ApiObservationRuntimeTest`, `HandoffOutcomeApiTest`, `RuntimeIntakeAuthorizationTest`; ritorno al predecessore in `scripts/ci/predecessor-return.sh`. Dettagli in [API_OBSERVATIONS.md](API_OBSERVATIONS.md).
+
+## D-065 ? Visibilit? differita e controllo privato V49
+
+| Parametro o archivio | Tipo e contenuto | Segreti | Cattura e ripristino |
+|---|---|---|---|
+| `OUF_UDP_AUTHORIZATION_WORKLOAD` | Stringa, principal di servizio Authorization, vuota per default | No | Versionare nel profilo IAM. Ripristinare con grant, client e vincoli di fonte, distinto da Onboarding e Ingestion |
+| `OUF_UDP_ONBOARDING_WORKLOAD`, `OUF_UDP_INGESTION_WORKLOAD`, `OUF_UDP_DEFERRED_VISIBILITY_ENABLED` | Principal di servizio e booleano preesistente, default spento | No | Acquisire con il profilo e ripristinare spento, poi verificare IAM, listener e prove correnti |
+| `SPRING_FLYWAY_LOCATIONS` | Lista di posizioni classpath per lo schema di prova V49 | No | Acquisire con versione immagine, migrazioni e CRC. Ripristinare le due posizioni documentate prima di ogni avvio candidato |
+| `lot_control`, `lot_stream_fault` | PostgreSQL append-only. Digest, scope, ID e ACK, sequenze, versioni, tempi, blocchi di fonte | No, metadati protetti | Snapshot transazionale e WAL dell'intero DB, con audit e Flyway. Verificare continuit?, scadenze e dinieghi prima delle letture. Mai ricreare contatori o cancellare veti |
+| `lot_asset` | PostgreSQL append-only. H del file, unit? e array ordinato di H delle righe INCLUDE | No, impronte riservate | Stessa cattura di profilo, attestazioni e custodia RAW. Verificare riferimenti e checksum, negare in caso di lacune |
+| `lot_control_ready`, `lot_authorized`, `lot_current`, `lot_readable_delivery` | Viste SQL di autorizzazione, generazione e consegne | No | Ripristinare le definizioni V49 con lo schema. Nessuna cache da recuperare |
+| `lot_generation.document`, `lot_object.body` | JSONB esistente con lessico decimale e descrizione SKOS locale | No, stessi vincoli di accesso delle propriet? | Snapshot coerente con indici, prove, binding, tombstone e generazioni |
+| `lot.load`, `target/lot-exchange` | Booleano JVM di test spento e output sintetici JSON, TTL, CSV | No | Archiviare come evidenza CI con versione e profilo, rigenerare solo nel laboratorio |
+| Profilo JSON di test D-080 | Parametri Docker, riferimenti per digest, percorsi di profili sintetici, schema e nomi logici elencati nella [procedura](LOT_QUALIFICATION.md) | Nessun segreto nel JSON. Profili esterni riservati | Conservare nel laboratorio con i pin delle immagini. Rigenerare le sole credenziali sintetiche nel canale protetto |
+
+Conservare insieme anche gli archivi preesistenti V47?48 di installazione, autorit?,
+conclusioni, incidenti, sessioni, scadenze e tentativi. Un ripristino non
+riarma i budget e non sostituisce la prova di ritorno sul DB popolato.

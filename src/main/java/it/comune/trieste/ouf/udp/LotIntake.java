@@ -40,6 +40,10 @@ final class LotIntake {
   static Map<String,Object> map(JsonNode n){return JSON.convertValue(n,new TypeReference<>(){});}
 
   Ack accept(JsonNode body,boolean delivery,String idempotencyKey){
+    return accept(body,delivery,idempotencyKey,null);
+  }
+
+  Ack accept(JsonNode body,boolean delivery,String idempotencyKey,String fileHash){
     check(delivery==(idempotencyKey!=null));
     if(delivery)check(!idempotencyKey.isBlank() && idempotencyKey.length()<=512);
     var lot=body.get("lot");
@@ -60,7 +64,9 @@ final class LotIntake {
       var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
       check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()) && raw.size()<=67108864L);
       rawId=raw.id();
-      evidence=LotOccurrence.verify(pin,lot,p,nativeIntake.lotRaw(raw),raw);
+      var original=nativeIntake.lotRaw(raw);
+      LotOccurrence.verifyRow(db,pin,p,original,fileHash);
+      evidence=LotOccurrence.verify(pin,lot,p,original,raw);
     }
     final var proof=evidence;
     final var verifiedRaw=rawId;
@@ -70,26 +76,38 @@ final class LotIntake {
       var previous=db.sql("""
           select lot::text,outcome::text,receipt,state,accepted,bytes from ouf_udp.lot_candidate where id=:id for update
           """).param("id",key.id()).query().listOfRows().stream().findFirst();
-      if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
       var bundle=profile(key);
       contract.binding(bundle,lot);
+      if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
+      boolean csv="CSV".equals(bundle.at("/source/mode").asText());
+      if(delivery)check(csv==(fileHash!=null));
+      if(csv)check(db.sql("""
+          select exists(select from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
+            where i.bundle_ref=:r and (cast(:file as text) is null or x.file_hash=:file)
+              and (:handoff or jsonb_array_length(x.row_hashes)=:n))
+          """).param("r",key.ref()).param("file",fileHash,java.sql.Types.VARCHAR)
+          .param("handoff",delivery).param("n",body.path("rows").asLong()).query(Boolean.class).single());
       // A refused closing message cannot turn into a successful ACK on a lost 409.
       if(previous.isPresent() && db.sql("select 1 from ouf_udp.lot_candidate where id=:id and refused_hash=:h")
           .param("id",key.id()).param("h",hash(body)).query(Integer.class).optional().isPresent())return null;
       if(previous.isPresent()){
         var row=previous.get();
-        if(!delivery && row.get("receipt")!=null)
+        if(!delivery && row.get("receipt")!=null){
+          if(db.sql("select denied from ouf_udp.lot_partition where id=:p")
+              .param("p",key.partition()).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
           return body.equals(read((String)row.get("outcome")))?new Ack(row.get("receipt").toString(),true):conflict(key,body);
+        }
       }
       if(delivery){
         var prior=db.sql("""
-            select receipt,candidate_id,item::text,idempotency_key from ouf_udp.lot_delivery
+            select receipt,candidate_id,item::text,payload::text,idempotency_key from ouf_udp.lot_delivery
             where handoff_id=:h or key_digest=:k order by handoff_id
             """).param("h",handoff).param("k",token).query().listOfRows().stream().findFirst();
         if(prior.isPresent()){
           var row=prior.get();
           if(idempotencyKey.equals(row.get("idempotency_key")) && key.id().equals(row.get("candidate_id"))
-              && body.get("item").equals(read((String)row.get("item")))){
+              && body.get("item").equals(read((String)row.get("item")))
+              && body.get("payload").equals(read((String)row.get("payload")))){
             if(!db.sql("select exists(select from ouf_udp.lot_readable_delivery where handoff_id=:h)")
                 .param("h",handoff).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
             return new Ack(row.get("receipt").toString(),true);

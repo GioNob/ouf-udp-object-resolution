@@ -81,7 +81,7 @@ final class LotServing {
     if(!capability.equals("urban.object.search"))out.put("revisionId",revision);
     out.put("properties",properties);
     out.put("propertyDatatypes",datatypes);
-    return out;
+    return permits(row,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString()))?out:null;
   }
 
   GovernedServingService.Page<Map<String,Object>> history(Map<String,Object> current,long before,

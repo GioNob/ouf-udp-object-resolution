@@ -8,8 +8,10 @@ import java.util.*;
 record LotOccurrence(long ordinal,String group,List<Integer> indices,String node,int step) {
   static LotOccurrence parse(JsonNode payload){
     var o=payload.path("lotOccurrence");
-    check(o.isObject() && o.size()==5 && o.path("ordinal").isIntegralNumber() && o.get("ordinal").longValue()>=0
-        && o.path("step").isIntegralNumber() && o.get("step").longValue()>=0 && o.get("step").longValue()<=3
+    check(o.isObject() && o.size()==5 && o.path("ordinal").isIntegralNumber() && o.get("ordinal").canConvertToLong()
+        && o.get("ordinal").longValue()>=0 && o.get("ordinal").longValue()<=9007199254740991L
+        && o.path("step").isIntegralNumber() && o.get("step").canConvertToInt()
+        && o.get("step").longValue()>=0 && o.get("step").longValue()<=3
         && o.path("indices").isArray() && o.get("indices").size()<=96);
     var indices=new ArrayList<Integer>();
     for(var i:o.get("indices")){
@@ -24,6 +26,37 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     return hash(List.of(lot,bundle.at("/source/unitProfileRef"),group,ordinal));
   }
   String key(String row){return hash(List.of(row,node,step,indices));}
+
+  // The file owner supplies H of every INCLUDE projection in the original order,
+  // including slots before exclusions. The ingestion sender cannot set these pins.
+  static void verifyAsset(JsonNode candidate,JsonNode asset){
+    LotCompatibility.exact(asset,"fileHash","unitProfileRef","rowHashes");
+    var source=candidate.at("/evidence/model/source");
+    var count=source.at("/observed/rowCount");
+    var hashes=asset.get("rowHashes");
+    check("CSV".equals(source.path("mode").asText()) && hashes.isArray() && hashes.size()<=10000
+        && count.isIntegralNumber() && hashes.size()==count.longValue()
+        && source.path("unitProfileRef").equals(asset.get("unitProfileRef"))
+        && candidate.at("/mapping/source/unitProfileRef").equals(asset.get("unitProfileRef"))
+        && source.at("/observed/fileHash").equals(asset.get("fileHash"))
+        && str(asset,"fileHash").matches("sha256:[0-9a-f]{64}"));
+    for(var digest:hashes)check(digest.isTextual() && digest.asText().matches("sha256:[0-9a-f]{64}"));
+  }
+
+  static void verifyRow(org.springframework.jdbc.core.simple.JdbcClient db,JsonNode bundle,JsonNode payload,
+                        JsonNode raw,String fileHash){
+    if(!"CSV".equals(bundle.at("/source/mode").asText())){
+      check(fileHash==null);
+      return;
+    }
+    long ordinal=parse(payload).ordinal();
+    check(ordinal<10000 && fileHash!=null && db.sql("""
+        select exists(select from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
+          where i.bundle_ref=:r and x.file_hash=:file and x.unit_hash=:unit and x.row_hashes ->> :n = :digest)
+        """).param("r",str(bundle.get("scope"),"bundleRef")).param("file",fileHash)
+        .param("unit",hash(bundle.at("/source/unitProfileRef"))).param("n",(int)ordinal)
+        .param("digest",hash(raw)).query(Boolean.class).single());
+  }
 
   static String arrayPath(String pointer){
     int end=0;

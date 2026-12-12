@@ -13,6 +13,19 @@ public class RuntimeIntakeAuthorization {
   private final String tenant;
   private final String ingestionWorkload;
   @Value("${ouf.udp.onboarding-workload:}") String onboardingWorkload="";
+  @Value("${ouf.udp.authorization-workload:}") String authorizationWorkload="";
+  void admitOwner(HttpServletRequest request,String producer,String capability){
+    admit(request,capability);
+    String expected=switch(producer){
+      case "ONBOARDING" -> onboardingWorkload;
+      case "AUTHORIZATION" -> authorizationWorkload;
+      default -> throw denied();
+    };
+    var principal=OwnerAuthorization.bind(request).principal();
+    if(expected.isBlank() || expected.equals(ingestionWorkload) || onboardingWorkload.equals(authorizationWorkload)
+        || !expected.equals(principal.servicePrincipalId()) || !principal.scopes().contains(capability))throw denied();
+    certificate(request);
+  }
   @Value("${ouf.udp.deferred-visibility.enabled:false}") boolean deferred;
 
   void admitMapping(HttpServletRequest request){

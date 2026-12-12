@@ -50,7 +50,9 @@ final class LotApi {
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_IDEMPOTENCY_KEY_REQUIRED");
       key=headers.getFirst();
     }
-    var ack=intake.accept(body,delivery,key);
+    var files=java.util.Collections.list(request.getHeaders("X-OUF-File-Hash"));
+    check(files.isEmpty() || delivery && files.size()==1 && files.getFirst().matches("sha256:[0-9a-f]{64}"));
+    var ack=intake.accept(body,delivery,key,files.isEmpty()?null:files.getFirst());
     if(ack==null)return ResponseEntity.status(409).body(Map.of("code","UDP_LOT_CONFLICT"));
     return delivery?ResponseEntity.status(201).body(Map.of("receiptRef",ack.ref(),"durable",true,"duplicate",ack.duplicate()))
         :ResponseEntity.ok(Map.of("receiptRef",ack.ref(),"outcomeHash",str(body,"outcomeHash"),"duplicate",ack.duplicate()));

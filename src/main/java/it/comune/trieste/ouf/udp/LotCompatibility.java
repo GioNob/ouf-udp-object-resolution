@@ -153,12 +153,12 @@ final class LotCompatibility {
     }
   }
 
-  private static void exact(JsonNode object,String... keys){
+  static void exact(JsonNode object,String... keys){
     check(object.isObject() && object.size()==keys.length);
     for(String key:keys)check(object.hasNonNull(key));
   }
 
-  private static String uuid(JsonNode object,String key){
+  static String uuid(JsonNode object,String key){
     String id=str(object,key);
     check(UUID.fromString(id).toString().equals(id));
     return id;
@@ -229,6 +229,7 @@ final class LotCompatibility {
         && hash(result.get("rules")).equals(result.at("/approval/rulesHash").textValue()));
     decisions(b,proof);
     check(model.at("/plan/leaves").isArray());
+    projection(b,model);
     var leaves=index(model.at("/plan/leaves"),"field");
     var evidence=index(model.get("evidence"),"id");
     for(var leaf:b.get("include"))if(leaf.at("/nativeList/scope").isTextual()){
@@ -243,6 +244,28 @@ final class LotCompatibility {
       }
       check(attested);
     }
+  }
+
+  static void projection(JsonNode b,JsonNode model){
+    var plan=model.path("plan");
+    for(String name:List.of("groups","roots","valueMaps"))check(plan.path(name).equals(b.get(name)));
+    var included=JSON.createArrayNode();
+    var nodes=index(plan.path("nodes"),"id");
+    var required=new HashSet<String>();
+    for(var leaf:plan.path("leaves")){
+      if("EXCLUDE".equals(str(leaf,"action")))continue;
+      check("INCLUDE".equals(str(leaf,"action")));
+      ObjectNode projected=leaf.deepCopy();
+      projected.putArray("alternatives");
+      included.add(projected);
+      String node=str(leaf.get("target"),"node");
+      while(nodes.containsKey(node) && required.add(node))node=str(nodes.get(node),"parent");
+    }
+    var live=JSON.createArrayNode();
+    for(var node:nodes.values())if(required.contains(str(node,"id")))live.add(node);
+    var deferred=JSON.createArrayNode();
+    for(var rule:model.at("/result/rules"))if("DEFERRED".equals(str(rule,"status")))deferred.add(rule);
+    check(included.equals(b.get("include")) && live.equals(b.get("nodes")) && deferred.equals(b.get("obligations")));
   }
 
   // RowExchange reconstructs the original candidate from an archived copy of evidence.
@@ -282,6 +305,8 @@ final class LotCompatibility {
             to_char(expires_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "expiresAt"
           from ouf_udp.lot_attestation where tenant_id=:t and source_id=:s and bundle_ref=:r and candidate_hash=:h
             and expires_at>clock_timestamp() and not exists(select from ouf_udp.lot_profile where bundle_ref=:r and revoked)
+            and not exists(select from ouf_udp.lot_control where tenant_id=:t and source_id=:s and bundle_ref=:r and kind='withdrawal')
+            and not exists(select from ouf_udp.lot_authority_event where tenant_id=:t and source_id=:s and bundle_ref=:r and denied)
           """).param("t",tenant).param("s",source).param("r",ref).param("h",digest).query().listOfRows()
           .stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
     });
