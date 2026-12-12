@@ -21,6 +21,7 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class HandoffIntakeService {
   @Value("${ouf.udp.execution.enabled:false}") private boolean executionEnabled;
+  @Value("${ouf.udp.deferred-visibility.enabled:false}") private boolean deferred;
   @Value("${ouf.udp.property-provenance.enabled:false}") private boolean apiProvenanceEnabled;
   @org.springframework.beans.factory.annotation.Autowired private LakeCatalogRepository lakeCatalog;
   @org.springframework.beans.factory.annotation.Autowired(required=false) private PublishedRuntimeConfiguration publications;
@@ -121,12 +122,17 @@ public class HandoffIntakeService {
     throw new RowPropertyProvenance.Failure("UDP_HANDOFF_JSON_INVALID","Il JSON dell’handoff non è valido.");
   }
   Map<String,Object> outcomes(String tenant,String source,String run,long after,int limit){
+    String feed=deferred ? """
+        (select * from ouf_udp.api_handoff_outcome_feed
+         union all select position,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id
+           from ouf_udp.lot_final) f
+        """ : "ouf_udp.api_handoff_outcome_feed";
     var rows=db.sql("""
         select position,handoff_id as "handoffId",outcome,source_object_id as "sourceObjectId",
           revision::text as "sourceRevision",urban_object_id as "urbanObjectId"
-        from ouf_udp.api_handoff_outcome_feed where tenant_id=:tenant and source_id=:s and ingestion_run_id=:run
+        from %s where tenant_id=:tenant and source_id=:s and ingestion_run_id=:run
           and position>:after order by position limit :lim
-        """).param("tenant",tenant).param("s",source).param("run",run).param("after",after).param("lim",limit+1).query().listOfRows();
+        """.formatted(feed)).param("tenant",tenant).param("s",source).param("run",run).param("after",after).param("lim",limit+1).query().listOfRows();
     boolean more=rows.size()>limit;
     var items=more?rows.subList(0,limit):rows;
     return Map.of("schema","ouf.udp-handoff-outcomes.v1","items",items,"hasMore",more,

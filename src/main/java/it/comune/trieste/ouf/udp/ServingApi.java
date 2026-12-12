@@ -13,6 +13,7 @@ import org.springframework.web.server.ResponseStatusException;
 public class ServingApi {
   private static final Pattern PUBLICATION_REF=Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.:-]*:[A-Za-z0-9][A-Za-z0-9_.-]*:sha256:[0-9a-f]{64}");
   private static final List<String> FORBIDDEN=List.of("X-Principal-Type","X-Principal-Subject","X-Tenant-Id","X-Capabilities","X-Allowed-Data-Labels","X-Authorization-Decision-Ref");
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.enabled:false}") private boolean deferred;
   private final GovernedServingService service;public ServingApi(GovernedServingService service){this.service=service;}
   @GetMapping("/objects/{id}") Map<String,Object> current(@PathVariable UUID id,HttpServletRequest r){return service.current(id,context(r));}
   @GetMapping("/objects/{id}/history") GovernedServingService.Page<Map<String,Object>> history(@PathVariable UUID id,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,@RequestParam(required=false) OffsetDateTime asOf,HttpServletRequest r){return service.history(id,pageSize,cursor,asOf,context(r));}
@@ -37,6 +38,7 @@ public class ServingApi {
     String cursor=body.has("cursor")?body.get("cursor").asText():null;
     var auth=context(r);
     // practiceRef is conversation context. The owner scopes serving by the exact publication.
+    if(deferred)return service.chatSearch(type,pageSize,cursor,publicationRef,auth);
     return publicationRef!=null
         ?service.search(type,pageSize,cursor,publicationRef,auth)
         :service.search(type,pageSize,cursor,auth);

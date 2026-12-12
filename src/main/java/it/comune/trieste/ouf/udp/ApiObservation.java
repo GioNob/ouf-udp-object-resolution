@@ -56,7 +56,7 @@ record ApiObservation(String kind, String epoch, String rendering, String hash, 
   }
 
   // The source item digest uses RFC 8785 and the decimal-string revision from the API contract.
-  private static void appendCanonical(JsonNode node,StringBuilder out) {
+  static void appendCanonical(JsonNode node,StringBuilder out) {
     if (node.isObject()) {
       var keys=new TreeSet<String>();
       node.fieldNames().forEachRemaining(keys::add);

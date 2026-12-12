@@ -11,6 +11,14 @@ public class RuntimeIntakeBoundary implements WebMvcConfigurer {
   private final RuntimeIntakeAuthorization authorization;
   public RuntimeIntakeBoundary(RuntimeIntakeAuthorization authorization){this.authorization=authorization;}
   @Override public void addInterceptors(InterceptorRegistry registry){
+    registry.addInterceptor(new HandlerInterceptor(){
+      @Override public boolean preHandle(HttpServletRequest request,HttpServletResponse response,Object handler){
+        authorization.admitIngestion(request,LotApi.OUTCOMES.equals(
+            request.getAttribute(org.springframework.web.servlet.HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE))
+            ? LotApi.WRITE : "udp.candidate.write");
+        return true;
+      }
+    }).addPathPatterns(LotApi.HANDOFFS,LotApi.OUTCOMES);
     registry.addInterceptor(new HandlerInterceptor(){@Override public boolean preHandle(HttpServletRequest request,HttpServletResponse response,Object handler){
       String capability=request.getRequestURI().startsWith("/api/internal/v1/lake/")?"datalake.write":"udp.candidate.write";
       authorization.admit(request,capability);

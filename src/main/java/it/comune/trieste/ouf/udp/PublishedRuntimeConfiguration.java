@@ -74,7 +74,7 @@ public class PublishedRuntimeConfiguration {
     return RowPropertyProvenance.verify(handoff,bundle);
   }
 
-  private static void verifyExecutionRefs(Map<String,Object> bundle,Map<String,Object> refs){
+  static void verifyExecutionRefs(Map<String,Object> bundle,Map<String,Object> refs){
     var execution=object(object(object(bundle,"extractionProfile"),"runtime"),"execution");
     for(String key:List.of("sourceSchemaRef","semanticPublicationSetRef","adapterProfileRef"))
       if(!text(execution,key).equals(text(refs,key)))throw invalid();
@@ -82,6 +82,9 @@ public class PublishedRuntimeConfiguration {
       if(!Objects.equals(execution.get(key),refs.get(key)))throw invalid();
   }
   private Profiles resolve(String ref,String type,Map<String,Object> envelope,Map<String,Object> refs){
+    return resolve(ref,type,envelope,refs,null);
+  }
+  private Profiles resolve(String ref,String type,Map<String,Object> envelope,Map<String,Object> refs,JsonNode mappingBundle){
     var bundle=verifiedPublication(ref,type,envelope);
     Object rawBindings=bundle.get("semanticReferenceBindings");
     var semantic=object(bundle,"semanticMapping");var source=object(semantic,"sourceType");
@@ -101,7 +104,9 @@ public class PublishedRuntimeConfiguration {
     if(refs!=null)verifyExecutionRefs(bundle,refs);
     boolean embeddedDefinitions=rawBindings instanceof List<?> bindings
         && bindings.stream().anyMatch(b->b instanceof Map<?,?> pin && PublishedValueTypes.hasEmbeddedDefinition(pin));
-    var types = refs!=null || structured || embeddedDefinitions ? verifyBindings(bundle,structured) : new PublishedValueTypes();
+    var types = mappingBundle!=null || refs!=null || structured || embeddedDefinitions
+        ? verifyBindings(bundle,structured || mappingBundle!=null) : new PublishedValueTypes();
+    if(mappingBundle!=null)types.verifyLotMaps(mappingBundle);
     var materialization=materialization(json,rawMaterialization,compositions,types);
     if(!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
         resolution.canonicalKeyProperty(),resolution.matchProperty()).anyMatch(v->v==null||v.isBlank()))
@@ -215,8 +220,34 @@ public class PublishedRuntimeConfiguration {
       if(comparators.get(rule.propertyIri())!=expected)throw new IllegalArgumentException("UDP_IDENTITY_DATATYPE_COMPARATOR_INVALID");
     }
   }
+  Profiles lotPublication(JsonNode pinned){
+    var scope=pinned.get("scope");
+    String ref=LotContract.str(scope,"bundleRef"),type=LotContract.str(scope,"typeCode");
+    String source=LotContract.str(scope,"sourceId");
+    var historical=verifiedPublication(ref,type,publication(ref));
+    var mapping=LotContract.decode(exchange(
+        "/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+escape(ref),null).body());
+    if(!pinned.equals(mapping) || !scope.get("bundleVersion").asText().equals(text(historical,"bundleVersion")))
+      throw invalid();
+    var activeEnvelope=read(exchange("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active",null));
+    if(!source.equals(activeEnvelope.get("sourceId")))throw invalid();
+    var active=resolve(ref,type,activeEnvelope,null,pinned);
+    if(!historical.equals(active.bundle()))throw invalid();
+    JsonNode pins=json.valueToTree(historical.get("semanticReferenceBindings"));
+    for(var mappingPin:pinned.get("valueMaps")){
+      int found=0;
+      for(var pin:pins){
+        if(!mappingPin.get("valueMapRef").equals(pin.get("valueMapRef")))continue;
+        for(String key:List.of("revisionId","definitionSha256","targetVocabulary","definition"))
+          if(!mappingPin.get(key).equals(pin.get(key)))throw invalid();
+        found++;
+      }
+      if(found!=1)throw invalid();
+    }
+    return active;
+  }
   HttpResponse<byte[]> exchange(String path,byte[] body){
-    boolean publication=path.startsWith("/api/onboarding/");
+    boolean publication=path.startsWith("/api/onboarding/") || path.startsWith("/api/internal/v1/onboarding/");
     boolean legacy=!publication && body==null;
     var route=publication ? GatewayReadPacing.Route.PUBLICATION : legacy ? GatewayReadPacing.Route.LEGACY : GatewayReadPacing.Route.BATCH;
     pacing.before(route,legacy ? limits.fallbackIntervalMs() : limits.gatewayIntervalMs());

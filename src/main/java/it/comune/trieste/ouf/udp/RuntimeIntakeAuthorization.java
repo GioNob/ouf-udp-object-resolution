@@ -23,7 +23,15 @@ public class RuntimeIntakeAuthorization {
     return require(request,"udp.candidate.write",source,run);
   }
   void admitOutcomes(HttpServletRequest request){
-    admit(request,"udp.candidate.write");
+    checkWorkload(request,"udp.candidate.write");
+  }
+  void admitIngestion(HttpServletRequest request,String capability){
+    checkWorkload(request,capability);
+    if(!OwnerAuthorization.bind(request).principal().scopes().contains(capability))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
+  }
+  private void checkWorkload(HttpServletRequest request,String capability){
+    admit(request,capability);
     if(ingestionWorkload.isBlank() || !ingestionWorkload.equals(OwnerAuthorization.bind(request).principal().servicePrincipalId()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
   }

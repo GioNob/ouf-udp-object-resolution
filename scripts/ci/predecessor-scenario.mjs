@@ -229,7 +229,7 @@ switch (phase) {
     break;
   case 'admit':
     state.admitted = await submit('return-api', 'third', 'return-row', 'return-row', apiOptions);
-    if (apiRowReturn) {
+    if (apiRowReturn || predecessorSchema === '46') {
       await waitProcessed(state.admitted);
       assert.equal((await api(handoffs + '/' + state.admitted.payload.handoffId)).outcome, 'APPLIED');
     } else {

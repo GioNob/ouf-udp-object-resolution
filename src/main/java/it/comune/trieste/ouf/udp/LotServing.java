@@ -1,0 +1,152 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.sql.Types;
+import java.util.*;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+
+/** Only the pointer-selected generation is addressable. Never expose instances to chat. */
+@Component
+@ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
+final class LotServing {
+  private final JdbcClient db;
+  LotServing(JdbcClient db){this.db=db;}
+
+  private static final String SELECT="""
+      select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
+        'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
+        body::text as lot_body,visible_hash,recorded_at,bundle_ref
+      from ouf_udp.lot_visible_object where tenant_id=:tenant
+      """;
+
+  Optional<Map<String,Object>> current(UUID id,ServingAuthorizationContext auth){
+    if(!"HUMAN".equals(auth.principalType()))return Optional.empty();
+    return db.sql(SELECT+" and urban_object_id=:id").param("tenant",auth.tenantId()).param("id",id)
+        .query().listOfRows().stream().findFirst();
+  }
+
+  List<Map<String,Object>> search(String type,UUID after,int limit,String publication,ServingAuthorizationContext auth){
+    if(!"HUMAN".equals(auth.principalType()))return List.of();
+    return db.sql(SELECT+"""
+         and canonical_type=:type and (cast(:publication as text) is null or bundle_ref=:publication)
+         and (cast(:after as uuid) is null or urban_object_id>:after)
+         order by urban_object_id limit :limit
+        """).param("tenant",auth.tenantId()).param("type",type).param("publication",publication,Types.VARCHAR)
+        .param("after",after,Types.OTHER).param("limit",limit).query().listOfRows();
+  }
+
+  private static boolean permits(Map<String,Object> row,ServingAuthorizationContext auth,String capability,
+                                 String kind,Object id,Map<String,String> scope){
+    var attributes=new HashMap<>(scope);
+    attributes.put("sourceRef",row.get("_policy_source").toString());
+    attributes.put("jobRef",row.get("_policy_job").toString());
+    JsonNode labels=read((String)row.get("lot_body")).get("labels");
+    if(labels.isEmpty())return false;
+    for(var label:labels)if(!auth.permits(capability,kind,id,str(label,"labelId"),attributes))return false;
+    return true;
+  }
+
+  Map<String,Object> project(Map<String,Object> row,String capability,ServingAuthorizationContext auth){
+    var id=row.get("urban_object_id");
+    var revision=row.get("current_revision_id");
+    if(!permits(row,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString())))return null;
+    var body=read((String)row.get("lot_body"));
+    var properties=new LinkedHashMap<String,Object>();
+    var datatypes=new LinkedHashMap<String,String>();
+    var entries=body.get("properties").fields();
+    while(entries.hasNext()){
+      var e=entries.next();
+      var attributes=Map.of("propertyIri",e.getKey(),"revisionRef",revision.toString());
+      if(!permits(row,auth,capability,"object",id,attributes))continue;
+      if(e.getValue().has("geoJson") && !permits(row,auth,"urban.geometry.read","object",id,attributes))continue;
+      properties.put(e.getKey(),JSON.convertValue(e.getValue(),Object.class));
+      datatypes.put(e.getKey(),str(body.get("datatypes"),e.getKey()));
+    }
+    var out=new LinkedHashMap<String,Object>();
+    out.put("urbanObjectId",id);
+    out.put("canonicalType",row.get("canonical_type"));
+    out.put("revision",row.get("revision"));
+    out.put("status","ACTIVE");
+    if(!capability.equals("urban.object.search"))out.put("revisionId",revision);
+    out.put("properties",properties);
+    out.put("propertyDatatypes",datatypes);
+    return out;
+  }
+
+  GovernedServingService.Page<Map<String,Object>> history(Map<String,Object> current,long before,
+      java.time.OffsetDateTime asOf,int size,ServingAuthorizationContext auth){
+    var rows=db.sql("""
+        select o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,g.seq as revision,
+          g.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
+        from ouf_udp.lot_object o join ouf_udp.lot_generation g using(visible_hash)
+        join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
+        join ouf_udp.lot_current live on live.partition_id=g.partition_id
+        where live.visible_hash=:h and p.enabled and not p.revoked and p.tenant_id=:t and c.bundle_ref=:bundle
+          and o.urban_object_id=:id and g.seq<:before
+          and (cast(:asOf as timestamptz) is null or g.recorded_at<=:asOf)
+        order by g.seq desc limit :limit
+        """).param("h",current.get("visible_hash")).param("t",auth.tenantId()).param("bundle",current.get("bundle_ref"))
+        .param("id",current.get("urban_object_id")).param("before",before).param("asOf",asOf,Types.TIMESTAMP_WITH_TIMEZONE)
+        .param("limit",size+1).query().listOfRows();
+    var items=new ArrayList<Map<String,Object>>();
+    for(var row:rows.subList(0,Math.min(size,rows.size()))){
+      var view=project(row,"urban.object.history.read",auth);
+      if(view==null)continue;
+      items.add(Map.of("revision_id",row.get("current_revision_id"),"revision_no",row.get("revision"),
+          "recorded_at",row.get("recorded_at"),"properties",view.get("properties"),"propertyDatatypes",view.get("propertyDatatypes")));
+    }
+    boolean partial=items.size()!=Math.min(rows.size(),size);
+    String next=!partial && rows.size()>size?cursor(items.getLast().get("revision_no")):null;
+    return new GovernedServingService.Page<>(items,next,partial);
+  }
+
+  List<Map<String,Object>> lineage(Map<String,Object> origin,String property,ServingAuthorizationContext auth){
+    String cap=property==null?"lineage.object.read":"lineage.property.read";
+    var object=read((String)origin.get("lot_body"));
+    var id=origin.get("urban_object_id");
+    var result=new ArrayList<Map<String,Object>>();
+    var values=object.get("properties").fieldNames();
+    while(values.hasNext() && result.size()<200){
+      String iri=values.next();
+      var scope=Map.of("propertyIri",iri);
+      if(property!=null && !property.equals(iri) || !permits(origin,auth,cap,"object",id,scope))continue;
+      result.add(Map.of("propertyIri",iri,"lineageRef",str(object,"lineageId"),"handoffRef",str(object,"handoffId")));
+    }
+    return result;
+  }
+
+  private static String cursor(Object id){
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(id.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  }
+
+  GovernedServingService.Page<Map<String,Object>> relationships(Map<String,Object> origin,boolean inbound,
+      UUID after,int size,ServingAuthorizationContext auth){
+    var id=origin.get("urban_object_id");
+    if(!permits(origin,auth,"urban.object.read","object",id,Map.of()))throw new SecurityException("UDP_AUTHORIZATION_DENIED");
+    String anchor=inbound?"target_object_id":"source_object_id";
+    var edges=db.sql("""
+        select e.relationship_id,e.source_object_id,e.relation_iri,e.target_object_id
+        from ouf_udp.lot_edge e join ouf_udp.lot_current g using(visible_hash)
+        where g.visible_hash=:h and g.tenant_id=:tenant and e.%s=:id
+          and (cast(:after as uuid) is null or e.relationship_id>:after)
+        order by e.relationship_id limit :lim
+        """.formatted(anchor)).param("h",origin.get("visible_hash")).param("tenant",auth.tenantId())
+        .param("id",id).param("after",after,Types.OTHER).param("lim",size+1).query().listOfRows();
+    boolean more=edges.size()>size;
+    var visible=new ArrayList<Map<String,Object>>();
+    for(var edge:edges.subList(0,Math.min(size,edges.size()))){
+      var other=edge.get(inbound?"source_object_id":"target_object_id");
+      var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
+          "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
+      if(permits(origin,auth,"urban.object.read","object",other,Map.of())
+          && permits(origin,auth,"urban.relationship.read","relationship",edge.get("relationship_id"),scope))
+        visible.add(edge);
+    }
+    boolean partial=visible.size()!=Math.min(size,edges.size());
+    String next=more&&!partial?cursor(visible.getLast().get("relationship_id")):null;
+    return new GovernedServingService.Page<>(visible,next,partial);
+  }
+}

@@ -1,0 +1,128 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.authorization.TestAuthorization;
+import java.io.IOException;
+import java.util.*;
+import org.junit.jupiter.api.*;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.web.server.ResponseStatusException;
+
+class LotContractTest {
+  private static LotContract contract;
+  private static JsonNode load(String path){
+    try(var file=LotContractTest.class.getResourceAsStream(path)){
+      return decode(Objects.requireNonNull(file).readAllBytes());
+    }catch(IOException failure){throw new AssertionError(failure);}
+  }
+  static ObjectNode vector(String name){
+    String f=name+".json";
+    var result=load("/deferred/"+f);
+    assertThat(hash(result)).isEqualTo(load("/deferred/impronte.json").get(f).asText());
+    return (ObjectNode)result;
+  }
+  @BeforeAll static void verifyFixtures() throws Exception {
+    contract=new LotContract(new FrozenContractValidator(JSON));
+    for(String name:List.of("mapping-bundle","lot-outcome")){
+      String f="ouf."+name+".v1.schema.json";
+      assertThat(hash(load("/contracts/deferred/"+f))).isEqualTo(load("/deferred/impronte.json").get(f).asText());
+    }
+    vector("intento");
+    vector("catalogo");
+    var basis=vector("casi-riferimento/attesa").get("model");
+    var b=vector("esempi/bundle-attesa");
+    assertThat(b.at("/model/approval")).isEqualTo(basis.at("/result/approval"));
+    assertThat(unsigned(basis,"result")).isEqualTo(b.at("/model/binding/basisHash").asText());
+  }
+
+  @Test void exactVectorsAndNonInterchangeableBranches(){
+    var b=vector("esempi/bundle-attesa");
+    for(String name:List.of("esito","esito-bloccato","esito-list_changed","esito-list_missing")){
+      var event=vector("esempi/"+name);
+      contract.envelope(event,false);
+      contract.binding(b,event.get("lot"));
+      report(b,event);
+      assertThatThrownBy(()->contract.envelope(event,true)).isInstanceOf(RuntimeException.class);
+    }
+    for(String name:List.of("esito","esito-bloccato")){
+      var event=vector("esempi/"+name);
+      var lot=vector(name.equals("esito")?"lotto-sintetico":"lotto-duplicato");
+      assertThat(hash(lot.get("manifest"))).isEqualTo(str(event,"handoffsHash"));
+      var expected=new ArrayList<String>();
+      for(var row:lot.get("records"))for(var projection:b.get("projections"))expected.add(hash(List.of(row,projection)));
+      for(var item:lot.get("manifest"))assertThat(expected.remove(str(item,"payloadHash"))).isTrue();
+      assertThat(expected).isEmpty();
+    }
+    for(String name:List.of("liste","decimali","esclusione")){
+      var csv=vector("esempi/bundle-"+name);
+      var lot=JSON.createObjectNode();
+      lot.set("scope",csv.get("scope"));
+      lot.set("revision",csv.at("/model/revision"));
+      lot.set("bundleHash",csv.get("bundleHash"));
+      contract.binding(csv,lot);
+      if(name.equals("esclusione"))
+        assertThatThrownBy(()->contract.binding(vector("esempi/no-proiezione"),lot)).isInstanceOf(RuntimeException.class);
+    }
+  }
+
+  @Test void rejectDriftAndFalsePositiveReports(){
+    var b=vector("esempi/bundle-attesa");
+    for(String name:List.of("no-lotto","no-incompleto","no-falso-ok","no-distribuzione","no-originale")){
+      var event=vector("esempi/"+name);
+      assertThatThrownBy(()->{
+        contract.envelope(event,false);
+        contract.binding(b,event.get("lot"));
+        report(b,event);
+      }).as(name).isInstanceOf(RuntimeException.class);
+    }
+    var lot=vector("esempi/esito").get("lot");
+    for(String name:List.of("no-etichetta","no-hash","no-policy")){
+      var invalid=vector("esempi/"+name);
+      assertThatThrownBy(()->contract.binding(invalid,lot)).isInstanceOf(RuntimeException.class);
+    }
+    for(String bad:List.of("{\"x\":1,\"x\":2}","1.5","9007199254740992","\"\\ud800\"","{} {}"))
+      assertThatThrownBy(()->read(bad)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void lateCanonicalKeyRequiresUniqueScopedTarget(){
+    var k=new LotGraph.Key("a","b","scope",List.of(read("\"01\"")));
+    var other=new LotGraph.Key("a","b","elsewhere",k.parts());
+    var candidates=new HashMap<LotGraph.Key,Set<UUID>>();
+    candidates.put(other,Set.of(UUID.randomUUID()));
+    assertThatThrownBy(()->LotGraph.resolve(candidates,k)).hasMessage("NO_MATCH");
+    UUID id=UUID.randomUUID();
+    candidates.put(k,Set.of(id));
+    assertThat(LotGraph.resolve(candidates,k)).isEqualTo(id);
+    candidates.put(k,Set.of(id,UUID.randomUUID()));
+    assertThatThrownBy(()->LotGraph.resolve(candidates,k)).hasMessage("MULTIPLE_MATCHES");
+  }
+
+  @Test void offMeansNoIntakeOrWorker(){
+    try(var context=new AnnotationConfigApplicationContext()){
+      context.register(LotApi.class,LotContract.class,LotIntake.class,LotPromotion.class,LotServing.class);
+      context.refresh();
+      for(var type:List.of(LotApi.class,LotContract.class,LotIntake.class,LotPromotion.class,LotServing.class))
+        assertThat(context.getBeanNamesForType(type)).isEmpty();
+    }
+  }
+
+  @Test void workloadScopeAndTenantBeforeStorage() throws Exception {
+    var store=mock(LotIntake.class);
+    var api=new LotApi(new RuntimeIntakeAuthorization("tenant-a","ingestion"),store,contract);
+    byte[] body=JSON.writeValueAsBytes(vector("esempi/esito"));
+    for(String client:List.of("other","ingestion")){
+      for(String scope:List.of("udp.candidate.write",LotApi.WRITE)){
+        var request=new MockHttpServletRequest();
+        TestAuthorization.bind(request,client,"SERVICE",Set.of(scope));
+        assertThatThrownBy(()->api.outcome(body,request)).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(()->api.handoff(body,request)).isInstanceOf(ResponseStatusException.class);
+      }
+    }
+    verifyNoInteractions(store);
+  }
+}

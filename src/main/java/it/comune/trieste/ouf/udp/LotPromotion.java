@@ -1,0 +1,301 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.LotIntake.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@Component
+@ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
+final class LotPromotion {
+  private final JdbcClient db;
+  private final TransactionTemplate tx;
+  private final LotContract contract;
+  private final PublishedRuntimeConfiguration publications;
+  private final HandoffIntakeService intake;
+  private final CanonicalMaterializer types;
+
+  LotPromotion(JdbcClient db,TransactionTemplate tx,LotContract contract,PublishedRuntimeConfiguration publications,
+               HandoffIntakeService intake,CanonicalMaterializer types){
+    this.db=db;
+    this.tx=tx;
+    this.contract=contract;
+    this.publications=publications;
+    this.intake=intake;
+    this.types=types;
+  }
+
+  record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event){}
+  record Prepared(JsonNode document,List<LotGraph.Contribution> items){}
+
+  @Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}",
+             initialDelayString="${ouf.udp.execution.initial-delay-ms:1000}")
+  public void tick(){
+    var claim=claim();
+    if(claim==null)return;
+    try{
+      var prepared=prepare(claim);
+      tx.executeWithoutResult(status->publish(claim,prepared));
+    }catch(PublicationAccessFailure failure){
+      if(failure.retryable())pause(claim,failure);
+      else stop(claim,failure.getMessage());
+    }catch(LotGraph.Unresolved relation){
+      if("NO_MATCH".equals(relation.getMessage())){
+        db.sql("""
+            update ouf_udp.lot_candidate set state='WAITING',reason='NO_MATCH'
+            where id=:id and state='READY' and fence=:f and due>clock_timestamp()
+            """).param("id",claim.scope().id()).param("f",claim.fence()).update();
+      }else stop(claim,relation.getMessage());
+    }catch(RuntimeException invalid){
+      stop(claim,"UDP_LOT_PROOF_FAILED");
+    }
+  }
+
+  Claim claim(){
+    db.sql("""
+        update ouf_udp.lot_candidate c set state='HELD',fence=fence+1,
+          reason=case when p.revoked or not p.enabled then 'REVOKED' else 'EXHAUSTED' end
+        from ouf_udp.lot_profile p where p.bundle_ref=c.bundle_ref and c.state in ('WAITING','READY')
+          and (c.deadline<=clock_timestamp() or (c.attempts>=128 and c.due<=clock_timestamp())
+               or not p.enabled or p.revoked)
+        """).update();
+    return db.sql("""
+        with work as (
+          select c.id,p.bundle from ouf_udp.lot_candidate c
+          join ouf_udp.lot_profile p using(bundle_ref)
+          join ouf_udp.lot_partition s on s.id=c.partition_id
+          where c.state='READY' and c.due<=clock_timestamp() and c.deadline>clock_timestamp()
+            and c.attempts<128 and p.enabled and not p.revoked
+            and (c.lot->>'sequenceNo')::bigint<=s.seq+1
+          order by c.due,c.id limit 1 for update of c skip locked
+        )
+        update ouf_udp.lot_candidate c set fence=fence+1,attempts=attempts+1,
+            due=clock_timestamp()+interval '5 minutes',reason='VERIFYING'
+          from work where c.id=work.id
+          returning c.fence,c.attempts,work.bundle::text,c.outcome::text
+        """).query((rs,i)->{
+          var event=read(rs.getString(4));
+          return new Claim(Scope.of(event.get("lot")),rs.getLong(1),rs.getInt(2),read(rs.getString(3)),event);
+        }).optional().orElse(null);
+  }
+
+  Prepared prepare(Claim claim){
+    var b=claim.bundle();
+    var event=claim.event();
+    contract.binding(b,event.get("lot"));
+    contract.envelope(event,false);
+    report(b,event);
+    var profiles=publications.lotPublication(b);
+    var rules=new HashMap<String,UdpPorts.PropertyRule>();
+    for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
+    for(var leaf:b.get("include")){
+      var rule=rules.get(str(leaf.get("target"),"propertyIri"));
+      check(rule!=null && rule.reconciliation()==null && rule.accessLabel().equals(str(leaf,"dataAccessLabel"))
+          && rule.authorityOrder().contains(claim.scope().source()));
+    }
+    JsonNode policies=JSON.valueToTree(profiles.bundle().get("dataAccessPolicies"));
+    var edgeLabels=new HashSet<String>();
+    for(var node:b.get("nodes"))for(var hop:node.get("path")){
+      String label=null;
+      for(var policy:policies){
+        if(!"RELATIONSHIP".equals(policy.path("scope").asText())
+            || !hop.get("propertyIri").equals(policy.get("target")))continue;
+        check(label==null);
+        label=str(policy,"label");
+      }
+      check(label!=null && Set.of("OPEN","ANONYMOUS").contains(label));
+      edgeLabels.add(label);
+    }
+    var items=new ArrayList<LotGraph.Contribution>();
+    var manifest=new ArrayList<JsonNode>();
+    var rows=db.sql("""
+        select item::text,payload::text,urban_id,raw_id from ouf_udp.lot_delivery where candidate_id=:id
+        """).param("id",claim.scope().id()).query().listOfRows();
+    long rawBytes=0;
+    for(var row:rows){
+      var item=read((String)row.get("item"));
+      var p=read((String)row.get("payload"));
+      check(hash(p).equals(str(item,"payloadHash")));
+      manifest.add(item);
+      LotContract.payload(b,p);
+      check(index(p.get("dataAccessLabels"),"labelId").keySet().containsAll(edgeLabels));
+      PublishedRuntimeConfiguration.verifyExecutionRefs(profiles.bundle(),map(p.get("contractRefs")));
+      var payload=map(p);
+      RowPropertyProvenance.verify(payload,profiles.bundle());
+      var source=map(p.get("sourceIdentity"));
+      var raw=intake.sourceRaw(payload,source);
+      check(raw.id().equals(row.get("raw_id")) && Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
+      rawBytes=Math.addExact(rawBytes,raw.size());
+      check(rawBytes<=67108864L);
+      var record=intake.readRaw(raw,intake.compactedSegment(raw));
+      if(p.has("apiObservation")){
+        ApiConflictOccurrences.verifyItem(record,source,ApiObservation.parse(payload),raw);
+        record=record.path("properties");
+      }
+      if("UPSERT".equals(str(p,"operation"))){
+        for(var e:map(p.get("canonicalPayload")).entrySet()){
+          var rule=rules.get(e.getKey());
+          check(rule!=null && rule.canonicalType()!=null);
+          types.validate(rule,e.getValue());
+        }
+      }
+      items.add(new LotGraph.Contribution((UUID)row.get("urban_id"),p,record));
+    }
+    manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
+    check(hash(manifest).equals(str(event,"handoffsHash")));
+    items.sort(Comparator.comparing(LotGraph.Contribution::handoff));
+    var base=db.sql("""
+        select g.document::text from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        where g.partition_id=:p and g.visible_hash=:h and c.bundle_ref=:ref
+        """).param("p",claim.scope().partition()).param("h",event.at("/lot/baseVisibleHash").textValue(),java.sql.Types.VARCHAR)
+        .param("ref",claim.scope().ref()).query(String.class).optional().map(LotContract::read).orElseGet(JSON::createObjectNode);
+    var graph=new LotGraph(b,event,base);
+    items.replaceAll(graph::reconcile);
+    var document=graph.build(items);
+    var datatypes=document.putObject("datatypes");
+    rules.forEach((iri,rule)->datatypes.put(iri,rule.datatype()));
+    // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
+    check(publications.resolveActiveForSource(claim.scope().ref(),str(b.get("scope"),"typeCode"),
+        claim.scope().source()).bundle().equals(profiles.bundle()));
+    return new Prepared(document,items);
+  }
+
+  void publish(Claim claim,Prepared prepared){
+    var key=claim.scope();
+    var event=claim.event();
+    ApiQuarantineService.lockSource(db,key.tenant(),key.source());
+    var locked=db.sql("""
+        select s.seq,s.visible_hash from ouf_udp.lot_candidate c
+          join ouf_udp.lot_partition s on s.id=c.partition_id join ouf_udp.lot_profile p using(bundle_ref)
+        where c.id=:id and c.state='READY' and c.fence=:f and c.due>clock_timestamp()
+          and c.deadline>clock_timestamp() and p.enabled and not p.revoked
+          and p.bundle=cast(:b as jsonb) and c.outcome=cast(:e as jsonb)
+        for update of c,s,p
+        """).param("id",key.id()).param("f",claim.fence()).param("b",claim.bundle().toString())
+        .param("e",event.toString()).query().listOfRows();
+    if(locked.isEmpty())return;
+    check(prepared.items().size()==event.get("handoffCount").longValue());
+    var authorized=db.sql("""
+        select l.lake_object_id from ouf_udp.lake_object l
+        join ouf_udp.lot_delivery d on d.raw_id=l.lake_object_id
+        where d.candidate_id=:id and l.state in ('VERIFIED','COMPACTED')
+          and l.tenant_id=:tenant and l.source_id=:source and l.tier='RAW'
+          and l.type_code=d.item->>'typeCode'
+        order by l.lake_object_id for share of l
+        """).param("id",key.id()).param("tenant",key.tenant()).param("source",key.source()).query(UUID.class).list();
+    check(authorized.size()==prepared.items().size());
+    var state=locked.getFirst();
+    long seq=event.at("/lot/sequenceNo").longValue();
+    if(seq!=(Long)state.get("seq")+1 || !Objects.equals(state.get("visible_hash"),event.at("/lot/baseVisibleHash").textValue())){
+      hold(db,key.id(),"STALE_BASE");
+      return;
+    }
+    boolean forbidden=db.sql("""
+        select exists(select from ouf_udp.lot_tombstone t where t.partition_id=:p and
+          (t.seq>:seq or exists(select from ouf_udp.lot_delivery d where d.candidate_id=:id
+            and d.item->>'typeCode'=t.type_code and d.item->>'sourceObjectId'=t.object_id
+            and d.payload->>'operation'='UPSERT')))
+        or exists(select from ouf_udp.lot_delivery d join ouf_udp.lake_object l on l.lake_object_id=d.raw_id
+            where d.candidate_id=:id and l.state not in ('VERIFIED','COMPACTED'))
+        """).param("p",key.partition()).param("seq",seq).param("id",key.id()).query(Boolean.class).single();
+    if(forbidden){hold(db,key.id(),"RETIRED_OR_REVOKED");return;}
+    check(!db.sql("select exists(select from ouf_udp.api_source_block where tenant_id=:t and source_id=:s)")
+        .param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
+    if(state.get("visible_hash")!=null && !db.sql("""
+        select exists(select from ouf_udp.lot_current where partition_id=:p and visible_hash=:h)
+        """).param("p",key.partition()).param("h",state.get("visible_hash")).query(Boolean.class).single()){
+      // A deny caused by this very lot may be lifted only after rebuilding without the retired bindings.
+      check(db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
+          .param("p",key.partition()).param("n",seq).query(Boolean.class).single());
+    }
+    String visible=hash(List.of("visible",str(event,"outcomeHash")));
+    db.sql("""
+        insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
+        values(:h,:id,:p,:seq,cast(:doc as jsonb))
+        """).param("h",visible).param("id",key.id()).param("p",key.partition()).param("seq",seq)
+        .param("doc",prepared.document().toString()).update();
+    int objectCount=db.sql("""
+        insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
+        select g.visible_hash,o.key::uuid,o.value->>'classIri',
+          o.value||jsonb_build_object('datatypes',g.document->'datatypes')
+        from ouf_udp.lot_generation g cross join lateral jsonb_each(g.document->'objects') o
+        where g.visible_hash=:h
+        """).param("h",visible).update();
+    int edgeCount=db.sql("""
+        insert into ouf_udp.lot_edge(visible_hash,source_object_id,relation_iri,target_object_id)
+        select g.visible_hash,(e->>0)::uuid,e->>1,(e->>2)::uuid
+        from ouf_udp.lot_generation g cross join lateral jsonb_array_elements(g.document->'edges') e
+        where g.visible_hash=:h
+        """).param("h",visible).update();
+    check(objectCount==prepared.document().get("objects").size() && edgeCount==prepared.document().get("edges").size());
+    for(var item:prepared.items())if(item.payload().has("apiObservation"))finish(key,item);
+    db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,denied=false where id=:p")
+        .param("n",seq).param("h",visible).param("p",key.partition()).update();
+    check(db.sql("""
+        update ouf_udp.lot_candidate set state='PROMOTED',reason=null where id=:id and fence=:f
+          and due>clock_timestamp() and deadline>clock_timestamp()
+        """).param("id",key.id()).param("f",claim.fence()).update()==1);
+  }
+
+  private void finish(Scope key,LotGraph.Contribution item){
+    var observation=ApiObservation.parse(map(item.payload()));
+    String epoch=ApiQuarantineService.currentEpoch(db,key.tenant(),key.source());
+    check(epoch==null || epoch.equals(observation.epoch()));
+    check(!db.sql("select "+ApiConflictOccurrences.BLOCKED_BY_OCCURRENCE.formatted(":t",":s",":h"))
+        .param("t",key.tenant()).param("s",key.source()).param("h",item.handoff()).query(Boolean.class).single());
+    var prior=db.sql("""
+        select d.payload::text,f.urban_object_id from ouf_udp.lot_final f
+          join ouf_udp.lot_delivery d using(handoff_id)
+        where f.tenant_id=:t and f.source_id=:s and f.source_object_id=:o and d.item->>'typeCode'=:type
+        order by position desc limit 1
+        """).param("t",key.tenant()).param("s",key.source()).param("o",item.sourceObject()).param("type",item.type())
+        .query().listOfRows();
+    ApiObservation.State state=null;
+    boolean same=false,republished=false;
+    if(!prior.isEmpty()){
+      var previous=prior.getFirst();
+      var old=ApiObservation.parse(map(read((String)previous.get("payload"))));
+      check(Objects.equals(old.epoch(),observation.epoch()) && old.revision()<=observation.revision());
+      if(old.revision()==observation.revision()){
+        check(old.hash().equals(observation.hash()) && old.operation().equals(observation.operation()));
+        republished=!old.rendering().equals(observation.rendering());
+        same=!republished && Objects.equals(old.generation(),observation.generation());
+      }
+      state=new ApiObservation.State(old.revision(),"TOMBSTONE".equals(old.operation())?"EVENT":null,
+          old.generation(),null,(UUID)previous.get("urban_object_id"));
+    }
+    var result=observation.decide(state,same,false,republished);
+    check(result!=ApiObservation.Outcome.SUPERSEDED && result!=ApiObservation.Outcome.CONFLICT);
+    db.sql("""
+        insert into ouf_udp.lot_final(handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id)
+        values(:h,:t,:s,:run,:o,:r,:outcome,cast(:urban as uuid))
+        """).param("h",item.handoff()).param("t",key.tenant()).param("s",key.source())
+        .param("run",str(item.payload(),"ingestionRunId")).param("o",item.sourceObject()).param("r",observation.revision())
+        .param("outcome",result.name()).param("urban",item.deleted()?null:item.urban().toString(),java.sql.Types.VARCHAR).update();
+  }
+
+  private void pause(Claim claim,PublicationAccessFailure failure){
+    long base=new long[]{5,15,60,300,900}[Math.min(4,claim.attempt()-1)];
+    var after=Instant.now().plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
+    if(failure.retryNotBefore()!=null && after.isBefore(failure.retryNotBefore()))after=failure.retryNotBefore();
+    db.sql("""
+        update ouf_udp.lot_candidate set due=:due,
+          state=case when attempts>=128 or :due>=deadline then 'HELD' else 'READY' end,
+          reason=case when attempts>=128 or :due>=deadline then 'EXHAUSTED' else 'PUBLICATION_UNAVAILABLE' end
+        where id=:id and state='READY' and fence=:f and due>clock_timestamp()
+        """).param("due",after.atOffset(ZoneOffset.UTC)).param("id",claim.scope().id()).param("f",claim.fence()).update();
+  }
+  private void stop(Claim claim,String reason){
+    db.sql("""
+        update ouf_udp.lot_candidate set state='HELD',reason=:r where id=:id and state='READY'
+          and fence=:f and due>clock_timestamp()
+        """).param("r",reason).param("id",claim.scope().id()).param("f",claim.fence()).update();
+  }
+}
