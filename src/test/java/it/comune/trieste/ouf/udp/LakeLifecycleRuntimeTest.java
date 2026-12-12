@@ -225,6 +225,12 @@ class LakeLifecycleRuntimeTest {
     assertThat(lake.verifyCompacted(catalog.get(b.id()))).isEqualTo(segment);
     assertThat(lake.proveRaw(b.id(),b.tenant(),b.source(),b.type(),b.hash()).state()).isEqualTo("COMPACTED");
     assertThat(catalog.get(b.id()).state()).isEqualTo("COMPACTED");
+    var shifted=new LakeCatalogRepository.Segment(segment.pack(),segment.locator(),segment.hash(),segment.packSize(),
+        segment.offset()-1,segment.length(),segment.state(),segment.catalogLocator());
+    assertThatThrownBy(()->lake.readSourceRaw(catalog.get(b.id()),shifted)).hasMessage("UDP_LAKE_CHECKSUM_MISMATCH");
+    var outside=new LakeCatalogRepository.Segment(segment.pack(),segment.locator(),segment.hash(),segment.packSize(),
+        -1,segment.length(),segment.state(),segment.catalogLocator());
+    assertThatThrownBy(()->lake.readSourceRaw(catalog.get(b.id()),outside)).hasMessage("UDP_LAKE_MANIFEST_UNVERIFIED");
     storage.corrupt(segment.locator());
     assertThatThrownBy(()->lake.verifyCompacted(catalog.get(b.id()))).hasMessage("UDP_LAKE_CHECKSUM_MISMATCH");
   }
@@ -256,6 +262,13 @@ class LakeLifecycleRuntimeTest {
     var receipt=http.perform(post(url).header(header,version).contentType("application/json").content(body.toString()))
         .andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray();
     var proof=LotContract.decode(receipt);
+    for(boolean v2:List.of(false,true)){
+      var replay=post(url).contentType("application/json").content(body.toString());
+      if(v2)replay.header(header,version);
+      var result=http.perform(replay).andExpect(status().isCreated()).andReturn().getResponse();
+      assertThat(LotContract.decode(result.getContentAsByteArray())).isEqualTo(v2?proof:v1);
+    }
+    assertThat(storage.puts.get()).isOne();
     assertThat(LotIntake.map(proof)).containsExactlyInAnyOrderEntriesOf(Map.of("objectRef",v1.get("objectRef").asText(),
         "contentHash",digest,"durable",true,"typeCode","TYPE","state","VERIFIED"));
     var dir=java.nio.file.Files.createDirectories(java.nio.file.Path.of("target","lot-exchange"));

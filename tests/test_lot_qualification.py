@@ -1,14 +1,33 @@
 """Integrity checks and inventory only. Runtime observations come exclusively from JUnit."""
+import base64
 import csv
 import hashlib
 import io
+import os
+from pathlib import Path
 import unittest
 import zlib
 
 from test_deferred_vectors import ROOT, digest, read
 
 CORPUS = ROOT / "src/test/resources/giro25"
-EXCHANGE = ROOT / "src/test/resources/lot-control.json"
+EXCHANGE = Path(os.environ.get("OUF_LOT_VECTORS", ROOT / "src/test/resources/exchange"))
+PINS = {
+    "withdrawals": "1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6",
+    "lot-control": "edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
+    "row-model-exchange": "f440f6ce332e1e01ef1e725a4210518ddba0c3c17d5b1df54456fe500666267d",
+    "ths-api": "7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6"
+}
+
+
+def exchange():
+    docs = {}
+    for name, pin in PINS.items():
+        doc = read(EXCHANGE / (name + ".json"))
+        if digest(doc) != "sha256:" + pin:
+            raise ValueError("EXCHANGE_HASH_" + name)
+        docs[name] = doc
+    return docs
 
 
 def originals():
@@ -77,10 +96,24 @@ class Qualification(unittest.TestCase):
         self.assertEqual(digest(["PROPOSE", intent["propose"]]), intent["reconcile"]["requestHash"])
 
     def test_exchange(self):
-        proof = read(EXCHANGE)
-        self.assertEqual(digest(proof), "sha256:fd218e121539556f8963e1216651fa021bcca10628391b93243bfa116ce5610b")
-        case = read(CORPUS / "v2/casi-riferimento/liste.json")
-        rows = list(csv.DictReader(io.StringIO(case["input"]["csv"]), delimiter=";"))
+        docs = exchange()
+        proof = docs["lot-control"]
+        streams = docs["withdrawals"]
+        archive = docs["ths-api"]
+        archive["evidence"].pop("attestations")
+        grant = streams["ingestionCheck"]["grant"]
+        self.assertEqual(digest(archive), grant["candidateHash"])
+        self.assertEqual(digest(archive["evidence"]), grant["evidenceHash"])
+        install = docs["row-model-exchange"]["installation"]
+        archive["evidence"]["attestations"] = install["attestations"]
+        self.assertEqual(digest(dict(install["fields"], candidate=archive)), install["bodyHash"])
+        for case in proof["resolution"]["decisions"]:
+            body = case["body"].copy()
+            self.assertEqual(digest(body), case["ack"]["bodyHash"])
+            del body["eventId"]
+            self.assertEqual(digest(body), case["audit"]["evidence_hash"])
+        self.assertEqual("sha256:" + hashlib.sha256(proof["csvUtf8"].encode()).hexdigest(), proof["asset"]["fileHash"])
+        rows = list(csv.DictReader(io.StringIO(proof["csvUtf8"]), delimiter=";"))
         self.assertEqual(list(map(digest, rows)), proof["asset"]["rowHashes"])
         self.assertNotEqual(list(map(digest, reversed(rows))), proof["asset"]["rowHashes"])
         for item in [*proof["csvRows"], proof["apiChild"]]:
@@ -88,13 +121,31 @@ class Qualification(unittest.TestCase):
             row = digest([item["lot"], item["unitProfileRef"], at["group"], at["ordinal"]])
             self.assertEqual(row, item["rowRef"])
             self.assertEqual(digest([row, at["node"], at["step"], at["indices"]]), item["sourceObjectId"])
-        for event in proof["withdrawals"]:
+        for event in streams["withdrawals"] + streams["decisions"]:
             self.assertEqual(digest(event["body"]), event["bodyHash"])
-        self.assertEqual([x["body"]["sourceSequence"] for x in proof["withdrawals"]], [1, 2])
+        self.assertEqual([x["body"]["sequence"] for x in streams["withdrawals"]], [1, 2])
+
+    def test_pack_and_segment_are_independent(self):
+        raw = exchange()["lot-control"]["raw"]
+        proof = raw["packProof"]
+        pack = base64.b64decode(proof["packBase64"], validate=True)
+        start, size = proof["offset"], proof["length"]
+        self.assertEqual(len(pack), proof["packSize"])
+        self.assertGreaterEqual(start, 0)
+        self.assertLessEqual(start + size, len(pack))
+        self.assertEqual(pack[start:start + size], base64.b64decode(raw["request"]["contentBase64"], validate=True))
+        self.assertEqual("sha256:" + hashlib.sha256(pack).hexdigest(), proof["packHash"])
+        self.assertEqual("sha256:" + hashlib.sha256(pack[start:start + size]).hexdigest(), proof["segmentHash"])
+        self.assertNotEqual(hashlib.sha256(pack[start - 1:start - 1 + size]).digest(),
+                            hashlib.sha256(pack[start:start + size]).digest())
 
     def test_control_migration(self):
         sql = ROOT / "src/main/resources/db/lot/V49__lot_control.sql"
         self.assertEqual(zlib.crc32(b"".join(sql.read_bytes().splitlines())), 989364107)
+
+        migration = sql.with_name("V50__lot_exchange.sql")
+        checksum = zlib.crc32(b"".join(migration.read_bytes().splitlines()))
+        self.assertEqual(int.from_bytes(checksum.to_bytes(4, "big"), "big", signed=True), -1402417124)
 
     def test_matrix(self):
         self.assertEqual((ROOT / "docs/LOT_MATRIX.md").read_text(encoding="utf-8"), "\n".join(matrix()) + "\n")

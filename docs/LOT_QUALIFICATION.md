@@ -1,13 +1,19 @@
-# UDP · Sprint 05 / 35 · qualifica offline
+# UDP · Sprint 05 / 43 · qualifica offline
 
-**Esito parziale. Profilo spento.** Base `4134e1ec46bde4af170b8950279e5a32efd44c2f`.
+**Esito parziale. Profilo spento.** Base `27c6606`.
 Nessuna prova sul sito, attestazione di rollback o autorizzazione di apertura.
 [Inventario e scarti](LOT_MATRIX.md) e [registro D-065](CONFIGURATION_REGISTER.md).
 
-## Raccordo privato proposto per 32, 34, 36 e 37
+## Scambi della decisione 40
 
-Congelare con le controparti [lo stesso vettore](../src/test/resources/lot-control.json)
-prima dell'integrazione. Questi nomi e la forma dell'audit richiedono conferma.
+Le [quattro fixture sintetiche](../src/test/resources/exchange/) sono copie di
+test. Per ripetere la verifica su un altro export impostare
+`OUF_LOT_VECTORS=<directory-vettori>` e lanciare la suite Python riportata sotto.
+Prima di importare una nuova copia verificare tutti i pin in
+`tests/test_lot_qualification.py`. I test Java usano la stessa variabile.
+Il runtime non consulta le fixture. Il precedente lot-control.json rimane
+congelato e non definisce i nuovi canali.
+
 Gateway privato, certificato client validato dal listener, token SERVICE con
 issuer e audience dell'installazione, client separati e grant IAM sulla fonte.
 Nessuna discovery pubblica. Il servizio verifica il certificato presente e valido
@@ -24,33 +30,53 @@ sono a scadenza e i buchi osservati chiudono la lettura.
   La verifica rilegge catalogo e byte, anche su deduplica. Per COMPACTED
   verifica pack e segmento. La policy di scrittura storica può creare una
   nuova copia VERIFIED di una precedente COMPACTED.
-* `POST /api/internal/v1/udp/lot-control/{producer}/{kind}` è JSON chiuso,
-  senza query, fino a 2 MiB. Scope `ouf.udp.lot.<producer minuscolo>.<kind>`.
-  Produttore e azione sono vincolati nel percorso. Corpo comune con
-  `eventId,tenant,sourceId,bundleRef`. Un solo `Idempotency-Key` uguale a
-  eventId UUID. ACK HTTP 200 dopo commit con `eventId,bodyHash,receiptRef,duplicate`,
-  H del corpo intero. Il destinatario è UDP. Ripetizione identica conserva
-  la ricevuta, collisione 409 con diniego persistito. L'ACK di installazione
-  riguarda la presa in carico. L'esito del job deve essere INSTALLED.
-* ONBOARDING/withdrawal aggiunge `sourceSequence,versionId,effectiveAt`.
-  Il primo è un intero da 1 per tenant e fonte attraverso i bundle. Il
-  secondo è un UUID opaco. Il diniego è conservativo già alla ricezione
-  anche per decorrenza futura. Un buco blocca la fonte fino al completamento,
-  il bundle ritirato rimane negato. Un conflitto di sequenza richiede intervento.
-* ONBOARDING/authority e AUTHORIZATION/authority aggiungono
-  `sequence,version,configRevision,effectiveAt,freshUntil,denied,withdrawalHead`.
-  Sequenza da 1 e versione strettamente crescente per produttore, tenant,
-  fonte e bundle. V48 conserva configRevision nel campo storico version.
-  V49 registra separatamente i due contatori e la testa V61 nota, non decrescente
-  (zero se ignota). Le due autorità devono risultare complete e correnti.
-  Limite locale della prova positiva 24 ore. Un diniego resta tale anche con
-  nuovi assensi. Testare rinnovi tempestivi e orologi con i produttori.
+* `POST /api/internal/v1/udp/row-model/{producer}/{kind}` riceve
+  `onboarding/withdrawals`, `onboarding/decisions` e `authorization/decisions`.
+  Scope `ouf.udp.{producer}.{kind}.write`. Per `/api/internal/v1/udp/lot-control/`
+  rimangono `ONBOARDING/install` e `AUTHORIZATION/decision` con
+  `ouf.udp.lot.<produttore minuscolo>.<azione>`. Limite 64 KiB, 2 MiB per install.
+  JSON chiuso e senza query. Unico Idempotency-Key uguale a eventId UUID.
+  Dopo commit, ACK 200 con eventId, bodyHash, receiptRef e duplicate.
+  Collisione 409. La ricevuta del job conferma soltanto la presa in carico.
+* I cinque POST con suffisso `/lookup` accettano fino a 4 KiB con i soli
+  eventId, bodyHash, tenant e sourceId. Stessi grant, chiave e blocchi di
+  evento e fonte. Il replay restituisce lo stesso riferimento con duplicate
+  vero. Per decision si rivaluta il run persistito. Senza record serve un
+  grant sulla fonte senza restrizione di run. Solo ABSENT 200 esatto consente
+  il reinvio a parità di autorità. Un assenso superato si riconcilia senza
+  ritrasmetterlo. Non inferire assenza da timeout, revoche o altri errori.
+* V61 aggiunge sequence, version UUID ed effectiveAt a eventId, tenant,
+  sourceId e bundleRef. Sequenza da 1 per fonte attraverso i bundle,
+  ritiro immediato e persistente anche se datato nel futuro.
+* V62 conserva il corpo UTF-8 e la stringa scope nel registro lot_v62.
+  PUBLISH di O e MAPPING_READ di Authorization per il lettore U alimentano
+  V49 con sequence e authorityVersion e V48 con configRevision e !allowed.
+  Il lettore I ha una ricevuta indipendente. Il vincolo V49 di unicità per
+  bundle resta intatto. Veto anticipato, lacuna, revisione o versione non
+  coerente impediscono l'uso. Servono due stream contigui, correnti, durata
+  positiva massima 24 ore e prefisso V61 locale almeno pari alla testa nota.
+  Zero indica storico provato vuoto. L'attendibilità della testa dipende da O.
+  I due identificativi di lettore devono essere distinti e stabili ai riavvii.
 * ONBOARDING/install aggiunge `candidate`, busta nativa archiviata inclusi
   entrambi gli attestati. H del candidato originale esclude solo
   `evidence.attestations`. Preflight e installazione sono distinti. Il worker
   risolve storico, mapping e pubblicazione attiva fuori dalla transazione,
   verifica i pin e conclude sotto blocco di fonte. Il canale 32 garantisce
   la provenienza dell'attestazione di 34, da qualificare con l'archivio reale.
+* L'archivio ths-api verifica la forma e H. I pin esecutivi ridotti
+  e le ricevute synthetic non sono utilizzabili. Verificare H della
+  pubblicazione decodificata, adapterProfileRef, semanticPublicationSetRef,
+  regole di proprietà e policy RELATIONSHIP. Il riferimento I atteso è
+  `ingestion:<H candidato senza prefisso>`. U verifica la propria
+  attestazione, la scadenza e il vincolo al candidato. La provenienza di I
+  va provata lungo il canale O con il produttore completo.
+* Per O e Authorization è predisposto il POST privato
+  `/api/internal/v1/udp/mapping-compatibility/installed/{producer}` con
+  produttore maiuscolo, grant `ouf.udp.lot.<produttore minuscolo>.installed.read`
+  e corpo fino a 4 KiB con tenant, sourceId, bundleRef, candidateHash,
+  attestationRef di U. Restituisce gli stessi pin con state INSTALLED
+  solo dopo commit del worker e con profilo autorizzato. Il percorso e
+  gli scope sono proposte da concordare con 41/44, privi di grant automatici.
 * Solo CSV richiede anche `asset={fileHash,unitProfileRef,rowHashes}`
   da 32. SHA-256 dei byte con prefisso come nel modello approvato,
   H di ogni oggetto JSON INCLUDE, stringhe originali e null, nell'ordine
@@ -66,7 +92,20 @@ sono a scadenza e i buchi osservati chiudono la lettura.
   a H del corpo senza eventId. Nessun audit generato dal ricevente. Occorrenza
   nativa api-page e digest nativo a 64 hex. APPLIED richiede un definitivo,
   TERMINAL_DISCARD e RETRY_AUTHORIZED richiedono HELD. Quest'ultimo non chiude
-  il cursore. Da confermare con il titolare THS la produzione di questo audit.
+  il cursore. La GET per ID di una candidata HELD mostra QUARANTINED
+  e le conclusioni in ordine di ricezione anche senza un definitivo.
+  L'unicità terminale vale per coppia handoff e occurrenceRef.
+* La busta del lotto non espone pagina e offset. Il raccordo proposto
+  usa il report autenticato di I su `/api/internal/v1/handoffs/{handoffId}/conflicts`
+  prima del controllo THS. Il report deve coincidere con run, fonte,
+  handoff e digest nativo e con l'eventuale envelope. Nessuna coordinata
+  è dedotta dall'ordinale. In assenza della prova l'approvazione è bloccata.
+  Confermare con 42 la produzione anche per APPLIED e per ciascun fratello.
+* L'adattatore THS propone `POST /api/udp/v1/governance/api-quarantine/lots/approvals`
+  con il corpo della decisione privo di eventId, sessione HUMAN,
+  guardia browser UDP e grant resolution.match.approve per fonte, run,
+  tipo ed etichetta. Crea solo audit e collegamento alla prova.
+  Confermare il percorso con THS e Gateway prima di abilitarlo.
 * Handoff 201 con chiave obbligatoria ed esito 200 anche anticipato restano
   separati. H della chiave derivata conserva `sha256:`. Identità della radice
   API, digest nativo e chiave tecnica non sono intercambiabili. Rileggere
@@ -119,8 +158,13 @@ dell'immagine **in esercizio** e configurazione equivalente verificata.
 (CRC32 Flyway 989364107) usa una seconda posizione esplicita. Prima
 dell'abilitazione impostare `SPRING_FLYWAY_LOCATIONS=classpath:db/migration,classpath:db/lot`
 su tutte le repliche candidate anche nei riavvii. Conservare questa selezione
-per ogni evoluzione dello schema. Coordinare l'inclusione di V49 nel treno
-prima di altre migrazioni. L'avvio v2 controlla la vista lot_control_ready.
+per ogni evoluzione dello schema. V50__lot_exchange.sql
+(CRC32 Flyway -1402417124) segue V49. Dipende da reject_append_only_mutation,
+governance_audit, lot_delivery, lot_conclusion, lot_attestation,
+lot_authority_event, lot_authority_fault, lot_stream_fault e lot_control.
+Aggiunge registro, prove, colonne nullable, indice terminale e vista delle
+ricevute. Restringe lot_control_ready a firma invariata. Le prove precedenti
+prive dei nuovi pin rimangono chiuse. L'avvio v2 controlla il registro V50.
 Con il solo percorso standard si resta a V48 e v2 deve restare spento.
 
 Restano intatte tabelle, vincoli e dipendenze V1–48 di intake, RAW, audit,
@@ -143,12 +187,14 @@ profili Docker sintetici forniti dalla composizione. Profilare separatamente
 host DB, storage, issuer e realm IAM anche esterni, audience, URL Gateway,
 mTLS, tenant, client, porte, reti e percorsi dei materiali di prova.
 Il driver 37/38 deve attendere readiness e restituire JSON con gli assert
-booleani elencati nello script per seed-v1, candidate e return-v1.
+booleani elencati nello script per seed-v1, candidate, restart-candidate e return-v1.
 Nessun pull. Il test confronta RepoDigests e Image del container, identità DB,
 storia Flyway, scritture v1 e v2 e persistenza dei dinieghi.
 Mancano driver composto, immagini e profilo, il solo controllo CLI non basta.
 
-Fermare nuovi avvii, mantenere ritiri e ACK, drenare job e installazioni,
+Con `ouf.udp.deferred-visibility.draining=true` fermare nuovi lotti,
+preflight, assensi e installazioni. Mantenere ritiri, dinieghi e ACK,
+drenare job e installazioni già accettati,
 isolare le candidate incompatibili e verificare assenza di scrittori tardivi.
 Tornare all'immagine esatta con v2 isolato sullo stesso DB. Conservare
 mediazione e veti, provare lettura, nuova scrittura, retry e diniego del replay
@@ -157,13 +203,21 @@ chiuso lo scope e qualificare un ponte.
 
 ## D-082 · evidenze predisposte per il coordinatore
 
+Per sprint-03/pet-matrix/ usare per tutte le righe il comando CI
+`mvn -o -B -ntp "-Dtest=Lot*Test,*Lake*Test,HandoffOutcomeApiTest" test`
+e conservare i report Surefire e gli output indicati. In questa working tree
+sono eseguiti solo i controlli offline Python del corpus, H, segmenti e CRC.
+Il verificatore storico di migrazione arriva a V48. I controlli statici PET
+non cambiano lo stato della matrice. Restano aperti CI Java/PostGIS,
+ritorno sul DB popolato, confronto in esercizio e prove operative.
+
 | Matrice UDP | Riferimento | Verifica e limite |
 |---|---|---|
-| PET §96 | LotRuntimeTest, LotGiro25Test | Esito anticipato, manifesto, crash, puntatore unico, indici, archi, aggregati e diniego. JUnit e PostgreSQL da eseguire |
+| PET §96 | LotRuntimeTest, LotGiro25Test, LotCompatibilityTest | Esito anticipato, manifesto, crash, puntatore unico, indici, archi, aggregati e diniego. JUnit e PostgreSQL da eseguire |
 | PET-udp-002 r.16 | lostResponseAndFailureBeforeCommitRetainOneEffect | Idempotenza e replay discordante in integrazione |
 | PET-udp-015 r.29 | timeDurableReceiptSeparatelyFromAuthorizedRead | Run, receipt, handoff, lineage, visibleHash. Collegamento MCP e coppia in esercizio da 33/38 |
 | PET-udp-018 r.37 | LakeLifecycleRuntimeTest | RAW verificato, copie e segmenti. Selettività NORMALIZED/CURATED da 34 |
-| PET-udp-122 r.153 | LotRuntimeTest, HandoffLakeCommitRuntimeTest, HandoffOutcomeApiTest | Rollback, ACK perso e dinieghi. Watermark composto e fault injection da qualificare |
+| PET-udp-122 r.153 | LotRuntimeTest, HandoffLakeCommitRuntimeTest, HandoffOutcomeApiTest | Rollback, ACK perso, HELD senza finale, fratelli e dinieghi. Watermark composto e fault injection da qualificare |
 
 ## Misure D-135 §4 · consegna a 33/37
 

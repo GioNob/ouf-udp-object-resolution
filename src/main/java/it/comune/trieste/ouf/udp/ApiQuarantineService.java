@@ -33,6 +33,59 @@ public class ApiQuarantineService {
     this.occurrences = occurrences;
   }
 
+  @Transactional
+  public UUID approveLot(com.fasterxml.jackson.databind.JsonNode body,TrustedHumanContext actor,
+                         Consumer<ResourceContext> authorize){
+    actor.require(APPROVE);
+    LotCompatibility.exact(body,"tenant","sourceId","bundleRef","ingestionRunId","handoffId","decisionRef",
+        "occurrenceRef","itemSha256","disposition");
+    String tenant=LotContract.str(body,"tenant"),source=LotContract.str(body,"sourceId");
+    if(!tenant.equals(actor.tenantId()))throw new SecurityException();
+    String handoff=LotContract.str(body,"handoffId"),run=LotCompatibility.uuid(body,"ingestionRunId");
+    String occurrence=LotContract.str(body,"occurrenceRef"),action=LotContract.str(body,"disposition");
+    UUID id=UUID.fromString(LotCompatibility.uuid(body,"decisionRef"));
+    LotContract.check(Set.of("APPLIED","RETRY_AUTHORIZED","TERMINAL_DISCARD").contains(action));
+    lockSource(db,tenant,source);
+    var delivery=db.sql("""
+        select d.candidate_id,d.item->>'typeCode' as type_code,d.payload->'dataAccessLabels' as labels
+        from ouf_udp.lot_readable_delivery d join ouf_udp.lot_page_evidence p using(handoff_id)
+        join ouf_udp.lot_candidate c on c.id=d.candidate_id
+        where d.tenant_id=:t and d.source_id=:s and d.handoff_id=:h and d.payload->>'ingestionRunId'=:run
+          and d.payload#>>'{contractRefs,bundleRef}'=:r and d.payload#>>'{apiObservation,itemSha256}'=:sha
+          and p.occurrence_ref=:o and p.item_sha256=:sha
+          and ((:act='APPLIED' and exists(select from ouf_udp.lot_final f
+                 where f.handoff_id=d.handoff_id and f.outcome<>'CONFLICT')) or (:act<>'APPLIED' and d.state='HELD'))
+        for update of c
+        """).param("t",tenant).param("s",source).param("h",handoff).param("run",run)
+        .param("r",LotContract.str(body,"bundleRef")).param("sha",LotContract.str(body,"itemSha256"))
+        .param("o",occurrence).param("act",action).query().listOfRows().stream().findFirst()
+        .orElseThrow(ApiQuarantineService::stale);
+    var labels=LotContract.read(delivery.get("labels").toString());
+    LotContract.check(labels.isArray() && !labels.isEmpty());
+    for(var label:labels)authorize.accept(new ResourceContext("materialization-job",delivery.get("candidate_id").toString(),
+        tenant,null,Map.of("module","UDP","sourceRef",source,"jobRef",run,
+        "typeRef",delivery.get("type_code").toString(),"dataAccessLabel",LotContract.str(label,"labelId"))));
+    String digest=LotContract.hash(body);
+    if(db.sql("""
+        select exists(select from ouf_udp.lot_human_approval u join ouf_udp.governance_audit a on a.audit_id=u.decision_ref
+          where u.decision_ref=:id and a.actor_subject=:actor and a.tenant_id=:t and a.evidence_hash=:hash)
+        """).param("id",id).param("actor",actor.subject()).param("t",tenant).param("hash",digest)
+        .query(Boolean.class).single())return id;
+    int inserted=db.sql("""
+        insert into ouf_udp.governance_audit(audit_id,action,outcome,actor_type,actor_subject,tenant_id,capability,
+          authorization_decision_ref,correlation_id,evidence_hash)
+        select :id,:act,'APPROVED','HUMAN',:actor,:t,:cap,:auth,:corr,:hash
+        where not exists(select from ouf_udp.lot_conclusion where handoff_id=:h and occurrence_ref=:o
+          and disposition<>'RETRY_AUTHORIZED') on conflict do nothing
+        """).param("id",id).param("act",action).param("actor",actor.subject()).param("t",tenant)
+        .param("cap",APPROVE).param("auth",actor.authorizationDecisionRef()).param("corr",actor.correlationId())
+        .param("hash",digest).param("h",handoff).param("o",occurrence).update();
+    if(inserted!=1)throw stale();
+    db.sql("insert into ouf_udp.lot_human_approval(decision_ref,handoff_id,occurrence_ref) values(:id,:h,:o)")
+        .param("id",id).param("h",handoff).param("o",occurrence).update();
+    return id;
+  }
+
   @Transactional(readOnly=true)
   public Map<String,Object> reviewOccurrences(UUID id,TrustedHumanContext actor,
       Consumer<ResourceContext> authorize) {

@@ -123,6 +123,7 @@ public class LakeLifecycleService {
   LakeCatalogRepository.Segment verifyCompacted(LakeCatalogRepository.LakeObject input){
     var segment=catalog.compactedSegment(input);
     readCompacted(input,segment);
+    if(!segment.equals(catalog.compactedSegment(input)))throw new IllegalStateException("UDP_LAKE_MANIFEST_UNVERIFIED");
     return segment;
   }
 
@@ -135,7 +136,9 @@ public class LakeLifecycleService {
   }
 
   private byte[] readCompacted(LakeCatalogRepository.LakeObject input,LakeCatalogRepository.Segment segment){
-    if(segment.packSize()>67_108_864L||segment.length()!=input.size()||segment.offset()>segment.packSize()-segment.length())
+    if(!"COMPACTED".equals(input.state()) || segment.offset()<0 || segment.length()<0 || segment.packSize()<0
+        || segment.packSize()>67_108_864L || segment.length()!=input.size()
+        || segment.offset()>segment.packSize()-segment.length())
       throw new IllegalStateException("UDP_LAKE_MANIFEST_UNVERIFIED");
     byte[] pack=storage().read(segment.locator());
     if(pack.length!=segment.packSize()||!hash(pack).equals(segment.hash()))

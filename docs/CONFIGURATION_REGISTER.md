@@ -44,10 +44,10 @@ Prove del modulo: `ApiObservationRuntimeTest`, `HandoffOutcomeApiTest`, `Runtime
 |---|---|---|---|
 | `OUF_UDP_AUTHORIZATION_WORKLOAD` | Stringa, principal di servizio Authorization, vuota per default | No | Versionare nel profilo IAM. Ripristinare con grant, client e vincoli di fonte, distinto da Onboarding e Ingestion |
 | `OUF_UDP_ONBOARDING_WORKLOAD`, `OUF_UDP_INGESTION_WORKLOAD`, `OUF_UDP_DEFERRED_VISIBILITY_ENABLED` | Principal di servizio e booleano preesistente, default spento | No | Acquisire con il profilo e ripristinare spento, poi verificare IAM, listener e prove correnti |
-| `SPRING_FLYWAY_LOCATIONS` | Lista di posizioni classpath per lo schema di prova V49 | No | Acquisire con versione immagine, migrazioni e CRC. Ripristinare le due posizioni documentate prima di ogni avvio candidato |
+| `SPRING_FLYWAY_LOCATIONS` | Lista di posizioni classpath per lo schema di prova V49-V50 | No | Acquisire con versione immagine, migrazioni e CRC. Ripristinare le due posizioni documentate prima di ogni avvio candidato |
 | `lot_control`, `lot_stream_fault` | PostgreSQL append-only. Digest, scope, ID e ACK, sequenze, versioni, tempi, blocchi di fonte | No, metadati protetti | Snapshot transazionale e WAL dell'intero DB, con audit e Flyway. Verificare continuit?, scadenze e dinieghi prima delle letture. Mai ricreare contatori o cancellare veti |
 | `lot_asset` | PostgreSQL append-only. H del file, unit? e array ordinato di H delle righe INCLUDE | No, impronte riservate | Stessa cattura di profilo, attestazioni e custodia RAW. Verificare riferimenti e checksum, negare in caso di lacune |
-| `lot_control_ready`, `lot_authorized`, `lot_current`, `lot_readable_delivery` | Viste SQL di autorizzazione, generazione e consegne | No | Ripristinare le definizioni V49 con lo schema. Nessuna cache da recuperare |
+| `lot_control_ready`, `lot_authorized`, `lot_current`, `lot_readable_delivery` | Viste SQL di autorizzazione, generazione e consegne | No | Ripristinare le definizioni V49-V50 con lo schema. Nessuna cache da recuperare |
 | `lot_generation.document`, `lot_object.body` | JSONB esistente con lessico decimale e descrizione SKOS locale | No, stessi vincoli di accesso delle propriet? | Snapshot coerente con indici, prove, binding, tombstone e generazioni |
 | `lot.load`, `target/lot-exchange` | Booleano JVM di test spento e output sintetici JSON, TTL, CSV | No | Archiviare come evidenza CI con versione e profilo, rigenerare solo nel laboratorio |
 | Profilo JSON di test D-080 | Parametri Docker, riferimenti per digest, percorsi di profili sintetici, schema e nomi logici elencati nella [procedura](LOT_QUALIFICATION.md) | Nessun segreto nel JSON. Profili esterni riservati | Conservare nel laboratorio con i pin delle immagini. Rigenerare le sole credenziali sintetiche nel canale protetto |
@@ -55,3 +55,17 @@ Prove del modulo: `ApiObservationRuntimeTest`, `HandoffOutcomeApiTest`, `Runtime
 Conservare insieme anche gli archivi preesistenti V47?48 di installazione, autorit?,
 conclusioni, incidenti, sessioni, scadenze e tentativi. Un ripristino non
 riarma i budget e non sostituisce la prova di ritorno sul DB popolato.
+
+## D-065 · Sprint 05 / 43 · integrazioni del profilo differito
+
+| Archivio o binding | Tipo e contenuto | Segreti | Cattura e ripristino |
+|---|---|---|---|
+| `ouf.udp.mapping-reader`, `ouf.udp.ingestion-workload` | Stringhe distinte obbligatorie per V62, lettore U e client I | No | Versionare con i binding di O e Authorization. Ripristinare gli stessi identificativi e verificare lo storico prima del traffico |
+| `ouf.udp.deferred-visibility.draining` | Booleano di drenaggio del profilo differito, default false. Il profilo resta spento per default | No | Catturare per replica. Ripristinare a traffico chiuso e verificare coda, veti e ricevute |
+| Ingressi row-model, lot-control e lookup | Rotte private, limiti, grant, client e validazione del certificato descritti nella [qualifica](LOT_QUALIFICATION.md) | Nessun segreto nei descrittori. Chiavi TLS e credenziali IAM esterne | Salvare configurazioni versionate e riferimenti protetti. Ripristinare listener e grant per tenant e fonte, verificare mTLS e run prima del traffico |
+| Prova installed, report conflicts e approvazione THS | Binding privati per i due titolari, I e sessione HUMAN, origine THS e controllo CSRF | Nessun token o cookie da acquisire | Versionare percorsi e capacità con Gateway, riemettere sessioni e verificare dinieghi e hash in isolamento |
+| `lot_v62`, `lot_control`, `lot_receipts`, `lot_control_ready` | PostgreSQL, corpo V62 e scope originali, UUID e contatori, testa, hash, ACK, run e decisione. Due viste ricostruite via Flyway | Metadati riservati, nessuna credenziale prevista | Snapshot protetto e WAL coerenti con V48-50 e audit. Ripristinare entrambi i percorsi Flyway, controllare CRC, lacune, lettori e veti senza azzerare sequenze |
+| `lot_attestation.capabilities`, `lot_install_request`, `lot_install_job`, `lot_installation` | JSONB e SQL, versione O, adapter, pin e stato asincrono | No, riferimenti protetti | Stessa cattura dei registri e della pubblicazione. Verificare pin, scadenze e generazioni, conservare tentativi e stato |
+| `lot_page_evidence`, `lot_human_approval`, `governance_audit`, `lot_conclusion` | SQL append-only, coppia handoff e pagina, digest, attore, decisione, disposizione e indice terminale | Nessun segreto previsto, identificativi riservati | Snapshot e WAL con consegne, catalogo, manifesti e byte RAW. Ripristinare insieme e verificare digest e univocità prima delle GET |
+| `OUF_LOT_VECTORS`, `src/test/resources/exchange` | Percorso facoltativo di test e quattro JSON sintetici | No | Conservare col sorgente e verificare i quattro H prima dell'importazione. Nessun caricamento in produzione |
+| Profilo D-080, fase restart-candidate | JSON e riferimenti esterni per il riavvio della stessa immagine candidata sul DB popolato | No nel JSON, profili esterni riservati | Catturare digest e profili separati, ripetere solo sul banco isolato con il driver corrispondente |

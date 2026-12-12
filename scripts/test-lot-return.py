@@ -90,13 +90,20 @@ def main():
     run(pred, "seed-v1", "predecessorProfile", ["read", "write", "retry", "denied"])
     before, initial = history(), v1()
     require(initial > 0 and before.splitlines()[-1].split("|")[0] == str(p["previousSchema"]), "bad baseline")
-    require(int(p["previousSchema"]) < 48, "test requires a populated pre-V48 baseline")
+    require(int(p["previousSchema"]) <= 49, "expected predecessor through V49")
     run(candidate, "candidate", "candidateProfile",
         ["read", "write", "retry", "v2Ack", "visible", "withdrawn", "admissionStopped", "drained", "denied"])
     expanded, written = history(), v1()
-    require(expanded.startswith(before + "\n") and expanded.endswith("49|989364107")
-            and "48|188485382" in expanded.splitlines(), "migration history drift")
+    require(expanded.startswith(before + "\n") and expanded.splitlines()[-3:] ==
+            ["48|188485382", "49|989364107", "50|-1402417124"], "migration history drift")
     require(written > initial and denied(), "candidate not isolated")
+    require(query("select exists(select from ouf_udp.lot_v62 where applies) "
+                  "and exists(select from ouf_udp.lot_install_job where state='INSTALLED')") == "t",
+            "candidate did not exercise V50")
+    run(candidate, "restart-candidate", "candidateProfile",
+        ["read", "retry", "denied", "withdrawn", "drained", "bothFlywayLocations"])
+    require(history() == expanded and denied(), "candidate restart mismatch")
+    written = v1()
     run(pred, "return-v1", "predecessorProfile", ["read", "write", "retry", "denied", "noFlatReplay"])
     require(history() == expanded and v1() > written and denied(), "return mismatch")
     print("SYNTHETIC_RETURN_VERIFIED")

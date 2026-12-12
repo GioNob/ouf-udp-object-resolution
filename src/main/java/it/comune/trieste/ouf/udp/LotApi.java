@@ -37,6 +37,8 @@ final class LotApi {
   private ResponseEntity<?> receive(byte[] bytes,HttpServletRequest request,boolean delivery){
     String capability=delivery?"udp.candidate.write":WRITE;
     auth.admitIngestion(request,capability);
+    if(bytes.length>2097152)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
+    check(request.getQueryString()==null);
     var body=decode(bytes);
     var lot=body.path("lot");
     var scope=lot.path("scope");

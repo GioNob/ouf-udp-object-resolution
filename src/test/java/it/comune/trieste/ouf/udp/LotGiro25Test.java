@@ -18,6 +18,26 @@ class LotGiro25Test {
     return decode(Files.readAllBytes(INPUT.resolve(version).resolve(name)));
   }
 
+  static JsonNode exchange(String name) throws Exception {
+    var pins=Map.of(
+        "withdrawals","sha256:1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6",
+        "lot-control","sha256:edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
+        "row-model-exchange","sha256:f440f6ce332e1e01ef1e725a4210518ddba0c3c17d5b1df54456fe500666267d",
+        "ths-api","sha256:7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6");
+    var dir=Path.of(System.getenv().getOrDefault("OUF_LOT_VECTORS","src/test/resources/exchange"));
+    var doc=decode(Files.readAllBytes(dir.resolve(name+".json")));
+    assertThat(hash(doc)).isEqualTo(pins.get(name));
+    return doc;
+  }
+
+  static JsonNode verifiedExample(String file) throws Exception {
+    var pins=load("v2","impronte.json");
+    assertThat(hash(pins)).isEqualTo("sha256:13c3b274aab5f3727469dbe9578f198acd016015dd087cef9f27566b1bd30f04");
+    var example=load("v2",file);
+    assertThat(hash(example)).isEqualTo(str(pins,file));
+    return example;
+  }
+
   @BeforeAll static void originalsFirst() throws Exception {
     var pins=load("v2","impronte.json");
     assertThat(hash(pins)).isEqualTo("sha256:13c3b274aab5f3727469dbe9578f198acd016015dd087cef9f27566b1bd30f04");
@@ -42,7 +62,7 @@ class LotGiro25Test {
       var invalid=load("v2","esempi/"+file);
       assertThatThrownBy(()->LotCompatibility.projection(invalid,model)).isInstanceOf(IllegalArgumentException.class);
     }
-    var vector=decode(Files.readAllBytes(INPUT.resolveSibling("lot-control.json")));
+    var vector=exchange("lot-control");
     var cases=new ArrayList<JsonNode>();
     cases.add(vector.get("apiChild"));
     vector.get("csvRows").forEach(cases::add);
@@ -54,7 +74,8 @@ class LotGiro25Test {
       assertThat(row).isEqualTo(str(item,"rowRef"));
       assertThat(pos.key(row)).startsWith("sha256:").isEqualTo(str(item,"sourceObjectId"));
     }
-    for(var event:vector.get("withdrawals"))assertThat(hash(event.get("body"))).isEqualTo(str(event,"bodyHash"));
+    exchange("row-model-exchange");
+    for(var stream:List.of("withdrawals","decisions"))for(var event:exchange("withdrawals").get(stream))assertThat(hash(event.get("body"))).isEqualTo(str(event,"bodyHash"));
   }
 
   @Test void graphAfterTurtleReadback() throws Exception {

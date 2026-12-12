@@ -46,8 +46,9 @@ public class RuntimeLakeApi {
     UUID.fromString(body.runId());byte[] content;try{content=Base64.getDecoder().decode(body.contentBase64());}catch(IllegalArgumentException e){throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_LAKE_INPUT_INVALID");}
     if(content.length>50_000_000||!hash(content).equals(body.contentHash()))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_LAKE_HASH_MISMATCH");
     var object=lake.store(content,tenant,body.sourceId(),body.typeCode(),body.zone(),"application/json",retentionClass,accessLabel,OffsetDateTime.now().plusDays(retentionDays),body.runId());
+    if("RAW".equals(body.zone()))object=lake.proveRaw(object.id(),tenant,body.sourceId(),body.typeCode(),body.contentHash());
     if(extended){
-      var proof=lake.proveRaw(object.id(),tenant,body.sourceId(),body.typeCode(),hash(content));
+      var proof=object;
       String ref="lake://"+proof.id();
       return ResponseEntity.created(URI.create(ref)).cacheControl(CacheControl.noStore()).varyBy(RECEIPT_HEADER)
           .body(Map.of("objectRef",ref,"contentHash",proof.hash(),"durable",true,

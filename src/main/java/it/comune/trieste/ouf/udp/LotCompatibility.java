@@ -20,6 +20,7 @@ final class LotCompatibility {
   static final String PATH="/api/internal/v1/udp/mapping-compatibility";
   static final String CHECK="ouf.udp.mapping.check";
   static final List<String> CONTRACTS=List.of("ouf.row-model.v2","ouf.mapping-bundle.v1","ouf.lot-outcome.v1");
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   private final RuntimeIntakeAuthorization auth;
   private final LotContract contract;
   private final PublishedRuntimeConfiguration publications;
@@ -279,6 +280,9 @@ final class LotCompatibility {
   @PostMapping(path=PATH,consumes=MediaType.APPLICATION_JSON_VALUE)
   ResponseEntity<?> checkMapping(@RequestBody byte[] bytes,HttpServletRequest request){
     auth.admitMapping(request);
+    if(draining)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    if(bytes.length>2097152)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
+    check(request.getQueryString()==null);
     var candidate=decode(bytes);
     var b=candidate.path("mapping");
     var scope=b.path("scope");
@@ -286,7 +290,9 @@ final class LotCompatibility {
     String tenant=auth.require(request,CHECK,source,null);
     if(!tenant.equals(str(scope,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
     verifyCandidate(candidate,contract);
-    nativePins(b,publications.lotCandidate(b,candidate.get("publication")));
+    var profiles=publications.lotCandidate(b,candidate.get("publication"));
+    check(hash(profiles.bundle()).equals(hash(candidate.get("publication"))));
+    nativePins(b,profiles);
     String digest=candidateHash(candidate);
     String publicationHash=hash(candidate.get("publication"));
     var row=tx.execute(status->{
@@ -298,7 +304,9 @@ final class LotCompatibility {
           on conflict do nothing
           """).param("t",tenant).param("s",source).param("r",ref).param("h",digest)
           .param("pub",publicationHash).param("b",str(b,"bundleHash")).param("c",str(b,"configurationHash")).param("v",b.get("configRevision").longValue())
-          .param("caps",JSON.valueToTree(Map.of("contracts",CONTRACTS,"readers",new TreeSet<>(LotValues.READERS))).toString()).update();
+          .param("caps",JSON.valueToTree(Map.of("contracts",CONTRACTS,"readers",new TreeSet<>(LotValues.READERS),
+              "onboardingVersionId",str(b,"onboardingVersionId"),
+              "adapterProfileRef",str(candidate.at("/publication/extractionProfile/runtime/execution"),"adapterProfileRef"))).toString()).update();
       return db.sql("""
           select 'UDP' as consumer,attestation_ref as "attestationRef",configuration_hash as "configurationHash",
             config_revision as "configRevision",bundle_hash as "bundleHash",true as compatible,
@@ -311,6 +319,36 @@ final class LotCompatibility {
           .stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
     });
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(row);
+  }
+
+  // Private lookup for the two grant issuers. It never advances the installation job.
+  @PostMapping(path=PATH+"/installed/{producer}",consumes=MediaType.APPLICATION_JSON_VALUE)
+  ResponseEntity<?> installed(@PathVariable("producer") String producer,HttpServletRequest request){
+    String cap="ouf.udp.lot."+producer.toLowerCase(Locale.ROOT)+".installed.read";
+    auth.admitOwner(request,producer,cap);
+    var input=LotControl.boundedBody(request,4096);
+    check(request.getQueryString()==null);
+    var query=decode(input);
+    exact(query,"tenant","sourceId","bundleRef","candidateHash","attestationRef");
+    String source=str(query,"sourceId"),ref=str(query,"bundleRef"),digest=str(query,"candidateHash");
+    check(digest.matches("sha256:[0-9a-f]{64}"));
+    UUID id=UUID.fromString(uuid(query,"attestationRef"));
+    String tenant=auth.require(request,cap,source,null);
+    if(!tenant.equals(str(query,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    return tx.execute(status->{
+      ApiQuarantineService.lockSource(db,tenant,source);
+      if(!db.sql("""
+          select exists(select from ouf_udp.lot_install_job j join ouf_udp.lot_installation i using(attestation_ref)
+            join ouf_udp.lot_attestation a using(attestation_ref)
+            join ouf_udp.lot_authorized p on p.bundle_ref=i.bundle_ref
+            where j.state='INSTALLED' and j.attestation_ref=:id and a.candidate_hash=:hash and a.tenant_id=:t
+              and a.source_id=:s and a.bundle_ref=:r and i.ingestion_attestation=:ing)
+          """).param("id",id).param("hash",digest).param("t",tenant).param("s",source).param("r",ref)
+          .param("ing","ingestion:"+digest.substring(7)).query(Boolean.class).single())
+        throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+      ObjectNode proof=query.deepCopy();
+      return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(proof.put("state","INSTALLED"));
+    });
   }
 
   @org.springframework.scheduling.annotation.Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}")
@@ -367,7 +405,8 @@ final class LotCompatibility {
       for(String k:List.of("configurationHash","configRevision","bundleHash"))check(b.get(k).equals(a.get(k)));
       check(OffsetDateTime.parse(str(a,"expiresAt")).isAfter(now));
     }
-    check(!str(pair.get("UDP"),"attestationRef").equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
+    uuid(pair.get("UDP"),"attestationRef");
+    check(str(pair.get("INGESTION_RUNTIME"),"attestationRef").matches("ingestion:[a-f0-9]{64}"));
     return pair;
   }
 
@@ -375,6 +414,8 @@ final class LotCompatibility {
     var scope=b.get("scope");
     var pair=receipts(b,attestations,OffsetDateTime.now());
     check(request.get("attestation_ref").toString().equals(str(pair.get("UDP"),"attestationRef")));
+    check(("ingestion:"+request.get("candidate_hash").toString().substring(7))
+        .equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
     var live=publications.lotPublication(b);
     nativePins(b,live);
     check(request.get("publication_hash").equals(hash(live.bundle())));

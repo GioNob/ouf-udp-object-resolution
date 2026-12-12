@@ -121,6 +121,33 @@ public class HandoffIntakeService {
     }
     throw new RowPropertyProvenance.Failure("UDP_HANDOFF_JSON_INVALID","Il JSON dell’handoff non è valido.");
   }
+  // The ingestion report is independent of the later HUMAN and Authorization messages.
+  // Never infer page/offset from a lot ordinal or an event sequence.
+  @org.springframework.transaction.annotation.Transactional
+  public boolean recordLotPage(String tenant,ApiConflictOccurrences.Report report){
+    if(!deferred)return false;
+    ApiQuarantineService.lockSource(db,tenant,report.sourceId());
+    if(!db.sql("select exists(select from ouf_udp.lot_delivery where handoff_id=:h)")
+        .param("h",report.handoffId()).query(Boolean.class).single())return false;
+    var ref=report.occurrenceRef();
+    if(ref==null || !ref.matches("api-page:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/[1-9][0-9]{0,18}/(?:0|[1-9][0-9]{0,3})")
+        || report.itemSha256()==null || !report.itemSha256().matches("[a-f0-9]{64}"))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+    var payload=db.sql("""
+        select payload::text from ouf_udp.lot_readable_delivery where handoff_id=:h and tenant_id=:t and source_id=:s
+          and payload->>'ingestionRunId'=:run and payload#>>'{apiObservation,itemSha256}'=:sha
+        """).param("h",report.handoffId()).param("t",tenant).param("s",report.sourceId())
+        .param("run",report.ingestionRunId()).param("sha",report.itemSha256()).query(String.class)
+        .optional().orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
+    if(report.envelope()!=null && !LotContract.hash(report.envelope()).equals(LotContract.hash(LotContract.read(payload))))
+      throw new ResponseStatusException(HttpStatus.CONFLICT);
+    db.sql("""
+        insert into ouf_udp.lot_page_evidence(handoff_id,occurrence_ref,item_sha256)
+        values(:h,:o,:sha) on conflict do nothing
+        """).param("h",report.handoffId()).param("o",ref).param("sha",report.itemSha256()).update();
+    return true;
+  }
+
   Map<String,Object> outcomes(String tenant,String source,String run,long after,int limit){
     String feed=deferred ? """
         (select * from ouf_udp.api_handoff_outcome_feed
@@ -160,14 +187,20 @@ public class HandoffIntakeService {
             select c.decision_ref::text as "decisionRef",c.disposition,c.occurrence_ref as "occurrenceRef",
               c.item_sha256 as "itemSha256"
             from ouf_udp.lot_conclusion c join ouf_udp.governance_audit a on a.audit_id=c.decision_ref
+            join ouf_udp.lot_human_approval u using(decision_ref,handoff_id,occurrence_ref)
+            join ouf_udp.lot_page_evidence p using(handoff_id,occurrence_ref,item_sha256)
+            join ouf_udp.lot_control ctl on ctl.decision_ref=c.decision_ref and ctl.kind='decision'
             where c.handoff_id=:h and a.tenant_id=:t and a.actor_type='HUMAN' and a.outcome='APPROVED'
-              and a.capability=:approval
+              and a.capability=:approval and a.action=c.disposition
               and (c.disposition<>'APPLIED' or exists(select from ouf_udp.lot_final f
                 where f.handoff_id=c.handoff_id and f.outcome<>'CONFLICT'))
-            order by a.occurred_at,c.decision_ref
+            order by ctl.received_at,c.decision_ref
             """).param("h",id).param("t",tenantId).param("approval",ApiQuarantineService.APPROVE).query().listOfRows());
         return result;
       }
+      if(db.sql("select exists(select from ouf_udp.lot_delivery where handoff_id=:h)")
+          .param("h",id).query(Boolean.class).single())
+        throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_HANDOFF_NOT_FOUND");
     }
     var row=db.sql("""
         select h.handoff_id,h.ingestion_run_id,h.ingestion_id,h.source_id,h.type_code,h.source_object_id,
@@ -288,7 +321,11 @@ public class HandoffIntakeService {
   }
 
   JsonNode lotRaw(LakeCatalogRepository.LakeObject raw){
-    var bytes=lake.readSourceRaw(raw,compactedSegment(raw));
+    return lotRaw(raw,compactedSegment(raw));
+  }
+
+  JsonNode lotRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
+    var bytes=lake.readSourceRaw(raw,segment);
     try{
       return LotContract.JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(bytes);
     }catch(java.io.IOException malformed){throw LotContract.invalid();}
@@ -329,8 +366,14 @@ public class HandoffIntakeService {
   }
   private record SourceRaw(UUID id,String state,String locator,LakeCatalogRepository.Segment segment){}
 
-  void retainEvidenceRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
+  void lockEvidenceRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
     lockSourceRaw(new SourceRaw(raw.id(),raw.state(),raw.locator(),segment));
+    if(!Objects.equals(segment,compactedSegment(raw)))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_RAW_REFERENCE_CHANGED");
+  }
+
+  void retainEvidenceRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
+    lockEvidenceRaw(raw,segment);
     retainRaw(raw.id());
     if(segment!=null)retainRaw(segment.pack());
   }

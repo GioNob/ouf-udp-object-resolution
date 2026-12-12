@@ -49,8 +49,13 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
       check(fileHash==null);
       return;
     }
+    check(!payload.has("apiObservation") && raw.isObject() && raw.size()==bundle.path("include").size());
+    for(var leaf:bundle.path("include")){
+      var cell=raw.path(str(leaf,"field"));
+      check(cell.isNull() || cell.isTextual());
+    }
     long ordinal=parse(payload).ordinal();
-    check(ordinal<10000 && fileHash!=null && db.sql("""
+    check(ordinal<10000 && fileHash!=null && fileHash.matches("sha256:[0-9a-f]{64}") && db.sql("""
         select exists(select from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
           where i.bundle_ref=:r and x.file_hash=:file and x.unit_hash=:unit and x.row_hashes ->> :n = :digest)
         """).param("r",str(bundle.get("scope"),"bundleRef")).param("file",fileHash)
