@@ -22,16 +22,27 @@ scope `ouf.udp.mapping.check`. La risposta 200 contiene solo `consumer` (UDP),
 l'installazione. La ripetizione del candidato restituisce la stessa attestazione.
 Il riferimento già usato con un altro digest viene respinto.
 
-La guida non fornisce un JSON integrale di candidatura. Il doppio di test e
-il ricevente usano `{publication,mapping,evidence}`. La pubblicazione è la
-busta nativa con checksum, il mapping è il bundle chiuso. La copia ordinata
-per tipo è `bundle.extractionProfile.projection`. Le prove contengono
-`contracts` (terna ordinata modello, bundle, esito), `configurationHash`,
-`configRevision`, `onboardingVersionId`, `generation`, `bundleHash`,
-`receiptRef` THS, `decisionRef` nativo, `contractRefs` e `historyAvailable`.
-Per una lista condivisa si aggiunge `evidence[]` con `id,kind,scope`.
-La disponibilità dello storico è dichiarata da O in preflight e ricontrollata
-da U in installazione. Il grant di lettura non dà accesso al modello integrale.
+Il preflight riceve `{publication,mapping,evidence}` come in
+`RowPublication.candidate`. `publication` contiene direttamente il documento
+nativo con checksum e `extractionProfile.projection`. `mapping` contiene il
+bundle. `evidence` contiene `contracts`, `scope`, `bundleHash`,
+`onboardingVersionId`, `configRevision`, `configurationHash`, `generation`,
+`authorityPolicyRef`, `changeRepresentationProfile`, `sourceSchemaRef`,
+`model`, `manifest`, `receiptRef`, `thsApproval` e `nativeDecision`.
+Le prove delle liste condivise sono in `model.evidence`.
+
+La ricevuta `ths:row-model:<decisionId>` coincide con quella del modello
+approvato e del mapping. Per CSV la decisione THS usa ID e hash nativi.
+Per API contiene anche `version` e il suo `configurationHash` identifica
+la scheda esaminata. `nativeDecision` richiede `decision` uguale ad `APPROVE`,
+`decisionId`, `challengeId`, `onboardingVersionId`, `configRevision`
+e `configurationHash` della configurazione nativa.
+
+Onboarding aggiunge `evidence.attestations` dopo i due preflight.
+Come in `RowExchange.evidence`, H si calcola sul candidato completo
+rimuovendo solo `evidence.attestations` dalla copia di archivio.
+UDP ricontrolla lo storico in installazione. Il grant di lettura non
+dà accesso al modello integrale.
 
 Solo l'adattatore fidato del proprietario, dopo commit di O e verifica delle
 due attestazioni e della riserva I, può consegnare a `lot_install_request`

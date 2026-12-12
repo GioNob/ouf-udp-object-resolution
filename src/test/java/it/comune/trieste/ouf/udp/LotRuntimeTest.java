@@ -22,7 +22,7 @@ import org.springframework.web.server.ResponseStatusException;
 /** Real Flyway, lake catalog and transaction boundaries. O and the I outbox are local doubles. */
 @SpringBootTest
 class LotRuntimeTest {
-  static final ObjectNode BUNDLE=vector("esempi/bundle-attesa");
+  static final ObjectNode BUNDLE=(ObjectNode)vector("onboarding").get("mapping");
   static final String TENANT=str(BUNDLE.get("scope"),"tenant"), SOURCE=str(BUNDLE.get("scope"),"sourceId");
   @DynamicPropertySource static void properties(DynamicPropertyRegistry r){
     r.add("spring.datasource.url",()->System.getenv("OUF_UDP_DB_URL"));
@@ -45,7 +45,16 @@ class LotRuntimeTest {
   private PublishedRuntimeConfiguration owner;
   private LotPromotion worker;
   private final List<ObjectNode> messages=new ArrayList<>();
-  private final ObjectNode event=vector("esempi/esito");
+  private final ObjectNode event=outcome("esito");
+
+  private static ObjectNode outcome(String name){
+    var event=vector("esempi/"+name);
+    var lot=(ObjectNode)event.get("lot");
+    lot.set("scope",BUNDLE.get("scope").deepCopy());
+    lot.set("bundleHash",BUNDLE.get("bundleHash"));
+    event.put("outcomeHash",unsigned(event,"outcomeHash"));
+    return event;
+  }
 
   @BeforeEach void setup() throws Exception {
     db.sql("truncate ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_fault cascade").update();
@@ -63,12 +72,11 @@ class LotRuntimeTest {
       rules.add(new UdpPorts.PropertyRule(iri,iri,CanonicalValueType.XSD+
           ("CONCEPT".equals(str(leaf.get("target"),"role"))?"anyURI":"string"),"OPEN",List.of(SOURCE),null));
     }
-    var profiles=new PublishedRuntimeConfiguration.Profiles(
-        Map.of("bundleVersion","1","objectTypes",List.of(Map.of("schemaRef",refs.get("sourceSchemaRef"))),
-            "extractionProfile",Map.of("runtime",Map.of("execution",refs),
-                "projection",Map.of("MOD",List.of("/sigla","/tono","/codice","/nome"))),
-            "dataAccessPolicies",List.of(Map.of("scope","RELATIONSHIP","label","OPEN",
-                "target",str(BUNDLE.at("/nodes/0/path/0"),"propertyIri")))),null,
+    var candidate=vector("onboarding");
+    var evidence=(ObjectNode)candidate.get("evidence");
+    evidence.remove("attestations");
+    String digest=hash(candidate);
+    var profiles=new PublishedRuntimeConfiguration.Profiles(LotIntake.map(candidate.get("publication")),null,
         new UdpPorts.MaterializationProfile(str(BUNDLE,"authorityPolicyRef"),rules),null);
     LotCompatibility.nativePins(BUNDLE,profiles);
     for(String key:List.of("sourceSchemaRef","authorityPolicyRef")){
@@ -78,16 +86,7 @@ class LotRuntimeTest {
       assertThatThrownBy(()->LotCompatibility.nativePins(BUNDLE,drifted)).isInstanceOf(IllegalArgumentException.class);
     }
     when(owner.lotPublication(BUNDLE)).thenReturn(profiles);
-    var candidate=JSON.createObjectNode();
-    candidate.set("mapping",BUNDLE);
-    candidate.putObject("publication").put("tenantId",TENANT).put("sourceId",SOURCE).set("bundle",JSON.valueToTree(profiles.bundle()));
-    var evidence=candidate.putObject("evidence").put("receiptRef",str(BUNDLE.at("/model/approval"),"receiptRef"))
-        .put("decisionRef","synthetic:approval").put("historyAvailable",true);
-    evidence.set("contracts",JSON.valueToTree(LotCompatibility.CONTRACTS));
-    evidence.set("contractRefs",JSON.valueToTree(refs));
-    for(String k:List.of("configurationHash","configRevision","onboardingVersionId","generation","bundleHash"))
-      evidence.set(k,BUNDLE.get(k));
-    when(owner.lotCandidate(eq(BUNDLE),any())).thenReturn(profiles);
+    when(owner.lotCandidate(BUNDLE,candidate.get("publication"))).thenReturn(profiles);
     var authorization=mock(RuntimeIntakeAuthorization.class);
     when(authorization.require(any(),eq(LotCompatibility.CHECK),eq(SOURCE),isNull())).thenReturn(TENANT);
     var gate=new LotCompatibility(authorization,contract,owner,db,tx);
@@ -102,14 +101,17 @@ class LotRuntimeTest {
       else udp.put(key.toString(),value.toString());
     });
     var ingestion=udp.deepCopy().put("consumer","INGESTION_RUNTIME").put("attestationRef",UUID.randomUUID().toString());
+    var receipts=evidence.putArray("attestations").add(ingestion).add(udp);
+    assertThat(LotCompatibility.candidateHash(candidate)).isEqualTo(digest);
+    assertThat(db.sql("select candidate_hash from ouf_udp.lot_attestation").query(String.class).single()).isEqualTo(digest);
     for(String producer:List.of("ONBOARDING","AUTHORIZATION"))authority(producer,1,false);
     gate.installNext();
     assertThat(db.sql("select count(*) from ouf_udp.lot_profile").query(Long.class).single()).isZero();
     db.sql("""
         insert into ouf_udp.lot_install_request(attestation_ref,candidate_hash,mapping,attestations)
         values(:ref,:hash,cast(:b as jsonb),cast(:pair as jsonb))
-        """).param("ref",UUID.fromString(str(udp,"attestationRef"))).param("hash",hash(candidate))
-        .param("b",BUNDLE.toString()).param("pair",JSON.createArrayNode().add(udp).add(ingestion).toString()).update();
+        """).param("ref",UUID.fromString(str(udp,"attestationRef"))).param("hash",digest)
+        .param("b",BUNDLE.toString()).param("pair",receipts.toString()).update();
     gate.installNext();
     assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("INSTALLED");
     clearInvocations(owner);
@@ -225,10 +227,10 @@ class LotRuntimeTest {
         reader.capabilities(),Set.of(),"decision","request");
     assertThat(serving.project(root,"urban.object.read",restricted)).isNull();
     assertThat(accept(event,false).duplicate()).isTrue();
-    var other=vector("esempi/esito-list_changed");
+    var other=outcome("esito-list_changed");
     assertThat(accept(other,false)).isNull();
     assertThat(current()).isOne();
-    var blocked=vector("esempi/esito-bloccato");
+    var blocked=outcome("esito-bloccato");
     ((ObjectNode)blocked.get("lot")).put("baseVisibleHash",hash(List.of("visible",str(event,"outcomeHash"))));
     blocked.put("outcomeHash",unsigned(blocked,"outcomeHash"));
     accept(blocked,false);

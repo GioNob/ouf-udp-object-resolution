@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.udp;
 
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.OffsetDateTime;
 import java.util.*;
@@ -101,16 +102,21 @@ final class LotCompatibility {
     JsonNode nativeBundle=JSON.valueToTree(profiles.bundle());
     var extraction=nativeBundle.path("extractionProfile");
     var execution=extraction.at("/runtime/execution");
+    str(execution,"adapterProfileRef");
     var schema=b.at("/source/sourceSchemaRef");
     var authority=b.get("authorityPolicyRef");
     check(schema.equals(nativeBundle.at("/objectTypes/0/schemaRef")) && schema.equals(execution.get("sourceSchemaRef"))
         && authority.equals(execution.get("authorityPolicyRef")) && authority.asText().equals(profiles.materialization().policyRef())
         && b.at("/model/catalog/publicationSetId").equals(execution.get("semanticPublicationSetRef"))
         && b.at("/scope/bundleVersion").equals(nativeBundle.get("bundleVersion")));
-    for(String pin:List.of("onboardingVersionId","configurationHash","configRevision","generation","changeRepresentationProfile")){
+    check(b.get("changeRepresentationProfile").equals(nativeBundle.at("/changeRepresentationProfile/mode"))
+        && b.get("onboardingVersionId").equals(nativeBundle.get("createdFromOnboardingVersion"))
+        && b.get("configurationHash").equals(nativeBundle.get("configurationHash")));
+    for(String pin:List.of("onboardingVersionId","configurationHash","configRevision","generation")){
       if(nativeBundle.has(pin))check(b.get(pin).equals(nativeBundle.get(pin)));
       if(extraction.has(pin))check(b.get(pin).equals(extraction.get(pin)));
     }
+    if(extraction.has("changeRepresentationProfile"))check(b.get("changeRepresentationProfile").equals(extraction.get("changeRepresentationProfile")));
     check(!execution.has("changeRepresentationProfile") || b.get("changeRepresentationProfile").equals(execution.get("changeRepresentationProfile")));
     for(var type:nativeBundle.path("objectTypes")){
       check(schema.equals(type.path("schemaRef")));
@@ -147,35 +153,104 @@ final class LotCompatibility {
     }
   }
 
-  private void verify(JsonNode candidate){
-    var b=candidate.path("mapping");
-    var proof=candidate.path("evidence");
-    check(b.isObject() && proof.path("contractRefs").isObject());
-    check(candidate.size()==3 && proof.isObject() && candidate.at("/publication/bundle").isObject()
-        && b.at("/scope/tenant").equals(candidate.at("/publication/tenantId"))
-        && b.at("/scope/sourceId").equals(candidate.at("/publication/sourceId")));
+  private static void exact(JsonNode object,String... keys){
+    check(object.isObject() && object.size()==keys.length);
+    for(String key:keys)check(object.hasNonNull(key));
+  }
+
+  private static String uuid(JsonNode object,String key){
+    String id=str(object,key);
+    check(UUID.fromString(id).toString().equals(id));
+    return id;
+  }
+
+  static void decisions(JsonNode b,JsonNode proof){
+    var nativeDecision=proof.path("nativeDecision");
+    exact(nativeDecision,"decisionId","decision","challengeId","onboardingVersionId","configRevision","configurationHash");
+    String id=uuid(nativeDecision,"decisionId");
+    uuid(nativeDecision,"challengeId");
+    check("APPROVE".equals(str(nativeDecision,"decision")));
+    for(String key:List.of("onboardingVersionId","configRevision","configurationHash"))
+      check(b.get(key).equals(nativeDecision.get(key)));
+
+    var ths=proof.path("thsApproval");
+    if("CSV".equals(b.at("/source/mode").asText())){
+      exact(ths,"channel","decisionId","configurationHash","receiptRef");
+      check(id.equals(str(ths,"decisionId")) && b.get("configurationHash").equals(ths.get("configurationHash")));
+    }else{
+      // The API approval pins the reviewed card, independently of the native decision.
+      exact(ths,"channel","decisionId","version","configurationHash","receiptRef");
+      check(ths.get("version").isIntegralNumber() && ths.get("version").canConvertToInt()
+          && ths.get("version").intValue()>0 && str(ths,"configurationHash").matches("sha256:[0-9a-f]{64}"));
+    }
+    String receipt="ths:row-model:"+uuid(ths,"decisionId");
+    check("THS".equals(str(ths,"channel")) && receipt.equals(str(ths,"receiptRef"))
+        && receipt.equals(str(proof,"receiptRef")) && receipt.equals(b.at("/model/approval/receiptRef").textValue()));
+  }
+
+  static void verifyCandidate(JsonNode candidate,LotContract contract){
+    exact(candidate,"publication","mapping","evidence");
+    var b=candidate.get("mapping");
+    var proof=candidate.get("evidence");
+    // RowPublication.check adds attestations only after both preflights.
+    exact(proof,"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
+        "generation","authorityPolicyRef","changeRepresentationProfile","sourceSchemaRef","model","manifest",
+        "receiptRef","thsApproval","nativeDecision");
+    var model=proof.get("model");
+    exact(model,"contract","tenant","analysisId","revision","source","catalog","evidence","plan","result");
+    var result=model.get("result");
+    exact(result,"status","binding","rules","approval");
     var pins=JSON.createObjectNode();
-    pins.set("scope",b.path("scope"));
-    pins.set("revision",b.at("/model/revision"));
-    pins.set("bundleHash",b.path("bundleHash"));
+    pins.set("scope",proof.get("scope"));
+    pins.set("revision",model.get("revision"));
+    pins.set("bundleHash",proof.get("bundleHash"));
     contract.binding(b,pins);
-    for(String key:List.of("configurationHash","configRevision","onboardingVersionId","generation","bundleHash"))
+    for(String key:List.of("onboardingVersionId","configRevision","configurationHash","generation","authorityPolicyRef","changeRepresentationProfile"))
       check(b.get(key).equals(proof.get(key)));
     check(JSON.valueToTree(CONTRACTS).equals(proof.get("contracts"))
-        && b.at("/model/approval/receiptRef").equals(proof.get("receiptRef"))
-        && proof.path("historyAvailable").isBoolean() && proof.path("historyAvailable").asBoolean());
-    str(proof,"decisionRef");
+        && b.at("/source/sourceSchemaRef").equals(proof.get("sourceSchemaRef"))
+        && b.at("/scope/tenant").equals(model.get("tenant"))
+        && b.at("/scope/sourceId").equals(model.at("/source/sourceId"))
+        && b.at("/scope/sourceId").equals(candidate.at("/publication/source/sourceId"))
+        && b.at("/scope/typeCode").equals(candidate.at("/publication/objectTypes/0/typeCode"))
+        && candidate.at("/publication/objectTypes").isArray() && candidate.at("/publication/objectTypes").size()==1);
+    for(String key:List.of("contract","analysisId","catalog"))check(b.get("model").get(key).equals(model.get(key)));
+    for(String key:List.of("binding","status","approval"))check(b.get("model").get(key).equals(result.get(key)));
+    for(String key:List.of("mode","schemaHash","schemaVersion","unitProfileRef"))
+      check(b.get("source").get(key).equals(model.get("source").get(key)));
+    var manifest=proof.get("manifest");
+    check(manifest.isObject() && model.at("/catalog/version").equals(manifest.get("version"))
+        && model.at("/catalog/publicationSetId").equals(manifest.get("publicationSetId"))
+        && hash(manifest).equals(model.at("/catalog/hash").textValue())
+        && model.get("plan").isObject() && model.get("evidence").isArray() && result.get("rules").isArray()
+        && unsigned(model,"result").equals(result.at("/binding/basisHash").textValue())
+        && hash(model.get("source")).equals(result.at("/binding/profileHash").textValue())
+        && hash(model.get("plan")).equals(result.at("/binding/planHash").textValue())
+        && hash(result.get("rules")).equals(result.at("/approval/rulesHash").textValue()));
+    decisions(b,proof);
+    check(model.at("/plan/leaves").isArray());
+    var leaves=index(model.at("/plan/leaves"),"field");
+    var evidence=index(model.get("evidence"),"id");
     for(var leaf:b.get("include"))if(leaf.at("/nativeList/scope").isTextual()){
+      // RowV2 binds the scope to the approved leaf. Its evidence record carries the kind.
+      var approved=leaves.get(str(leaf,"field"));
+      check(approved!=null && leaf.get("nativeList").equals(approved.get("nativeList"))
+          && leaf.get("evidenceRefs").equals(approved.get("evidenceRefs")));
       boolean attested=false;
-      for(var ref:leaf.path("evidenceRefs"))for(var evidence:proof.path("evidence"))
-        attested|=ref.equals(evidence.get("id")) && "ATTESTED".equals(evidence.path("kind").asText())
-            && leaf.at("/nativeList/scope").equals(evidence.get("scope"));
+      for(var ref:leaf.path("evidenceRefs")){
+        var item=evidence.get(ref.textValue());
+        attested|=item!=null && "ATTESTED".equals(item.path("kind").textValue());
+      }
       check(attested);
     }
-    var profiles=publications.lotCandidate(b,candidate.get("publication"));
-    PublishedRuntimeConfiguration.verifyExecutionRefs(profiles.bundle(),LotIntake.map(proof.path("contractRefs")));
-    check(b.at("/scope/bundleRef").equals(proof.at("/contractRefs/bundleRef")));
-    nativePins(b,profiles);
+  }
+
+  // RowExchange reconstructs the original candidate from an archived copy of evidence.
+  static String candidateHash(JsonNode candidate){
+    if(!candidate.path("evidence").has("attestations"))return hash(candidate);
+    ObjectNode original=candidate.deepCopy();
+    ((ObjectNode)original.get("evidence")).remove("attestations");
+    return hash(original);
   }
 
   @PostMapping(path=PATH,consumes=MediaType.APPLICATION_JSON_VALUE)
@@ -187,7 +262,10 @@ final class LotCompatibility {
     String source=str(scope,"sourceId"),ref=str(scope,"bundleRef");
     String tenant=auth.require(request,CHECK,source,null);
     if(!tenant.equals(str(scope,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-    verify(candidate);
+    verifyCandidate(candidate,contract);
+    nativePins(b,publications.lotCandidate(b,candidate.get("publication")));
+    String digest=candidateHash(candidate);
+    String publicationHash=hash(candidate.get("publication"));
     var row=tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
       db.sql("""
@@ -195,8 +273,8 @@ final class LotCompatibility {
             configuration_hash,config_revision,capabilities,expires_at)
           values(:t,:s,:r,:h,:pub,:b,:c,:v,cast(:caps as jsonb),clock_timestamp()+interval '24 hours')
           on conflict do nothing
-          """).param("t",tenant).param("s",source).param("r",ref).param("h",hash(candidate))
-          .param("pub",hash(candidate.at("/publication/bundle"))).param("b",str(b,"bundleHash")).param("c",str(b,"configurationHash")).param("v",b.get("configRevision").longValue())
+          """).param("t",tenant).param("s",source).param("r",ref).param("h",digest)
+          .param("pub",publicationHash).param("b",str(b,"bundleHash")).param("c",str(b,"configurationHash")).param("v",b.get("configRevision").longValue())
           .param("caps",JSON.valueToTree(Map.of("contracts",CONTRACTS,"readers",new TreeSet<>(LotValues.READERS))).toString()).update();
       return db.sql("""
           select 'UDP' as consumer,attestation_ref as "attestationRef",configuration_hash as "configurationHash",
@@ -204,7 +282,7 @@ final class LotCompatibility {
             to_char(expires_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "expiresAt"
           from ouf_udp.lot_attestation where tenant_id=:t and source_id=:s and bundle_ref=:r and candidate_hash=:h
             and expires_at>clock_timestamp() and not exists(select from ouf_udp.lot_profile where bundle_ref=:r and revoked)
-          """).param("t",tenant).param("s",source).param("r",ref).param("h",hash(candidate)).query().listOfRows()
+          """).param("t",tenant).param("s",source).param("r",ref).param("h",digest).query().listOfRows()
           .stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
     });
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(row);
@@ -254,16 +332,23 @@ final class LotCompatibility {
     }
   }
 
-  private void install(JsonNode b,JsonNode attestations,Map<String,Object> request,int attempt){
-    var scope=b.get("scope");
+  static Map<String,JsonNode> receipts(JsonNode b,JsonNode attestations,OffsetDateTime now){
     check(attestations.isArray() && attestations.size()==2);
     var pair=index(attestations,"consumer");
     check(pair.keySet().equals(Set.of("INGESTION_RUNTIME","UDP")));
     for(var a:pair.values()){
-      check(a.size()==7 && a.path("compatible").isBoolean() && a.get("compatible").asBoolean());
+      exact(a,"consumer","attestationRef","configurationHash","configRevision","bundleHash","compatible","expiresAt");
+      check(a.get("compatible").isBoolean() && a.get("compatible").asBoolean());
       for(String k:List.of("configurationHash","configRevision","bundleHash"))check(b.get(k).equals(a.get(k)));
-      check(OffsetDateTime.parse(str(a,"expiresAt")).isAfter(OffsetDateTime.now()));
+      check(OffsetDateTime.parse(str(a,"expiresAt")).isAfter(now));
     }
+    check(!str(pair.get("UDP"),"attestationRef").equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
+    return pair;
+  }
+
+  private void install(JsonNode b,JsonNode attestations,Map<String,Object> request,int attempt){
+    var scope=b.get("scope");
+    var pair=receipts(b,attestations,OffsetDateTime.now());
     check(request.get("attestation_ref").toString().equals(str(pair.get("UDP"),"attestationRef")));
     var live=publications.lotPublication(b);
     nativePins(b,live);

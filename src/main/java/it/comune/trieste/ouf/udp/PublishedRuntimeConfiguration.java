@@ -229,8 +229,12 @@ public class PublishedRuntimeConfiguration {
   Profiles lotCandidate(JsonNode pinned,JsonNode publication){
     return secureLot(()->{
       var scope=pinned.get("scope");
+      // RowPublication sends the native document. Reuse the historical checksum and scope checks.
+      Map<String,Object> envelope=Map.of("tenantId",LotContract.str(scope,"tenant"),
+          "sourceId",LotContract.str(scope,"sourceId"),"checksum",LotContract.str(publication,"checksum"),
+          "bundle",LotIntake.map(publication));
       var profile=resolve(LotContract.str(scope,"bundleRef"),LotContract.str(scope,"typeCode"),
-          LotIntake.map(publication),null,pinned);
+          envelope,null,pinned);
       verifyLotPins(pinned,profile.bundle());
       return profile;
     });

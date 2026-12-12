@@ -59,6 +59,48 @@ class DeferredVectors(unittest.TestCase):
         self.assertEqual(self.bundle["bundleHash"], digest({
             k: v for k, v in self.bundle.items() if k != "bundleHash"}))
 
+    def test_onboarding_preflight_and_archived_receipts(self):
+        candidate = read(VECTORS / "onboarding.json")
+        self.assertEqual(set(candidate), {"publication", "mapping", "evidence"})
+        publication, mapping, evidence = (candidate[k] for k in ("publication", "mapping", "evidence"))
+        self.assertEqual(publication["checksum"], digest({k: v for k, v in publication.items() if k != "checksum"}))
+        self.assertEqual(mapping["scope"]["bundleRef"], ":".join(
+            publication[k] for k in ("bundleId", "bundleVersion", "checksum")))
+        self.assertEqual(mapping["bundleHash"], digest({k: v for k, v in mapping.items() if k != "bundleHash"}))
+        self.assertEqual(mapping["onboardingVersionId"], publication["createdFromOnboardingVersion"])
+        self.assertEqual(mapping["changeRepresentationProfile"], publication["changeRepresentationProfile"]["mode"])
+        pins = {"scope", "bundleHash", "onboardingVersionId", "configRevision", "configurationHash",
+                "generation", "authorityPolicyRef", "changeRepresentationProfile"}
+        self.assertEqual(set(evidence), pins | {"contracts", "sourceSchemaRef", "model", "manifest",
+                                                "receiptRef", "thsApproval", "nativeDecision", "attestations"})
+        for key in pins:
+            self.assertEqual(evidence[key], mapping[key])
+        self.assertEqual(evidence["contracts"], ["ouf.row-model.v2", "ouf.mapping-bundle.v1", "ouf.lot-outcome.v1"])
+        self.assertEqual(evidence["sourceSchemaRef"], publication["objectTypes"][0]["schemaRef"])
+        self.assertEqual(digest(evidence["manifest"]), mapping["model"]["catalog"]["hash"])
+        ths, native = evidence["thsApproval"], evidence["nativeDecision"]
+        self.assertEqual(set(ths), {"channel", "decisionId", "version", "configurationHash", "receiptRef"})
+        self.assertEqual(ths["channel"], "THS")
+        self.assertEqual(ths["receiptRef"], "ths:row-model:" + ths["decisionId"])
+        self.assertEqual(evidence["receiptRef"], ths["receiptRef"])
+        self.assertEqual(mapping["model"]["approval"]["receiptRef"], ths["receiptRef"])
+        self.assertEqual(evidence["model"]["result"]["approval"], mapping["model"]["approval"])
+        self.assertEqual(native["decision"], "APPROVE")
+        self.assertEqual(set(native), {"decisionId", "decision", "challengeId", "onboardingVersionId",
+                                       "configRevision", "configurationHash"})
+        for key in ("onboardingVersionId", "configRevision", "configurationHash"):
+            self.assertEqual(native[key], mapping[key])
+        receipts = evidence.pop("attestations")
+        self.assertEqual([a["consumer"] for a in receipts], ["INGESTION_RUNTIME", "UDP"])
+        for receipt in receipts:
+            self.assertEqual(set(receipt), {"consumer", "compatible", "attestationRef", "expiresAt",
+                                            "configurationHash", "configRevision", "bundleHash"})
+            self.assertIs(receipt["compatible"], True)
+            for key in ("configurationHash", "configRevision", "bundleHash"):
+                self.assertEqual(receipt[key], mapping[key])
+        self.assertEqual(digest(evidence), "sha256:ad2ffa90600f5a6877bc58f72b122c7ca31ddc37187c7347c85df8d5b8d6b767")
+        self.assertEqual(digest(candidate), "sha256:ad7cd23c5cdbe4e155ea424e045311fb8eb6dfbeda370ebe75e2280feda9913f")
+
     def test_ingestion_manifests_and_last_valid_base(self):
         visible = None
         for lot, name, status in (("sintetico", "esito", "COMPLETE"),

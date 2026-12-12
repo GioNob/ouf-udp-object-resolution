@@ -47,6 +47,7 @@
   "intento.json": "sha256:b20c93abef905f0fbd8ada8ed5b0afe5180824c32775d7f5144bff4592e3ca82",
   "lotto-duplicato.json": "sha256:a2b7389bb58863d7065766911b24c239481ad060d8ccf7062be542162a6c07c6",
   "lotto-sintetico.json": "sha256:32cc8f3c97d0336226badb5783ee9e96202d47cdb8688b49ca4fae658e9544ff",
+  "onboarding.json": "sha256:d61aac577e1e8ea5d7b1e7908bd887f889fca0997b47063c0c56f760ccbef570",
   "ouf.lot-outcome.v1.schema.json": "sha256:5ec05efd92d1e9e3cc6f2c9409cba5bd8505a51f728f7cdea829a108c0bbc18d",
   "ouf.mapping-bundle.v1.schema.json": "sha256:39ab72f2dbfcb69087a1710685f5be5f2ba589447c13a8b37c25510d806c9b34",
   "ouf.row-model.v2.schema.json": "sha256:bf2f0e313f9b209535551d1ba1572c6f2bfe5ed5549f3d849515afa0422fc390"
