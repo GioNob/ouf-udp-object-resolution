@@ -179,7 +179,7 @@ admit_api_during_return(){
   test "$(sql "select count(*) from ouf_udp.api_handoff_outcome where handoff_id='pending-api'")" = 0
   node scripts/ci/predecessor-scenario.mjs admit
   case "$PREDECESSOR_SCHEMA" in
-    45|46)
+    45|46|47)
       test "$(sql "select count(*) from ouf_udp.api_handoff_outcome
         where handoff_id='return-api' and outcome='APPLIED'")" = 1
       return ;;
@@ -214,9 +214,9 @@ expected_migrations=$(printf '%s\n' \
   '40|V40__identity_category_scope.sql' '41|V41__row_provenance_rollback.sql' \
   '42|V42__api_source_object_state.sql' '43|V43__api_quarantine_decisions.sql' \
   '44|V44__api_current_conflict_outcomes.sql' '45|V45__api_delta_rev4.sql' \
-  '46|V46__api_property_retirement.sql' '47|V47__deferred_visibility.sql')
+  '46|V46__api_property_retirement.sql' '47|V47__deferred_visibility.sql' '48|V48__lot_alignment.sql')
 test "$(sql "select version,script from ouf_udp.flyway_schema_history
-  where version::int between 40 and 47 and success order by installed_rank")" = "$expected_migrations"
+  where version::int between 40 and 48 and success order by installed_rank")" = "$expected_migrations"
 for attempt in {1..30}; do
   [[ "$(source_raw return-seed state)" == QUARANTINED ]] && break
   sleep 1
@@ -287,8 +287,8 @@ if "$legacy_bridge"; then
   test "$queued_job" = 'ROW_READY|0|0|DURABLE|0'
 fi
 node scripts/ci/predecessor-scenario.mjs pending
-if [[ "$PREDECESSOR_SCHEMA" == 46 ]]; then
-  # The v1 queue is shared by V46 and V47. Park the test job explicitly across return.
+if [[ "$PREDECESSOR_SCHEMA" == 46 || "$PREDECESSOR_SCHEMA" == 47 ]]; then
+  # The v1 queue is shared by V46 through V48. Park the test job explicitly across return.
   docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "update ouf_udp.materialization_job set api_delta_dispatch_at='infinity'
        where handoff_id='pending-api' and state='PAUSED'"
   # Populate the isolated, disabled v2 profile. Neither binary may dispatch it.
@@ -297,6 +297,10 @@ if [[ "$PREDECESSOR_SCHEMA" == 46 ]]; then
 insert into ouf_udp.lot_profile(tenant_id,source_id,bundle_ref,bundle,outcome_contract)
 select b#>>'{scope,tenant}',b#>>'{scope,sourceId}',b#>>'{scope,bundleRef}',b,'ouf.lot-outcome.v1'
 from (select :'pin'::jsonb b) fixture;
+insert into ouf_udp.lot_authority_event(producer,event_id,tenant_id,source_id,bundle_ref,version,seq,
+  effective_at,fresh_until,denied)
+select 'ONBOARDING',gen_random_uuid(),tenant_id,source_id,bundle_ref,(bundle->>'configRevision')::bigint,
+  1,clock_timestamp(),clock_timestamp(),true from ouf_udp.lot_profile where not enabled;
 SQL
 fi
 api_return_jobs > "$evidence/api-jobs-before-return.txt"
@@ -375,9 +379,12 @@ test "$(sql "select count(*) from ouf_udp.materialization_job where state='SUCCE
 history > "$evidence/flyway-return.txt"
 diff -u "$evidence/flyway-candidate.txt" "$evidence/flyway-return.txt"
 admit_api_during_return
-if [[ "$PREDECESSOR_SCHEMA" == 46 ]]; then
+if [[ "$PREDECESSOR_SCHEMA" == 46 || "$PREDECESSOR_SCHEMA" == 47 ]]; then
   test "$(sql 'select count(*) from ouf_udp.lot_profile where not enabled')" = 1
   test "$(sql 'select count(*) from ouf_udp.lot_candidate')" = 0
+  test "$(sql 'select count(*) from ouf_udp.lot_authority_event where denied')" = 1
+  test "$(sql 'select count(*) from ouf_udp.lot_authorized')" = 0
+  test "$(sql 'select count(*) from ouf_udp.lot_install_job')" = 0
 fi
 stop
 if "$legacy_bridge"; then
@@ -417,7 +424,7 @@ if "$legacy_bridge"; then
   stop
 fi
 start "$candidate" "$CANDIDATE_SCHEMA"
-if [[ "$PREDECESSOR_SCHEMA" == 46 ]]; then
+if [[ "$PREDECESSOR_SCHEMA" == 46 || "$PREDECESSOR_SCHEMA" == 47 ]]; then
   docker exec udp-return-pg psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c "update ouf_udp.materialization_job set api_delta_dispatch_at=clock_timestamp() where handoff_id='pending-api'"
 fi
 node scripts/ci/predecessor-scenario.mjs resume-api

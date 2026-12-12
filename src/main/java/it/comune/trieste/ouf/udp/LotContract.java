@@ -88,6 +88,7 @@ final class LotContract {
     return hash(copy);
   }
   static String str(JsonNode n,String k){
+    check(n!=null);
     String value=n.path(k).textValue();
     check(value!=null && !value.isBlank());
     return value;
@@ -116,7 +117,11 @@ final class LotContract {
         && (!p.has("tenantId") || scope.get("tenant").equals(p.get("tenantId"))));
     for(String k:List.of("handoffId","lineageId"))check(item.get(k).equals(p.get(k)));
     for(String k:List.of("typeCode","sourceObjectId"))check(item.get(k).equals(identity.get(k)));
-    str(p,"rawObjectRef");
+    check(str(p,"rawObjectRef").matches("lake://[0-9a-fA-F-]{36}"));
+    check(UUID.fromString(str(p,"lineageId")).toString().equalsIgnoreCase(str(p,"lineageId")));
+    if(p.has("apiObservation"))check(str(p,"handoffId").matches("api:[0-9a-f]{64}"));
+    else check(UUID.fromString(str(p,"handoffId")).toString().equalsIgnoreCase(str(p,"handoffId")));
+    LotOccurrence.parse(p);
   }
 
   void binding(JsonNode b,JsonNode lot){
@@ -149,6 +154,16 @@ final class LotContract {
       used.add(str(leaf.get("target"),"node"));
       if("VALUE_MAP_V2".equals(str(leaf,"reader"))){
         var m=maps.get(str(leaf,"valueMapRef"));
+        var c=leaf.path("codelist");
+        check(c.path("propertyIri").equals(leaf.at("/target/propertyIri"))
+            && c.path("unmatched").asLong(-1)==0 && c.path("ambiguous").asLong(-1)==0
+            && "KEEP_RAW".equals(c.path("unmatchedPolicy").asText()));
+        if("PAIR".equals(c.path("criterion").asText())){
+          String description=str(c,"descriptionField");
+          boolean found=false;
+          for(var dep:leaf.path("dependsOn"))found|=description.equals(dep.asText());
+          check(found && "IDENTITY".equals(str(fields.get(description),"reader")));
+        }
         check(m!=null && leaf.has("codelist") && str(m,"targetVocabulary").equals(
             str(leaf.get("codelist"),"codelistRef")+"@"+str(b.at("/model/catalog"),"publicationSetId")));
       }
@@ -185,15 +200,29 @@ final class LotContract {
       if("record:0".equals(key))check(p.get("typeCode").equals(lot.at("/scope/typeCode")));
     }
     check(expected.isEmpty());
-    boolean graph=false;
+    LotCompatibility.plan(b);
+    var required=new HashSet<>(Set.of("KEY_COMPLETENESS_UNIQUENESS","VALUE_COVERAGE","INSTANCE_CARDINALITY","GRAPH_RECONCILIATION"));
+    var obligations=new HashSet<String>();
     for(var rule:b.get("obligations")){
       check(Set.of("UDP","INGESTION").contains(str(rule,"owner")));
-      graph|="UDP".equals(str(rule,"owner")) && "GRAPH_RECONCILIATION".equals(str(rule,"code"));
+      String code=str(rule,"code");
+      check(obligations.add(hash(rule)));
+      if("UDP".equals(str(rule,"owner")))check(Set.of("GRAPH_RECONCILIATION","KEEP_OCCURRENCES").contains(code));
+      if(required.contains(code)){
+        boolean graph="GRAPH_RECONCILIATION".equals(code);
+        check((graph?"UDP":"INGESTION").equals(str(rule,"owner")) && (graph?"GRAPH":"LOT").equals(str(rule,"phase")));
+        required.remove(code);
+      }
     }
-    check(schema?graph:b.get("obligations").isEmpty());
+    check(schema?required.isEmpty():b.get("obligations").isEmpty());
   }
 
   static void payload(JsonNode b,JsonNode p){
+    var at=LotOccurrence.parse(p);
+    var projection=index(b.get("projections"),"typeCode").get(str(p.get("sourceIdentity"),"typeCode"));
+    check(projection!=null && at.node().equals(str(projection,"node")) && at.step()==projection.path("step").asInt());
+    check(index(b.get("groups"),"id").containsKey(at.group()));
+    check("SCHEMA".equals(b.at("/source/mode").asText())==p.has("apiObservation"));
     var refs=p.get("contractRefs");
     check(b.at("/source/sourceSchemaRef").equals(refs.get("sourceSchemaRef"))
         && b.at("/model/catalog/publicationSetId").equals(refs.get("semanticPublicationSetRef"))
@@ -208,6 +237,8 @@ final class LotContract {
 
   static void report(JsonNode b,JsonNode x){
     boolean complete="COMPLETE".equals(str(x,"status"));
+    if(complete)check(x.path("duplicateRows").asLong()==0 && x.path("blocks").isEmpty());
+    else check(!x.path("blocks").isEmpty());
     long remaining=x.path("rows").longValue()-x.path("represented").longValue();
     for(var e:index(x.get("excluded"),"reason").values()){
       remaining-=e.get("count").longValue();

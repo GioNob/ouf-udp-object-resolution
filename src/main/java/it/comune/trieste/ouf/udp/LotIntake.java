@@ -39,24 +39,31 @@ final class LotIntake {
 
   static Map<String,Object> map(JsonNode n){return JSON.convertValue(n,new TypeReference<>(){});}
 
-  Ack accept(JsonNode body,boolean delivery){
+  Ack accept(JsonNode body,boolean delivery,String idempotencyKey){
+    check(delivery==(idempotencyKey!=null));
+    if(delivery)check(!idempotencyKey.isBlank() && idempotencyKey.length()<=512);
     var lot=body.get("lot");
     var key=Scope.of(lot);
-    // Validate the native deletion evidence before taking the source lock, including compacted RAW.
-    if(delivery && body.at("/payload/apiObservation").isObject()
-        && "TOMBSTONE".equals(body.at("/payload/operation").asText())
-        && db.sql("select 1 from ouf_udp.lot_delivery where handoff_id=:h")
-            .param("h",str(body.get("item"),"handoffId")).query(Integer.class).optional().isEmpty()){
+    String handoff=delivery?str(body.get("item"),"handoffId"):null;
+    String token=delivery?hash(List.of(key.tenant(),key.source(),idempotencyKey)):null;
+    // Read and verify custody outside any transaction. Replays use the stored proof.
+    LotOccurrence.Proof evidence=null;
+    UUID rawId=null;
+    if(delivery && db.sql("select 1 from ouf_udp.lot_delivery where handoff_id=:h or key_digest=:k limit 1")
+        .param("h",handoff).param("k",token).query(Integer.class).optional().isEmpty()){
       var p=body.get("payload");
-      contract.binding(profile(key),lot);
+      var pin=profile(key);
+      contract.binding(pin,lot);
+      LotContract.payload(pin,p);
       var payload=map(p);
-      var identity=map(p.get("sourceIdentity"));
-      nativeIntake.validateApiEnvelope(payload);
-      var raw=nativeIntake.sourceRaw(payload,identity);
-      check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
-      ApiConflictOccurrences.verifyItem(nativeIntake.readRaw(raw,nativeIntake.compactedSegment(raw)),identity,
-          ApiObservation.parse(payload),raw);
+      if(p.has("apiObservation"))nativeIntake.validateApiEnvelope(payload);
+      var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
+      check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()) && raw.size()<=67108864L);
+      rawId=raw.id();
+      evidence=LotOccurrence.verify(pin,lot,p,nativeIntake.lotRaw(raw),raw);
     }
+    final var proof=evidence;
+    final var verifiedRaw=rawId;
     // Duplicate receipts are read under the same fence as new writes. No second RAW reservation.
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
@@ -74,15 +81,19 @@ final class LotIntake {
         if(!delivery && row.get("receipt")!=null)
           return body.equals(read((String)row.get("outcome")))?new Ack(row.get("receipt").toString(),true):conflict(key,body);
       }
-      String handoff=delivery?str(body.get("item"),"handoffId"):null;
       if(delivery){
         var prior=db.sql("""
-            select receipt,candidate_id,item::text from ouf_udp.lot_delivery where handoff_id=:h
-            """).param("h",handoff).query().listOfRows().stream().findFirst();
+            select receipt,candidate_id,item::text,idempotency_key from ouf_udp.lot_delivery
+            where handoff_id=:h or key_digest=:k order by handoff_id
+            """).param("h",handoff).param("k",token).query().listOfRows().stream().findFirst();
         if(prior.isPresent()){
           var row=prior.get();
-          if(key.id().equals(row.get("candidate_id")) && body.get("item").equals(read((String)row.get("item"))))
+          if(idempotencyKey.equals(row.get("idempotency_key")) && key.id().equals(row.get("candidate_id"))
+              && body.get("item").equals(read((String)row.get("item")))){
+            if(!db.sql("select exists(select from ouf_udp.lot_readable_delivery where handoff_id=:h)")
+                .param("h",handoff).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
             return new Ack(row.get("receipt").toString(),true);
+          }
           if(previous.isPresent())return conflict(key,body);
           throw new ResponseStatusException(HttpStatus.CONFLICT);
         }
@@ -91,6 +102,12 @@ final class LotIntake {
             && "UPSERT".equals(body.at("/payload/operation").asText()))return conflict(key,body);
         check(db.sql("select 1 from ouf_udp.handoff_intake where handoff_id=:h")
             .param("h",handoff).query(Integer.class).optional().isEmpty());
+        check(proof!=null);
+        if(previous.isPresent() && db.sql("""
+            select exists(select from ouf_udp.lot_delivery where candidate_id=:id and
+              (occurrence_key=:occ or (row_ref=:row and root_id<>:root)))
+            """).param("id",key.id()).param("occ",proof.key()).param("row",proof.row())
+            .param("root",proof.root()).query(Boolean.class).single())return conflict(key,body);
         LotContract.payload(bundle,body.get("payload"));
       }else LotContract.report(bundle,body);
 
@@ -122,12 +139,14 @@ final class LotIntake {
         else if(p.has(RowPropertyProvenance.KEY))check(!RowPropertyProvenance.read(payload).isEmpty());
         var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
         check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
+        check(raw.id().equals(verifiedRaw));
         nativeIntake.retainEvidenceRaw(raw,nativeIntake.compactedSegment(raw));
         db.sql("""
-            insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id)
-            values(:h,:id,:r,cast(:item as jsonb),cast(:payload as jsonb),:raw)
+            insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,occurrence_key,root_id)
+            values(:h,:id,:r,cast(:item as jsonb),cast(:payload as jsonb),:raw,:original,:k,:row,:occ,:root)
             """).param("h",handoff).param("id",key.id()).param("r",receipt).param("item",body.get("item").toString())
-            .param("payload",p.toString()).param("raw",raw.id()).update();
+            .param("payload",p.toString()).param("raw",raw.id()).param("original",idempotencyKey).param("k",token).param("row",proof.row())
+            .param("occ",proof.key()).param("root",proof.root()).update();
         if(!"UPSERT".equals(str(p,"operation")))retire(key,lot,body.get("item"),p);
       }
       var state=db.sql("""
@@ -163,8 +182,9 @@ final class LotIntake {
 
   private JsonNode profile(Scope key){
     return db.sql("""
-        select bundle::text from ouf_udp.lot_profile
-        where bundle_ref=:r and tenant_id=:t and source_id=:s and enabled and not revoked for share
+        select p.bundle::text from ouf_udp.lot_profile p
+        where p.bundle_ref=:r and p.tenant_id=:t and p.source_id=:s and p.enabled and not p.revoked
+          and exists(select from ouf_udp.lot_authorized a where a.bundle_ref=p.bundle_ref) for share of p
         """).param("r",key.ref()).param("t",key.tenant()).param("s",key.source()).query(String.class)
         .optional().map(LotContract::read).orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
   }

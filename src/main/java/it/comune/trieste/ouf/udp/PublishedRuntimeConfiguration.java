@@ -220,7 +220,25 @@ public class PublishedRuntimeConfiguration {
       if(comparators.get(rule.propertyIri())!=expected)throw new IllegalArgumentException("UDP_IDENTITY_DATATYPE_COMPARATOR_INVALID");
     }
   }
+  private final ThreadLocal<Boolean> lotTransport=new ThreadLocal<>();
+  private Profiles secureLot(java.util.function.Supplier<Profiles> read){
+    if(!"https".equals(gateway.getScheme()))throw invalid();
+    lotTransport.set(true);
+    try{return read.get();}finally{lotTransport.remove();}
+  }
+  Profiles lotCandidate(JsonNode pinned,JsonNode publication){
+    return secureLot(()->{
+      var scope=pinned.get("scope");
+      var profile=resolve(LotContract.str(scope,"bundleRef"),LotContract.str(scope,"typeCode"),
+          LotIntake.map(publication),null,pinned);
+      verifyLotPins(pinned,profile.bundle());
+      return profile;
+    });
+  }
   Profiles lotPublication(JsonNode pinned){
+    return secureLot(()->readLot(pinned));
+  }
+  private Profiles readLot(JsonNode pinned){
     var scope=pinned.get("scope");
     String ref=LotContract.str(scope,"bundleRef"),type=LotContract.str(scope,"typeCode");
     String source=LotContract.str(scope,"sourceId");
@@ -233,6 +251,10 @@ public class PublishedRuntimeConfiguration {
     if(!source.equals(activeEnvelope.get("sourceId")))throw invalid();
     var active=resolve(ref,type,activeEnvelope,null,pinned);
     if(!historical.equals(active.bundle()))throw invalid();
+    verifyLotPins(pinned,historical);
+    return active;
+  }
+  private void verifyLotPins(JsonNode pinned,Map<String,Object> historical){
     JsonNode pins=json.valueToTree(historical.get("semanticReferenceBindings"));
     for(var mappingPin:pinned.get("valueMaps")){
       int found=0;
@@ -244,7 +266,6 @@ public class PublishedRuntimeConfiguration {
       }
       if(found!=1)throw invalid();
     }
-    return active;
   }
   HttpResponse<byte[]> exchange(String path,byte[] body){
     boolean publication=path.startsWith("/api/onboarding/") || path.startsWith("/api/internal/v1/onboarding/");
@@ -276,6 +297,11 @@ public class PublishedRuntimeConfiguration {
       }
       if(cause instanceof java.io.IOException)throw PublicationAccessFailure.network();
       throw PublicationAccessFailure.invalid();
+    }
+    if(Boolean.TRUE.equals(lotTransport.get())){
+      var certs=response.sslSession().orElseThrow(PublishedRuntimeConfiguration::invalid).getLocalCertificates();
+      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw invalid();
+      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw invalid();}
     }
     var now=java.time.Instant.now();
     String retryAfter=response.headers().firstValue("Retry-After").orElse(null);

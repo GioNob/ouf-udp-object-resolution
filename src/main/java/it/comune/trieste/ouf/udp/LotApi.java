@@ -43,7 +43,14 @@ final class LotApi {
     String tenant=auth.require(request,capability,str(scope,"sourceId"),str(lot,"ingestionRunId"));
     if(!tenant.equals(str(scope,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
     contract.envelope(body,delivery);
-    var ack=intake.accept(body,delivery);
+    String key=null;
+    if(delivery){
+      var headers=java.util.Collections.list(request.getHeaders("Idempotency-Key"));
+      if(headers.size()!=1 || headers.getFirst().contains(",") || !headers.getFirst().matches("[!-~]{1,512}"))
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_IDEMPOTENCY_KEY_REQUIRED");
+      key=headers.getFirst();
+    }
+    var ack=intake.accept(body,delivery,key);
     if(ack==null)return ResponseEntity.status(409).body(Map.of("code","UDP_LOT_CONFLICT"));
     return delivery?ResponseEntity.status(201).body(Map.of("receiptRef",ack.ref(),"durable",true,"duplicate",ack.duplicate()))
         :ResponseEntity.ok(Map.of("receiptRef",ack.ref(),"outcomeHash",str(body,"outcomeHash"),"duplicate",ack.duplicate()));

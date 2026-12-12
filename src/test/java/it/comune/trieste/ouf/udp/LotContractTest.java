@@ -104,9 +104,9 @@ class LotContractTest {
 
   @Test void offMeansNoIntakeOrWorker(){
     try(var context=new AnnotationConfigApplicationContext()){
-      context.register(LotApi.class,LotContract.class,LotIntake.class,LotPromotion.class,LotServing.class);
+      context.register(LotApi.class,LotContract.class,LotIntake.class,LotPromotion.class,LotServing.class,LotCompatibility.class,LotRecovery.class);
       context.refresh();
-      for(var type:List.of(LotApi.class,LotContract.class,LotIntake.class,LotPromotion.class,LotServing.class))
+      for(var type:List.of(LotApi.class,LotContract.class,LotIntake.class,LotPromotion.class,LotServing.class,LotCompatibility.class,LotRecovery.class))
         assertThat(context.getBeanNamesForType(type)).isEmpty();
     }
   }

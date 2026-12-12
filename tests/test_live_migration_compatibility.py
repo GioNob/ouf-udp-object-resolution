@@ -7,7 +7,7 @@ import unittest
 
 
 class LiveMigrationCompatibilityTest(unittest.TestCase):
-    def test_v47_requires_complete_unchanged_history(self):
+    def test_v48_requires_complete_unchanged_history(self):
         repository = Path(__file__).resolve().parents[1]
         migration_dir = Path("src/main/resources/db/migration")
         script = Path("scripts/ci/verify-live-migration-compatibility.py")
@@ -23,11 +23,12 @@ class LiveMigrationCompatibilityTest(unittest.TestCase):
             v45 = fixture / migration_dir / "V45__api_delta_rev4.sql"
             v46 = fixture / migration_dir / "V46__api_property_retirement.sql"
             v47 = fixture / migration_dir / "V47__deferred_visibility.sql"
+            v48 = fixture / migration_dir / "V48__lot_alignment.sql"
             complete = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(complete.returncode, 0, complete.stderr)
-            self.assertIn("LATEST=V47", complete.stdout)
+            self.assertIn("LATEST=V48", complete.stdout)
 
-            for migration in (v40, v45, v46, v47):
+            for migration in (v40, v45, v46, v47, v48):
                 with self.subTest(missing=migration.name):
                     content = migration.read_bytes()
                     migration.unlink()

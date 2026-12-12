@@ -15,6 +15,11 @@ final class LotServing {
   private final JdbcClient db;
   LotServing(JdbcClient db){this.db=db;}
 
+  private static JsonNode stored(String body){
+    try{return JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(body);}
+    catch(java.io.IOException malformed){throw invalid();}
+  }
+
   private static final String SELECT="""
       select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
         'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
@@ -38,12 +43,15 @@ final class LotServing {
         .param("after",after,Types.OTHER).param("limit",limit).query().listOfRows();
   }
 
-  private static boolean permits(Map<String,Object> row,ServingAuthorizationContext auth,String capability,
+  private boolean permits(Map<String,Object> row,ServingAuthorizationContext auth,String capability,
                                  String kind,Object id,Map<String,String> scope){
+    if(!"HUMAN".equals(auth.principalType()) || !db.sql("""
+        select exists(select from ouf_udp.lot_current where tenant_id=:t and visible_hash=:h)
+        """).param("t",auth.tenantId()).param("h",row.get("visible_hash")).query(Boolean.class).single())return false;
     var attributes=new HashMap<>(scope);
     attributes.put("sourceRef",row.get("_policy_source").toString());
     attributes.put("jobRef",row.get("_policy_job").toString());
-    JsonNode labels=read((String)row.get("lot_body")).get("labels");
+    JsonNode labels=stored((String)row.get("lot_body")).get("labels");
     if(labels.isEmpty())return false;
     for(var label:labels)if(!auth.permits(capability,kind,id,str(label,"labelId"),attributes))return false;
     return true;
@@ -53,7 +61,7 @@ final class LotServing {
     var id=row.get("urban_object_id");
     var revision=row.get("current_revision_id");
     if(!permits(row,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString())))return null;
-    var body=read((String)row.get("lot_body"));
+    var body=stored((String)row.get("lot_body"));
     var properties=new LinkedHashMap<String,Object>();
     var datatypes=new LinkedHashMap<String,String>();
     var entries=body.get("properties").fields();
@@ -80,7 +88,7 @@ final class LotServing {
       java.time.OffsetDateTime asOf,int size,ServingAuthorizationContext auth){
     var rows=db.sql("""
         select o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,g.seq as revision,
-          g.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
+          live.visible_hash,g.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
         from ouf_udp.lot_object o join ouf_udp.lot_generation g using(visible_hash)
         join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
         join ouf_udp.lot_current live on live.partition_id=g.partition_id
@@ -105,7 +113,7 @@ final class LotServing {
 
   List<Map<String,Object>> lineage(Map<String,Object> origin,String property,ServingAuthorizationContext auth){
     String cap=property==null?"lineage.object.read":"lineage.property.read";
-    var object=read((String)origin.get("lot_body"));
+    var object=stored((String)origin.get("lot_body"));
     var id=origin.get("urban_object_id");
     var result=new ArrayList<Map<String,Object>>();
     var values=object.get("properties").fieldNames();
@@ -129,7 +137,13 @@ final class LotServing {
     String anchor=inbound?"target_object_id":"source_object_id";
     var edges=db.sql("""
         select e.relationship_id,e.source_object_id,e.relation_iri,e.target_object_id
-        from ouf_udp.lot_edge e join ouf_udp.lot_current g using(visible_hash)
+        from (
+          select visible_hash,relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_edge
+          union all
+          select v.h,r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id
+          from ouf_udp.lot_reference r join ouf_udp.lot_current live on live.visible_hash=r.visible_hash
+          cross join lateral (values(r.visible_hash),(r.dependency_hash)) v(h)
+        ) e join ouf_udp.lot_current g using(visible_hash)
         where g.visible_hash=:h and g.tenant_id=:tenant and e.%s=:id
           and (cast(:after as uuid) is null or e.relationship_id>:after)
         order by e.relationship_id limit :lim
@@ -141,7 +155,9 @@ final class LotServing {
       var other=edge.get(inbound?"source_object_id":"target_object_id");
       var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
           "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
-      if(permits(origin,auth,"urban.object.read","object",other,Map.of())
+      var target=current((UUID)other,auth);
+      if(target.isPresent() && permits(target.get(),auth,"urban.object.read","object",other,Map.of())
+          && permits(target.get(),auth,"urban.relationship.read","relationship",edge.get("relationship_id"),scope)
           && permits(origin,auth,"urban.relationship.read","relationship",edge.get("relationship_id"),scope))
         visible.add(edge);
     }

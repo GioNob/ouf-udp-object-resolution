@@ -84,3 +84,31 @@ class DeferredVectors(unittest.TestCase):
             else:
                 self.assertGreater(event["duplicateRows"], 0)
                 self.assertTrue(event["blocks"])
+
+    def test_occurrence_hashes_bind_the_frozen_unit_and_original_ordinal(self):
+        lot = read(VECTORS / "esempi/esito.json")["lot"]
+        unit = self.bundle["source"]["unitProfileRef"]
+        row = digest([lot, unit, "all", 0])
+        self.assertEqual(row, "sha256:8e33edc3f9923217ac8801e699fb7e8e2ad5827142ed60508eaf98732d062fa4")
+        child = digest([row, "ente", 1, []])
+        self.assertEqual(child, "sha256:2db89bf08938db1786c63542b0e0d22cf502904810703f61a2bf2c0caaf3a73a")
+        self.assertNotEqual(row, digest([lot, unit, "all", 1]))
+        self.assertNotEqual(row, digest([lot, unit, "other", 0]))
+        self.assertNotEqual(row, digest([lot, dict(unit, profileVersion=2), "all", 0]))
+        occurrence = dict(ordinal=0, group="all", indices=[], node="ente", step=1)
+        self.assertNotEqual(digest({"lotOccurrence": occurrence}),
+                            digest({"lotOccurrence": dict(occurrence, indices=[0])}))
+
+    def test_inverted_path_and_ordered_constructor_inputs(self):
+        plan = read(VECTORS / "casi-riferimento/array.json")["model"]["plan"]
+        node, = plan["nodes"]
+        self.assertEqual(node["portion"], "/letture/*")
+        self.assertEqual([hop["direction"] for hop in node["path"]], ["FORWARD", "INVERSE"])
+        model = read(VECTORS / "esempi/composizione.json")
+        target, = [leaf for leaf in model["plan"]["leaves"] if "constructor" in leaf]
+        spec = target["constructor"]
+        self.assertEqual(spec["constructorId"], "TEXT_JOIN_V1")
+        self.assertEqual([i["fieldName"] for i in spec["inputs"]], [*target["dependsOn"], target["field"]])
+        rows = read(VECTORS / "lotto-sintetico.json")["records"]
+        self.assertEqual([spec["params"]["separator"].join(row[i["fieldName"][1:]] for i in spec["inputs"])
+                          for row in rows], ["E01 Alfa", "E02 Beta"])

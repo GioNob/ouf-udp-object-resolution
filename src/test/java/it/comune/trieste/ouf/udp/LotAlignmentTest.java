@@ -1,0 +1,210 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.LotContractTest.vector;
+import static it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.authorization.*;
+import java.security.cert.X509Certificate;
+import java.time.*;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.web.server.ResponseStatusException;
+
+class LotAlignmentTest {
+  private static MockHttpServletRequest client(String name,String capability) throws Exception {
+    var request=new MockHttpServletRequest();
+    request.setSecure(true);
+    request.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{mock(X509Certificate.class)});
+    request.setUserPrincipal(TestAuthorization.principal(name,"SERVICE",Set.of(capability)));
+    var now=Instant.now();
+    var runtime=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
+    var descriptor=new CapabilityDescriptor(capability,"EXECUTE",capability,Set.of(PrincipalContext.ActorType.SERVICE));
+    var constraint=new GrantConstraints("ALLOW",null,"ingestion-intake",null,Map.of("sourceRef","allowed"),
+        null,null,null,null,null);
+    var grant=new Grant("fixture",capability,"tenant-a",name,null,null,now.minusSeconds(1),now.plusSeconds(60),constraint);
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,List.of(descriptor),List.of(grant)));
+    request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
+    return request;
+  }
+
+  @Test void distinctClientScopeSourceAndCertificateAtEachBoundary() throws Exception {
+    var auth=new RuntimeIntakeAuthorization("tenant-a","ingestion");
+    auth.onboardingWorkload="onboarding";
+    auth.deferred=true;
+    for(String scope:List.of(LotCompatibility.CHECK,LotApi.WRITE,"udp.candidate.write")){
+      boolean mapping=scope.equals(LotCompatibility.CHECK);
+      String caller=mapping?"onboarding":"ingestion";
+      var valid=client(caller,scope);
+      var other=client(mapping?"ingestion":"onboarding",scope);
+      var wrong=client(caller,"datalake.write");
+      if(mapping)auth.admitMapping(valid);else auth.admitIngestion(valid,scope);
+      assertThat(auth.require(valid,scope,"allowed",mapping?null:"run")).isEqualTo("tenant-a");
+      assertThatThrownBy(()->auth.require(valid,scope,"other",mapping?null:"run")).isInstanceOf(ResponseStatusException.class);
+      valid.removeAttribute("jakarta.servlet.request.X509Certificate");
+      for(var denied:List.of(other,wrong,valid)){
+        assertThatThrownBy(()->{
+          if(mapping)auth.admitMapping(denied);else auth.admitIngestion(denied,scope);
+        }).isInstanceOf(ResponseStatusException.class);
+      }
+    }
+  }
+
+  @Test void exactDecimalsPointAndTextComposition(){
+    var amount=read("\"+0012,500\"");
+    assertThat(LotValues.decimal("DECIMAL_COMMA_V1",amount)).isEqualTo(read("{\"decimal\":\"12.5\"}"));
+    assertThat(LotValues.decimal("DECIMAL_DOT_V1",amount)).isNull();
+    assertThat(LotValues.decimal("DECIMAL_DOT_V1",read("\"0.0000000000000000001\""))).isNull();
+    var join=vector("esempi/composizione").at("/plan/leaves/3/constructor");
+    var row=read("{\"codice\":\"01\",\"nome\":\"Alfa\"}");
+    assertThat(LotValues.construct(join,row::at).asText()).isEqualTo("01 Alfa");
+    var point=read("""
+        {"constructorId":"POINT_FROM_LAT_LON_V1","params":{},"inputs":[
+          {"role":"lat","fieldName":"lat","reader":"DECIMAL_DOT_V1"},
+          {"role":"lon","fieldName":"lon","reader":"DECIMAL_DOT_V1"}]}
+        """);
+    var input=JSON.createObjectNode().put("lat","45.6").put("lon","13.800000000000000001");
+    var value=LotValues.construct(point,input::get);
+    assertThat(value.at("/coordinates/0/decimal").asText()).isEqualTo("13.800000000000000001");
+    assertThat(LotValues.nativeValue(value).at("/geoJson/coordinates/0").decimalValue().toPlainString())
+        .isEqualTo("13.800000000000000001");
+    input.put("lat","91");
+    assertThat(LotValues.construct(point,input::get)).isNull();
+    input.remove("lat");
+    assertThat(LotValues.construct(point,input::get)).isNull();
+  }
+
+  private static LotGraph.Contribution item(JsonNode raw,String type,String node,int step,Integer index,JsonNode values){
+    var p=JSON.createObjectNode().put("operation","UPSERT").put("handoffId",UUID.randomUUID().toString())
+        .put("lineageId",UUID.randomUUID().toString());
+    p.putObject("sourceIdentity").put("typeCode",type).put("sourceObjectId",UUID.randomUUID().toString());
+    p.putArray("dataAccessLabels").addObject().put("labelId","OPEN");
+    var indices=p.putObject("lotOccurrence").put("ordinal",0).put("group","all").put("node",node).put("step",step).putArray("indices");
+    if(index!=null)indices.add(index);
+    p.set("canonicalPayload",values);
+    return new LotGraph.Contribution(UUID.randomUUID(),p,raw);
+  }
+  private static ObjectNode event(int size){
+    var e=vector("esempi/esito").put("rows",1).put("represented",1).put("handoffCount",size);
+    e.putArray("reviews");
+    e.putArray("measures");
+    return e;
+  }
+  @Test void rawCoordinatesSeparateRepeatedArrayValuesAndReverseTheSecondHop(){
+    var plan=vector("casi-riferimento/array").at("/model/plan");
+    var b=vector("esempi/bundle-attesa");
+    b.set("nodes",plan.get("nodes"));
+    b.set("include",plan.get("leaves"));
+    var projections=b.putArray("projections");
+    projections.addObject().put("typeCode","MOD").put("node","record").put("step",0).put("resolutionStrategy","SOURCE");
+    for(int i=1;i<=2;i++)projections.addObject().put("typeCode","M"+i).put("node","misura").put("step",i)
+        .put("resolutionStrategy","OCCURRENCE").put("classIri",str(plan.at("/nodes/0/path/"+(i-1)),"classIri"));
+    var raw=read("""
+        {"sigla":"M01","letture":[{"ora":"2026-01-02T00:00:00Z"},{"ora":"2026-01-02T00:00:00Z"}]}
+        """);
+    var items=new ArrayList<LotGraph.Contribution>();
+    items.add(item(raw,"MOD","record",0,null,JSON.createObjectNode().put(str(plan.at("/leaves/0/target"),"propertyIri"),"M01")));
+    for(int i=0;i<2;i++){
+      items.add(item(raw,"M1","misura",1,i,JSON.createObjectNode()));
+      items.add(item(raw,"M2","misura",2,i,JSON.createObjectNode()
+          .put(str(plan.at("/leaves/1/target"),"propertyIri"),"2026-01-02T00:00:00Z")));
+    }
+    var graph=new LotGraph(b,event(5)).build(items);
+    assertThat(graph.get("objects").size()).isEqualTo(5);
+    assertThat(graph.at("/edges/2/0").asText()).isEqualTo(items.get(2).urban().toString());
+    assertThat(graph.at("/edges/2/2").asText()).isEqualTo(items.get(1).urban().toString());
+    items.removeLast();
+    assertThatThrownBy(()->new LotGraph(b,event(4)).build(items)).hasMessage("NO_MATCH");
+  }
+  @Test void localSchemeIsTechnicalAndConceptPreservesLeadingZero(){
+    var b=vector("esempi/bundle-liste");
+    var row=read("{\"sigla\":\"M\",\"lista\":\" L \",\"voce\":\" 01 \"}");
+    var values=JSON.createObjectNode();
+    for(var leaf:b.get("include"))values.put(str(leaf.get("target"),"propertyIri"),row.get(str(leaf,"field")).asText().strip());
+    var one=item(row,"MOD","record",0,null,values);
+    var graph=new LotGraph(b,event(1)).build(List.of(one));
+    assertThat(graph.get("nativeLists").size()).isEqualTo(2);
+    assertThat(graph.get("nativeLists").findValuesAsText("notation")).containsExactly("01");
+    assertThat(graph.get("objects").toString()).doesNotContain("dcterms:identifier");
+    values.putArray(str(b.at("/include/2/target"),"propertyIri")).add("L").add("01");
+    assertThatThrownBy(()->new LotGraph(b,event(1)).build(List.of(one))).isInstanceOf(IllegalArgumentException.class);
+  }
+  @Test void deltaAndDuplicateListTargetsAreDeniedAtPreflight() throws Exception {
+    var contract=new LotContract(new FrozenContractValidator(JSON));
+    var b=vector("esempi/bundle-attesa").put("changeRepresentationProfile","DELTA_PATCH");
+    b.put("bundleHash",unsigned(b,"bundleHash"));
+    var lot=(ObjectNode)vector("esempi/esito").get("lot");
+    lot.set("bundleHash",b.get("bundleHash"));
+    assertThatThrownBy(()->contract.binding(b,lot)).isInstanceOf(IllegalArgumentException.class);
+    var lists=vector("esempi/bundle-liste");
+    ((ObjectNode)lists.at("/include/2/target")).put("propertyIri","urn:ns:dcterms:identifier");
+    assertThatThrownBy(()->LotCompatibility.plan(lists)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void recordGroupUsesTheTypedRootAndNeverCreatesAnAliasObject(){
+    var b=vector("esempi/bundle-attesa");
+    var hop=(ObjectNode)b.at("/nodes/0/path/0");
+    hop.put("recordGroup","all").put("classIri",str(b.get("roots"),"record")).putArray("key").add("/codice");
+    ((ObjectNode)b.at("/projections/1")).put("resolutionStrategy","CANONICAL_KEY")
+        .put("classIri",str(b.get("roots"),"record")).put("onNoMatch","QUARANTINE_RELATION");
+    ((ObjectNode)b.at("/include/2/target")).put("node","record");
+    ((ObjectNode)b.at("/include/3/target")).put("node","record");
+    LotCompatibility.plan(b);
+    var raw=read("{\"sigla\":\"A\",\"codice\":\"B\"}");
+    var first=item(raw,"MOD","record",0,null,JSON.createObjectNode()
+        .put(str(b.at("/include/0/target"),"propertyIri"),"A").put(str(b.at("/include/2/target"),"propertyIri"),"B"));
+    var ref=item(raw,"ente1","ente",1,null,JSON.createObjectNode());
+    var second=item(read("{\"sigla\":\"B\"}"),"MOD","record",0,null,
+        JSON.createObjectNode().put(str(b.at("/include/0/target"),"propertyIri"),"B"));
+    ((ObjectNode)second.payload().get("lotOccurrence")).put("ordinal",1);
+    var items=new ArrayList<>(List.of(ref,first,second));
+    var graph=new LotGraph(b,event(3).put("rows",2).put("represented",2));
+    graph.prepareIdentities(items);
+    var built=graph.build(items);
+    assertThat(built.get("objects").size()).isEqualTo(2);
+    assertThat(built.at("/edges/0/2").asText()).isEqualTo(second.urban().toString());
+    ((ObjectNode)b.at("/include/2")).put("reader","INTEGER_V1");
+    assertThatThrownBy(()->LotCompatibility.plan(b)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void occurrenceDigestMatchesTheIndependentPythonVector(){
+    var lot=vector("esempi/esito").get("lot");
+    var b=vector("esempi/bundle-attesa");
+    var at=new LotOccurrence(0,"all",List.of(),"ente",1);
+    var row=at.row(lot,b);
+    assertThat(row).isEqualTo("sha256:8e33edc3f9923217ac8801e699fb7e8e2ad5827142ed60508eaf98732d062fa4");
+    assertThat(at.key(row)).isEqualTo("sha256:2db89bf08938db1786c63542b0e0d22cf502904810703f61a2bf2c0caaf3a73a");
+    var escaped=read("{\"a/b\":\"flat\",\"a\":{\"b\":\"nested\"},\"/a/b\":\"csv\"}");
+    assertThat(LotOccurrence.value(escaped,"/a~1b",List.of(),false).asText()).isEqualTo("flat");
+    assertThat(LotOccurrence.value(escaped,"/a/b",List.of(),false).asText()).isEqualTo("nested");
+    assertThat(LotOccurrence.value(escaped,"/a/b",List.of(),true).asText()).isEqualTo("csv");
+  }
+
+  @Test void visibleScopedReferentResolvesOnlyAUniqueMatch(){
+    var b=vector("esempi/bundle-attesa");
+    var hop=(ObjectNode)b.at("/nodes/0/path/0");
+    hop.put("identityScope","synthetic:authority").putArray("key").add("/codice");
+    ((ObjectNode)b.at("/projections/1")).put("resolutionStrategy","CANONICAL_KEY").put("onNoMatch","QUARANTINE_RELATION");
+    ((ObjectNode)b.at("/include/2/target")).put("node","record");
+    var row=read("{\"sigla\":\"A\",\"codice\":\"01\"}");
+    var p=item(row,"MOD","record",0,null,JSON.createObjectNode()
+        .put(str(b.at("/include/0/target"),"propertyIri"),"A").put(str(b.at("/include/2/target"),"propertyIri"),"01"));
+    var child=item(row,"ente1","ente",1,null,JSON.createObjectNode());
+    var source=new LotGraph(b,event(2));
+    var all=new ArrayList<>(List.of(p,child));
+    source.prepareIdentities(all);
+    String digest=source.build(all).get("stableKeys").fieldNames().next();
+    assertThatThrownBy(()->new LotGraph(b,event(1)).build(List.of(p))).hasMessage("NO_MATCH");
+    var late=new LotGraph(b,event(1));
+    late.available(digest,child.urban(),"generation-a");
+    assertThat(late.build(List.of(p)).get("dependencies").get(child.urban().toString()).textValue()).isEqualTo("generation-a");
+    var ambiguous=new LotGraph(b,event(1));
+    ambiguous.available(digest,child.urban(),"generation-a");
+    ambiguous.available(digest,UUID.randomUUID(),"generation-b");
+    assertThatThrownBy(()->ambiguous.build(List.of(p))).hasMessage("MULTIPLE_MATCHES");
+  }
+}

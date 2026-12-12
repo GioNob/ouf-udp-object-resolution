@@ -82,6 +82,7 @@ ouf.udp.publication-recovery:
   max-attempts: ${OUF_UDP_PUBLICATION_RECOVERY_MAX_ATTEMPTS:128}
   max-elapsed-ms: ${OUF_UDP_PUBLICATION_RECOVERY_MAX_ELAPSED_MS:86400000}
 
+ouf.udp.onboarding-workload: ${OUF_UDP_ONBOARDING_WORKLOAD:}
 ouf.udp.ingestion-workload: ${OUF_UDP_INGESTION_WORKLOAD:}
 ouf.udp.deferred-visibility.enabled: ${OUF_UDP_DEFERRED_VISIBILITY_ENABLED:false}
 ouf.udp.schema-change.enabled: ${OUF_UDP_SCHEMA_CHANGE_ENABLED:false}
