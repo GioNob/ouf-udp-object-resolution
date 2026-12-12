@@ -184,7 +184,7 @@ public class CanonicalMaterializer {
       validate(rule,payload.get(rule.sourceField()));
     }
   }
-  private void validate(UdpPorts.PropertyRule rule,Object value){
+  void validate(UdpPorts.PropertyRule rule,Object value){
     var type=rule.canonicalType();
     if(type==null){
       if(CanonicalValueType.absolute(rule.datatype()) || "list".equals(rule.datatype()))throw CanonicalValueType.definitionError();

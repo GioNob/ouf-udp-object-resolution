@@ -1,0 +1,450 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.*;
+
+/** One isolated partition. No writes to the live materializers while evaluating the lot. */
+final class LotGraph {
+  record Contribution(UUID urban,JsonNode payload,JsonNode record){
+    String type(){return str(payload.get("sourceIdentity"),"typeCode");}
+    String sourceObject(){return str(payload.get("sourceIdentity"),"sourceObjectId");}
+    String handoff(){return str(payload,"handoffId");}
+    String binding(){return hash(List.of(type(),sourceObject()));}
+    LotOccurrence position(){return LotOccurrence.parse(payload);}
+    boolean deleted(){return !"UPSERT".equals(str(payload,"operation"));}
+  }
+  static final class Unresolved extends RuntimeException {
+    Unresolved(String reason){super(reason);}
+  }
+  record Key(String type,String classIri,String scope,List<JsonNode> parts){}
+  static UUID resolve(Map<Key,Set<UUID>> candidates,Key key){
+    var matches=candidates.getOrDefault(key,Set.of());
+    if(matches.isEmpty())throw new Unresolved("NO_MATCH");
+    if(matches.size()!=1)throw new Unresolved("MULTIPLE_MATCHES");
+    return matches.iterator().next();
+  }
+
+  private final JsonNode bundle;
+  private final JsonNode event;
+  private final Map<String,JsonNode> nodes,projections,fields,maps;
+  private final Map<String,Map<Slot,Contribution>> rows=new LinkedHashMap<>();
+  record Slot(String type,List<Integer> indices){}
+  record External(UUID urban,String visible){}
+  private final Map<String,List<External>> available=new HashMap<>();
+  private final Map<String,String> dependencies=new TreeMap<>();
+  private final Set<String> missingLists=new HashSet<>();
+  private final boolean csv;
+
+  void available(String digest,UUID id,String visible){
+    available.computeIfAbsent(digest,k->new ArrayList<>()).add(new External(id,visible));
+  }
+  private static String digest(Key k){return hash(List.of(k.type(),k.classIri(),k.scope(),k.parts()));}
+
+  private final Map<Key,Set<UUID>> keys=new HashMap<>();
+  private final Map<String,Map<String,String>> stableKeys=new TreeMap<>();
+  private final JsonNode base;
+  private final Map<String,String> projectionTypes=new HashMap<>();
+  private final Map<String,JsonNode> objects=new TreeMap<>();
+  private final Map<String,UUID> bindings=new TreeMap<>();
+  private final Map<String,List<String>> types=new TreeMap<>();
+  private final Map<String,JsonNode> geometries=new TreeMap<>();
+  private final Map<String,JsonNode> localLists=new TreeMap<>();
+  private final Map<String,Long> counts=new TreeMap<>();
+  private final Map<String,Long> unresolved=new HashMap<>();
+  private final Map<String,Set<String>> residuals=new HashMap<>();
+  private final Map<String,Map<String,Long>> observations=new HashMap<>();
+  private final Map<String,Long> representedValues=new HashMap<>();
+  private final Set<List<String>> edges=new LinkedHashSet<>();
+  private final Set<List<String>> inverse=new LinkedHashSet<>();
+  private final Set<String> triples=new TreeSet<>();
+  private final Set<String> expected=new TreeSet<>();
+
+  LotGraph(JsonNode bundle,JsonNode event){this(bundle,event,JSON.createObjectNode());}
+
+  LotGraph(JsonNode bundle,JsonNode event,JsonNode base){
+    this.base=base;
+    csv="CSV".equals(bundle.at("/source/mode").asText());
+    this.bundle=bundle;
+    this.event=event;
+    projections=index(bundle.get("projections"),"typeCode");
+    fields=index(bundle.get("include"),"field");
+    maps=index(bundle.get("valueMaps"),"valueMapRef");
+    nodes=index(bundle.get("nodes"),"id");
+    for(var p:projections.values())projectionTypes.put(str(p,"node")+":"+p.get("step"),str(p,"typeCode"));
+  }
+
+  private JsonNode cell(JsonNode row,String field,List<Integer> indices){
+    return LotOccurrence.value(row,field,indices,csv);
+  }
+  private JsonNode raw(JsonNode row,String field,List<Integer> indices){
+    var v=cell(row,field,indices);
+    return v.isTextual()?JSON.getNodeFactory().textNode(ValueWhitespace.trim(v.asText())):v;
+  }
+  private List<JsonNode> parts(JsonNode row,JsonNode names,boolean optional,List<Integer> indices){
+    var values=new ArrayList<JsonNode>();
+    for(var field:names){
+      var v=raw(row,field.asText(),indices);
+      if(LotValues.missing(v))continue;
+      String reader=str(fields.get(field.asText()),"reader");
+      JsonNode typed=reader.startsWith("VALUE_MAP_")?v:LotValues.scalar(reader,v);
+      check(typed!=null);
+      values.add(JSON.valueToTree(List.of(reader,typed)));
+    }
+    check(values.size()==names.size() || optional && values.isEmpty());
+    return List.copyOf(values);
+  }
+  private Key key(JsonNode projection,JsonNode hop,JsonNode row,List<Integer> indices){
+    var values=parts(row,hop.get("key"),hop.path("optionalKey").asBoolean(),indices);
+    if(values.isEmpty())return null;
+    if(hop.has("recordGroup"))return groupKey(index(bundle.get("groups"),"id").get(str(hop,"recordGroup")),values);
+    return new Key(str(projection,"typeCode"),str(projection,"classIri"),
+        hop.path("identityScope").asText(str(projection,"node")),values);
+  }
+  private Key groupKey(JsonNode g,List<JsonNode> values){
+    return new Key(terminal("record"),str(g,"classIri"),hash(List.of(g.get("id"),g.get("scope"))),values);
+  }
+
+  private JsonNode group(JsonNode record){return group(bundle,record);}
+  static JsonNode group(JsonNode bundle,JsonNode record){
+    JsonNode matched=null,residual=null;
+    for(var g:bundle.get("groups")){
+      if(g.get("when").isEmpty()){
+        check(residual==null);
+        residual=g;
+        continue;
+      }
+      boolean fits=true;
+      for(var condition:g.get("when")){
+        var v=LotOccurrence.value(record,str(condition,"field"),List.of(),"CSV".equals(bundle.at("/source/mode").asText()));
+        if(v.isTextual())v=JSON.getNodeFactory().textNode(ValueWhitespace.trim(v.asText()));
+        boolean included=false;
+        for(var allowed:condition.get("in"))included|=allowed.equals(v);
+        fits&=included;
+      }
+      if(fits){
+        check(matched==null);
+        matched=g;
+      }
+    }
+    var selected=matched==null?residual:matched;
+    check(selected!=null && "INCLUDE".equals(str(selected,"action")));
+    return selected;
+  }
+
+  private final Map<Key,Set<UUID>> recordTargets=new HashMap<>();
+  void prepareIdentities(List<Contribution> items){
+    String root=terminal("record");
+    for(var c:items){
+      if(c.deleted() || !root.equals(c.type()))continue;
+      var g=group(c.record());
+      if(g.get("key").isEmpty())continue;
+      var k=groupKey(g,parts(c.record(),g.get("key"),false,List.of()));
+      recordTargets.computeIfAbsent(k,ignored->new HashSet<>()).add(c.urban());
+    }
+    items.replaceAll(this::reconcile);
+  }
+
+  // Only an explicitly scoped key, re-attested on this publication, can cross the lot boundary.
+  Contribution reconcile(Contribution c){
+    var p=projections.get(c.type());
+    if(c.deleted() || !"CANONICAL_KEY".equals(str(p,"resolutionStrategy")))return c;
+    var step=nodes.get(str(p,"node")).get("path").get(p.get("step").intValue()-1);
+    var k=key(p,step,c.record(),c.position().indices());
+    if(step.has("recordGroup"))return new Contribution(resolve(recordTargets,k),c.payload(),c.record());
+    if(k==null || !step.has("identityScope"))return c;
+    String digest=digest(k);
+    var saved=base.path("stableKeys").path(digest);
+    UUID urban=c.urban();
+    if(saved.isObject()){
+      // Source occurrence IDs may change across snapshots. Only the explicit typed identity is stable.
+      urban=UUID.fromString(str(saved,"urban"));
+    }
+    if(stableKeys.put(digest,Map.of("binding",c.binding(),"urban",urban.toString()))!=null)
+      throw new Unresolved("MULTIPLE_MATCHES");
+    return new Contribution(urban,c.payload(),c.record());
+  }
+
+  private String terminal(String node){
+    return projectionTypes.get(node+":"+(nodes.containsKey(node)?nodes.get(node).get("path").size():0));
+  }
+  private String localIdentity(JsonNode leaf,JsonNode row,List<Integer> indices){
+    var spec=leaf.get("nativeList");
+    boolean list="LIST".equals(str(spec,"kind"));
+    var producer=list?leaf:fields.get(str(spec,"listField"));
+    check(producer!=null && "LIST".equals(producer.at("/nativeList/kind").asText()));
+    var id=producer.get("nativeList");
+    var name=raw(row,str(producer,"field"),indices);
+    if(LotValues.missing(name)){
+      missingLists.add(str(leaf,"field"));
+      return null;
+    }
+    check(name.isTextual());
+    var namespace=id.has("scope")?List.of("SCOPE",str(id,"scope")):List.of("FIELD",str(producer,"field"));
+    var listKey=List.of(namespace,name);
+    var scope=List.of(event.get("lot"),bundle.at("/source/unitProfileRef"));
+    String scheme=hash(List.of(scope,listKey));
+    localLists.put(scheme,JSON.valueToTree(Map.of("kind","LIST","class","skos:ConceptScheme","identifier",name)));
+    if(list)return scheme;
+    var code=raw(row,str(leaf,"field"),indices);
+    check(code.isTextual() && !code.asText().isEmpty());
+    String concept=hash(List.of(scope,List.of(listKey,code)));
+    localLists.put(concept,JSON.valueToTree(Map.of("kind","CONCEPT","class","skos:Concept","scheme",scheme,"notation",code)));
+    return concept;
+  }
+
+  private static String transform(String input,JsonNode operations){
+    String value=input;
+    for(var operation:operations){
+      String name=operation.asText();
+      var buffer=new StringBuilder();
+      boolean space=false;
+      for(int i=0;i<value.length();i++){
+        char ch=value.charAt(i);
+        switch(name){
+          case "SPACES_V1" -> {
+            if(ValueWhitespace.contains(ch)){space=buffer.length()>0;continue;}
+            if(space)buffer.append(' ');
+            space=false;
+          }
+          case "LOWER_ASCII_V1" -> {if(ch>='A' && ch<='Z')ch+=32;}
+          case "UPPER_ASCII_V1" -> {if(ch>='a' && ch<='z')ch-=32;}
+          default -> throw invalid();
+        }
+        buffer.append(ch);
+      }
+      value=buffer.toString();
+    }
+    return value;
+  }
+
+  private void properties(Contribution c,String id){
+    var actual=c.payload().path("canonicalPayload");
+    check(actual.isObject());
+    var accepted=JSON.createObjectNode();
+    var allowed=new HashSet<String>();
+    for(var leaf:fields.values()){
+      var target=leaf.get("target");
+      if(!c.type().equals(terminal(str(target,"node"))))continue;
+      String iri=str(target,"propertyIri"),field=str(leaf,"field"),reader=str(leaf,"reader");
+      check(allowed.add(iri));
+      var value=actual.get(iri);
+      var indices=c.position().indices();
+      var original=raw(c.record(),field,indices);
+      boolean missing=original.isMissingNode() || original.isNull() || original.isTextual() && original.asText().isEmpty();
+      if(!missing && !leaf.has("constructor") && !leaf.has("transformations")
+          && Set.of("IDENTITY","VALUE_MAP_V2").contains(reader))
+        observations.computeIfAbsent(field,k->new HashMap<>()).merge(hash(original),1L,Long::sum);
+      if(value!=null)representedValues.merge(field,1L,Long::sum);
+      if(!leaf.has("constructor") && missing)check(value==null);
+      if(reader.startsWith("VALUE_MAP_")){
+        if(!missing)check(original.isTextual());
+        var mapping=maps.get(str(leaf,"valueMapRef"));
+        check(mapping!=null);
+        var entry=index(mapping.at("/definition/entries"),"code").get(original.asText());
+        if(original.isMissingNode() || original.isNull() || original.asText().isEmpty())check(value==null);
+        else if(entry==null){
+          check("VALUE_MAP_V2".equals(reader) && value==null);
+          unresolved.merge(field,1L,Long::sum);
+          residuals.computeIfAbsent(field,k->new TreeSet<>()).add(original.asText());
+        }else check(entry.get("concept").equals(value));
+      }else if(leaf.has("nativeList")){
+        check(missing==(value==null));
+        if(value!=null){
+          check(value.isTextual() && value.equals(original));
+          String key=localIdentity(leaf,c.record(),indices);
+          if("LIST".equals(leaf.at("/nativeList/kind").asText()))continue;
+          if(key==null){
+            representedValues.merge(field,-1L,Long::sum);
+            continue;
+          }
+          value=JSON.valueToTree(Map.of("localConcept",key));
+        }
+      }else{
+        check(!"CONCEPT".equals(str(target,"role")));
+        var input=cell(c.record(),field,indices);
+        if(leaf.has("transformations") && !missing){
+          check(original.isTextual());
+          input=JSON.valueToTree(transform(original.asText(),leaf.get("transformations")));
+        }
+        JsonNode computed=leaf.has("constructor")
+            ?LotValues.construct(leaf.get("constructor"),name->cell(c.record(),name,indices))
+            :LotValues.scalar(reader,input);
+        check(Objects.equals(value,computed));
+      }
+      if("IDENTITY".equals(str(target,"role")))check(!LotValues.missing(value));
+      if(value==null)continue;
+      check(!value.isNull());
+      if("Point".equals(value.path("type").asText()))geometries.put(hash(List.of(id,iri)),value);
+      expected.add(hash(List.of(id,iri,value)));
+      accepted.set(iri,value);
+    }
+    actual.fieldNames().forEachRemaining(k->check(allowed.contains(k)));
+    var existing=objects.get(id);
+    if(existing!=null){
+      // A reference to a group is an alias of its typed root, never a second object.
+      var projection=projections.get(c.type());
+      var hop=nodes.get(str(projection,"node")).get("path").get(c.position().step()-1);
+      check(hop.has("recordGroup") && existing.get("classIri").equals(hop.get("classIri"))
+          && existing.get("labels").equals(c.payload().get("dataAccessLabels")));
+      accepted.fields().forEachRemaining(e->check(e.getValue().equals(existing.get("properties").get(e.getKey()))));
+      return;
+    }
+    accepted.fields().forEachRemaining(e->check(triples.add(hash(List.of(id,e.getKey(),e.getValue())))));
+    var classIri=c.type().equals(terminal("record"))?group(c.record()).get("classIri"):projections.get(c.type()).get("classIri");
+    check(objects.put(id,JSON.valueToTree(Map.of("typeCode",c.type(),"classIri",classIri,
+        "properties",accepted,"handoffId",c.handoff(),"lineageId",c.payload().get("lineageId"),
+        "labels",c.payload().get("dataAccessLabels"))))==null);
+    types.computeIfAbsent(c.type(),ignored->new ArrayList<>()).add(id);
+    counts.merge(c.type(),1L,Long::sum);
+  }
+
+  private void link(Contribution parent,Contribution child,JsonNode p,JsonNode step,List<Integer> indices){
+    if(parent==null)throw new Unresolved("NO_MATCH");
+    var k=key(p,step,parent.record(),indices);
+    UUID target=child==null?null:child.urban();
+    if(k!=null){
+      if(step.has("identityScope") && !step.has("recordGroup")){
+        var matches=available.getOrDefault(digest(k),List.of());
+        if(!matches.isEmpty()){
+          if(matches.size()!=1 || keys.containsKey(k))throw new Unresolved("MULTIPLE_MATCHES");
+          var match=matches.getFirst();
+          target=match.urban();
+          dependencies.put(target.toString(),match.visible());
+        }else target=resolve(keys,k);
+      }else target=resolve(keys,k);
+    }
+    if(k==null && step.path("optionalKey").asBoolean()){
+      boolean content=fields.values().stream().filter(l->p.get("node").equals(l.at("/target/node")))
+          .anyMatch(l->!LotValues.missing(raw(parent.record(),str(l,"field"),indices)));
+      if(!content){check(child==null);return;}
+    }
+    if(target==null)throw new Unresolved("NO_MATCH");
+    check(child==null || target.equals(child.urban()));
+    String a=parent.urban().toString(),b=target.toString(),iri=str(step,"propertyIri");
+    boolean forward="FORWARD".equals(str(step,"direction"));
+    String from=forward?a:b,to=forward?b:a;
+    check(!from.equals(to) && objects.containsKey(a) && (objects.containsKey(b) || dependencies.containsKey(b)));
+    var edge=List.of(from,iri,to);
+    expected.add(hash(edge));
+    check(edges.add(edge) && inverse.add(List.of(to,iri,from)));
+  }
+
+  ObjectNode build(List<Contribution> input){
+    check("COMPLETE".equals(str(event,"status")) && event.get("handoffCount").longValue()==input.size());
+    check("FULL_SNAPSHOT".equals(str(bundle,"changeRepresentationProfile")));
+    var seen=new HashSet<String>();
+    var lineages=new HashSet<String>();
+    var ordinals=new HashSet<Long>();
+    String root=terminal("record");
+    var ordered=new ArrayList<>(input);
+    ordered.sort(Comparator.comparingInt(c->c.type().equals(root)?0:1));
+    for(var c:ordered){
+      check(seen.add(c.binding()) && lineages.add(str(c.payload(),"lineageId")));
+      var p=projections.get(c.type());
+      var at=c.position();
+      check(p!=null && at.node().equals(str(p,"node")) && at.step()==p.get("step").intValue()
+          && at.ordinal()<event.path("rows").asLong());
+      if(c.type().equals(root))check(ordinals.add(at.ordinal()));
+      if(c.deleted())continue;
+      check(c.record().isObject() && bindings.put(c.binding(),c.urban())==null);
+      var group=group(c.record());
+      check(at.group().equals(str(group,"id")));
+      properties(c,c.urban().toString());
+      String row=at.row(event.get("lot"),bundle);
+      var contributors=rows.computeIfAbsent(row,ignored->new HashMap<>());
+      if(contributors.put(new Slot(c.type(),at.indices()),c)!=null)throw new Unresolved("MULTIPLE_MATCHES");
+      if(root.equals(c.type()) && !group.get("key").isEmpty()){
+        var k=groupKey(group,parts(c.record(),group.get("key"),false,List.of()));
+        if(keys.putIfAbsent(k,Set.of(c.urban()))!=null)throw new Unresolved("MULTIPLE_MATCHES");
+      }
+      if("CANONICAL_KEY".equals(str(p,"resolutionStrategy"))){
+        var step=nodes.get(str(p,"node")).get("path").get(p.get("step").intValue()-1);
+        var k=key(p,step,c.record(),at.indices());
+        if(k!=null && !step.has("recordGroup"))keys.computeIfAbsent(k,ignored->new HashSet<>()).add(c.urban());
+      }
+    }
+    long deleted=input.stream().filter(c->c.deleted() && root.equals(c.type())).count();
+    check(rows.size()+deleted==event.get("represented").longValue());
+    for(var row:rows.values()){
+      var record=row.get(new Slot(root,List.of()));
+      if(record==null)throw new Unresolved("NO_MATCH");
+      for(var c:row.values())check(record.record().equals(c.record())
+          && record.payload().path("apiObservation").equals(c.payload().path("apiObservation")));
+      var visited=new HashSet<Slot>();
+      for(var p:projections.values()){
+        String node=str(p,"node"),type=str(p,"typeCode");
+        int step=p.get("step").intValue();
+        if(step==0){
+          var slot=new Slot(type,List.of());
+          if(!row.containsKey(slot))throw new Unresolved("NO_MATCH");
+          visited.add(slot);
+          continue;
+        }
+        var n=nodes.get(node);
+        String parentNode=str(n,"parent");
+        String parent=step==1?terminal(parentNode):projectionTypes.get(node+":"+(step-1));
+        var hop=n.get("path").get(step-1);
+        for(var indices:LotOccurrence.positions(record.record(),n.path("portion").asText())){
+          int prefix=step>1?indices.size():nodes.containsKey(parentNode)
+              ?LotOccurrence.depth(nodes.get(parentNode).path("portion").asText()):0;
+          var slot=new Slot(type,indices);
+          var child=row.get(slot);
+          if(child!=null)visited.add(slot);
+          if(hop.has("recordGroup") && child==null && parts(record.record(),hop.get("key"),true,indices).isEmpty())continue;
+          link(row.get(new Slot(parent,indices.subList(0,prefix))),child,p,hop,indices);
+        }
+      }
+      check(visited.equals(row.keySet()));
+    }
+    for(var field:missingLists){
+      boolean reviewed=false;
+      for(var r:event.get("reviews"))reviewed|=field.equals(str(r,"field")) && "LIST_MISSING".equals(str(r,"reason"));
+      check(reviewed);
+    }
+    for(var edge:edges)check(triples.add(hash(edge)));
+    check(triples.equals(expected) && new HashSet<>(bindings.values()).size()==objects.size());
+    for(var r:event.get("reviews")){
+      check(lineages.contains(str(r,"lineageId")));
+      var codes=residuals.get(str(r,"field"));
+      if(codes!=null)check(hash(codes).equals(str(r,"distinctHash")));
+    }
+    for(var metric:event.get("measures")){
+      String f=str(metric,"field");
+      var leaf=fields.get(f);
+      if(!leaf.has("constructor") && !leaf.has("transformations") && deleted==0){
+        check(representedValues.getOrDefault(f,0L)==metric.at("/coverage/matchedRows").longValue());
+        if(Set.of("IDENTITY","VALUE_MAP_V2").contains(str(leaf,"reader"))){
+          var distribution=observations.getOrDefault(f,Map.of());
+          check(distribution.size()==metric.get("distribution").size());
+          for(var bucket:metric.get("distribution"))
+            check(distribution.getOrDefault(str(bucket,"bucketHash"),0L)==bucket.get("count").longValue());
+        }
+      }
+      if("VALUE_MAP_V2".equals(str(fields.get(f),"reader")))
+        check(unresolved.getOrDefault(f,0L)==metric.at("/coverage/unmatchedRows").longValue());
+    }
+    var proofs=new TreeMap<String,String>();
+    for(var rule:bundle.get("obligations")){
+      if(!"UDP".equals(str(rule,"owner")))continue;
+      switch(str(rule,"code")){
+        case "GRAPH_RECONCILIATION" -> check("GRAPH".equals(str(rule,"phase")));
+        case "KEEP_OCCURRENCES" -> check(objects.size()+input.stream().filter(Contribution::deleted).count()==input.size());
+        default -> throw new Unresolved("UNKNOWN_OBLIGATION");
+      }
+      proofs.put(hash(rule),hash(List.of(event.get("outcomeHash"),triples,bindings)));
+    }
+    ObjectNode result=JSON.valueToTree(Map.of("objects",objects,"bindings",bindings,"typeIndex",types,"edges",edges,
+        "inverse",inverse,"geometries",geometries,"aggregates",counts,"proofs",proofs,"nativeLists",localLists,"stableKeys",stableKeys));
+    result.set("dependencies",JSON.valueToTree(dependencies));
+    // H covers exact wire decimals. The native point uses decimal JSON numbers only after verification.
+    for(var object:result.get("objects")){
+      var props=(ObjectNode)object.get("properties");
+      props.fields().forEachRemaining(e->e.setValue(LotValues.nativeValue(e.getValue())));
+    }
+    var geometryIndex=(ObjectNode)result.get("geometries");
+    geometryIndex.fields().forEachRemaining(e->e.setValue(LotValues.nativeValue(e.getValue())));
+    return result;
+  }
+}

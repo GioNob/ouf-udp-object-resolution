@@ -12,6 +12,26 @@ import org.springframework.web.server.ResponseStatusException;
 public class RuntimeIntakeAuthorization {
   private final String tenant;
   private final String ingestionWorkload;
+  @Value("${ouf.udp.onboarding-workload:}") String onboardingWorkload="";
+  @Value("${ouf.udp.deferred-visibility.enabled:false}") boolean deferred;
+
+  void admitMapping(HttpServletRequest request){
+    admit(request,LotCompatibility.CHECK);
+    var principal=OwnerAuthorization.bind(request).principal();
+    if(onboardingWorkload.isBlank() || onboardingWorkload.equals(ingestionWorkload)
+        || !onboardingWorkload.equals(principal.servicePrincipalId())
+        || !principal.scopes().contains(LotCompatibility.CHECK))throw denied();
+    certificate(request);
+  }
+
+  private static ResponseStatusException denied(){
+    return new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
+  }
+  private static void certificate(HttpServletRequest request){
+    if(!request.isSecure() || !(request.getAttribute("jakarta.servlet.request.X509Certificate")
+        instanceof java.security.cert.X509Certificate[] chain) || chain.length==0 || chain[0]==null)throw denied();
+    try{chain[0].checkValidity();}catch(java.security.cert.CertificateException invalid){throw denied();}
+  }
   @org.springframework.beans.factory.annotation.Autowired
   public RuntimeIntakeAuthorization(@Value("${ouf.udp.lake.tenant-id:}") String tenant,
       @Value("${ouf.udp.ingestion-workload:}") String ingestionWorkload){
@@ -23,7 +43,17 @@ public class RuntimeIntakeAuthorization {
     return require(request,"udp.candidate.write",source,run);
   }
   void admitOutcomes(HttpServletRequest request){
-    admit(request,"udp.candidate.write");
+    if(deferred)admitIngestion(request,"udp.candidate.write");
+    else checkWorkload(request,"udp.candidate.write");
+  }
+  void admitIngestion(HttpServletRequest request,String capability){
+    checkWorkload(request,capability);
+    certificate(request);
+    if(!OwnerAuthorization.bind(request).principal().scopes().contains(capability))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
+  }
+  private void checkWorkload(HttpServletRequest request,String capability){
+    admit(request,capability);
     if(ingestionWorkload.isBlank() || !ingestionWorkload.equals(OwnerAuthorization.bind(request).principal().servicePrincipalId()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
   }

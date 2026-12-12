@@ -1,0 +1,153 @@
+# UDP · Visibilità differita dei lotti
+
+Il ramo rimane **spento**. V48 è additiva e non inizializza profili, eventi,
+installazioni, assensi o run. Le consegne V47 senza coordinate e chiave restano
+isolate. Non si può ricavare una prova retroattiva dai valori.
+
+Servono `ouf.udp.deferred-visibility.enabled`, il runtime delle pubblicazioni,
+IAM, Gateway, il tenant del lake, due workload distinti configurati con
+`ouf.udp.onboarding-workload` e `ouf.udp.ingestion-workload`. Per il nuovo canale
+si richiedono SERVICE, Client Credentials, scope della rotta, autorizzazione
+sulla fonte e sul run quando presente, connessione sicura con certificato
+client del peer verificato dal contenitore. Il client Java controlla la
+presenza e validità del certificato locale nella sessione HTTPS del Gateway.
+Le POST del raccordo sono JSON entro 2 MiB. Nessuna rotta nel manifest MCP.
+
+## Compatibilità e installazione
+
+`POST /api/internal/v1/udp/mapping-compatibility` riserva a Onboarding lo
+scope `ouf.udp.mapping.check`. La risposta 200 contiene solo `consumer` (UDP),
+`attestationRef`, `configurationHash`, `configRevision`, `bundleHash`,
+`compatible` ed `expiresAt`. Il candidato ha durata massima di 24 ore per
+l'installazione. La ripetizione del candidato restituisce la stessa attestazione.
+Il riferimento già usato con un altro digest viene respinto.
+
+Il preflight riceve `{publication,mapping,evidence}` come in
+`RowPublication.candidate`. `publication` contiene direttamente il documento
+nativo con checksum e `extractionProfile.projection`. `mapping` contiene il
+bundle. `evidence` contiene `contracts`, `scope`, `bundleHash`,
+`onboardingVersionId`, `configRevision`, `configurationHash`, `generation`,
+`authorityPolicyRef`, `changeRepresentationProfile`, `sourceSchemaRef`,
+`model`, `manifest`, `receiptRef`, `thsApproval` e `nativeDecision`.
+Le prove delle liste condivise sono in `model.evidence`.
+
+La ricevuta `ths:row-model:<decisionId>` coincide con quella del modello
+approvato e del mapping. Per CSV la decisione THS usa ID e hash nativi.
+Per API contiene anche `version` e il suo `configurationHash` identifica
+la scheda esaminata. `nativeDecision` richiede `decision` uguale ad `APPROVE`,
+`decisionId`, `challengeId`, `onboardingVersionId`, `configRevision`
+e `configurationHash` della configurazione nativa.
+
+Onboarding aggiunge `evidence.attestations` dopo i due preflight.
+Come in `RowExchange.evidence`, H si calcola sul candidato completo
+rimuovendo solo `evidence.attestations` dalla copia di archivio.
+UDP ricontrolla lo storico in installazione. Il grant di lettura non
+dà accesso al modello integrale.
+
+Solo l'adattatore fidato del proprietario, dopo commit di O e verifica delle
+due attestazioni e della riserva I, può consegnare a `lot_install_request`
+il riferimento UDP, H del candidato originale, mapping e `attestations`.
+Il job durevole prende in carico una richiesta alla volta, rilegge storico,
+mapping e pubblicazione attiva e installa la coppia in transazione. Non attiva
+Ingestion. Limiti di tentativi e backoff sono quelli della promozione, entro
+la scadenza dell'attestazione. Nessuna sostituzione con la versione recente.
+
+`lot_authority_event` è l'ingresso locale per ONBOARDING e AUTHORIZATION.
+L'adattatore autenticato di ciascun produttore deve limitare privilegi, tenant,
+fonte e ambito al proprio flusso. Sequenza da 1 per produttore, tenant, fonte
+e bundleRef, versione uguale alla revisione congelata, ID evento, decorrenza,
+termine di freschezza e diniego. Buchi, prove scadute e conflitti chiudono la
+lettura. I dinieghi efficaci sono persistenti sul pin. Un grant successivo
+non riapre un pin ritirato. Nessun produttore viene configurato dalla migrazione.
+
+## Consegne e visibilità
+
+* `POST /api/internal/v1/udp/lot-handoffs` richiede `udp.candidate.write` sul run.
+  L'ACK 201 segue il commit di busta, manifesto parziale, custodia del riferimento
+  RAW e stato di ripresa. Un solo `Idempotency-Key` per handoff, conservato con
+  la ricevuta e un indice univoco sul digest per tenant e fonte. Il riuso
+  divergente è conflitto.
+* `POST /api/internal/v1/udp/lot-outcomes` richiede `ouf.udp.lot-outcome.write`.
+  La ricevuta 200 vale anche se mancano consegne. Un conflitto restituisce 409.
+* Il feed esistente espone le conclusioni API tramite la stessa sequenza
+  delle posizioni. Il GET storico per ID `api:` recupera separatamente
+  fonte, run e `conclusions[]`. La tabella `lot_conclusion` richiede il
+  riferimento all'audit governato, l'occorrenza nativa e il digest senza
+  prefisso. Il feed non inventa un esito all'ACK. Le candidate non entrano nella coda di materializzazione v1.
+
+Il worker verifica il bundle storico, il corpo del mapping e la pubblicazione
+attiva tramite il client Gateway esistente. Rilegge RAW e tipi fuori transazione.
+Sotto lock di fonte ricontrolla il mandato locale, il termine, il token del
+worker, il manifesto congelato, la base, la sequenza e le cancellazioni.
+Generazione, indici, archi e conclusioni vengono scritti in un solo commit.
+I lettori HUMAN usano `lot_current` e `lot_visible_object`. La ricerca mediata
+della chat non riceve istanze del nuovo ramo.
+
+## Ripresa e limiti
+
+Il tentativo di verifica è prenotato in DB prima delle letture. Lease di cinque
+minuti, massimo 128 tentativi entro 24 ore dalla prima consegna, backoff
+5/15/60/300/900 secondi più jitter fino al 20% e rispetto di Retry-After.
+Solo un errore esplicitamente transitorio del client di pubblicazione
+autorizza il retry. Le consegne ancora assenti lasciano il lotto in WAITING.
+Una mancata corrispondenza a manifesto chiuso rimane invisibile e
+si rivaluta quando avanza la generazione del bundle. La verifica del contatore
+sotto lock copre anche un arrivo concorrente durante la preparazione.
+I riferimenti esterni dipendono dalla generazione visibile precisa. Il cambio
+o ritiro del referente esclude anche i derivati fino a nuova riconciliazione. Ambiguità, prova mancante o errore permanente isolano il lotto.
+L'unicità della sequenza impedisce di aggirare un buco cambiando ID.
+La cancellazione nega l'intera partizione dipendente in attesa del ricalcolo.
+
+Limiti interni iniziali per lotto di 10.000 consegne, 64 MiB di documenti e
+64 MiB di letture RAW. L'ammissione di nuovi lotti ordinari si ferma a 128
+lotti pendenti o 1 GiB pendente per fonte. Le cancellazioni conservano priorità.
+La diagnostica può raggruppare per stato e motivo senza leggere i payload.
+
+```sql
+select state, reason, count(*) as lots, sum(accepted) as deliveries,
+       sum(bytes) as stored_bytes, min(deadline) as earliest_deadline
+from ouf_udp.lot_candidate
+group by state, reason
+order by state, reason;
+```
+
+Il riarmo richiede anche `ouf.udp.materialization-recovery.enabled`.
+Il POST `/api/udp/v1/governance/materialization/lots/{id}/retry` richiede
+HUMAN, `udp.materialization.retry`, CSRF della sessione THS e
+`operationId,expectedSession,reason,maxAttempts,maxSeconds`. Solo EXHAUSTED,
+sessione iniziale 1, motivo fino a 512 caratteri, massimo 128 tentativi e
+86400 secondi. Nessun anticipo di Retry-After. Storia in `lot_renewal`,
+incidente persistente in `lot_issue`, stessa operazione e nuovo fence.
+
+## Grafo e limiti del profilo
+
+* Solo `FULL_SNAPSHOT`. Il riferimento di riga è H di lotto, unità, ID del
+  gruppo e ordinale. L'ID dei figli API e delle occorrenze CSV senza identità
+  stabile è H di riferimento riga, nodo, passo e indici, prefisso incluso.
+  Per API il RAW contiene l'item nativo, per CSV la riga JSON dei soli INCLUDE.
+  Il pin dell'unità e il riferimento RAW sono persistiti con la consegna.
+* Il profilo limita i lettori a quelli verificabili in `LotValues.READERS`.
+  La conversione di Point usa coordinate decimali lon,lat con EPSG:4326.
+  LIST genera uno schema locale senza proprietà sul record, CONCEPT punta
+  alla voce locale. Una lista assente richiede riesame LIST_MISSING.
+* `recordGroup` risolve la chiave ordinata e tipizzata della radice bersaglio.
+  Un alias può confermare proprietà uguali. Non può aggiungere valori alla
+  radice. Il riuso tra partizioni richiede lo stesso bundle e identityScope.
+  Nessuna fusione tra fonti o pubblicazioni. Chiavi esterne attualmente
+  limitate a 10.000 per verifica. Per altre basi serve uno snapshot completo.
+
+## D-080 e qualifica
+
+Fermare avvii e installazioni, drenare o isolare le candidate e disabilitare
+il raccordo anche sul predecessore. Conservare V48 e tutta la storia Flyway.
+Lo scenario di ritorno mantiene DB popolato, profilo disabilitato, ritiro
+duraturo e un job v1 sospeso. Non riattivare il predecessore sul canale v2.
+
+Mancano la qualifica degli adattatori di consegna di O e Authorization e
+delle decisioni per occorrenza, il vincolo indipendente al digest del file
+CSV, la parità del profilo nativo con O/I, la distribuzione mTLS e IAM,
+la prova THS, la gestione degli incidenti comuni a più lotti, retention,
+saturazione e p99 integrato. Nessun avviso reale o scarto delle prove.
+Eseguire LotContractTest, LotAlignmentTest, LotRuntimeTest e le regressioni
+v1 con Java 21 e PostgreSQL prima di qualunque apertura. La verifica dei
+vettori offline e del CRC non dimostra lo scambio transazionale o D-080.

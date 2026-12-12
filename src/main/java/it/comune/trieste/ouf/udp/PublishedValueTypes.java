@@ -90,6 +90,20 @@ final class PublishedValueTypes {
     recordReference(id,set);
   }
 
+  void verifyLotMaps(com.fasterxml.jackson.databind.JsonNode mapping){
+    for(var map:mapping.get("valueMaps")){
+      String vocabulary=valueMaps.get(LotContract.str(map,"valueMapRef"));
+      if(vocabulary==null || !vocabulary.equals(semanticId(LotContract.str(map,"targetVocabulary"))))
+        throw definitionError();
+      for(var entry:map.at("/definition/entries")){
+        String concept=LotContract.str(entry,"concept");
+        if(!vocabulary.equals(conceptVocabularies.get(concept))
+            || !(concept+"@"+mapping.at("/model/catalog/publicationSetId").asText()).equals(uniquePins.get(concept)))
+          throw definitionError();
+      }
+    }
+  }
+
   CanonicalValueType pinned(String datatype) {
     var refs=definitions.keySet().stream().filter(ref->semanticId(ref).equals(datatype)).toList();
     if (refs.size()!=1) throw definitionError();

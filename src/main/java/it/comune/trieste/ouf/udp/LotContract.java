@@ -1,0 +1,293 @@
+package it.comune.trieste.ouf.udp;
+
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Component;
+
+@Component
+@ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
+final class LotContract {
+  static final ObjectMapper JSON=new ObjectMapper()
+      .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+      .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+  private final FrozenContractValidator validator;
+  private final JsonNode bundle, outcome, handoff;
+
+  LotContract(FrozenContractValidator validator) throws IOException {
+    this.validator=validator;
+    var doc=schema("lot-outcome");
+    outcome=expand(doc,doc);
+    handoff=expand(doc,doc.at("/$defs/lotHandoff"));
+    var mapping=schema("mapping-bundle");
+    bundle=expand(mapping,mapping);
+  }
+
+  private static JsonNode schema(String name) throws IOException {
+    try(var in=LotContract.class.getResourceAsStream("/contracts/deferred/ouf."+name+".v1.schema.json")){
+      return JSON.readTree(Objects.requireNonNull(in));
+    }
+  }
+
+  // The two pinned schemas are acyclic. Resolve only their own JSON pointers, once.
+  private static JsonNode expand(JsonNode doc,JsonNode node){
+    if(node.has("$ref")){
+      String ref=node.get("$ref").asText();
+      if(!ref.startsWith("#/$defs/") || doc.at(ref.substring(1)).isMissingNode())throw invalid();
+      return expand(doc,doc.at(ref.substring(1)));
+    }
+    if(node.isArray()){
+      var array=JSON.createArrayNode();
+      node.forEach(child->array.add(expand(doc,child)));
+      return array;
+    }
+    if(!node.isObject())return node;
+    var result=JSON.createObjectNode();
+    node.fields().forEachRemaining(e->{
+      if(!e.getKey().equals("$defs"))result.set(e.getKey(),expand(doc,e.getValue()));
+    });
+    return result;
+  }
+
+  static IllegalArgumentException invalid(){return new IllegalArgumentException("UDP_LOT_INVALID");}
+  static void check(boolean ok){if(!ok)throw invalid();}
+  static JsonNode decode(byte[] body){
+    try{
+      var node=JSON.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString());
+      safe(node,0);
+      return node;
+    } catch(IOException | IllegalArgumentException malformed){throw invalid();}
+  }
+  static JsonNode read(String body){return decode(body.getBytes(StandardCharsets.UTF_8));}
+  private static void safe(JsonNode n,int depth){
+    check(depth<=96 && !n.isMissingNode());
+    if(n.isNumber())check(n.isIntegralNumber() && n.canConvertToLong()
+        && n.longValue()>=-9007199254740991L && n.longValue()<=9007199254740991L);
+    if(n.isTextual())unicode(n.textValue());
+    n.fieldNames().forEachRemaining(LotContract::unicode);
+    n.forEach(v->safe(v,depth+1));
+  }
+  private static void unicode(String s){
+    check(s.codePoints().noneMatch(c->c>=0xd800 && c<=0xdfff));
+  }
+  static String hash(Object value){
+    JsonNode n=value instanceof JsonNode node?node:JSON.valueToTree(value);
+    safe(n,0);
+    var out=new StringBuilder();
+    ApiObservation.appendCanonical(n,out);
+    return HistoricalContractCatalog.hash(out.toString());
+  }
+  static String unsigned(JsonNode node,String key){
+    ObjectNode copy=node.deepCopy();
+    copy.remove(key);
+    return hash(copy);
+  }
+  static String str(JsonNode n,String k){
+    check(n!=null);
+    String value=n.path(k).textValue();
+    check(value!=null && !value.isBlank());
+    return value;
+  }
+  static Map<String,JsonNode> index(JsonNode items,String key){
+    var map=new LinkedHashMap<String,JsonNode>();
+    for(var item:items)check(map.put(str(item,key),item)==null);
+    return map;
+  }
+
+  void envelope(JsonNode body,boolean delivery){
+    validator.validateLocal(delivery?handoff:outcome,body);
+    if(!delivery){
+      check(unsigned(body,"outcomeHash").equals(str(body,"outcomeHash")));
+      return;
+    }
+    var item=body.get("item");
+    var p=body.get("payload");
+    validator.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",p);
+    var lot=body.get("lot");
+    var scope=lot.get("scope");
+    var identity=p.get("sourceIdentity");
+    check(hash(p).equals(str(item,"payloadHash")) && lot.get("ingestionRunId").equals(p.get("ingestionRunId"))
+        && scope.get("sourceId").equals(identity.get("sourceId"))
+        && scope.get("bundleRef").equals(p.at("/contractRefs/bundleRef"))
+        && (!p.has("tenantId") || scope.get("tenant").equals(p.get("tenantId"))));
+    for(String k:List.of("handoffId","lineageId"))check(item.get(k).equals(p.get(k)));
+    for(String k:List.of("typeCode","sourceObjectId"))check(item.get(k).equals(identity.get(k)));
+    check(str(p,"rawObjectRef").matches("lake://[0-9a-fA-F-]{36}"));
+    check(UUID.fromString(str(p,"lineageId")).toString().equalsIgnoreCase(str(p,"lineageId")));
+    if(p.has("apiObservation"))check(str(p,"handoffId").matches("api:[0-9a-f]{64}"));
+    else check(UUID.fromString(str(p,"handoffId")).toString().equalsIgnoreCase(str(p,"handoffId")));
+    LotOccurrence.parse(p);
+  }
+
+  void binding(JsonNode b,JsonNode lot){
+    validator.validateLocal(bundle,b);
+    check(unsigned(b,"bundleHash").equals(str(b,"bundleHash")) && b.get("bundleHash").equals(lot.get("bundleHash"))
+        && b.get("scope").equals(lot.get("scope")) && b.at("/model/revision").equals(lot.get("revision"))
+        && b.at("/model/approval/basisHash").equals(b.at("/model/binding/basisHash")));
+    check("FULL_SNAPSHOT".equals(str(b,"changeRepresentationProfile")));
+    boolean schema="SCHEMA".equals(b.at("/source/mode").asText());
+    check((schema?"ATTESA_LOTTO":"PASS").equals(b.at("/model/status").asText()));
+    var fields=index(b.get("include"),"field");
+    var maps=index(b.get("valueMaps"),"valueMapRef");
+    for(var m:maps.values()){
+      var definition=m.get("definition");
+      check(hash(definition).substring(7).equals(str(m,"definitionSha256"))
+          && definition.get("targetVocabulary").equals(m.get("targetVocabulary")));
+      String previous="";
+      for(var entry:definition.get("entries")){
+        String code=str(entry,"code");
+        check(code.equals(ValueWhitespace.trim(code)) && previous.compareTo(code)<0);
+        previous=code;
+      }
+    }
+    var used=new HashSet<>(Set.of("record"));
+    for(var leaf:fields.values()){
+      check(Set.of("OPEN","ANONYMOUS").contains(str(leaf,"dataAccessLabel"))
+          && "INCLUDE".equals(str(leaf,"action")) && leaf.path("alternatives").isEmpty());
+      str(leaf,"accessReason");
+      for(var dep:leaf.path("dependsOn"))check(fields.containsKey(dep.asText()));
+      used.add(str(leaf.get("target"),"node"));
+      if("VALUE_MAP_V2".equals(str(leaf,"reader"))){
+        var m=maps.get(str(leaf,"valueMapRef"));
+        var c=leaf.path("codelist");
+        check(c.path("propertyIri").equals(leaf.at("/target/propertyIri"))
+            && c.path("unmatched").asLong(-1)==0 && c.path("ambiguous").asLong(-1)==0
+            && "KEEP_RAW".equals(c.path("unmatchedPolicy").asText()));
+        if("PAIR".equals(c.path("criterion").asText())){
+          String description=str(c,"descriptionField");
+          boolean found=false;
+          for(var dep:leaf.path("dependsOn"))found|=description.equals(dep.asText());
+          check(found && "IDENTITY".equals(str(fields.get(description),"reader")));
+        }
+        check(m!=null && leaf.has("codelist") && str(m,"targetVocabulary").equals(
+            str(leaf.get("codelist"),"codelistRef")+"@"+str(b.at("/model/catalog"),"publicationSetId")));
+      }
+    }
+    index(b.get("groups"),"id");
+    for(var g:b.get("groups")){
+      for(var k:g.path("key"))check(fields.containsKey(k.asText()));
+      for(var condition:g.path("when"))check(fields.containsKey(str(condition,"field")));
+    }
+    var nodes=index(b.get("nodes"),"id");
+    for(var node:nodes.values())used.add(str(node,"parent"));
+    for(String id:nodes.keySet()){
+      var path=new HashSet<String>();
+      for(String n=id;nodes.containsKey(n);n=str(nodes.get(n),"parent"))check(path.add(n));
+      check(used.contains(id) && !b.get("roots").has(id));
+    }
+    var expected=new HashMap<String,List<String>>();
+    for(var node:nodes.values()){
+      int step=0;
+      for(var hop:node.get("path")){
+        for(var k:hop.get("key"))check(fields.containsKey(k.asText()));
+        step++;
+        expected.put(str(node,"id")+":"+step,List.of(str(hop,"classIri"),
+            hop.get("key").isEmpty()?"OCCURRENCE":"CANONICAL_KEY"));
+      }
+    }
+    for(String root:used)if(!nodes.containsKey(root))
+      expected.put(root+":0",List.of(str(b.get("roots"),root),"SOURCE"));
+    for(var p:index(b.get("projections"),"typeCode").values()){
+      String strategy=str(p,"resolutionStrategy");
+      String key=str(p,"node")+":"+p.get("step");
+      check(List.of(str(p,"classIri"),strategy).equals(expected.remove(key))
+          && ("CANONICAL_KEY".equals(strategy)?"QUARANTINE_RELATION":"NONE").equals(str(p,"onNoMatch")));
+      if("record:0".equals(key))check(p.get("typeCode").equals(lot.at("/scope/typeCode")));
+    }
+    check(expected.isEmpty());
+    LotCompatibility.plan(b);
+    var required=new HashSet<>(Set.of("KEY_COMPLETENESS_UNIQUENESS","VALUE_COVERAGE","INSTANCE_CARDINALITY","GRAPH_RECONCILIATION"));
+    var obligations=new HashSet<String>();
+    for(var rule:b.get("obligations")){
+      check(Set.of("UDP","INGESTION").contains(str(rule,"owner")));
+      String code=str(rule,"code");
+      check(obligations.add(hash(rule)));
+      if("UDP".equals(str(rule,"owner")))check(Set.of("GRAPH_RECONCILIATION","KEEP_OCCURRENCES").contains(code));
+      if(required.contains(code)){
+        boolean graph="GRAPH_RECONCILIATION".equals(code);
+        check((graph?"UDP":"INGESTION").equals(str(rule,"owner")) && (graph?"GRAPH":"LOT").equals(str(rule,"phase")));
+        required.remove(code);
+      }
+    }
+    check(schema?required.isEmpty():b.get("obligations").isEmpty());
+  }
+
+  static void payload(JsonNode b,JsonNode p){
+    var at=LotOccurrence.parse(p);
+    var projection=index(b.get("projections"),"typeCode").get(str(p.get("sourceIdentity"),"typeCode"));
+    check(projection!=null && at.node().equals(str(projection,"node")) && at.step()==projection.path("step").asInt());
+    check(index(b.get("groups"),"id").containsKey(at.group()));
+    check("SCHEMA".equals(b.at("/source/mode").asText())==p.has("apiObservation"));
+    var refs=p.get("contractRefs");
+    check(b.at("/source/sourceSchemaRef").equals(refs.get("sourceSchemaRef"))
+        && b.at("/model/catalog/publicationSetId").equals(refs.get("semanticPublicationSetRef"))
+        && b.get("authorityPolicyRef").equals(refs.get("authorityPolicyRef"))
+        && b.get("changeRepresentationProfile").equals(p.at("/changeRepresentation/mode"))
+        && index(b.get("projections"),"typeCode").containsKey(str(p.get("sourceIdentity"),"typeCode")));
+    var labels=new HashSet<String>();
+    for(var label:p.path("dataAccessLabels"))check(labels.add(str(label,"labelId")));
+    for(var leaf:b.get("include"))check(labels.contains(str(leaf,"dataAccessLabel")));
+    check(Set.of("OPEN","ANONYMOUS").containsAll(labels));
+  }
+
+  static void report(JsonNode b,JsonNode x){
+    boolean complete="COMPLETE".equals(str(x,"status"));
+    if(complete)check(x.path("duplicateRows").asLong()==0 && x.path("blocks").isEmpty());
+    else check(!x.path("blocks").isEmpty());
+    long remaining=x.path("rows").longValue()-x.path("represented").longValue();
+    for(var e:index(x.get("excluded"),"reason").values()){
+      remaining-=e.get("count").longValue();
+      check(remaining>=0);
+    }
+    check(remaining==0 && x.get("duplicateRows").longValue()<=x.get("rows").longValue());
+    var obligations=new HashSet<String>();
+    for(var r:b.get("obligations"))if("INGESTION".equals(str(r,"owner")))obligations.add(hash(r));
+    boolean fail=false,blocked=false;
+    for(var r:x.get("results")){
+      check(obligations.remove(str(r,"ruleHash")));
+      fail|="FAIL".equals(str(r,"status"));
+    }
+    for(var block:x.get("blocks"))blocked|="OBLIGATION_FAILED".equals(str(block,"code"));
+    check(fail==blocked && (!complete || obligations.isEmpty()));
+    var fields=index(b.get("include"),"field");
+    var measures=index(x.get("measures"),"field");
+    check(fields.keySet().containsAll(measures.keySet()) && (!complete || measures.size()==fields.size()));
+    var anomalies=new HashMap<List<String>,Long>();
+    for(var a:x.get("anomalies")){
+      String f=str(a,"field");
+      check(fields.containsKey(f) && anomalies.put(List.of(f,str(a,"code")),a.get("count").longValue())==null);
+    }
+    var reviews=new HashSet<String>();
+    for(var r:x.get("reviews")){
+      check(fields.containsKey(str(r,"field")));
+      reviews.add(str(r,"field"));
+    }
+    for(var f:fields.keySet()){
+      long unresolved=anomalies.getOrDefault(List.of(f,"UNRESOLVED_CODE"),0L);
+      check(unresolved==0 || reviews.contains(f));
+      var m=measures.get(f);
+      if(m==null)continue;
+      var c=m.get("coverage");
+      long observations=m.get("observations").longValue(),distinct=m.get("distinct").longValue();
+      String last="";
+      long left=observations;
+      for(var bucket:m.get("distribution")){
+        String digest=str(bucket,"bucketHash");
+        left-=bucket.get("count").longValue();
+        check(left>=0 && last.compareTo(digest)<0);
+        last=digest;
+      }
+      long unmatched=c.get("unmatched").longValue(),rows=c.get("unmatchedRows").longValue();
+      check(left==0 && distinct==m.get("distribution").size() && c.get("matched").longValue()+unmatched==distinct
+          && c.get("matchedRows").longValue()+rows==observations && c.get("ambiguous").longValue()<=unmatched
+          && c.get("ambiguousRows").longValue()<=rows && unmatched<=rows
+          && c.get("matched").longValue()<=c.get("matchedRows").longValue());
+      if("VALUE_MAP_V2".equals(str(fields.get(f),"reader")))check(unresolved==rows);
+    }
+  }
+}
