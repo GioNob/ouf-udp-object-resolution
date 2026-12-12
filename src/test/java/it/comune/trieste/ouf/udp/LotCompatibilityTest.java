@@ -43,6 +43,9 @@ class LotCompatibilityTest {
     var mapping=archived.get("mapping");
     var receipts=archived.at("/evidence/attestations");
     var now=OffsetDateTime.parse("2026-01-01T12:00:00Z");
+    assertThatThrownBy(()->LotCompatibility.receipts(mapping,receipts,now)).isInstanceOf(IllegalArgumentException.class);
+    for(var item:receipts)((ObjectNode)item).put("attestationRef","UDP".equals(str(item,"consumer"))
+        ?java.util.UUID.randomUUID().toString():"ingestion:"+LotCompatibility.candidateHash(archived).substring(7));
     assertThat(LotCompatibility.receipts(mapping,receipts,now)).containsOnlyKeys("INGESTION_RUNTIME","UDP");
     var first=(ObjectNode)receipts.get(0);
     first.put("approved",true);
@@ -52,6 +55,19 @@ class LotCompatibilityTest {
     first.remove("approved");
     first.put("compatible",true).set("attestationRef",receipts.at("/1/attestationRef"));
     assertThatThrownBy(()->LotCompatibility.receipts(mapping,receipts,now)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void referenceEnvelopeIsStructurallyValidButCannotInstall() throws Exception {
+    var archived=LotGiro25Test.exchange("ths-api");
+    ObjectNode candidate=archived.deepCopy();
+    var receipts=((ObjectNode)candidate.get("evidence")).remove("attestations");
+    assertThat(hash(candidate)).isEqualTo("sha256:7cd717aca936de7a3a444cbf9bad0e27c6c436e049aac600f361d304a20f7379");
+    LotCompatibility.verifyCandidate(candidate,contract);
+    var b=candidate.get("mapping");
+    assertThatThrownBy(()->LotCompatibility.receipts(b,receipts,OffsetDateTime.parse("2026-01-01T22:00:00Z")))
+        .isInstanceOf(IllegalArgumentException.class);
+    var reduced=new PublishedRuntimeConfiguration.Profiles(LotIntake.map(candidate.get("publication")),null,null,null);
+    assertThatThrownBy(()->LotCompatibility.nativePins(b,reduced)).isInstanceOf(IllegalArgumentException.class);
   }
 
   private static void denied(String path,Consumer<ObjectNode> change){

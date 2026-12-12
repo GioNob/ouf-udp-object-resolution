@@ -17,7 +17,7 @@ import org.springframework.web.util.pattern.PathPatternParser;
 public class RuntimeIntakeSizeFilter extends OncePerRequestFilter {
   private static final long LIMIT=10_485_760;
   private static final List<PathPattern> INTAKE_PATHS = Stream.of(HandoffApi.LEGACY_PATH, HandoffApi.ROW_V1_PATH,
-      LotApi.HANDOFFS,LotApi.OUTCOMES,LotCompatibility.PATH,
+      LotApi.HANDOFFS,LotApi.OUTCOMES,LotCompatibility.PATH,LotControl.PATH,
       ApiPropertyRetirement.PATH, "/api/internal/v1/lake/objects").map(PathPatternParser.defaultInstance::parse).toList();
 
   @Override protected boolean shouldNotFilter(HttpServletRequest request){
@@ -26,7 +26,7 @@ public class RuntimeIntakeSizeFilter extends OncePerRequestFilter {
   }
   @Override protected void doFilterInternal(HttpServletRequest request,HttpServletResponse response,FilterChain chain)throws ServletException,IOException{
     var path=ServletRequestPathUtils.parse(request).pathWithinApplication();
-    long limit=Stream.of(LotApi.HANDOFFS,LotApi.OUTCOMES,LotCompatibility.PATH)
+    long limit=Stream.of(LotApi.HANDOFFS,LotApi.OUTCOMES,LotCompatibility.PATH,LotControl.PATH)
         .anyMatch(route->PathPatternParser.defaultInstance.parse(route).matches(path))?2*1024*1024:LIMIT;
     if(request.getContentLengthLong()>limit){response.sendError(413);return;}
     chain.doFilter(new HttpServletRequestWrapper(request){

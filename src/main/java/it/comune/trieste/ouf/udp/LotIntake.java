@@ -14,6 +14,7 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotIntake {
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   record Ack(String ref,boolean duplicate){}
   record Scope(String tenant,String source,String partition,String id,String ref){
     static Scope of(JsonNode lot){
@@ -40,56 +41,85 @@ final class LotIntake {
   static Map<String,Object> map(JsonNode n){return JSON.convertValue(n,new TypeReference<>(){});}
 
   Ack accept(JsonNode body,boolean delivery,String idempotencyKey){
+    return accept(body,delivery,idempotencyKey,null);
+  }
+
+  Ack accept(JsonNode body,boolean delivery,String idempotencyKey,String fileHash){
     check(delivery==(idempotencyKey!=null));
     if(delivery)check(!idempotencyKey.isBlank() && idempotencyKey.length()<=512);
     var lot=body.get("lot");
     var key=Scope.of(lot);
     String handoff=delivery?str(body.get("item"),"handoffId"):null;
     String token=delivery?hash(List.of(key.tenant(),key.source(),idempotencyKey)):null;
-    // Read and verify custody outside any transaction. Replays use the stored proof.
+    // Recheck the original bytes and position even on replay, outside the write transaction.
     LotOccurrence.Proof evidence=null;
-    UUID rawId=null;
-    if(delivery && db.sql("select 1 from ouf_udp.lot_delivery where handoff_id=:h or key_digest=:k limit 1")
-        .param("h",handoff).param("k",token).query(Integer.class).optional().isEmpty()){
+    LakeCatalogRepository.LakeObject stored=null;
+    LakeCatalogRepository.Segment packed=null;
+    if(delivery){
       var p=body.get("payload");
       var pin=profile(key);
       contract.binding(pin,lot);
+      check("CSV".equals(pin.at("/source/mode").asText())==(fileHash!=null));
       LotContract.payload(pin,p);
+      check(db.sql("""
+          select exists(select from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
+            where i.bundle_ref=:r and a.capabilities->>'adapterProfileRef'=:adapter)
+          """).param("r",key.ref()).param("adapter",str(p.get("contractRefs"),"adapterProfileRef"))
+          .query(Boolean.class).single());
       var payload=map(p);
       if(p.has("apiObservation"))nativeIntake.validateApiEnvelope(payload);
       var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
       check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()) && raw.size()<=67108864L);
-      rawId=raw.id();
-      evidence=LotOccurrence.verify(pin,lot,p,nativeIntake.lotRaw(raw),raw);
+      stored=raw;
+      packed=nativeIntake.compactedSegment(raw);
+      var original=nativeIntake.lotRaw(raw,packed);
+      LotOccurrence.verifyRow(db,pin,p,original,fileHash);
+      evidence=LotOccurrence.verify(pin,lot,p,original,raw);
     }
     final var proof=evidence;
-    final var verifiedRaw=rawId;
+    final var verifiedRaw=stored;
+    final var segment=packed;
     // Duplicate receipts are read under the same fence as new writes. No second RAW reservation.
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
       var previous=db.sql("""
           select lot::text,outcome::text,receipt,state,accepted,bytes from ouf_udp.lot_candidate where id=:id for update
           """).param("id",key.id()).query().listOfRows().stream().findFirst();
-      if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
       var bundle=profile(key);
       contract.binding(bundle,lot);
+      if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
+      boolean csv="CSV".equals(bundle.at("/source/mode").asText());
+      if(delivery)check(csv==(fileHash!=null));
+      if(csv)check(db.sql("""
+          select exists(select from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
+            where i.bundle_ref=:r and (cast(:file as text) is null or x.file_hash=:file)
+              and (:handoff or jsonb_array_length(x.row_hashes)=:n))
+          """).param("r",key.ref()).param("file",fileHash,java.sql.Types.VARCHAR)
+          .param("handoff",delivery).param("n",body.path("rows").asLong()).query(Boolean.class).single());
       // A refused closing message cannot turn into a successful ACK on a lost 409.
       if(previous.isPresent() && db.sql("select 1 from ouf_udp.lot_candidate where id=:id and refused_hash=:h")
           .param("id",key.id()).param("h",hash(body)).query(Integer.class).optional().isPresent())return null;
       if(previous.isPresent()){
         var row=previous.get();
-        if(!delivery && row.get("receipt")!=null)
+        if(!delivery && row.get("receipt")!=null){
+          if(db.sql("select denied from ouf_udp.lot_partition where id=:p")
+              .param("p",key.partition()).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
           return body.equals(read((String)row.get("outcome")))?new Ack(row.get("receipt").toString(),true):conflict(key,body);
+        }
       }
       if(delivery){
         var prior=db.sql("""
-            select receipt,candidate_id,item::text,idempotency_key from ouf_udp.lot_delivery
+            select receipt,candidate_id,item::text,payload::text,idempotency_key,raw_id,row_ref,occurrence_key,root_id from ouf_udp.lot_delivery
             where handoff_id=:h or key_digest=:k order by handoff_id
             """).param("h",handoff).param("k",token).query().listOfRows().stream().findFirst();
         if(prior.isPresent()){
           var row=prior.get();
           if(idempotencyKey.equals(row.get("idempotency_key")) && key.id().equals(row.get("candidate_id"))
-              && body.get("item").equals(read((String)row.get("item")))){
+              && body.get("item").equals(read((String)row.get("item")))
+              && body.get("payload").equals(read((String)row.get("payload")))){
+            check(verifiedRaw.id().equals(row.get("raw_id")) && proof.key().equals(row.get("occurrence_key"))
+                && proof.root().equals(row.get("root_id")) && proof.row().equals(row.get("row_ref")));
+            nativeIntake.lockEvidenceRaw(verifiedRaw,segment);
             if(!db.sql("select exists(select from ouf_udp.lot_readable_delivery where handoff_id=:h)")
                 .param("h",handoff).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
             return new Ack(row.get("receipt").toString(),true);
@@ -112,6 +142,7 @@ final class LotIntake {
       }else LotContract.report(bundle,body);
 
       if(previous.isEmpty()){
+        if(draining)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         var existing=db.sql("""
             select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
             """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
@@ -139,8 +170,8 @@ final class LotIntake {
         else if(p.has(RowPropertyProvenance.KEY))check(!RowPropertyProvenance.read(payload).isEmpty());
         var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
         check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
-        check(raw.id().equals(verifiedRaw));
-        nativeIntake.retainEvidenceRaw(raw,nativeIntake.compactedSegment(raw));
+        check(raw.id().equals(verifiedRaw.id()));
+        nativeIntake.retainEvidenceRaw(verifiedRaw,segment);
         db.sql("""
             insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,occurrence_key,root_id)
             values(:h,:id,:r,cast(:item as jsonb),cast(:payload as jsonb),:raw,:original,:k,:row,:occ,:root)

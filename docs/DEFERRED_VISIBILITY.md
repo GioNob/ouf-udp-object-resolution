@@ -143,8 +143,10 @@ il raccordo anche sul predecessore. Conservare V48 e tutta la storia Flyway.
 Lo scenario di ritorno mantiene DB popolato, profilo disabilitato, ritiro
 duraturo e un job v1 sospeso. Non riattivare il predecessore sul canale v2.
 
-Mancano la qualifica degli adattatori di consegna di O e Authorization e
-delle decisioni per occorrenza, il vincolo indipendente al digest del file
+Il [supplemento di qualifica V49](LOT_QUALIFICATION.md) descrive gli ingressi privati,
+la prova CSV e i prerequisiti del nuovo profilo. Restano da qualificare
+con i produttori gli adattatori di consegna di O e Authorization,
+le decisioni per occorrenza, il vincolo indipendente al digest del file
 CSV, la parità del profilo nativo con O/I, la distribuzione mTLS e IAM,
 la prova THS, la gestione degli incidenti comuni a più lotti, retention,
 saturazione e p99 integrato. Nessun avviso reale o scarto delle prove.

@@ -185,12 +185,14 @@ final class LotGraph {
     var listKey=List.of(namespace,name);
     var scope=List.of(event.get("lot"),bundle.at("/source/unitProfileRef"));
     String scheme=hash(List.of(scope,listKey));
-    localLists.put(scheme,JSON.valueToTree(Map.of("kind","LIST","class","skos:ConceptScheme","identifier",name)));
+    localLists.put(scheme,JSON.valueToTree(Map.of("kind","LIST","class","skos:ConceptScheme","identifier",name,
+        "namespace",namespace)));
     if(list)return scheme;
     var code=raw(row,str(leaf,"field"),indices);
     check(code.isTextual() && !code.asText().isEmpty());
     String concept=hash(List.of(scope,List.of(listKey,code)));
-    localLists.put(concept,JSON.valueToTree(Map.of("kind","CONCEPT","class","skos:Concept","scheme",scheme,"notation",code)));
+    localLists.put(concept,JSON.valueToTree(Map.of("kind","CONCEPT","class","skos:Concept","scheme",scheme,
+        "notation",code,"prefLabel",Map.of("it",code))));
     return concept;
   }
 
@@ -223,6 +225,7 @@ final class LotGraph {
     var actual=c.payload().path("canonicalPayload");
     check(actual.isObject());
     var accepted=JSON.createObjectNode();
+    var decimalLexemes=JSON.createObjectNode();
     var allowed=new HashSet<String>();
     for(var leaf:fields.values()){
       var target=leaf.get("target");
@@ -272,6 +275,8 @@ final class LotGraph {
             ?LotValues.construct(leaf.get("constructor"),name->cell(c.record(),name,indices))
             :LotValues.scalar(reader,input);
         check(Objects.equals(value,computed));
+        if(value!=null && value.has("decimal") && input.isTextual() && !leaf.has("constructor"))
+          decimalLexemes.set(iri,input);
       }
       if("IDENTITY".equals(str(target,"role")))check(!LotValues.missing(value));
       if(value==null)continue;
@@ -294,7 +299,7 @@ final class LotGraph {
     accepted.fields().forEachRemaining(e->check(triples.add(hash(List.of(id,e.getKey(),e.getValue())))));
     var classIri=c.type().equals(terminal("record"))?group(c.record()).get("classIri"):projections.get(c.type()).get("classIri");
     check(objects.put(id,JSON.valueToTree(Map.of("typeCode",c.type(),"classIri",classIri,
-        "properties",accepted,"handoffId",c.handoff(),"lineageId",c.payload().get("lineageId"),
+        "properties",accepted,"decimalLexemes",decimalLexemes,"handoffId",c.handoff(),"lineageId",c.payload().get("lineageId"),
         "labels",c.payload().get("dataAccessLabels"))))==null);
     types.computeIfAbsent(c.type(),ignored->new ArrayList<>()).add(id);
     counts.merge(c.type(),1L,Long::sum);

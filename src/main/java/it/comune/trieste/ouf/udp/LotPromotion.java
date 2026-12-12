@@ -95,6 +95,11 @@ final class LotPromotion {
     contract.binding(b,event.get("lot"));
     contract.envelope(event,false);
     report(b,event);
+    check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty());
+    String fileHash="CSV".equals(b.at("/source/mode").asText())?db.sql("""
+        select file_hash from ouf_udp.lot_asset join ouf_udp.lot_installation using(attestation_ref)
+        where bundle_ref=:r and jsonb_array_length(row_hashes)=:n
+        """).param("r",claim.scope().ref()).param("n",event.get("rows").asLong()).query(String.class).single():null;
     var profiles=publications.lotPublication(b);
     LotCompatibility.nativePins(b,profiles);
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
@@ -134,6 +139,7 @@ final class LotPromotion {
       rawBytes=Math.addExact(rawBytes,raw.size());
       check(rawBytes<=67108864L);
       var record=intake.lotRaw(raw);
+      LotOccurrence.verifyRow(db,b,p,record,fileHash);
       var proof=LotOccurrence.verify(b,event.get("lot"),p,record,raw);
       check(proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
           && proof.root().equals(row.get("root_id")));

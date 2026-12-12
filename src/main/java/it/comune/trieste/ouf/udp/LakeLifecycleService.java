@@ -107,9 +107,23 @@ public class LakeLifecycleService {
         ||("RAW".equals(object.tier())&&!Arrays.equals(content,storage.read(object.locator()))))return "UDP_LAKE_CHECKSUM_MISMATCH";
     return null;
   }
+  LakeCatalogRepository.LakeObject proveRaw(UUID id,String tenant,String source,String type,String digest){
+    var stored=catalog.get(id);
+    if(!id.equals(stored.id()) || !tenant.equals(stored.tenant()) || !source.equals(stored.source())
+        || !type.equals(stored.type()) || !"RAW".equals(stored.tier()) || !digest.equals(stored.hash())
+        || !Set.of("VERIFIED","COMPACTED").contains(stored.state()))
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_NOT_VERIFIED");
+    if("COMPACTED".equals(stored.state()))verifyCompacted(stored);
+    else readSourceRaw(stored,null);
+    if(!stored.equals(catalog.get(id)))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_RAW_REFERENCE_CHANGED");
+    return stored;
+  }
+
   LakeCatalogRepository.Segment verifyCompacted(LakeCatalogRepository.LakeObject input){
     var segment=catalog.compactedSegment(input);
     readCompacted(input,segment);
+    if(!segment.equals(catalog.compactedSegment(input)))throw new IllegalStateException("UDP_LAKE_MANIFEST_UNVERIFIED");
     return segment;
   }
 
@@ -122,7 +136,9 @@ public class LakeLifecycleService {
   }
 
   private byte[] readCompacted(LakeCatalogRepository.LakeObject input,LakeCatalogRepository.Segment segment){
-    if(segment.packSize()>67_108_864L||segment.length()!=input.size()||segment.offset()>segment.packSize()-segment.length())
+    if(!"COMPACTED".equals(input.state()) || segment.offset()<0 || segment.length()<0 || segment.packSize()<0
+        || segment.packSize()>67_108_864L || segment.length()!=input.size()
+        || segment.offset()>segment.packSize()-segment.length())
       throw new IllegalStateException("UDP_LAKE_MANIFEST_UNVERIFIED");
     byte[] pack=storage().read(segment.locator());
     if(pack.length!=segment.packSize()||!hash(pack).equals(segment.hash()))

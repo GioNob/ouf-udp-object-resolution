@@ -25,6 +25,7 @@ class LotRuntimeTest {
   static final ObjectNode BUNDLE=(ObjectNode)vector("onboarding").get("mapping");
   static final String TENANT=str(BUNDLE.get("scope"),"tenant"), SOURCE=str(BUNDLE.get("scope"),"sourceId");
   @DynamicPropertySource static void properties(DynamicPropertyRegistry r){
+    r.add("spring.flyway.locations",()->"classpath:db/migration,classpath:db/lot");
     r.add("spring.datasource.url",()->System.getenv("OUF_UDP_DB_URL"));
     r.add("spring.datasource.username",()->System.getenv("OUF_UDP_DB_USER"));
     r.add("spring.datasource.password",()->System.getenv("OUF_UDP_DB_PASSWORD"));
@@ -35,6 +36,8 @@ class LotRuntimeTest {
     @Bean HandoffLakeCommitRuntimeTest.Storage storage(){return new HandoffLakeCommitRuntimeTest.Storage();}
   }
   @Autowired JdbcClient db;
+  @Autowired ApiQuarantineService quarantine;
+  @Autowired org.flywaydb.core.Flyway flyway;
   @Autowired TransactionTemplate tx;
   @Autowired HandoffIntakeService nativeIntake;
   @Autowired CanonicalMaterializer materializer;
@@ -44,6 +47,7 @@ class LotRuntimeTest {
   private LotContract contract;
   private PublishedRuntimeConfiguration owner;
   private LotPromotion worker;
+  private LotControl control;
   private final List<ObjectNode> messages=new ArrayList<>();
   private final ObjectNode event=outcome("esito");
 
@@ -57,7 +61,7 @@ class LotRuntimeTest {
   }
 
   @BeforeEach void setup() throws Exception {
-    db.sql("truncate ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_fault cascade").update();
+    db.sql("truncate ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
     contract=new LotContract(validator);
     intake=new LotIntake(db,tx,nativeIntake,contract);
     owner=mock(PublishedRuntimeConfiguration.class);
@@ -88,7 +92,11 @@ class LotRuntimeTest {
     when(owner.lotPublication(BUNDLE)).thenReturn(profiles);
     when(owner.lotCandidate(BUNDLE,candidate.get("publication"))).thenReturn(profiles);
     var authorization=mock(RuntimeIntakeAuthorization.class);
-    when(authorization.require(any(),eq(LotCompatibility.CHECK),eq(SOURCE),isNull())).thenReturn(TENANT);
+    when(authorization.require(any(),anyString(),eq(SOURCE),nullable(String.class))).thenReturn(TENANT);
+    control=new LotControl(authorization,contract,db,tx);
+    control.udpReader="synthetic-u";
+    control.ingestionReader="synthetic-i";
+    control.afterSingletonsInstantiated();
     var gate=new LotCompatibility(authorization,contract,owner,db,tx);
     var response=gate.checkMapping(JSON.writeValueAsBytes(candidate),new org.springframework.mock.web.MockHttpServletRequest());
     assertThat(response.getStatusCode().value()).isEqualTo(200);
@@ -100,19 +108,31 @@ class LotRuntimeTest {
       else if(value instanceof java.sql.Timestamp ts)udp.put(key.toString(),ts.toInstant().toString());
       else udp.put(key.toString(),value.toString());
     });
-    var ingestion=udp.deepCopy().put("consumer","INGESTION_RUNTIME").put("attestationRef",UUID.randomUUID().toString());
+    var ingestion=udp.deepCopy().put("consumer","INGESTION_RUNTIME").put("attestationRef","ingestion:"+digest.substring(7));
     var receipts=evidence.putArray("attestations").add(ingestion).add(udp);
     assertThat(LotCompatibility.candidateHash(candidate)).isEqualTo(digest);
     assertThat(db.sql("select candidate_hash from ouf_udp.lot_attestation").query(String.class).single()).isEqualTo(digest);
     for(String producer:List.of("ONBOARDING","AUTHORIZATION"))authority(producer,1,false);
     gate.installNext();
     assertThat(db.sql("select count(*) from ouf_udp.lot_profile").query(Long.class).single()).isZero();
-    db.sql("""
-        insert into ouf_udp.lot_install_request(attestation_ref,candidate_hash,mapping,attestations)
-        values(:ref,:hash,cast(:b as jsonb),cast(:pair as jsonb))
-        """).param("ref",UUID.fromString(str(udp,"attestationRef"))).param("hash",digest)
-        .param("b",BUNDLE.toString()).param("pair",receipts.toString()).update();
+    ObjectNode install=ownerEvent();
+    install.set("candidate",candidate);
+    var requestReceipt=send("ONBOARDING","install",install);
+    assertThat(requestReceipt.path("duplicate").asBoolean()).isFalse();
+    assertThat(send("ONBOARDING","install",install).path("receiptRef")).isEqualTo(requestReceipt.get("receiptRef"));
+    assertThat(lookup("ONBOARDING","install",install)).isEqualTo(send("ONBOARDING","install",install));
+    var pins=ownerEvent().put("candidateHash",digest);
+    pins.remove("eventId");
+    pins.set("attestationRef",udp.get("attestationRef"));
+    assertThatThrownBy(()->gate.installed("ONBOARDING",request(pins)))
+        .isInstanceOf(ResponseStatusException.class);
     gate.installNext();
+    for(String issuer:List.of("ONBOARDING","AUTHORIZATION")){
+      JsonNode proof=JSON.valueToTree(gate.installed(issuer,request(pins)).getBody());
+      assertThat(proof).isEqualTo(pins.deepCopy().put("state","INSTALLED"));
+      assertThatThrownBy(()->gate.installed(issuer,request(pins.deepCopy().put("candidateHash",hash("other")))))
+          .isInstanceOf(ResponseStatusException.class);
+    }
     assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("INSTALLED");
     clearInvocations(owner);
     var data=vector("lotto-sintetico");
@@ -171,13 +191,165 @@ class LotRuntimeTest {
     contract.envelope(event,false);
   }
 
+  private static ObjectNode ownerEvent(){
+    return JSON.createObjectNode().put("eventId",UUID.randomUUID().toString()).put("tenant",TENANT)
+        .put("sourceId",SOURCE).put("bundleRef",str(BUNDLE.get("scope"),"bundleRef"));
+  }
+  private static org.springframework.mock.web.MockHttpServletRequest request(JsonNode body){
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    request.setContent(body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    return request;
+  }
+  private org.springframework.http.ResponseEntity<?> deliver(String producer,String kind,ObjectNode body){
+    var request=request(body);
+    request.addHeader("Idempotency-Key",str(body,"eventId"));
+    return control.receive(producer,kind,request);
+  }
+  private JsonNode send(String producer,String kind,ObjectNode body){
+    var response=deliver(producer,kind,body);
+    assertThat(response.getStatusCode().value()).isEqualTo(200);
+    JsonNode ack=JSON.valueToTree(response.getBody());
+    assertThat(ack.get("eventId")).isEqualTo(body.get("eventId"));
+    assertThat(str(ack,"bodyHash")).isEqualTo(hash(body));
+    return ack;
+  }
+  private JsonNode lookup(String producer,String kind,ObjectNode body){
+    var query=body.deepCopy().retain("eventId","tenant","sourceId").put("bodyHash",hash(body));
+    var request=request(query);
+    request.addHeader("Idempotency-Key",str(body,"eventId"));
+    var response=control.lookup(producer,kind,request);
+    assertThat(response.getStatusCode().value()).isEqualTo(200);
+    return JSON.valueToTree(response.getBody());
+  }
+
+  private ObjectNode grant(String producer,long sequence,boolean denied,String reader){
+    var now=OffsetDateTime.now();
+    String ref=str(BUNDLE.get("scope"),"bundleRef");
+    boolean publish="ONBOARDING".equals(producer);
+    return ownerEvent().put("sequence",sequence).put("version",str(BUNDLE,"onboardingVersionId"))
+        .put("producer",producer).put("operation",publish?"PUBLISH":"MAPPING_READ")
+        .put("scope",publish?"PUBLISH:"+ref:"[\"MAPPING_READ\", \""+ref+"\", \""+reader+"\"]")
+        .put("authorityVersion",sequence+100).put("configRevision",3).put("decisionRef","synthetic:audit:"+sequence)
+        .put("effectiveAt",now.minusMinutes(1).toString()).put("freshUntil",now.plusHours(12).toString())
+        .put("withdrawalHead",0).put("allowed",!denied);
+  }
+
   private void authority(String producer,long sequence,boolean denied){
-    db.sql("""
-        insert into ouf_udp.lot_authority_event(producer,event_id,tenant_id,source_id,bundle_ref,version,seq,
-          effective_at,fresh_until,denied) values(:owner,gen_random_uuid(),:t,:s,:r,3,:n,clock_timestamp(),
-          clock_timestamp()+interval '24 hours',:deny)
-        """).param("owner",producer).param("t",TENANT).param("s",SOURCE).param("r",str(BUNDLE.get("scope"),"bundleRef"))
-        .param("n",sequence).param("deny",denied).update();
+    var event=grant(producer,sequence,denied,"synthetic-u");
+    var channel=producer.toLowerCase(Locale.ROOT);
+    var ack=send(channel,"decisions",event);
+    assertThat(lookup(channel,"decisions",event)).isEqualTo(((ObjectNode)ack).put("duplicate",true));
+  }
+
+  @Test void independentReaderDenialDoesNotRevokeUdpAndLateAllowCannotRestoreIt(){
+    stage();
+    worker.tick();
+    var deny=grant("AUTHORIZATION",2,true,"synthetic-i");
+    send("authorization","decisions",deny);
+    assertThat(current()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_authority_event").query(Long.class).single()).isEqualTo(2);
+    assertThat(db.sql("select wire_body from ouf_udp.lot_v62 where not applies").query(String.class).single())
+        .isEqualTo(deny.toString());
+    assertThatThrownBy(()->send("authorization","decisions",grant("AUTHORIZATION",3,false,"other")))
+        .isInstanceOf(ResponseStatusException.class);
+    authority("AUTHORIZATION",3,true);
+    assertThat(current()).isZero();
+    var obsolete=grant("AUTHORIZATION",2,false,"synthetic-u");
+    assertThat(str(lookup("authorization","decisions",obsolete),"status")).isEqualTo("ABSENT");
+    assertThat(deliver("authorization","decisions",obsolete).getStatusCode().value()).isEqualTo(409);
+    assertThat(str(lookup("authorization","decisions",obsolete),"status")).isEqualTo("ABSENT");
+    assertThat(current()).isZero();
+    assertThat(lookup("authorization","decisions",deny).path("duplicate").asBoolean()).isTrue();
+  }
+
+  @Test void excessiveTtlAndUnknownHeadNeverGrant(){
+    stage();
+    worker.tick();
+    var unknown=grant("ONBOARDING",2,false,"").putNull("withdrawalHead");
+    assertThatThrownBy(()->deliver("onboarding","decisions",unknown)).isInstanceOf(IllegalArgumentException.class);
+    var future=grant("ONBOARDING",2,false,"").put("withdrawalHead",2);
+    send("onboarding","decisions",future);
+    assertThat(current()).isZero();
+    var ttl=grant("AUTHORIZATION",2,false,"synthetic-u").put("freshUntil",OffsetDateTime.now().plusHours(25).toString());
+    assertThat(deliver("authorization","decisions",ttl).getStatusCode().value()).isEqualTo(409);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_authority_fault").query(Long.class).single()).isOne();
+  }
+
+  @Test void bothFlywayLocationsValidateAgainOnPopulatedDatabase(){
+    var next=org.flywaydb.core.Flyway.configure().configuration(flyway.getConfiguration())
+        .locations("classpath:db/migration","classpath:db/lot").load();
+    next.validate();
+    assertThat(next.migrate().migrationsExecuted).isZero();
+    assertThat(db.sql("select checksum from ouf_udp.flyway_schema_history where version='49' and success")
+        .query(Integer.class).single()).isEqualTo(989364107);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_authorized").query(Long.class).single()).isOne();
+    control.afterSingletonsInstantiated();
+    control.udpReader="another-reader";
+    assertThatThrownBy(control::afterSingletonsInstantiated).hasMessage("UDP_MAPPING_READER_INVALID");
+  }
+
+  @Test void gatewayWithdrawalVectorReconcilesThroughPostWithSameKey() throws Exception {
+    var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(control).build();
+    var example=LotGiro25Test.exchange("withdrawals").at("/withdrawals/0");
+    var body=example.get("body");
+    String uri="/api/internal/v1/udp/row-model/onboarding/withdrawals";
+    String receipt=null;
+    for(int i=0;i<4;i++){
+      boolean lookup=i%2==0;
+      var req=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(uri+(lookup?"/lookup":""))
+          .contentType("application/json").header("Idempotency-Key",str(body,"eventId"))
+          .content(JSON.writeValueAsBytes(lookup?example.get("lookup"):body));
+      var response=mvc.perform(req).andReturn().getResponse();
+      assertThat(response.getStatus()).isEqualTo(200);
+      var ack=decode(response.getContentAsByteArray());
+      if(i==0)assertThat(ack).isEqualTo(example.get("absent"));
+      else{
+        assertThat(ack.get("bodyHash")).isEqualTo(example.get("bodyHash"));
+        if(i==1)receipt=str(ack,"receiptRef");
+        assertThat(str(ack,"receiptRef")).isEqualTo(receipt);
+        assertThat(ack.get("duplicate").booleanValue()).isEqualTo(i>1);
+      }
+    }
+    assertThatThrownBy(()->deliver("ONBOARDING","withdrawal",(ObjectNode)body)).isInstanceOf(ResponseStatusException.class);
+    var req=request(example.get("lookup"));
+    req.addHeader("Idempotency-Key",UUID.randomUUID().toString());
+    assertThatThrownBy(()->control.lookup("onboarding","withdrawals",req))
+        .isInstanceOf(IllegalArgumentException.class);
+    req.setContent(new byte[4097]);
+    assertThatThrownBy(()->control.lookup("onboarding","withdrawals",req))
+        .isInstanceOf(ResponseStatusException.class);
+  }
+
+  @Test void sourceStreamIsSharedAcrossBundlesAndAnAcknowledgementIsRecoverable(){
+    stage();
+    worker.tick();
+    assertThat(current()).isOne();
+    var second=ownerEvent().put("bundleRef","synthetic:second").put("sequence",2)
+        .put("version",UUID.randomUUID().toString()).put("effectiveAt",OffsetDateTime.now().toString());
+    assertThat(str(lookup("onboarding","withdrawals",second),"status")).isEqualTo("ABSENT");
+    control.draining=true;
+    var ack=send("onboarding","withdrawals",second);
+    var found=lookup("onboarding","withdrawals",second);
+    assertThat(found.get("receiptRef")).isEqualTo(ack.get("receiptRef"));
+    assertThat(found.path("duplicate").asBoolean()).isTrue();
+    assertThatThrownBy(()->lookup("onboarding","withdrawals",second.deepCopy().put("sourceId","other")))
+        .isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(()->lookup("onboarding","withdrawals",second.deepCopy().put("tenant","other")))
+        .isInstanceOf(ResponseStatusException.class);
+    control.draining=false;
+    assertThat(current()).isZero();
+    var replay=send("onboarding","withdrawals",second);
+    assertThat(replay.path("duplicate").asBoolean()).isTrue();
+    assertThat(replay.get("receiptRef")).isEqualTo(ack.get("receiptRef"));
+    var first=ownerEvent().put("sequence",1).put("version",UUID.randomUUID().toString())
+        .put("effectiveAt",OffsetDateTime.now().minusMinutes(1).toString());
+    send("onboarding","withdrawals",first);
+    assertThat(deliver("onboarding","decisions",grant("ONBOARDING",2,false,"")).getStatusCode().value()).isEqualTo(409);
+    assertThat(current()).isZero();
+    assertThatThrownBy(()->accept(event,false)).isInstanceOf(ResponseStatusException.class);
+    assertThat(deliver("onboarding","withdrawals",second.put("sequence",3)).getStatusCode().value()).isEqualTo(409);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_stream_fault").query(Long.class).single()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_control where kind='withdrawal'").query(Long.class).single()).isEqualTo(2);
   }
   private LotIntake.Ack accept(JsonNode body,boolean delivery){
     return intake.accept(body,delivery,delivery?str(body.get("item"),"handoffId"):null);
@@ -195,6 +367,30 @@ class LotRuntimeTest {
     }
     verifyNoInteractions(owner);
   }
+  @Test void concurrentReaderCannotSeeAnUncommittedGraphOrFinals() throws Exception {
+    stage();
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    var independent=new TransactionTemplate(Objects.requireNonNull(tx.getTransactionManager()));
+    independent.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    independent.setReadOnly(true);
+    String snapshot="""
+        select (select count(*) from ouf_udp.lot_visible_object)::text || '/' ||
+               (select count(*) from ouf_udp.lot_edge join ouf_udp.lot_current using(visible_hash))::text || '/' ||
+               (select count(*) from ouf_udp.lot_final)::text
+        """;
+    tx.executeWithoutResult(status->{
+      worker.publish(claim,prepared);
+      // A second connection observes committed state only, without sleeps or test locks.
+      String before=independent.execute(ignored->db.sql(snapshot).query(String.class).single());
+      assertThat(before).isEqualTo("0/0/0");
+    });
+    assertThat(db.sql(snapshot).query(String.class).single()).isEqualTo("4/2/4");
+    new LotPromotion(db,tx,contract,owner,nativeIntake,materializer).tick();
+    assertThat(current()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
   @Test void crashBeforeSwitchFencesOldWorkerAndReplayDoesNotPublishTwice(){
     stage();
     var first=worker.claim();
@@ -212,6 +408,12 @@ class LotRuntimeTest {
     assertThat(prepared.document().get("objects").size()).isEqualTo(4);
     assertThat(prepared.document().get("edges").size()).isEqualTo(2);
     assertThat(prepared.document().get("proofs").size()).isOne();
+    assertThat(prepared.document().at("/aggregates/MOD").asLong()).isEqualTo(2);
+    assertThat(prepared.document().at("/typeIndex/MOD").size()).isEqualTo(2);
+    assertThat(prepared.document().get("inverse").size()).isEqualTo(2);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_visible_object").query(Long.class).single()).isEqualTo(4);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_edge join ouf_udp.lot_current using(visible_hash)")
+        .query(Long.class).single()).isEqualTo(2);
     assertThat(prepared.document().toString()).doesNotContain(" Z ");
     var serving=new LotServing(db);
     var reader=new ServingAuthorizationContext("HUMAN","reviewer",TENANT,
@@ -230,6 +432,16 @@ class LotRuntimeTest {
     var other=outcome("esito-list_changed");
     assertThat(accept(other,false)).isNull();
     assertThat(current()).isOne();
+    var duplicate=vector("lotto-duplicato");
+    var repeated=new ArrayList<LotGraph.Contribution>();
+    for(var contribution:prepared.items()){
+      var raw=duplicate.get("records").get((int)contribution.position().ordinal());
+      ObjectNode payload=contribution.payload().deepCopy();
+      if(contribution.position().step()==0)
+        ((ObjectNode)payload.get("canonicalPayload")).set(str(BUNDLE.at("/include/0/target"),"propertyIri"),raw.get("sigla"));
+      repeated.add(new LotGraph.Contribution(contribution.urban(),payload,raw));
+    }
+    assertThatThrownBy(()->new LotGraph(BUNDLE,event).build(repeated)).hasMessage("MULTIPLE_MATCHES");
     var blocked=outcome("esito-bloccato");
     ((ObjectNode)blocked.get("lot")).put("baseVisibleHash",hash(List.of("visible",str(event,"outcomeHash"))));
     blocked.put("outcomeHash",unsigned(blocked,"outcomeHash"));
@@ -251,7 +463,7 @@ class LotRuntimeTest {
     contract.envelope(deletion,true);
     accept(deletion,true);
     assertThat(current()).isZero();
-    assertThat(accept(event,false).duplicate()).isTrue();
+    assertThatThrownBy(()->accept(event,false)).isInstanceOf(ResponseStatusException.class);
     assertThat(current()).isZero();
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
   }
@@ -278,6 +490,57 @@ class LotRuntimeTest {
     assertThat(current()).isZero();
   }
 
+  @Test void lostResponseAndFailureBeforeCommitRetainOneEffect(){
+    var first=messages.getFirst();
+    tx.executeWithoutResult(status->{
+      accept(first,true);
+      status.setRollbackOnly();
+    });
+    assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single()).isZero();
+    var lost=accept(first,true);
+    intake=new LotIntake(db,tx,nativeIntake,contract);
+    assertThat(accept(first,true)).isEqualTo(new LotIntake.Ack(lost.ref(),true));
+    var different=first.deepCopy();
+    ((ObjectNode)different.get("payload")).put("ingestionId",UUID.randomUUID().toString());
+    ((ObjectNode)different.get("item")).put("payloadHash",hash(different.get("payload")));
+    contract.envelope(different,true);
+    assertThat(accept(different,true)).isNull();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single()).isOne();
+    assertThat(current()).isZero();
+  }
+
+  @Test void originalApiItemAndOccurrenceAreIndependent(){
+    var child=messages.stream().filter(m->m.at("/payload/lotOccurrence/step").asInt()>0).findFirst().orElseThrow();
+    var p=child.get("payload");
+    var raw=nativeIntake.sourceRaw(LotIntake.map(p),LotIntake.map(p.get("sourceIdentity")));
+    var item=nativeIntake.lotRaw(raw);
+    var proof=LotOccurrence.verify(BUNDLE,event.get("lot"),p,item,raw);
+    assertThat(proof.root()).isEqualTo(str(item,"id"));
+    assertThat(proof.key()).startsWith("sha256:").isEqualTo(str(p.get("sourceIdentity"),"sourceObjectId"));
+    assertThat(str(p.get("apiObservation"),"itemSha256")).matches("[a-f0-9]{64}");
+    ObjectNode forged=p.deepCopy();
+    ((ObjectNode)forged.get("sourceIdentity")).put("sourceObjectId",proof.root());
+    assertThatThrownBy(()->LotOccurrence.verify(BUNDLE,event.get("lot"),forged,item,raw)).isInstanceOf(IllegalArgumentException.class);
+    ObjectNode indexed=p.deepCopy();
+    ((ObjectNode)indexed.get("lotOccurrence")).putArray("indices").add(7);
+    var at=LotOccurrence.parse(indexed);
+    ((ObjectNode)indexed.get("sourceIdentity")).put("sourceObjectId",at.key(proof.row()));
+    assertThatThrownBy(()->LotOccurrence.verify(BUNDLE,event.get("lot"),indexed,item,raw)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void csvHeaderAndSubstitutedAdapterFailBeforeAndAfterApiReceipt(){
+    var first=messages.getFirst();
+    var drift=first.deepCopy();
+    ((ObjectNode)drift.at("/payload/contractRefs")).put("adapterProfileRef","synthetic:other");
+    ((ObjectNode)drift.get("item")).put("payloadHash",hash(drift.get("payload")));
+    for(boolean replay:List.of(false,true)){
+      assertThatThrownBy(()->intake.accept(first,true,str(first.get("item"),"handoffId"),hash("file")))
+          .isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(()->accept(drift,true)).isInstanceOf(IllegalArgumentException.class);
+      assertThat(accept(first,true).duplicate()).isEqualTo(replay);
+    }
+  }
+
   @Test void durableAckOrderAndRouteCapabilities() throws Exception {
     var auth=mock(RuntimeIntakeAuthorization.class);
     when(auth.require(any(),anyString(),eq(SOURCE),eq(str(event.get("lot"),"ingestionRunId")))).thenReturn(TENANT);
@@ -301,6 +564,153 @@ class LotRuntimeTest {
     assertThat(intake.accept(messages.getLast(),true,"synthetic:key")).isNull();
     assertThat(current()).isZero();
     assertThat(db.sql("select count(*) from ouf_udp.lot_final").query(Long.class).single()).isZero();
+  }
+
+  private ObjectNode occurrence(JsonNode p,String disposition,String ref){
+    return ownerEvent().put("decisionRef",UUID.randomUUID().toString()).put("disposition",disposition)
+        .put("ingestionRunId",str(p,"ingestionRunId")).put("handoffId",str(p,"handoffId"))
+        .put("occurrenceRef",ref).put("itemSha256",str(p.get("apiObservation"),"itemSha256"));
+  }
+  private void report(ObjectNode body){
+    var report=new ApiConflictOccurrences.Report(str(body,"handoffId"),SOURCE,str(body,"ingestionRunId"),
+        str(body,"occurrenceRef"),str(body,"itemSha256"));
+    assertThat(nativeIntake.recordLotPage(TENANT,report)).isTrue();
+  }
+  private void approve(ObjectNode decision){
+    var human=new TrustedHumanContext("HUMAN","fixture",TENANT,Set.of(ApiQuarantineService.APPROVE),
+        "synthetic:approval","synthetic:decision");
+    var body=decision.deepCopy();
+    body.remove("eventId");
+    assertThat(quarantine.approveLot(body,human,r->{}).toString()).isEqualTo(str(decision,"decisionRef"));
+  }
+
+  @Test void occurrenceDecisionRequiresExactHumanAuditAndAnActualFinal(){
+    stage();
+    worker.tick();
+    var p=messages.getFirst().get("payload");
+    var decision=occurrence(p,"APPLIED","api-page:"+str(p,"ingestionRunId")+"/1/0");
+    org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",true);
+    try{
+      assertThatThrownBy(()->approve(decision)).isInstanceOf(ResponseStatusException.class);
+      report(decision);
+      assertThatThrownBy(()->send("AUTHORIZATION","decision",decision)).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(()->approve(decision.deepCopy().put("occurrenceRef","api-page:"+str(p,"ingestionRunId")+"/2/0")))
+          .isInstanceOf(ResponseStatusException.class);
+      approve(decision);
+      approve(decision);
+      var wrong=decision.deepCopy().put("itemSha256","a".repeat(64));
+      assertThatThrownBy(()->send("AUTHORIZATION","decision",wrong)).isInstanceOf(IllegalArgumentException.class);
+      send("AUTHORIZATION","decision",decision);
+      assertThat(lookup("AUTHORIZATION","decision",decision)).isEqualTo(send("AUTHORIZATION","decision",decision));
+      assertThat(db.sql("select count(*) from ouf_udp.lot_conclusion").query(Long.class).single()).isOne();
+      authority("AUTHORIZATION",2,true);
+      assertThatThrownBy(()->send("AUTHORIZATION","decision",decision)).isInstanceOf(ResponseStatusException.class);
+      assertThatThrownBy(()->lookup("AUTHORIZATION","decision",decision)).isInstanceOf(ResponseStatusException.class);
+    }finally{org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",false);}
+  }
+
+  @Test void heldSiblingsShareAPageButNotATerminalOrAnOutcome(){
+    stage();
+    LotIntake.hold(db,LotIntake.Scope.of(event.get("lot")).id(),"CONFLICT");
+    var first=messages.getFirst().get("payload");
+    var run=str(first,"ingestionRunId");
+    var ref="api-page:"+run+"/1/0";
+    org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",true);
+    try{
+      assertThat(nativeIntake.outcomes(TENANT,SOURCE,run,0,20)).containsEntry("items",List.of());
+      var siblings=messages.stream().map(m->m.get("payload"))
+          .filter(p->p.at("/lotOccurrence/ordinal").equals(first.at("/lotOccurrence/ordinal"))).toList();
+      assertThat(siblings.size()).isGreaterThan(1);
+      for(var p:siblings){
+        var retry=occurrence(p,"RETRY_AUTHORIZED",ref);
+        report(retry);
+        assertThatThrownBy(()->approve(occurrence(p,"APPLIED",ref))).isInstanceOf(ResponseStatusException.class);
+        approve(retry);
+        send("AUTHORIZATION","decision",retry);
+        var discard=occurrence(p,"TERMINAL_DISCARD",ref);
+        var rival=occurrence(p,"TERMINAL_DISCARD",ref);
+        approve(discard);
+        approve(rival);
+        send("AUTHORIZATION","decision",discard);
+        assertThatThrownBy(()->send("AUTHORIZATION","decision",rival)).isInstanceOf(IllegalArgumentException.class);
+        var row=nativeIntake.handoff(str(p,"handoffId"));
+        assertThat(row).containsEntry("state","QUARANTINED").doesNotContainKey("outcome");
+        JsonNode entries=JSON.valueToTree(row.get("conclusions"));
+        assertThat(entries.size()).isEqualTo(2);
+        assertThat(str(entries.get(0),"disposition")).isEqualTo("RETRY_AUTHORIZED");
+        assertThat(str(entries.get(1),"disposition")).isEqualTo("TERMINAL_DISCARD");
+      }
+      assertThat(current()).isZero();
+      assertThat(db.sql("select count(*) from ouf_udp.lot_final").query(Long.class).single()).isZero();
+    }finally{org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",false);}
+  }
+
+  @Test void independentFileOwnerBindsOrdinalAndProjection() throws Exception {
+    var bundle=vector("esempi/bundle-liste");
+    var model=LotGiro25Test.verifiedExample("esempi/liste.json");
+    var candidate=JSON.createObjectNode();
+    candidate.set("mapping",bundle);
+    candidate.putObject("evidence").set("model",model);
+    var exchange=LotGiro25Test.exchange("lot-control");
+    ObjectNode asset=exchange.get("asset").deepCopy();
+    var a=exchange.at("/csvInclude/0");
+    var b=exchange.at("/csvInclude/1");
+    assertThat(asset.get("fileHash")).isEqualTo(exchange.at("/csvHeaders/X-OUF-File-Hash"));
+    LotOccurrence.verifyAsset(candidate,asset);
+    String file=str(asset,"fileHash");
+    assertThatThrownBy(()->LotOccurrence.verifyAsset(candidate,asset.deepCopy().put("fileHash",hash("substitution"))))
+        .isInstanceOf(IllegalArgumentException.class);
+    // Isolate the lookup on the synthetic installation created in setup.
+    ((ObjectNode)bundle.get("scope")).set("bundleRef",BUNDLE.at("/scope/bundleRef"));
+    db.sql("""
+        insert into ouf_udp.lot_asset(attestation_ref,file_hash,unit_hash,row_hashes)
+        select attestation_ref,:file,:unit,cast(:rows as jsonb) from ouf_udp.lot_installation
+        """).param("file",file).param("unit",hash(asset.get("unitProfileRef"))).param("rows",asset.get("rowHashes").toString()).update();
+    var payload=JSON.createObjectNode().put("operation","UPSERT");
+    var pos=payload.putObject("lotOccurrence").put("step",0).put("ordinal",0).put("node","record").put("group","all");
+    pos.putArray("indices");
+    var at=LotOccurrence.parse(payload);
+    String root=at.key(at.row(event.get("lot"),bundle));
+    payload.putObject("sourceIdentity").put("typeCode","MOD").put("sourceObjectId",root);
+    LotOccurrence.verify(bundle,event.get("lot"),payload,a,null);
+    LotOccurrence.verifyRow(db,bundle,payload,a,file);
+    assertThatThrownBy(()->LotOccurrence.verifyRow(db,bundle,payload,a,null)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(()->LotOccurrence.verifyRow(db,bundle,payload,b,file)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(()->LotOccurrence.verifyRow(db,bundle,payload,a,hash("substitution"))).isInstanceOf(IllegalArgumentException.class);
+    pos.put("ordinal",1);
+    LotOccurrence.verifyRow(db,bundle,payload,b,file);
+    var other=LotOccurrence.parse(payload);
+    assertThat(other.key(other.row(event.get("lot"),bundle))).startsWith("sha256:").isNotEqualTo(root);
+    assertThatThrownBy(()->LotOccurrence.verify(bundle,event.get("lot"),payload,a,null)).isInstanceOf(IllegalArgumentException.class);
+    pos.putArray("indices").add(1);
+    assertThatThrownBy(()->LotOccurrence.parse(payload)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void timeDurableReceiptSeparatelyFromAuthorizedRead() throws Exception {
+    var reader=new ServingAuthorizationContext("HUMAN","reviewer",TENANT,
+        Set.of("urban.object.read","urban.object.search"),Set.of("OPEN"),"decision","request");
+    var serving=new LotServing(db);
+    var times=JSON.createArrayNode();
+    accept(event,false);
+    long started=System.nanoTime();
+    for(var message:messages){
+      long sent=System.nanoTime();
+      var ack=accept(message,true);
+      long committed=System.nanoTime();
+      var item=message.get("item");
+      times.addObject().put("runId",str(event.get("lot"),"ingestionRunId")).put("receiptRef",ack.ref())
+          .put("handoffId",str(item,"handoffId")).put("lineageId",str(item,"lineageId")).put("ackNs",committed-sent);
+      assertThat(current()).isZero();
+    }
+    worker.tick();
+    var rows=serving.search(str(BUNDLE.get("roots"),"record"),null,10,null,reader);
+    assertThat(serving.project(rows.getFirst(),"urban.object.read",reader)).isNotNull();
+    long visible=System.nanoTime()-started;
+    var sample=JSON.createObjectNode().put("startToFirstAuthorizedReadNs",visible)
+        .put("visibleHash",rows.getFirst().get("visible_hash").toString());
+    sample.set("deliveries",times);
+    var dir=java.nio.file.Files.createDirectories(java.nio.file.Path.of("target","lot-exchange"));
+    java.nio.file.Files.writeString(dir.resolve("timing.json"),sample.toPrettyString());
   }
 
   @Test void reportDurableReplayP99(){

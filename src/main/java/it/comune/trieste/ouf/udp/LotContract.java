@@ -117,7 +117,8 @@ final class LotContract {
         && (!p.has("tenantId") || scope.get("tenant").equals(p.get("tenantId"))));
     for(String k:List.of("handoffId","lineageId"))check(item.get(k).equals(p.get(k)));
     for(String k:List.of("typeCode","sourceObjectId"))check(item.get(k).equals(identity.get(k)));
-    check(str(p,"rawObjectRef").matches("lake://[0-9a-fA-F-]{36}"));
+    String raw=str(p,"rawObjectRef");
+    check(raw.startsWith("lake://") && UUID.fromString(raw.substring(7)).toString().equalsIgnoreCase(raw.substring(7)));
     check(UUID.fromString(str(p,"lineageId")).toString().equalsIgnoreCase(str(p,"lineageId")));
     if(p.has("apiObservation"))check(str(p,"handoffId").matches("api:[0-9a-f]{64}"));
     else check(UUID.fromString(str(p,"handoffId")).toString().equalsIgnoreCase(str(p,"handoffId")));
@@ -250,6 +251,7 @@ final class LotContract {
     boolean fail=false,blocked=false;
     for(var r:x.get("results")){
       check(obligations.remove(str(r,"ruleHash")));
+      check(!complete || "PASS".equals(str(r,"status")));
       fail|="FAIL".equals(str(r,"status"));
     }
     for(var block:x.get("blocks"))blocked|="OBLIGATION_FAILED".equals(str(block,"code"));

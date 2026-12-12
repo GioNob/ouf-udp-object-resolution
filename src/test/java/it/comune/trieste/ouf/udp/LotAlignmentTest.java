@@ -19,7 +19,9 @@ class LotAlignmentTest {
   private static MockHttpServletRequest client(String name,String capability) throws Exception {
     var request=new MockHttpServletRequest();
     request.setSecure(true);
-    request.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{mock(X509Certificate.class)});
+    var certificate=mock(X509Certificate.class);
+    when(certificate.getExtendedKeyUsage()).thenReturn(List.of("1.3.6.1.5.5.7.3.2"));
+    request.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{certificate});
     request.setUserPrincipal(TestAuthorization.principal(name,"SERVICE",Set.of(capability)));
     var now=Instant.now();
     var runtime=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
@@ -76,6 +78,27 @@ class LotAlignmentTest {
     assertThat(LotValues.construct(point,input::get)).isNull();
     input.remove("lat");
     assertThat(LotValues.construct(point,input::get)).isNull();
+  }
+
+  @Test void ownerGrantIsSpecificToProducerRecipientSourceAndCertificate() throws Exception {
+    var auth=new RuntimeIntakeAuthorization("tenant-a","ingestion");
+    auth.onboardingWorkload="onboarding";
+    auth.authorizationWorkload="authorization";
+    for(String name:List.of("onboarding","authorization")){
+      String cap="ouf.udp."+name+".decisions.write";
+      var valid=client(name,cap);
+      assertThat(LotControl.admit(auth,valid,name,"decisions")).isEqualTo(cap);
+      assertThat(auth.require(valid,cap,"allowed",null)).isEqualTo("tenant-a");
+      assertThatThrownBy(()->auth.require(valid,cap,"other",null)).isInstanceOf(ResponseStatusException.class);
+      assertThatThrownBy(()->LotControl.admit(auth,valid,name.toUpperCase(Locale.ROOT),"authority"))
+          .isInstanceOf(ResponseStatusException.class);
+      var certificate=((X509Certificate[])valid.getAttribute("jakarta.servlet.request.X509Certificate"))[0];
+      doThrow(new java.security.cert.CertificateExpiredException()).when(certificate).checkValidity();
+      assertThatThrownBy(()->LotControl.admit(auth,valid,name,"decisions")).isInstanceOf(ResponseStatusException.class);
+      valid.removeAttribute("jakarta.servlet.request.X509Certificate");
+      for(var invalid:List.of(valid,client("ingestion",cap),client(name,"ouf.ingestion.lot."+name+".authority")))
+        assertThatThrownBy(()->LotControl.admit(auth,invalid,name,"decisions")).isInstanceOf(ResponseStatusException.class);
+    }
   }
 
   private static LotGraph.Contribution item(JsonNode raw,String type,String node,int step,Integer index,JsonNode values){
@@ -135,11 +158,15 @@ class LotAlignmentTest {
   }
   @Test void deltaAndDuplicateListTargetsAreDeniedAtPreflight() throws Exception {
     var contract=new LotContract(new FrozenContractValidator(JSON));
-    var b=vector("esempi/bundle-attesa").put("changeRepresentationProfile","DELTA_PATCH");
-    b.put("bundleHash",unsigned(b,"bundleHash"));
-    var lot=(ObjectNode)vector("esempi/esito").get("lot");
-    lot.set("bundleHash",b.get("bundleHash"));
-    assertThatThrownBy(()->contract.binding(b,lot)).isInstanceOf(IllegalArgumentException.class);
+    for(String mode:List.of("DELTA_PATCH","PROPERTY_EVENTS")){
+      var b=vector("esempi/bundle-attesa").put("changeRepresentationProfile",mode);
+      b.put("bundleHash",unsigned(b,"bundleHash"));
+      var lot=(ObjectNode)vector("esempi/esito").get("lot");
+      lot.set("bundleHash",b.get("bundleHash"));
+      assertThatThrownBy(()->contract.binding(b,lot)).isInstanceOf(IllegalArgumentException.class);
+      lot.put("baseVisibleHash",hash("base"));
+      assertThatThrownBy(()->contract.binding(b,lot)).isInstanceOf(IllegalArgumentException.class);
+    }
     var lists=vector("esempi/bundle-liste");
     ((ObjectNode)lists.at("/include/2/target")).put("propertyIri","urn:ns:dcterms:identifier");
     assertThatThrownBy(()->LotCompatibility.plan(lists)).isInstanceOf(IllegalArgumentException.class);
