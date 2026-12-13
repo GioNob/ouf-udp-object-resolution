@@ -53,7 +53,7 @@ abstract class LotDeltaPostgres {
     fixture.setup(head);
     query=JSON.createObjectNode().put("partitionKey",head.partitionKey);
     query.set("scope",BUNDLE.get("scope"));
-    var deliveries=fixture.deliveries(fixture.event);
+    var deliveries=fixture.deliveries(fixture.event,1);
     var promoted=promote(fixture.event,deliveries);
     visible=str(head.readHead(query),"visibleHash");
     var roots=new HashMap<Long,String>();
@@ -61,7 +61,7 @@ abstract class LotDeltaPostgres {
     nativeGraph=LotDeltaProjection.project(promoted.document(),promoted.items(),roots,List.of()).get("graphHash");
     var base=inputs(deliveries);
     var full=successor();
-    var next=inputs(fixture.deliveries(full));
+    var next=inputs(fixture.deliveries(full,Math.toIntExact(PROFILE.snapshotGeneration())));
     delta=evidence(PROFILE,BUNDLE,successor(),List.of(),base,true);
     snapshot=evidence(PROFILE,BUNDLE,full,next,next,false);
   }
@@ -145,17 +145,28 @@ abstract class LotDeltaPostgres {
     assertEquals(1L,db.sql("select count(*) from ouf_udp.lot_current").query(Long.class).single().longValue());
   }
 
-  @Test void waitingCandidateAndVetoCannotReturnCachedSuccess(){
+  @Test void waitingCandidateCannotReturnCachedSuccess(){
     assertEquals("EQUIVALENT",prove().status());
     var next=successor();
     fixture.deliveries(next);
     fixture.intake.accept(next,false,null);
     assertEquals("HELD",prove().status());
     unchanged();
+  }
+
+  @Test void vetoDuringProofInvalidatesSuccessWithoutWaitingCandidate(){
+    assertEquals("EQUIVALENT",prove().status());
+    var profiles=fixture.owner.lotPublication(BUNDLE);
     var veto=JSON.createObjectNode().put("eventId",UUID.randomUUID().toString()).put("tenant",TENANT)
         .put("sourceId",SOURCE).put("bundleRef",str(BUNDLE.get("scope"),"bundleRef")).put("sequence",1)
         .put("version",UUID.randomUUID().toString()).put("effectiveAt",Instant.now().toString());
-    assertEquals(200,fixture.deliver("onboarding","withdrawals",veto).getStatusCode().value());
+    doAnswer(call->{
+      assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+      assertEquals(200,fixture.deliver("onboarding","withdrawals",veto).getStatusCode().value());
+      return profiles;
+    }).doReturn(profiles).when(fixture.owner).lotPublication(BUNDLE);
+    var inFlight=prove();
+    assertEquals("HELD",inFlight.status());
     assertEquals("HELD",prove().status());
     assertEquals(0L,db.sql("select count(*) from ouf_udp.lot_visible_object").query(Long.class).single().longValue());
     assertEquals(1L,db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single().longValue());

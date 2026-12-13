@@ -56,7 +56,8 @@ record LotDeltaProof(JdbcClient db,TransactionTemplate tx,LotHead head,LotPromot
               && intake.lotRaw(raw).equals(item.raw()));
         }
       }
-      var base=new Base(pin.bundle(),pin.current(),pin.document(),verified.items(),pin.retired(),pin.external());
+      var base=new Base(pin.bundle(),pin.current(),pin.document(),verified.items(),pin.retired(),pin.external(),
+          verified.publication());
       var receipt=new LotDeltaGraph(base,profile).compare(delta,snapshot);
       return tx.execute(status->{
         check(enabled() && pin.equals(lock(query,profile,refs)));

@@ -35,16 +35,134 @@ class LotDeltaGraphTest {
       assertEquals(10,first.size());
       assertEquals("REBUILT",str(first,"mode"));
       assertEquals("FULL_SNAPSHOT",str(result.indexes().getLast(),"mode"));
-      // Independent N3 oracle: ten triples, including a -> c (previously a -> b), exact XY.
-      assertEquals("sha256:7dd8be2085c6e6ff9ac64d0c45ca499c0980193310f2d2c4947671e1cf190699",str(first,"graphHash"));
+      // Both schemas rebind a -> c. Beta also resolves one concept and retains an unresolved review.
+      assertEquals("alfa".equals(schema)
+          ?"sha256:7dd8be2085c6e6ff9ac64d0c45ca499c0980193310f2d2c4947671e1cf190699"
+          :"sha256:e67867c794cb8e21c8e6d6f0f4dce4def56d2a69504801b889cf41ee511de0f4",str(first,"graphHash"));
+      if("alfa".equals(schema))
+        assertEquals("sha256:1d6ece440ac19c4350c9df87d9ed8e82ecfa5af6599fa5f3142a94404a38a818",str(first,"rowsHash"));
       assertEquals(hash(List.of(List.of("b",2))),str(first,"tombstonesHash"));
-      assertEquals("sha256:d9fb92391ace86fd8f5100eadbef2bb22f93955cd8bac3d07ffa3b37623729e5",str(first,"rowsHash"));
       for(String field:List.of("outcomeHash","handoffsHash","lineageHash"))
         assertNotEquals(str(result.origins().getFirst(),field),str(result.origins().getLast(),field));
       var dir=Files.createDirectories(Path.of("target","lot-exchange","delta"));
       var file=dir.resolve(schema+".json");
       Files.write(file,JSON.writeValueAsBytes(result));
       assertEquals(hash(result),hash(decode(Files.readAllBytes(file))));
+    }
+  }
+
+  private static Run reissue(LotDeltaFixture f){
+    var inputs=f.snapshot.inputs();
+    return evidence(f.profile,f.bundle,(ObjectNode)f.snapshot.event(),inputs,inputs,false);
+  }
+
+  @Test void snapshotRejectsReissuedEvents() throws Exception {
+    var f=new LotDeltaFixture("alfa");
+    for(var i:f.snapshot.inputs()){
+      ((ObjectNode)i.payload().get("apiObservation")).put("kind","EVENT").putNull("generation").putNull("snapshotAt");
+      ((ObjectNode)i.payload().get("changeRepresentation")).remove("eventSequence");
+    }
+    held(new LotDeltaGraph(f.base,f.profile).compare(f.delta,reissue(f)));
+  }
+
+  @Test void snapshotRejectsSupersededGeneration() throws Exception {
+    var f=new LotDeltaFixture("alfa");
+    for(var i:f.snapshot.inputs()){
+      ((ObjectNode)i.payload().get("apiObservation")).put("generation",1);
+      ((ObjectNode)i.payload().get("changeRepresentation")).put("eventSequence",1);
+    }
+    held(new LotDeltaGraph(f.base,f.profile).compare(f.delta,reissue(f)));
+    var stale=new Profile(f.profile.profileHash(),f.profile.scopeId(),f.profile.epoch(),f.profile.rendering(),
+        1,f.profile.snapshotAt());
+    var inputs=f.snapshot.inputs();
+    var replay=evidence(stale,f.bundle,(ObjectNode)f.snapshot.event(),inputs,inputs,false);
+    held(new LotDeltaGraph(f.base,stale).compare(f.delta,replay));
+  }
+
+  @Test void snapshotTimeIsPinnedAndGenerationIsIndependentOfSequence() throws Exception {
+    var f=new LotDeltaFixture("alfa");
+    var profile=new Profile(f.profile.profileHash(),f.profile.scopeId(),f.profile.epoch(),f.profile.rendering(),
+        7,f.profile.snapshotAt());
+    var inputs=f.snapshot.inputs();
+    for(var i:inputs){
+      ((ObjectNode)i.payload().get("apiObservation")).put("generation",7);
+      ((ObjectNode)i.payload().get("changeRepresentation")).put("eventSequence",7);
+    }
+    var graph=new LotDeltaGraph(f.base,profile);
+    var snapshot=evidence(profile,f.bundle,(ObjectNode)f.snapshot.event(),inputs,inputs,false);
+    assertEquals("EQUIVALENT",graph.compare(f.delta,snapshot).status());
+    for(var i:inputs)((ObjectNode)i.payload().get("apiObservation")).put("snapshotAt","2026-01-15T09:02:00Z");
+    held(graph.compare(f.delta,evidence(profile,f.bundle,(ObjectNode)f.snapshot.event(),inputs,inputs,false)));
+  }
+
+  @Test void candidateCannotChangeInstalledAdapterEvenWithFreshManifest() throws Exception {
+    var f=new LotDeltaFixture("alfa");
+    ((ObjectNode)f.snapshot.inputs().getFirst().payload().get("contractRefs")).put("adapterProfileRef","other");
+    held(new LotDeltaGraph(f.base,f.profile).compare(f.delta,reissue(f)));
+  }
+
+  @Test void bothCandidatesRequirePublicationProvenanceAndRelationshipLabels() throws Exception {
+    var f=new LotDeltaFixture("alfa");
+    var strict=new LotPromotion.PublicationChecks(f.base.publication().bundle(),Set.of("ANONYMOUS"));
+    var base=new Base(f.bundle,f.base.head(),f.base.document(),f.base.items(),Set.of(),List.of(),strict);
+    held(new LotDeltaGraph(base,f.profile).compare(f.delta,f.snapshot));
+    var inputs=f.delta.inputs();
+    ((ObjectNode)inputs.getLast().payload()).putObject("propertyProvenance").put("version",1)
+        .putObject("row").putObject("consultedOn").put("value","2026-01-15").put("sourceField","/unpublished");
+    var all=new ArrayList<>(inputs);
+    all.add(f.originals.getFirst());
+    var forged=evidence(f.profile,f.bundle,(ObjectNode)f.delta.event(),inputs,all,true);
+    held(new LotDeltaGraph(f.base,f.profile).compare(forged,f.snapshot));
+  }
+
+  @Test void normalizedRowsUseMappedCellsExactDecimalsAndOmitMissingValues() throws Exception {
+    var f=new LotDeltaFixture("beta");
+    var receipt=new LotDeltaGraph(f.base,f.profile).compare(f.delta,f.snapshot);
+    assertEquals("EQUIVALENT",receipt.status());
+    var a=read("""
+        {"/code":"A","/lat":"45","/ref":"B","/tono":"urn:test:blue",
+         "/lon":{"type":"Point","coordinates":[{"decimal":"13.123456789012345678"},{"decimal":"45"}]}}
+        """);
+    var c=read("""
+        {"/code":"B","/lat":"45",
+         "/lon":{"type":"Point","coordinates":[{"decimal":"13.123456789012345678"},{"decimal":"45"}]}}
+        """);
+    assertEquals(" A ",f.originals.getFirst().raw().at("/properties/code").asText());
+    var expected=hash(List.of(List.of("a",1,hash(a)),List.of("c",2,hash(c))));
+    for(var index:receipt.indexes())assertEquals(expected,str(index,"rowsHash"));
+  }
+
+  @Test void unchangedRowNeedsIndividualObligationEvidence() throws Exception {
+    var f=new LotDeltaFixture("alfa");
+    var graph=new LotDeltaGraph(f.base,f.profile);
+    assertEquals("EQUIVALENT",graph.compare(f.delta,f.snapshot).status());
+    var proofs=new ArrayList<>(f.delta.coverage());
+    var a=proofs.getFirst();
+    assertEquals("a",a.key());
+    assertEquals(2,a.refs().size());
+    proofs.set(0,new Coverage(a.key(),a.revision(),a.runId(),a.lineageId(),a.itemSha256(),a.refs().subList(1,2)));
+    ObjectNode forged=f.delta.evidence().deepCopy();
+    forged.put("coverageProofHash",hash(proofs));
+    held(graph.compare(new Run(f.delta.event(),f.delta.inputs(),forged,f.delta.rules(),proofs),f.snapshot));
+    proofs.set(0,f.snapshot.coverage().getFirst());
+    forged.put("coverageProofHash",hash(proofs));
+    held(graph.compare(new Run(f.delta.event(),f.delta.inputs(),forged,f.delta.rules(),proofs),f.snapshot));
+  }
+
+  @Test void reviewCannotMoveToAnotherValidLineage() throws Exception {
+    var f=new LotDeltaFixture("beta");
+    var graph=new LotDeltaGraph(f.base,f.profile);
+    assertEquals("EQUIVALENT",graph.compare(f.delta,f.snapshot).status());
+    var wrong=f.snapshot.inputs().getFirst().payload();
+    ((ObjectNode)f.snapshot.event().at("/reviews/0")).set("lineageId",wrong.get("lineageId"));
+    held(graph.compare(f.delta,reissue(f)));
+  }
+
+  @Test void reviewReferencesMustResolveToTheOwnerEvidence() throws Exception {
+    for(String ref:List.of("originalRef","distinctRef")){
+      var f=new LotDeltaFixture("beta");
+      ((ObjectNode)f.snapshot.event().at("/reviews/0")).put(ref,"synthetic:foreign");
+      held(new LotDeltaGraph(f.base,f.profile).compare(f.delta,reissue(f)));
     }
   }
 
@@ -65,9 +183,9 @@ class LotDeltaGraphTest {
     var f=new LotDeltaFixture("alfa");
     var graph=new LotDeltaGraph(f.base,f.profile);
     held(graph.compare(f.delta,f.delta));
-    held(graph.compare(new Run(f.delta.event(),List.of(f.delta.inputs().getLast()),f.delta.evidence(),f.delta.rules()),f.snapshot));
-    held(graph.compare(f.delta,new Run(f.snapshot.event(),f.snapshot.inputs().subList(1,3),f.snapshot.evidence(),f.snapshot.rules())));
-    var retired=new Base(f.bundle,f.base.head(),f.base.document(),f.base.items(),Set.of("c"),List.of());
+    held(graph.compare(new Run(f.delta.event(),List.of(f.delta.inputs().getLast()),f.delta.evidence(),f.delta.rules(),f.delta.coverage()),f.snapshot));
+    held(graph.compare(f.delta,new Run(f.snapshot.event(),f.snapshot.inputs().subList(1,3),f.snapshot.evidence(),f.snapshot.rules(),f.snapshot.coverage())));
+    var retired=new Base(f.bundle,f.base.head(),f.base.document(),f.base.items(),Set.of("c"),List.of(),f.base.publication());
     held(new LotDeltaGraph(retired,f.profile).compare(f.delta,f.snapshot));
     var absence=f.run(false,true,"B");
     ((ObjectNode)absence.inputs().get(1).payload().get("apiObservation")).put("kind","ABSENCE");
@@ -79,12 +197,13 @@ class LotDeltaGraphTest {
   @Test void rawManifestLineageAndQualityAreIndependentBarriers() throws Exception {
     var f=new LotDeltaFixture("beta");
     var graph=new LotDeltaGraph(f.base,f.profile);
-    held(graph.compare(f.delta,new Run(f.snapshot.event(),f.snapshot.inputs(),f.snapshot.evidence(),List.of())));
+    held(graph.compare(f.delta,new Run(f.snapshot.event(),f.snapshot.inputs(),f.snapshot.evidence(),List.of(),f.snapshot.coverage())));
     for(String field:List.of("status","handoffsHash","lineageHash","rowsHash","tombstonesHash",
+        "coverageProofHash","reviewSourcesHash","snapshotGeneration","snapshotAt",
         "measuresHash","coverageHash","scopeId","profileHash","outcomeHash")){
       ObjectNode invalid=f.snapshot.evidence().deepCopy();
       invalid.remove(field);
-      held(graph.compare(f.delta,new Run(f.snapshot.event(),f.snapshot.inputs(),invalid,f.snapshot.rules())));
+      held(graph.compare(f.delta,new Run(f.snapshot.event(),f.snapshot.inputs(),invalid,f.snapshot.rules(),f.snapshot.coverage())));
     }
     ((ObjectNode)f.snapshot.inputs().getFirst().raw().get("properties")).put("ref","C");
     held(graph.compare(f.delta,f.snapshot));
@@ -135,7 +254,7 @@ class LotDeltaGraphTest {
   }
 
   private static Receipt withExternal(LotDeltaFixture f,List<External> targets){
-    var base=new Base(f.bundle,f.base.head(),f.base.document(),f.base.items(),Set.of(),targets);
+    var base=new Base(f.bundle,f.base.head(),f.base.document(),f.base.items(),Set.of(),targets,f.base.publication());
     return new LotDeltaGraph(base,f.profile).compare(f.delta,f.snapshot);
   }
 
@@ -162,16 +281,16 @@ class LotDeltaGraphTest {
   @Test void staleBaseIncompatibleSchemaEpochAndUnsupportedModesFailClosed() throws Exception {
     var f=new LotDeltaFixture("alfa");
     var graph=new LotDeltaGraph(f.base,f.profile);
-    var epoch=new Profile(PROFILE.profileHash(),f.profile.scopeId(),"other","1");
+    var epoch=new Profile(PROFILE.profileHash(),f.profile.scopeId(),"other","1",2,f.profile.snapshotAt());
     held(new LotDeltaGraph(f.base,epoch).compare(f.delta,f.snapshot));
     for(String mode:List.of("DELTA_PATCH","PROPERTY_EVENTS")){
       var b=f.bundle.deepCopy().put("changeRepresentationProfile",mode);
-      var incompatible=new Base(b,f.base.head(),f.base.document(),f.base.items(),Set.of(),List.of());
+      var incompatible=new Base(b,f.base.head(),f.base.document(),f.base.items(),Set.of(),List.of(),f.base.publication());
       held(new LotDeltaGraph(incompatible,f.profile).compare(f.delta,f.snapshot));
     }
     var changed=f.base.head().deepCopy();
     ((ObjectNode)changed).put("sequenceNo",2);
-    held(new LotDeltaGraph(new Base(f.bundle,changed,f.base.document(),f.base.items(),Set.of(),List.of()),f.profile)
+    held(new LotDeltaGraph(new Base(f.bundle,changed,f.base.document(),f.base.items(),Set.of(),List.of(),f.base.publication()),f.profile)
         .compare(f.delta,f.snapshot));
     ((ObjectNode)f.bundle.get("source")).put("mode","CSV");
     held(graph.compare(f.delta,f.snapshot));
