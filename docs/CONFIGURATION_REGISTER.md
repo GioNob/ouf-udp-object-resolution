@@ -1,5 +1,61 @@
 # Registro della configurazione UDP
 
+## udp.install@1
+
+Il profilo Spring `install` consuma la proiezione privata C3. I valori sono per istanza.
+Il custode seleziona `SPRING_PROFILES_ACTIVE=install` e un unico
+`SPRING_CONFIG_ADDITIONAL_LOCATION=file:<percorso-assoluto>.properties` obbligatorio.
+Il file contiene `spring.datasource.password` letterale. UDP controlla l'origine della
+proprietà effettiva e rifiuta il ripiego su `OUF_UDP_DB_PASSWORD`. Valgono file regolari
+in sola lettura. La verifica del mount ro, delle radici e di UID/GID resta all'A2.
+Evitare valori privati in argomenti, ambiente, log e ricevute. Proiettare solo riferimenti
+ai segreti. I parametri che seguono non hanno un valore locale implicito in installazione.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura e ripristino | Prova di ripristino richiesta |
+|---|---|---|---|
+| Configurazione di istanza, custode UDP | `server.port` esplicito (anche `PORT`), `OUF_UDP_TENANT_ID`, `OUF_UDP_RAW_RETENTION_DAYS` (1–36500), `OUF_UDP_RAW_RETENTION_CLASS` come V10, `OUF_UDP_RAW_ACCESS_LABEL` come RuntimeLakeApi, `OUF_UDP_QUERY_BUDGET_BULKHEAD_PERMITS` e `OUF_UDP_QUERY_BUDGET_BULKHEAD_ACQUIRE_TIMEOUT_MS` positivi. Nessun segreto. | Conservare revisione privata, limiti, ruoli e digest della proiezione. Ripristinare insieme al profilo, con IAM e lake obbligatori. | Controllare porta e readiness, tenant, classe, etichetta e scadenza dell'oggetto sintetico. |
+| Identità e fiducia, custodi IAM e PKI | `OUF_UDP_IAM_ISSUER` HTTPS, `OUF_UDP_IAM_AUDIENCE`, CA del processo Java e riferimenti del bundle autorizzativo SDK. Nessuna chiave privata in UDP. | Catturare ID del provider, client, realm se presente, versione bundle e impronte CA. Riallineare discovery, JWKS e grant correnti prima di ammettere traffico. | Verificare firma, audience, claim di servizio, grant e diniego tra tenant. Stesso contratto per `keycloak-ouf` ed `existing-iam`. UDP non amministra l'IdP. |
+| Binding JDBC e file Spring ro, custode DB | `OUF_UDP_DB_URL` PostgreSQL con host, porta e nome espliciti, `OUF_UDP_DB_USER` applicativo. Password segreta nel solo file privato. | Conservare endpoint, ruolo e `secretRef`. Ripristinare fiducia TLS e rimaterializzare il file da custodia, con rotazione se necessario. | Verificare origine Spring, utente effettivo, DML ammesso e DDL negato. |
+| Database e catalogo lake, responsabile PostgreSQL | Schema `ouf_udp`, storia Flyway, progressi, metadati e locator privati. Nessuna credenziale aggiunta. | Backup e WAL coerenti con il bucket, versioni delle estensioni, ruoli e ACL. Ripristinare base e oggetti allo stesso punto prima dei worker. | Validare storia, checksum, funzioni e riferimenti, rileggere i byte. Un riavvio a dati conservati non dimostra il PITR. |
+| Catalogo storico ro, titolare dei contratti | `OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH`, array di voci versionate con digest e stato. Nessun segreto. | Catturare versione e SHA-256 del file autorizzato. Ripristinare il file immutabile e verificare lo stato corrente delle pubblicazioni. | Risolvere schema, bundle, insieme delle pubblicazioni semantiche e profilo adattatore disponibili con il lettore nativo. |
+| Risorse PROJ ro, responsabili GIS e DB | `OUF_UDP_CANONICAL_SRID`, `OUF_UDP_GRID_MANIFEST`, griglie e metadati di licenza. Nessun segreto. | Catturare pacchetto autorizzato, digest, versione PROJ e SRID. Ripristinare il pacchetto sul DB e il manifest identico in UDP. | Confrontare `ouf.proj_manifest_sha256` e trasformare i punti di controllo con la griglia prevista. |
+| Bucket persistente, custode S3 | `OUF_UDP_S3_ENDPOINT` origine HTTPS, `OUF_UDP_S3_BUCKET`, `OUF_UDP_S3_REGION`, `OUF_UDP_S3_PATH_STYLE` booleano esplicito. Oggetti e metadati privati, nessuna credenziale. | Catturare policy, inventario, versioni, byte e metadati con il backup DB. Ripristinare bucket e ACL del tenant prima di UDP. | Controllare destinazione e regione, poi PUT, HEAD, GET, dimensione e SHA-256. Ripetere GET dopo riavvio, negare un'identità estranea. |
+| File S3 ro, custodi PKI e S3 | `OUF_UDP_S3_CA_FILE` certificati X.509 pubblici, `OUF_UDP_S3_CREDENTIALS_FILE` file Java Properties segreto con `accessKeyId`, `secretAccessKey` e `sessionToken` per credenziali di sessione. | Catturare solo impronta CA e riferimenti in custodia. Riemettere credenziali temporanee per tenant, rimontare e riavviare prima della scadenza. Nessun rinnovo implicito SDK. | Rifiutare CA diversa, file mancante o incompleto e bucket negato. Verificare la scadenza presso il provider. |
+
+### Precondizioni per i task 12, 13 e 23
+
+- **12** prepara ruoli distinti, PostGIS ≥ 3.4 e pgcrypto visibili dal migratore e
+  dall'applicazione. Servono `spatial_ref_sys`, `ST_TransformPipeline`, `digest` e il
+  [pacchetto PROJ attestato](R2D_GOVERNED_CRS.md) con rete PROJ disabilitata.
+  Predisporre USAGE sullo schema, lettura della storia, DML applicativo e privilegi
+  sulle sequenze anche per gli oggetti futuri. L'applicazione non deve poter creare
+  oggetti nello schema. Per DB remoto verificare DNS, SAN e TLS con `sslmode=verify-full`
+  e `sslrootcert` nell'URL. L'A2 del DB rileva i fatti.
+- **13** prepara bucket, CA, SAN per la modalità scelta e policy per servizio e tenant.
+  La verifica prima della readiness usa solo HeadBucket. La prova funzionale separata
+  richiede PutObject, HeadObject e GetObject sul prefisso autorizzato. Con indirizzamento
+  virtuale occorre il DNS del bucket coperto dal certificato. Il doppio HTTPS del test
+  non qualifica SeaweedFS né la sua policy.
+- **23** applica le migrazioni esistenti con identità dedicata dopo approvazione e
+  registra versioni, checksum ed esito in C6. Il profilo applicativo disattiva la
+  migrazione automatica ed esegue Flyway validate prima della readiness. Registrare
+  separatamente `/actuator/health/readiness` e la prova oggetto. Un esito incerto
+  richiede riconciliazione. Nessuna scrittura di prova automatica a ogni avvio.
+  Il client S3 effettua un tentativo per chiamata con limite di 15 s. Il coordinatore
+  mantiene budget e journal di ripresa senza moltiplicare i retry.
+
+### Prove sintetiche
+
+Eseguire `mvn -o -B -ntp "-Dtest=UdpEmptyStartTest" test` con JDK 21, keytool e cache
+locale. Per il caso PostgreSQL impostare solo il percorso `OUF_UDP_INSTALL_TEST_DB_FILE`
+di un file Properties sintetico ro con `port`, `name` (prefisso `udp_install_test_`),
+`migrationUser`, `migrationPassword`, `appUser`, `appPassword` e `manifest` (percorso
+del manifest prodotto da `scripts/ci/r2d-grid-fixture.py` per il DB isolato).
+Il test usa loopback, richiede uno schema vuoto per esecuzione e conserva i dati fra
+i due avvii. Senza il file il caso DB è saltato. Il manifest delle prove di configurazione
+non contiene una griglia utilizzabile per trasformazioni. PET-udp-035 richiede evidenza
+di migrazione reale e PET-udp-014 richiede anche il ripristino congiunto sul banco.
+
 ## udp.publication-reader@1
 
 Il custode dell'installazione UDP gestisce questi parametri nella configurazione runtime (ConfigMap o ambiente equivalente). La classe è configurazione. I parametri sono numerici e pubblicabili come schema. I valori effettivi appartengono alla distinta privata dell'installazione. Il riferimento al token M2M resta in custodia separata.

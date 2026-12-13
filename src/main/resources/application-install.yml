@@ -1,0 +1,12 @@
+# Task 23 owns migration. The application role validates the resulting history.
+spring:
+  flyway.enabled: false
+  datasource.password: ""
+server.port: ${PORT:}
+ouf.udp:
+  iam.enabled: true
+  lake:
+    required: true
+    s3:
+      credentials-file: ${OUF_UDP_S3_CREDENTIALS_FILE:}
+      ca-file: ${OUF_UDP_S3_CA_FILE:}
