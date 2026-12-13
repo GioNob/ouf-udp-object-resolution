@@ -15,15 +15,21 @@ import org.springframework.web.server.ResponseStatusException;
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotIntake {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
+  @org.springframework.beans.factory.annotation.Autowired LotHead head;
   record Ack(String ref,boolean duplicate){}
   record Scope(String tenant,String source,String partition,String id,String ref){
     static Scope of(JsonNode lot){
       var s=lot.get("scope");
       String tenant=str(s,"tenant"),source=str(s,"sourceId");
-      var keys=new ArrayList<>(List.of(tenant,source,str(s,"typeCode"),str(lot,"partitionKey")));
+      var keys=new ArrayList<>(keys(lot));
       String partition=hash(keys);
       keys.add(str(lot,"lotId"));
       return new Scope(tenant,source,partition,hash(keys),str(s,"bundleRef"));
+    }
+    static String partition(JsonNode lotOrQuery){return hash(keys(lotOrQuery));}
+    private static List<String> keys(JsonNode lotOrQuery){
+      var scope=lotOrQuery.get("scope");
+      return List.of(str(scope,"tenant"),str(scope,"sourceId"),str(scope,"typeCode"),str(lotOrQuery,"partitionKey"));
     }
   }
   private final JdbcClient db;
@@ -141,12 +147,26 @@ final class LotIntake {
         LotContract.payload(bundle,body.get("payload"));
       }else LotContract.report(bundle,body);
 
+      boolean positive=delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"));
+      boolean periodic=LotHead.isPeriodic(db,key.ref());
+      if(periodic && (previous.isEmpty() || positive)){
+        if(head==null || !head.partitionKey.equals(str(lot,"partitionKey")))throw LotHead.denied();
+        head.installed(key.tenant(),key.source(),key.ref(),null,null);
+      }
       if(previous.isEmpty()){
         if(draining)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         var existing=db.sql("""
             select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
             """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
         if(existing.isPresent())return conflict(existing.get(),body);
+        if(periodic){
+          if(LotCompatibility.uuid(lot,"lotId").equals(LotCompatibility.uuid(lot,"ingestionRunId")))throw invalid();
+          var current=db.sql("select seq from ouf_udp.lot_partition where id=:p for update")
+              .param("p",key.partition()).query(Long.class).optional();
+          if(current.isPresent()?current.get()<=0:head.hasHistory(lot.get("scope")))throw LotHead.denied();
+          if(lot.path("sequenceNo").asLong()!=current.orElse(0L)+1)
+            throw new ResponseStatusException(HttpStatus.CONFLICT);
+        }
         if(!delivery || "UPSERT".equals(body.at("/payload/operation").asText())){
           boolean full=db.sql("""
               select count(*)>=128 or coalesce(sum(c.bytes),0)>=1073741824

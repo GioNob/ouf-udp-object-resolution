@@ -15,6 +15,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Component
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotPromotion {
+  @org.springframework.beans.factory.annotation.Autowired LotHead head;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final LotContract contract;
@@ -76,6 +77,9 @@ final class LotPromotion {
             and c.due<=clock_timestamp() and c.deadline>clock_timestamp()
             and c.attempts<c.attempt_limit and p.enabled and not p.revoked
             and (c.lot->>'sequenceNo')::bigint<=s.seq+1
+            and (:periodic or not exists(select from ouf_udp.lot_installation i
+                join ouf_udp.lot_attestation a using(attestation_ref)
+                where i.bundle_ref=c.bundle_ref and a.capabilities->'periodicApi'='true'::jsonb))
           order by c.due,c.id limit 1 for update of c skip locked
         )
         update ouf_udp.lot_candidate c set fence=fence+1,attempts=attempts+1,
@@ -83,7 +87,7 @@ final class LotPromotion {
             due=clock_timestamp()+interval '5 minutes',reason='VERIFYING'
           from work where c.id=work.id
           returning c.fence,c.attempts,work.bundle::text,c.outcome::text
-        """).query((rs,i)->{
+        """).param("periodic",head!=null && head.enabled()).query((rs,i)->{
           var event=read(rs.getString(4));
           return new Claim(Scope.of(event.get("lot")),rs.getLong(1),rs.getInt(2),read(rs.getString(3)),event);
         }).optional().orElse(null);
@@ -188,17 +192,33 @@ final class LotPromotion {
     var event=claim.event();
     ApiQuarantineService.lockSource(db,key.tenant(),key.source());
     var locked=db.sql("""
-        select s.seq,s.visible_hash from ouf_udp.lot_candidate c
+        select s.seq,s.visible_hash,c.accepted,c.lot::text from ouf_udp.lot_candidate c
           join ouf_udp.lot_partition s on s.id=c.partition_id join ouf_udp.lot_profile p using(bundle_ref)
         where c.id=:id and c.state='READY' and c.fence=:f and c.due>clock_timestamp()
           and c.deadline>clock_timestamp() and p.enabled and not p.revoked
           and exists(select from ouf_udp.lot_authorized a where a.bundle_ref=c.bundle_ref)
           and p.bundle=cast(:b as jsonb) and c.outcome=cast(:e as jsonb)
+          and c.receipt is not null and c.refused_hash is null
         for update of c,s,p
         """).param("id",key.id()).param("f",claim.fence()).param("b",claim.bundle().toString())
         .param("e",event.toString()).query().listOfRows();
     if(locked.isEmpty())return;
-    check(prepared.items().size()==event.get("handoffCount").longValue());
+    var state=locked.getFirst();
+    long seq=event.at("/lot/sequenceNo").longValue();
+    if(seq!=(Long)state.get("seq")+1 || !Objects.equals(state.get("visible_hash"),event.at("/lot/baseVisibleHash").textValue())){
+      hold(db,key.id(),"STALE_BASE");
+      return;
+    }
+    boolean periodic=LotHead.isPeriodic(db,key.ref());
+    if(periodic){
+      if(head==null || !head.enabled())return;
+      check(head.partitionKey.equals(str(event.get("lot"),"partitionKey")));
+      head.installed(key.tenant(),key.source(),key.ref(),null,null);
+    }
+    check(read((String)state.get("lot")).equals(event.get("lot"))
+        && "COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty()
+        && prepared.items().size()==event.get("handoffCount").longValue()
+        && prepared.items().size()==(Integer)state.get("accepted"));
     var authorized=db.sql("""
         select l.lake_object_id from ouf_udp.lake_object l
         join ouf_udp.lot_delivery d on d.raw_id=l.lake_object_id
@@ -208,12 +228,6 @@ final class LotPromotion {
         order by l.lake_object_id for share of l
         """).param("id",key.id()).param("tenant",key.tenant()).param("source",key.source()).query(UUID.class).list();
     check(authorized.size()==prepared.items().size());
-    var state=locked.getFirst();
-    long seq=event.at("/lot/sequenceNo").longValue();
-    if(seq!=(Long)state.get("seq")+1 || !Objects.equals(state.get("visible_hash"),event.at("/lot/baseVisibleHash").textValue())){
-      hold(db,key.id(),"STALE_BASE");
-      return;
-    }
     boolean forbidden=db.sql("""
         select exists(select from ouf_udp.lot_tombstone t where t.partition_id=:p and
           (t.seq>:seq or exists(select from ouf_udp.lot_delivery d where d.candidate_id=:id
@@ -232,6 +246,14 @@ final class LotPromotion {
       check(db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
           .param("p",key.partition()).param("n",seq).query(Boolean.class).single());
     }
+    if(periodic && state.get("visible_hash")!=null){
+      String baseRef=db.sql("""
+          select c.bundle_ref from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+          where g.visible_hash=:h and g.partition_id=:p and g.seq=:seq and c.state='PROMOTED'
+          """).param("h",state.get("visible_hash")).param("p",key.partition()).param("seq",seq-1)
+          .query(String.class).single();
+      if(!key.ref().equals(baseRef))head.installed(key.tenant(),key.source(),baseRef,null,null);
+    }
     if(!db.sql("""
         select exists(select from ouf_udp.lot_candidate c left join ouf_udp.lot_availability v using(bundle_ref)
           where c.id=:id and c.observed_generation=coalesce(v.generation,0))
@@ -240,6 +262,17 @@ final class LotPromotion {
           .param("id",key.id()).update();
       return;
     }
+    for(String field:List.of("objects","bindings","typeIndex","geometries","aggregates","proofs",
+        "nativeLists","localLists","stableKeys","dependencies","datatypes"))
+      check(prepared.document().path(field).isObject());
+    check(prepared.document().path("edges").isArray() && prepared.document().path("inverse").isArray()
+        && prepared.document().get("edges").size()==prepared.document().get("inverse").size());
+    if(!prepared.document().get("dependencies").isEmpty())check(db.sql("""
+        select not exists(select from jsonb_each_text(cast(:dependencies as jsonb)) d
+          where not exists(select from ouf_udp.lot_current where visible_hash=d.value
+            and tenant_id=:t and source_id=:s and jsonb_exists(document->'objects',d.key)))
+        """).param("dependencies",prepared.document().get("dependencies").toString())
+        .param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
     String visible=hash(List.of("visible",str(event,"outcomeHash")));
     db.sql("""
         insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
@@ -270,6 +303,7 @@ final class LotPromotion {
         """).param("h",visible).param("t",key.tenant()).param("s",key.source()).update();
     check(objectCount==prepared.document().get("objects").size() && edgeCount==prepared.document().get("edges").size());
     for(var item:prepared.items())if(item.payload().has("apiObservation"))finish(key,item);
+    if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,denied=false where id=:p")
         .param("n",seq).param("h",visible).param("p",key.partition()).update();
     check(db.sql("""
