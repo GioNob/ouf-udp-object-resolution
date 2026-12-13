@@ -37,11 +37,12 @@ final class LotHead {
     return enabled && !partitionKey.isBlank() && auth.periodicIdentityConfigured();
   }
 
-  static boolean isPeriodic(JdbcClient db,String ref){
+  // CHECK records the profile before INSTALL creates the installation row.
+  static boolean isPeriodic(JdbcClient db,String tenant,String source,String ref){
     return db.sql("""
-        select exists(select from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
-          where i.bundle_ref=:r and a.capabilities->'periodicApi'='true'::jsonb)
-        """).param("r",ref).query(Boolean.class).single();
+        select exists(select from ouf_udp.lot_attestation a
+          where a.tenant_id=:t and a.source_id=:s and a.bundle_ref=:r and a.capabilities->'periodicApi'='true'::jsonb)
+        """).param("t",tenant).param("s",source).param("r",ref).query(Boolean.class).single();
   }
 
   boolean hasHistory(JsonNode scope){
@@ -76,28 +77,26 @@ final class LotHead {
   // Call with the source lock held. The same proof is used for installed, Q and publication.
   JsonNode installed(String tenant,String source,String ref,UUID attestation,String digest){
     if(!enabled() || !auth.periodicTenant(tenant))throw denied();
-    return db.sql("""
-        select p.bundle::text from ouf_udp.lot_authorized p
-        join ouf_udp.lot_installation i using(bundle_ref)
-        join ouf_udp.lot_attestation a using(attestation_ref)
+    var jobs=db.sql("""
+        select j.state,r.mapping::text as mapping from ouf_udp.lot_attestation a
         join ouf_udp.lot_install_job j using(attestation_ref)
         join ouf_udp.lot_install_request r using(attestation_ref)
-        where p.tenant_id=:t and p.source_id=:s and p.bundle_ref=:r
-          and j.state='INSTALLED' and j.reason is null
+        where a.tenant_id=:t and a.source_id=:s and a.bundle_ref=:r
           and (cast(:id as uuid) is null or a.attestation_ref=:id)
           and (cast(:h as text) is null or a.candidate_hash=:h)
           and a.candidate_hash ~ '^sha256:[0-9a-f]{64}$' and r.candidate_hash=a.candidate_hash
-          and r.mapping=p.bundle and i.ingestion_attestation='ingestion:'||substring(a.candidate_hash from 8)
-          and p.outcome_contract='ouf.lot-outcome.v1' and p.bundle#>>'{source,mode}'='SCHEMA'
-          and p.bundle#>>'{model,contract}'='ouf.row-model.v2'
-          and p.bundle->>'changeRepresentationProfile'='FULL_SNAPSHOT'
+          and r.mapping#>>'{scope,tenant}'=:t and r.mapping#>>'{scope,sourceId}'=:s
+          and r.mapping#>>'{scope,bundleRef}'=:r and r.mapping->>'bundleHash'=a.bundle_hash
+          and r.mapping->>'configurationHash'=a.configuration_hash and r.mapping->>'configRevision'=a.config_revision::text
+          and r.mapping#>>'{source,mode}'='SCHEMA' and r.mapping#>>'{model,contract}'='ouf.row-model.v2'
+          and r.mapping->>'changeRepresentationProfile'='FULL_SNAPSHOT'
           and a.capabilities->'periodicApi'='true'::jsonb
           and a.capabilities->'contracts'=cast(:contracts as jsonb)
           and a.capabilities->>'periodicPartitionKey'=:key
           and a.expires_at>clock_timestamp()
           and jsonb_array_length(r.attestations)=2
           and exists(select from jsonb_array_elements(r.attestations) x
-              where x->>'consumer'='INGESTION_RUNTIME' and x->>'attestationRef'=i.ingestion_attestation
+              where x->>'consumer'='INGESTION_RUNTIME' and x->>'attestationRef'='ingestion:'||substring(a.candidate_hash from 8)
                 and x->'compatible'='true'::jsonb and x->>'bundleHash'=a.bundle_hash
                 and x->>'configurationHash'=a.configuration_hash and x->>'configRevision'=a.config_revision::text
                 and (x->>'expiresAt')::timestamptz>clock_timestamp())
@@ -107,12 +106,37 @@ final class LotHead {
                 and x->>'configurationHash'=a.configuration_hash and x->>'configRevision'=a.config_revision::text
                 and (x->>'expiresAt')::timestamptz=a.expires_at)
           and not exists(select from ouf_udp.lot_v62 v where not v.applies and v.producer='AUTHORIZATION'
-            and v.tenant_id=p.tenant_id and v.source_id=p.source_id and v.bundle_ref=p.bundle_ref
+            and v.tenant_id=a.tenant_id and v.source_id=a.source_id and v.bundle_ref=a.bundle_ref
             and v.wire_body::jsonb->>'allowed'='false')
+          and (
+            (j.state='INSTALLED' and j.reason is null and exists(
+              select from ouf_udp.lot_authorized p join ouf_udp.lot_installation i using(bundle_ref)
+              where p.tenant_id=:t and p.source_id=:s and p.bundle_ref=:r and p.bundle=r.mapping
+                and p.outcome_contract='ouf.lot-outcome.v1' and i.attestation_ref=a.attestation_ref
+                and i.ingestion_attestation='ingestion:'||substring(a.candidate_hash from 8)))
+            or (j.state='READY' and cast(:id as uuid) is not null
+              and (j.reason is null or j.reason='PUBLICATION_UNAVAILABLE')
+              and (j.attempts<128 or (j.attempts=128 and j.due>clock_timestamp()))
+              and exists(select from ouf_udp.lot_control_ready ok where ok.attestation_ref=a.attestation_ref)
+              and exists(select from ouf_udp.lot_control c where c.kind='install'
+                and c.tenant_id=:t and c.source_id=:s and c.bundle_ref=:r)
+              and not exists(select from ouf_udp.lot_installation i where i.bundle_ref=:r)
+              and not exists(select from ouf_udp.lot_profile p where p.bundle_ref=:r
+                and (p.revoked or not p.enabled or p.bundle<>r.mapping))
+              and not exists(select from ouf_udp.api_source_block b where b.tenant_id=:t and b.source_id=:s)
+              and not exists(select from ouf_udp.api_property_retirement d
+                where d.tenant_id=:t and d.source_id=:s and d.publication_ref<>:r
+                  and exists(select from jsonb_array_elements(r.mapping->'include') leaf
+                    where leaf#>>'{target,propertyIri}'=d.property_iri)))
+          )
         """).param("t",tenant).param("s",source).param("r",ref).param("key",partitionKey)
         .param("contracts",JSON.valueToTree(LotCompatibility.CONTRACTS).toString())
         .param("id",attestation,java.sql.Types.OTHER).param("h",digest,java.sql.Types.VARCHAR)
-        .query(String.class).optional().map(LotContract::read).orElseThrow(LotHead::denied);
+        .query().listOfRows();
+    if(jobs.size()!=1)throw denied();
+    var job=jobs.getFirst();
+    if("READY".equals(job.get("state")))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    return LotContract.read((String)job.get("mapping"));
   }
 
   ObjectNode readHead(JsonNode query){

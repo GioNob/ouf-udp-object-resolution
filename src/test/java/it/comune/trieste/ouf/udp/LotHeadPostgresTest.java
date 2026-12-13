@@ -119,6 +119,89 @@ class LotHeadPostgresTest {
     assertThat(current()).isOne();
   }
 
+  @Test void firstTombstoneRetiresCurrentEvenWithPeriodicAdmissionsOff() throws Exception {
+    var first=outcome(1,null);
+    stageWithRelations(first);
+    fixture.worker.tick();
+    assertThat(current()).isOne();
+    var next=outcome(2,visible(first));
+    var deletion=fixture.tombstone(next);
+    String key=str(deletion.get("item"),"handoffId");
+    head.enabled=false;
+    var ack=fixture.intake.accept(deletion,true,key);
+    assertThat(ack.duplicate()).isFalse();
+    assertThat(fixture.intake.accept(deletion,true,key)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
+    assertThat(db.sql("select handoff_id from ouf_udp.lot_tombstone").query(String.class).single()).isEqualTo(key);
+    assertThat(db.sql("select denied from ouf_udp.lot_partition").query(Boolean.class).single()).isTrue();
+    assertThat(current()).isZero();
+    assertThatThrownBy(()->fixture.intake.accept(next,false,null)).isInstanceOf(ResponseStatusException.class);
+    assertThat(fixture.worker.claim()).isNull();
+    head.enabled=true;
+    assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+  }
+
+  @Test void runCannotBeReusedByAnotherLotEvenWhenEmpty(){
+    var first=promoteEmpty();
+    assertThat(fixture.intake.accept(first,false,null).duplicate()).isTrue();
+    for(boolean noRows:List.of(false,true)){
+      var second=outcome(2,visible(first));
+      ((ObjectNode)second.get("lot")).set("ingestionRunId",first.at("/lot/ingestionRunId"));
+      if(noRows)empty(second);
+      var message=noRows?second:fixture.deliveries(second).getFirst();
+      String key=noRows?null:str(message.get("item"),"handoffId");
+      assertThatThrownBy(()->fixture.intake.accept(message,!noRows,key))
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+      assertThat(db.sql("select count(*) from ouf_udp.lot_candidate").query(Long.class).single()).isOne();
+    }
+    assertThat(current()).isOne();
+  }
+
+  private void stageWithRelations(ObjectNode closing){
+    stageWithRelations(closing,null);
+  }
+
+  private void stageWithRelations(ObjectNode closing,Integer generation){
+    var deliveries=fixture.deliveries(closing,generation);
+    assertThat(fixture.intake.accept(closing,false,null)).isNotNull();
+    for(var delivery:deliveries)
+      assertThat(fixture.intake.accept(delivery,true,str(delivery.get("item"),"handoffId"))).isNotNull();
+  }
+
+  @Test void unchangedPresenceAdvancesSnapshotAndReportsSeen() throws Exception {
+    String base=null;
+    for(int generation=1;generation<=2;generation++){
+      var closing=outcome(generation,base);
+      stageWithRelations(closing,generation);
+      fixture.worker.tick();
+      var current=proof(readHead("INGESTION",query));
+      base=visible(closing);
+      assertThat(current.path("sequenceNo").asInt()).isEqualTo(generation);
+      assertThat(current.path("visibleHash").asText()).isEqualTo(base);
+      var roots=db.sql("""
+          select f.outcome from ouf_udp.lot_final f join ouf_udp.lot_delivery d using(handoff_id)
+          where f.ingestion_run_id=:run and d.payload#>>'{lotOccurrence,step}'='0' and f.revision=1
+          """).param("run",str(closing.get("lot"),"ingestionRunId")).query(String.class).list();
+      assertThat(roots).isNotEmpty().containsOnly(generation==1?"APPLIED":"SEEN");
+    }
+  }
+
+  @Test void coordinatedEdgeRemovalCannotPublish(){
+    var first=outcome(1,null);
+    stageWithRelations(first);
+    var claim=Objects.requireNonNull(fixture.worker.claim());
+    var prepared=fixture.worker.prepare(claim);
+    var doc=(ObjectNode)prepared.document();
+    for(String field:List.of("edges","inverse")){
+      assertThat(doc.get(field).size()).isPositive();
+      doc.putArray(field);
+    }
+    assertThatThrownBy(()->tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared)))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThat(current()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_final").query(Long.class).single()).isZero();
+  }
+
   @Test void blockedWithoutBaseAndCollisionDoNotAttestOrigin() throws Exception {
     var blocked=LotContractTest.vector("esempi/esito-bloccato");
     blocked.set("lot",outcome(1,null).get("lot"));
@@ -185,6 +268,49 @@ class LotHeadPostgresTest {
     assertThat(current()).isOne();
   }
 
+  @Test void pendingInstallationIsRetryableOnlyWithCurrentAuthorityAndMatchingPins() throws Exception {
+    fixture.setupPending(head);
+    for(String reader:List.of("ONBOARDING","AUTHORIZATION")){
+      var pending=installed(reader,fixture.installedQuery);
+      assertThat(status(pending)).isEqualTo(503);
+      assertThat(pending.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+      assertThat(pending.getBody()).isNull();
+      assertThat(status(installed(reader,fixture.installedQuery.deepCopy().put("candidateHash",hash("other"))))).isEqualTo(403);
+    }
+    assertThat(db.sql("select attempts from ouf_udp.lot_install_job where state='READY'").query(Integer.class).single()).isZero();
+    assertExpiredReceiptDenied();
+    fixture.gate.installNext();
+    assertThat(proof(installed("ONBOARDING",fixture.installedQuery))).isEqualTo(fixture.installedQuery.deepCopy().put("state","INSTALLED"));
+    fixture.setupPending(head);
+    assertThat(status(fixture.deliver("authorization","decisions",fixture.grant("AUTHORIZATION",2,true,"synthetic-u")))).isEqualTo(200);
+    assertThat(status(installed("AUTHORIZATION",fixture.installedQuery))).isEqualTo(403);
+  }
+
+  @Test void nativeCsvRemainsReadableWithPeriodicFlagOn() throws Exception {
+    head.enabled=false;
+    fixture.setupPending(head);
+    fixture.gate.installNext();
+    head.enabled=true;
+    assertThat(proof(installed("ONBOARDING",fixture.installedQuery))).isEqualTo(fixture.installedQuery.deepCopy().put("state","INSTALLED"));
+    var asset=LotGiro25Test.exchange("lot-control").get("asset");
+    var onboarding=request("ONBOARDING",scope("ONBOARDING","installed"),fixture.installedQuery);
+    var authorization=request("AUTHORIZATION",scope("AUTHORIZATION","installed"),fixture.installedQuery);
+    // Isolate the CSV lookup against the native installation and a synthetic asset.
+    tx.executeWithoutResult(status->{
+      db.sql("alter table ouf_udp.lot_profile disable trigger lot_pin").update();
+      db.sql("update ouf_udp.lot_profile set bundle=jsonb_set(bundle,'{source,mode}',to_jsonb('CSV'::text))").update();
+      db.sql("""
+          insert into ouf_udp.lot_asset(attestation_ref,file_hash,unit_hash,row_hashes)
+          select attestation_ref,:file,:unit,cast(:rows as jsonb) from ouf_udp.lot_installation
+          """).param("file",str(asset,"fileHash")).param("unit",hash(asset.get("unitProfileRef")))
+          .param("rows",asset.get("rowHashes").toString()).update();
+      var expected=fixture.installedQuery.deepCopy().put("state","INSTALLED");
+      assertThat(proof(compatibility.installed("ONBOARDING",onboarding))).isEqualTo(expected);
+      assertThat(proof(compatibility.installed("AUTHORIZATION",authorization))).isEqualTo(expected);
+      status.setRollbackOnly();
+    });
+  }
+
   @Test void installedSeparatesBothOwnersFromExpiredProofAndOffProfile() throws Exception {
     int attempts=db.sql("select attempts from ouf_udp.lot_install_job").query(Integer.class).single();
     for(String reader:List.of("ONBOARDING","AUTHORIZATION")){
@@ -199,17 +325,11 @@ class LotHeadPostgresTest {
     assertThat(status(installed("INGESTION",malformed))).isEqualTo(403);
     assertThat(status(installed("ONBOARDING",malformed))).isEqualTo(400);
     assertThat(status(installed("ONBOARDING",malformed.deepCopy().put("sourceId","other-source")))).isEqualTo(403);
-    // Change only the stored synthetic receipt under a rollback to model the instant following expiry.
-    var expiredProofRequest=request("ONBOARDING",scope("ONBOARDING","installed"),fixture.installedQuery);
-    tx.executeWithoutResult(status->{
-      db.sql("alter table ouf_udp.lot_install_request disable trigger lot_install_request_immutable").update();
-      db.sql("""
-          update ouf_udp.lot_install_request set attestations=jsonb_set(attestations,'{0,expiresAt}',
-            to_jsonb('2000-01-01T00:00:00Z'::text))
-          """).update();
-      assertThat(status(compatibility.installed("ONBOARDING",expiredProofRequest))).isEqualTo(403);
-      status.setRollbackOnly();
-    });
+    var wrongPin=request("ONBOARDING",scope("ONBOARDING","installed"),fixture.installedQuery);
+    wrongPin.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{certificate("AUTHORIZATION")});
+    assertThat(status(compatibility.installed("ONBOARDING",wrongPin))).isEqualTo(403);
+    assertExpiredReceiptDenied();
+    // READY alongside an existing installation is inconsistent, unlike a pending INSTALL.
     var readyJobRequest=request("ONBOARDING",scope("ONBOARDING","installed"),fixture.installedQuery);
     tx.executeWithoutResult(status->{
       db.sql("update ouf_udp.lot_install_job set state='READY',due=clock_timestamp()-interval '1 hour'").update();
@@ -226,6 +346,20 @@ class LotHeadPostgresTest {
     head.enabled=true;
     head.partitionKey="";
     assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+    assertThat(status(installed("ONBOARDING",fixture.installedQuery))).isEqualTo(403);
+  }
+
+  private void assertExpiredReceiptDenied() throws Exception {
+    var expired=request("ONBOARDING",scope("ONBOARDING","installed"),fixture.installedQuery);
+    tx.executeWithoutResult(status->{
+      db.sql("alter table ouf_udp.lot_install_request disable trigger lot_install_request_immutable").update();
+      db.sql("""
+          update ouf_udp.lot_install_request set attestations=jsonb_set(attestations,'{0,expiresAt}',
+            to_jsonb('2000-01-01T00:00:00Z'::text))
+          """).update();
+      assertThat(status(compatibility.installed("ONBOARDING",expired))).isEqualTo(403);
+      status.setRollbackOnly();
+    });
   }
 
   @Test void wrongClientCertificateSourceScopeOrShapeAreRejectedAtOrigin() throws Exception {

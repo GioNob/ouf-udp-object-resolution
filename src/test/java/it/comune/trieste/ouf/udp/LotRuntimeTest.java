@@ -62,9 +62,25 @@ class LotRuntimeTest {
     return event;
   }
 
-  @BeforeEach void setup() throws Exception {setup(null);}
+  @BeforeEach void setup() throws Exception {setup(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));}
 
   void setup(LotHead head) throws Exception {
+    setupPending(head);
+    if(!head.enabled)assertThatThrownBy(()->gate.installed("ONBOARDING",request(installedQuery)))
+        .isInstanceOf(ResponseStatusException.class);
+    gate.installNext();
+    if(!head.enabled)for(String issuer:List.of("ONBOARDING","AUTHORIZATION")){
+      JsonNode proof=JSON.valueToTree(gate.installed(issuer,request(installedQuery)).getBody());
+      assertThat(proof).isEqualTo(installedQuery.deepCopy().put("state","INSTALLED"));
+      assertThatThrownBy(()->gate.installed(issuer,request(installedQuery.deepCopy().put("candidateHash",hash("other")))))
+          .isInstanceOf(ResponseStatusException.class);
+    }
+    assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("INSTALLED");
+    clearInvocations(owner);
+    prepareMessages();
+  }
+
+  void setupPending(LotHead head) throws Exception {
     db.sql("truncate ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
     contract=new LotContract(validator);
     intake=new LotIntake(db,tx,nativeIntake,contract);
@@ -72,10 +88,6 @@ class LotRuntimeTest {
     owner=mock(PublishedRuntimeConfiguration.class);
     worker=new LotPromotion(db,tx,contract,owner,nativeIntake,materializer);
     worker.head=head;
-    var refs=Map.of("sourceSchemaRef",str(BUNDLE.get("source"),"sourceSchemaRef"),
-        "bundleRef",str(BUNDLE.get("scope"),"bundleRef"),"adapterProfileRef","synthetic:adapter",
-        "authorityPolicyRef",str(BUNDLE,"authorityPolicyRef"),
-        "semanticPublicationSetRef",str(BUNDLE.at("/model/catalog"),"publicationSetId"));
     var rules=new ArrayList<UdpPorts.PropertyRule>();
     for(var leaf:BUNDLE.get("include")){
       String iri=str(leaf.get("target"),"propertyIri");
@@ -83,7 +95,7 @@ class LotRuntimeTest {
           ("CONCEPT".equals(str(leaf.get("target"),"role"))?"anyURI":"string"),"OPEN",List.of(SOURCE),null));
     }
     var candidate=vector("onboarding");
-    if(head!=null){
+    if(head.enabled){
       ((ObjectNode)candidate.at("/publication/source")).put("sourceKind","EXTERNAL_API").put("acquisitionMode","PULL");
       ((ObjectNode)candidate.at("/publication/syncProfile")).put("pollInterval","PT1M");
     }
@@ -135,11 +147,13 @@ class LotRuntimeTest {
     installedQuery=ownerEvent().put("candidateHash",digest);
     installedQuery.remove("eventId");
     installedQuery.set("attestationRef",udp.get("attestationRef"));
-    assertThat(gate.installed("ONBOARDING",request(installedQuery)).getStatusCode().value()).isEqualTo(403);
-    gate.installNext();
-    if(head==null)assertThat(gate.installed("ONBOARDING",request(installedQuery)).getStatusCode().value()).isEqualTo(403);
-    assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("INSTALLED");
-    clearInvocations(owner);
+  }
+
+  private void prepareMessages() throws Exception {
+    var refs=Map.of("sourceSchemaRef",str(BUNDLE.get("source"),"sourceSchemaRef"),
+        "bundleRef",str(BUNDLE.get("scope"),"bundleRef"),"adapterProfileRef","synthetic:adapter",
+        "authorityPolicyRef",str(BUNDLE,"authorityPolicyRef"),
+        "semanticPublicationSetRef",str(BUNDLE.at("/model/catalog"),"publicationSetId"));
     var data=vector("lotto-sintetico");
     var manifest=JSON.createArrayNode();
     for(var entry:data.get("manifest")){
@@ -197,6 +211,10 @@ class LotRuntimeTest {
   }
 
   List<ObjectNode> deliveries(ObjectNode closing){
+    return deliveries(closing,null);
+  }
+
+  List<ObjectNode> deliveries(ObjectNode closing,Integer generation){
     var lot=closing.get("lot");
     var deliveries=new ArrayList<ObjectNode>();
     var manifest=new ArrayList<JsonNode>();
@@ -209,6 +227,13 @@ class LotRuntimeTest {
       var pos=LotOccurrence.parse(payload);
       var identity=(ObjectNode)payload.get("sourceIdentity");
       if(pos.step()!=0)identity.put("sourceObjectId",pos.key(pos.row(lot,BUNDLE)));
+      if(generation!=null){
+        var snapshot=OffsetDateTime.parse(str(identity,"observedAt")).plusMinutes(generation);
+        ((ObjectNode)payload.get("apiObservation")).put("kind","PRESENCE").put("generation",generation)
+            .put("snapshotAt",snapshot.toInstant().toString());
+        ((ObjectNode)payload.get("changeRepresentation")).put("eventSequence",generation);
+        payload.put("acquiredAt",snapshot.toInstant().toString());
+      }
       payload.put("ingestionRunId",str(lot,"ingestionRunId")).put("handoffId",handoff);
       item.put("handoffId",handoff).put("payloadHash",hash(payload)).set("sourceObjectId",identity.get("sourceObjectId"));
       manifest.add(item);
@@ -477,8 +502,16 @@ class LotRuntimeTest {
     accept(blocked,false);
     assertThat(worker.claim()).isNull();
     assertThat(current()).isOne();
+    accept(tombstone(blocked),true);
+    assertThat(current()).isZero();
+    assertThatThrownBy(()->accept(event,false)).isInstanceOf(ResponseStatusException.class);
+    assertThat(current()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
+  ObjectNode tombstone(ObjectNode closing){
     var deletion=messages.stream().filter(m->m.at("/payload/lotOccurrence/step").asInt()==0).findFirst().orElseThrow().deepCopy();
-    deletion.set("lot",blocked.get("lot"));
+    deletion.set("lot",closing.get("lot"));
     var payload=(ObjectNode)deletion.get("payload");
     var original=JSON.createObjectNode().put("id",str(payload.get("sourceIdentity"),"sourceObjectId"))
         .put("changedAt","2026-01-03T00:00:00Z").put("op","DELETE").put("revision",2);
@@ -487,14 +520,10 @@ class LotRuntimeTest {
     var retired=lake.store(original.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8),TENANT,SOURCE,"MOD","RAW",
         "application/json","AUDIT","OPEN",OffsetDateTime.now().plusDays(365),str(payload,"lineageId"));
     payload.put("rawObjectRef","lake://"+retired.id()).put("operation","TOMBSTONE").put("handoffId","api:"+hash(original).substring(7))
-        .put("ingestionRunId",str(blocked.get("lot"),"ingestionRunId")).remove("canonicalPayload");
+        .put("ingestionRunId",str(closing.get("lot"),"ingestionRunId")).remove("canonicalPayload");
     ((ObjectNode)deletion.get("item")).put("handoffId",str(payload,"handoffId")).put("payloadHash",hash(payload));
     contract.envelope(deletion,true);
-    accept(deletion,true);
-    assertThat(current()).isZero();
-    assertThatThrownBy(()->accept(event,false)).isInstanceOf(ResponseStatusException.class);
-    assertThat(current()).isZero();
-    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+    return deletion;
   }
 
   @Test void canonicalKeyFromSameLotIsOrderIndependentAndNeverPicksTheFirst(){
