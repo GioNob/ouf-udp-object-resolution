@@ -34,6 +34,7 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 @Isolated("Temporary JVM trust for local OIDC discovery")
 class UdpEmptyStartTest {
   private static final String DB_FILE = "OUF_UDP_INSTALL_TEST_DB_FILE";
+  private static final String DRIVER_PROPERTIES = "spring.datasource.hikari.data-source-properties";
   private static final ObjectMapper JSON = new ObjectMapper();
   private static final byte[] CONTENT = "{\"fixture\":1}".getBytes(StandardCharsets.UTF_8);
   private static final String HASH = RuntimeLakeApi.hash(CONTENT);
@@ -96,6 +97,24 @@ class UdpEmptyStartTest {
       values.put("OUF_UDP_DB_URL", remote + "?" + ca + "&" + mode);
       UdpInstallConfiguration.validate(config(values));
     }
+  }
+
+  @Test void rejectsSupplementalDriverPropertiesBeforeOpeningThePool() throws Exception {
+    var values = bindings();
+    String marker = UUID.randomUUID().toString();
+    values.put("SPRING_DATASOURCE_HIKARI_MAXIMUMPOOLSIZE", "2");
+    UdpInstallConfiguration.validate(config(values));
+    for (String key : List.of(DRIVER_PROPERTIES + ".sslfactory", DRIVER_PROPERTIES + "[sslhostnameverifier]",
+        "spring.datasource.hikari.dataSourceProperties.sslrootcert", DRIVER_PROPERTIES + ".sslmode",
+        DRIVER_PROPERTIES + ".socketFactory", DRIVER_PROPERTIES + ".options")) {
+      var env = config(values);
+      env.getPropertySources().addFirst(new MapPropertySource("supplement", Map.of(key, marker)));
+      assertThatThrownBy(() -> UdpInstallConfiguration.validate(env)).as(key)
+          .hasMessage("UDP_INSTALL_INVALID field=" + DRIVER_PROPERTIES).hasNoCause().hasMessageNotContaining(marker);
+    }
+    values.put("SPRING_DATASOURCE_HIKARI_DATASOURCEPROPERTIES_SSLFACTORY", marker);
+    assertThatThrownBy(() -> UdpInstallConfiguration.validate(config(values)))
+        .hasMessage("UDP_INSTALL_INVALID field=" + DRIVER_PROPERTIES).hasNoCause().hasMessageNotContaining(marker);
   }
 
   @Test void startupWithoutAuthorizationBundleFailsBeforeDiscovery() throws Exception {
@@ -286,13 +305,64 @@ class UdpEmptyStartTest {
     return database;
   }
 
+  private static String tlsUrl(Properties database, String name, Path ca) throws Exception {
+    String url = jdbc(Integer.parseInt(database.getProperty("port")), name);
+    return url + "?sslmode=verify-full&sslrootcert=" + URLEncoder.encode(ca.toString(), StandardCharsets.UTF_8);
+  }
+
+  private static String databaseUrl(Properties database, String name) throws Exception {
+    String ca = database.getProperty("sslrootcert");
+    assertThat(ca).as("fixture sslrootcert").isNotBlank();
+    return tlsUrl(database, name, UdpInstallConfiguration.readOnly(Path.of(ca)));
+  }
+
+  private static void assertTls(JdbcClient db) {
+    assertThat(db.sql("select ssl from pg_stat_ssl where pid = pg_backend_pid()")
+        .query(Boolean.class).single()).isTrue();
+  }
+
+  @Test @EnabledIfEnvironmentVariable(named = DB_FILE, matches = ".+")
+  @ExtendWith(OutputCaptureExtension.class)
+  void postgresRejectsForeignCaAndInstallRejectsFactoryOverride(CapturedOutput output) throws Exception {
+    var database = databaseFixture();
+    String name = database.getProperty("name");
+    assertThat(name).matches("udp_install_test_[a-z0-9_]+");
+    String trusted = databaseUrl(database, name);
+    String app = database.getProperty("appUser");
+    String password = database.getProperty("appPassword");
+    var values = bindings();
+    values.put("OUF_UDP_DB_USER", app);
+    values.put("SPRING_CONFIG_ADDITIONAL_LOCATION", privateFile("app.properties", password));
+    try (var peer = new InstallerPeers(dir.resolve("foreign"), "fixture-objects")) {
+      projectPeer(values, peer);
+      values.put("OUF_UDP_DB_URL", trusted);
+      UdpInstallConfiguration.validate(config(values));
+      assertTls(JdbcClient.create(new DriverManagerDataSource(trusted, app, password)));
+
+      String foreign = tlsUrl(database, name, peer.ca);
+      values.put("OUF_UDP_DB_URL", foreign);
+      UdpInstallConfiguration.validate(config(values));
+      var untrusted = new DriverManagerDataSource(foreign, app, password);
+      assertThatThrownBy(() -> { try (var ignored = untrusted.getConnection()) {} })
+          .isInstanceOf(java.sql.SQLException.class).hasCauseInstanceOf(SSLHandshakeException.class);
+
+      values.put("SPRING_DATASOURCE_HIKARI_DATASOURCEPROPERTIES_SSLFACTORY",
+          "org.postgresql.ssl.NonValidatingFactory");
+      assertThatThrownBy(() -> { try (var ignored = start(values)) {} })
+          .hasStackTraceContaining("UDP_INSTALL_INVALID field=" + DRIVER_PROPERTIES);
+      assertThat(peer.requests.get()).isZero();
+    } finally {
+      assertThat(output.getAll().contains(password)).as("private value in output").isFalse();
+    }
+  }
+
   @Test @EnabledIfEnvironmentVariable(named = DB_FILE, matches = ".+")
   @ExtendWith(OutputCaptureExtension.class)
   void postgisWithoutPgcryptoCannotStart(CapturedOutput output) throws Exception {
     var database = databaseFixture();
     String name = database.getProperty("missingExtensionName");
     assertThat(name).matches("udp_install_test_[a-z0-9_]+").isNotEqualTo(database.getProperty("name"));
-    String url = jdbc(Integer.parseInt(database.getProperty("port")), name);
+    String url = databaseUrl(database, name);
     String app = database.getProperty("appUser");
     String password = database.getProperty("appPassword");
     var db = JdbcClient.create(new DriverManagerDataSource(url, app, password));
@@ -324,7 +394,7 @@ class UdpEmptyStartTest {
     var database = databaseFixture();
     String name = database.getProperty("name");
     assertThat(name).matches("udp_install_test_[a-z0-9_]+");
-    String url = jdbc(Integer.parseInt(database.getProperty("port")), name);
+    String url = databaseUrl(database, name);
     String migration = database.getProperty("migrationUser"), app = database.getProperty("appUser");
     assertThat(migration).isNotBlank().isNotEqualTo(app);
     var migrator = new DriverManagerDataSource(url, migration, database.getProperty("migrationPassword"));
@@ -358,6 +428,7 @@ class UdpEmptyStartTest {
       UUID id;
       try (var context = start(values)) {
         var db = context.getBean(JdbcClient.class);
+        assertTls(db);
         assertThat(db.sql("select current_user").query(String.class).single()).isEqualTo(app);
         assertThat(db.sql("select has_schema_privilege('ouf_udp','CREATE')").query(Boolean.class).single()).isFalse();
         assertThat(history(db)).isEqualTo(history);
@@ -386,7 +457,9 @@ class UdpEmptyStartTest {
       try (var restarted = start(values)) {
         assertThat(restarted.getBean(PublishedRuntimeConfiguration.class)).isNotNull();
         assertThat(peer.publications.get()).isZero();
-        assertThat(history(restarted.getBean(JdbcClient.class))).isEqualTo(history);
+        var db = restarted.getBean(JdbcClient.class);
+        assertTls(db);
+        assertThat(history(db)).isEqualTo(history);
         var object = restarted.getBean(LakeCatalogRepository.class).get(id);
         assertThat(object.tenant()).isEqualTo(TENANT);
         assertThat(object.state()).isEqualTo("VERIFIED");

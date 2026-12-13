@@ -53,7 +53,10 @@ ai segreti. I parametri che seguono non hanno un valore locale implicito in inst
   Negli altri casi servono esattamente `sslmode=verify-full` e `sslrootcert` con
   percorso assoluto codificato nell'URL. Il custode PKI conserva l'impronta della
   CA X.509 pubblica, rimonta il file ro e verifica validità, DNS e SAN con una
-  connessione reale. L'A2 del DB rileva i fatti.
+  connessione reale. In `install` le opzioni del driver provengono esclusivamente
+  dall'URL. UDP rifiuta l'intera mappa `spring.datasource.hikari.data-source-properties`
+  prima della creazione del pool. I parametri di dimensionamento del pool restano
+  separati. L'A2 del DB rileva i fatti.
 - **13** prepara bucket, CA, SAN per la modalità scelta e policy per servizio e tenant.
   Il file di sessione richiede tutti e tre i campi, incluso `sessionToken`.
   La verifica prima della readiness usa solo HeadBucket e richiede
@@ -62,8 +65,10 @@ ai segreti. I parametri che seguono non hanno un valore locale implicito in inst
   virtuale occorre il DNS del bucket coperto dal certificato. Ripetere con due
   sessioni valide sullo stesso bucket, letture proprie riuscite e GET incrociati
   negati in entrambe le direzioni. Il doppio HTTPS usa due destinazioni loopback
-  e verifica identificativo e token di sessione. Firma SigV4, scadenze, reti
-  instradate e policy SeaweedFS richiedono prove sul provider effettivo.
+  e verifica identificativo e token di sessione. Sul banco ripetere la prova con
+  lo stesso artefatto su due reti isolate distinte, cambiando endpoint e bucket.
+  Registrare separatamente gli esiti del doppio e di SeaweedFS, includendo per
+  il provider effettivo firma SigV4, scadenze e policy.
 - **23** applica le migrazioni esistenti con identità dedicata dopo approvazione e
   registra versioni, checksum ed esito in C6. Il profilo applicativo disattiva la
   migrazione automatica ed esegue Flyway validate prima della readiness. Registrare
@@ -74,18 +79,23 @@ ai segreti. I parametri che seguono non hanno un valore locale implicito in inst
 
 ### Prove sintetiche
 
-Eseguire `mvn -o -B -ntp "-Dtest=UdpEmptyStartTest" test` con JDK 21, keytool e cache
-locale. Per il caso PostgreSQL impostare solo il percorso `OUF_UDP_INSTALL_TEST_DB_FILE`
+Eseguire `mvn -o -B -ntp "-Dtest=UdpEmptyStartTest" test` e `mvn -o -B -ntp test`
+con JDK 21, keytool e cache locale. Per PostgreSQL impostare solo il percorso `OUF_UDP_INSTALL_TEST_DB_FILE`
 di un file Properties sintetico ro con `port`, `name` (prefisso `udp_install_test_`),
-`migrationUser`, `migrationPassword`, `appUser`, `appPassword` e `manifest` (percorso
+`migrationUser`, `migrationPassword`, `appUser`, `appPassword`, `sslrootcert` e `manifest` (percorso
 del manifest prodotto da `scripts/ci/r2d-grid-fixture.py` per il DB isolato).
+`sslrootcert` indica il percorso assoluto della CA pubblica di prova in sola lettura.
+Il certificato del server deve coprire nel SAN l'indirizzo di loopback della JVM.
+La prova TLS controlla la sessione con `pg_stat_ssl`, ripete la connessione con una
+CA estranea e richiede il rifiuto della factory alternativa prima dell'avvio.
 Includere anche `missingExtensionName` con lo stesso prefisso, per un secondo DB
 isolato e distinto sulla stessa porta, con lo stesso ruolo applicativo, PostGIS
 presente e pgcrypto assente. Il test controlla le estensioni prima dell'avvio e
 richiede il diniego specifico senza installare o rimuovere estensioni.
-Il test positivo usa loopback, richiede uno schema vuoto per ciascuna esecuzione
-Maven e conserva i dati fra i due avvii. Al riavvio abilita l'esecuzione senza
-pubblicazioni preesistenti. Senza il file entrambi i casi DB sono saltati.
+Preparare una coppia di DB isolati con schema pulito per ciascun comando Maven.
+I tre casi DB usano TLS su loopback. Il test positivo conserva i dati fra i due
+avvii e al riavvio abilita l'esecuzione senza pubblicazioni preesistenti.
+Senza il file i tre casi DB sono saltati.
 Il manifest delle prove di configurazione
 non contiene una griglia utilizzabile per trasformazioni. PET-udp-035 richiede evidenza
 di migrazione reale e PET-udp-014 richiede anche il ripristino congiunto sul banco.

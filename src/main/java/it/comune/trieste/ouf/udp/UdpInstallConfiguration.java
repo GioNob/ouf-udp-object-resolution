@@ -18,6 +18,7 @@ import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyName;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.health.contributor.Health;
@@ -49,6 +50,10 @@ class UdpInstallConfiguration {
 
     String url = binding(env, "DB_URL", "spring.datasource.url");
     binding(env, "DB_USER", "spring.datasource.username");
+    // C3 supplies driver options only through the validated URL. Bind the same
+    // Properties type as Hikari so relaxed names and bracketed keys cannot bypass this check.
+    String driverProperties = "spring.datasource.hikari.data-source-properties";
+    check(driverProperties, () -> require(!Binder.get(env).bind(driverProperties, Properties.class).isBound()));
     check("spring.datasource.url", () -> {
       require(url.startsWith("jdbc:postgresql://"));
       var uri = URI.create(url.substring(5));
