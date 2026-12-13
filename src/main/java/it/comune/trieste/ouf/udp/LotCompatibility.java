@@ -325,25 +325,56 @@ final class LotCompatibility {
   }
 
   // Private lookup for the two grant issuers. It never advances the installation job.
-  @PostMapping(path=PATH+"/installed/{producer:ONBOARDING|AUTHORIZATION}",consumes=MediaType.APPLICATION_JSON_VALUE)
+  @PostMapping(path=PATH+"/installed/{producer}",consumes=MediaType.APPLICATION_JSON_VALUE)
   ResponseEntity<?> installed(@PathVariable("producer") String producer,HttpServletRequest request){
+    if(head!=null && !head.enabled)return installedNative(producer,request);
     return LotHeadApi.response(()->{
       if(head==null || !head.enabled())throw LotHead.denied();
       if(!Set.of("ONBOARDING","AUTHORIZATION").contains(producer))throw LotHead.denied();
       String cap="ouf.udp.lot."+producer.toLowerCase(Locale.ROOT)+".installed.read";
       auth.admitPeriodic(request,producer,cap);
       var query=LotHeadApi.body(request);
-      exact(query,"tenant","sourceId","bundleRef","candidateHash","attestationRef");
-      String source=str(query,"sourceId"),ref=str(query,"bundleRef"),digest=str(query,"candidateHash");
-      check(digest.matches("sha256:[0-9a-f]{64}"));
-      UUID id=UUID.fromString(uuid(query,"attestationRef"));
+      String source=str(query,"sourceId");
       String tenant=auth.require(request,cap,source,null);
       if(!tenant.equals(str(query,"tenant")))throw LotHead.denied();
+      exact(query,"tenant","sourceId","bundleRef","candidateHash","attestationRef");
+      String ref=str(query,"bundleRef"),digest=str(query,"candidateHash");
+      check(digest.matches("sha256:[0-9a-f]{64}"));
+      UUID id=UUID.fromString(uuid(query,"attestationRef"));
       return tx.execute(status->{
         ApiQuarantineService.lockSource(db,tenant,source);
         head.installed(tenant,source,ref,id,digest);
         return ((ObjectNode)query.deepCopy()).put("state","INSTALLED");
       });
+    });
+  }
+
+  private ResponseEntity<?> installedNative(String producer,HttpServletRequest request){
+    String cap="ouf.udp.lot."+producer.toLowerCase(Locale.ROOT)+".installed.read";
+    auth.admitOwner(request,producer,cap);
+    var input=LotControl.boundedBody(request,4096);
+    check(request.getQueryString()==null);
+    var query=decode(input);
+    exact(query,"tenant","sourceId","bundleRef","candidateHash","attestationRef");
+    String source=str(query,"sourceId"),ref=str(query,"bundleRef"),digest=str(query,"candidateHash");
+    check(digest.matches("sha256:[0-9a-f]{64}"));
+    UUID id=UUID.fromString(uuid(query,"attestationRef"));
+    String tenant=auth.require(request,cap,source,null);
+    if(!tenant.equals(str(query,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    return tx.execute(status->{
+      ApiQuarantineService.lockSource(db,tenant,source);
+      if(LotHead.isPeriodic(db,ref))return ResponseEntity.status(HttpStatus.FORBIDDEN).cacheControl(CacheControl.noStore()).build();
+      if(!db.sql("""
+          select exists(select from ouf_udp.lot_install_job j join ouf_udp.lot_installation i using(attestation_ref)
+            join ouf_udp.lot_attestation a using(attestation_ref)
+            join ouf_udp.lot_authorized p on p.bundle_ref=i.bundle_ref
+            where j.state='INSTALLED' and j.attestation_ref=:id and a.candidate_hash=:hash and a.tenant_id=:t
+              and a.source_id=:s and a.bundle_ref=:r and i.ingestion_attestation=:ing)
+          """).param("id",id).param("hash",digest).param("t",tenant).param("s",source).param("r",ref)
+          .param("ing","ingestion:"+digest.substring(7)).query(Boolean.class).single())
+        throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+      ObjectNode proof=query.deepCopy();
+      return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(proof.put("state","INSTALLED"));
     });
   }
 

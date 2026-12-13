@@ -195,20 +195,25 @@ class LotHeadPostgresTest {
     }
     assertThat(db.sql("select attempts from ouf_udp.lot_install_job").query(Integer.class).single()).isEqualTo(attempts);
     assertThat(status(installed("INGESTION",fixture.installedQuery))).isEqualTo(403);
+    var malformed=fixture.installedQuery.deepCopy().put("attestationRef","invalid");
+    assertThat(status(installed("INGESTION",malformed))).isEqualTo(403);
+    assertThat(status(installed("ONBOARDING",malformed))).isEqualTo(400);
+    assertThat(status(installed("ONBOARDING",malformed.deepCopy().put("sourceId","other-source")))).isEqualTo(403);
     // Change only the stored synthetic receipt under a rollback to model the instant following expiry.
-    var request=request("ONBOARDING",scope("ONBOARDING","installed"),fixture.installedQuery);
+    var expiredProofRequest=request("ONBOARDING",scope("ONBOARDING","installed"),fixture.installedQuery);
     tx.executeWithoutResult(status->{
       db.sql("alter table ouf_udp.lot_install_request disable trigger lot_install_request_immutable").update();
       db.sql("""
           update ouf_udp.lot_install_request set attestations=jsonb_set(attestations,'{0,expiresAt}',
             to_jsonb('2000-01-01T00:00:00Z'::text))
           """).update();
-      assertThat(status(compatibility.installed("ONBOARDING",request))).isEqualTo(403);
+      assertThat(status(compatibility.installed("ONBOARDING",expiredProofRequest))).isEqualTo(403);
       status.setRollbackOnly();
     });
+    var readyJobRequest=request("ONBOARDING",scope("ONBOARDING","installed"),fixture.installedQuery);
     tx.executeWithoutResult(status->{
       db.sql("update ouf_udp.lot_install_job set state='READY',due=clock_timestamp()-interval '1 hour'").update();
-      assertThat(status(compatibility.installed("ONBOARDING",request))).isEqualTo(403);
+      assertThat(status(compatibility.installed("ONBOARDING",readyJobRequest))).isEqualTo(403);
       assertThat(db.sql("select attempts from ouf_udp.lot_install_job").query(Integer.class).single()).isEqualTo(attempts);
       status.setRollbackOnly();
     });

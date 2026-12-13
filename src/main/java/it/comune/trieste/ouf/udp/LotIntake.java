@@ -147,9 +147,9 @@ final class LotIntake {
         LotContract.payload(bundle,body.get("payload"));
       }else LotContract.report(bundle,body);
 
-      boolean positive=delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"));
       boolean periodic=LotHead.isPeriodic(db,key.ref());
-      if(periodic && (previous.isEmpty() || positive)){
+      if(periodic && (previous.isEmpty()
+          || (delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"))))){
         if(head==null || !head.partitionKey.equals(str(lot,"partitionKey")))throw LotHead.denied();
         head.installed(key.tenant(),key.source(),key.ref(),null,null);
       }

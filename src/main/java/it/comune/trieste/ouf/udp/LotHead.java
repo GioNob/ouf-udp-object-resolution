@@ -62,7 +62,7 @@ final class LotHead {
   }
 
   void recordProfile(ObjectNode capabilities,JsonNode mapping,JsonNode publication){
-    if(!apiPull(publication) || !"SCHEMA".equals(mapping.at("/source/mode").asText()))return;
+    if(!enabled || !apiPull(publication) || !"SCHEMA".equals(mapping.at("/source/mode").asText()))return;
     capabilities.put("periodicApi",true);
     String cadence=publication.at("/syncProfile/pollInterval").textValue();
     if(partitionKey.isBlank() || cadence==null || !"FULL_SNAPSHOT".equals(mapping.path("changeRepresentationProfile").asText()))return;
