@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.authorization.LocalAuthorization;
 import java.net.*;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.parallel.Isolated;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.context.config.ConfigDataEnvironmentPostProcessor;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
+import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -54,7 +56,7 @@ class UdpEmptyStartTest {
         "OUF_UDP_QUERY_BUDGET_BULKHEAD_PERMITS", "OUF_UDP_QUERY_BUDGET_BULKHEAD_ACQUIRE_TIMEOUT_MS",
         "OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH", "OUF_UDP_GRID_MANIFEST", "OUF_UDP_S3_ENDPOINT",
         "OUF_UDP_S3_REGION", "OUF_UDP_S3_PATH_STYLE", "OUF_UDP_S3_BUCKET", "OUF_UDP_S3_CA_FILE",
-        "OUF_UDP_S3_CREDENTIALS_FILE")) {
+        "OUF_UDP_S3_CREDENTIALS_FILE", "OUF_AUTHORIZATION_BUNDLE_FILE")) {
       var missing = new HashMap<>(values);
       missing.remove(key);
       assertThatThrownBy(() -> UdpInstallConfiguration.validate(config(missing))).as(key)
@@ -76,6 +78,91 @@ class UdpEmptyStartTest {
         .hasMessage("UDP_INSTALL_INVALID field=spring.datasource.password").hasNoCause();
   }
 
+  @Test void remoteDatabaseRequiresFullTlsAndExplicitReadableCa() throws Exception {
+    var values = bindings();
+    String remote = "jdbc:postgresql://db.invalid:15432/fixture";
+    try (var peer = new InstallerPeers(dir.resolve("db ca"), "fixture-alpha")) {
+      String ca = "sslrootcert=" + URLEncoder.encode(peer.ca.toString(), StandardCharsets.UTF_8);
+      String mode = "sslmode=verify-full";
+      for (String query : List.of("", "?" + mode, "?" + ca, "?sslmode=require&" + ca,
+          "?" + mode + "&" + ca + "&" + mode, "?" + mode + "&" + ca + "&" + ca,
+          "?" + mode + "&sslrootcert=relative", "?" + mode + "&" + ca + ".missing",
+          "?" + mode + "&sslrootcert=" + URLEncoder.encode(values.get("OUF_UDP_S3_CA_FILE").toString(),
+              StandardCharsets.UTF_8))) {
+        values.put("OUF_UDP_DB_URL", remote + query);
+        assertThatThrownBy(() -> UdpInstallConfiguration.validate(config(values)))
+            .hasMessage("UDP_INSTALL_INVALID field=spring.datasource.url").hasNoCause();
+      }
+      values.put("OUF_UDP_DB_URL", remote + "?" + ca + "&" + mode);
+      UdpInstallConfiguration.validate(config(values));
+    }
+  }
+
+  @Test void startupWithoutAuthorizationBundleFailsBeforeDiscovery() throws Exception {
+    var values = bindings();
+    values.remove("OUF_AUTHORIZATION_BUNDLE_FILE");
+    // Keep even an unexpected discovery attempt on loopback.
+    try (var peer = new InstallerPeers(dir.resolve("iam"), "fixture-alpha")) {
+      projectPeer(values, peer);
+      assertThatThrownBy(() -> { try (var ignored = start(values)) {} })
+          .hasStackTraceContaining("UDP_INSTALL_INVALID field=ouf.authorization.bundle-file");
+      assertThat(peer.requests.get()).isZero();
+    }
+  }
+
+  @Test void readinessTracksMissingVerifiedAndStaleSnapshots() throws Exception {
+    var values = bindings();
+    Clock clock = mock(Clock.class);
+    Instant now = Instant.now();
+    when(clock.instant()).thenReturn(now);
+    var authorization = new LocalAuthorization(clock, Duration.ofMinutes(5));
+    var indicator = new UdpInstallConfiguration().installAuthorization(authorization);
+    assertThat(config(values).getProperty("management.endpoint.health.group.readiness.include"))
+        .contains("installAuthorization");
+    assertThat(indicator.health()).isEqualTo(Health.down().build());
+    Path bundle = Path.of(values.get("OUF_AUTHORIZATION_BUNDLE_FILE").toString());
+    var reference = new LocalAuthorization.BundleReference(bundle, "fixture", 1,
+        values.get("OUF_AUTHORIZATION_BUNDLE_SHA256").toString(), 1);
+    assertThat(authorization.refresh(reference).installed()).isTrue();
+    assertThat(indicator.health()).isEqualTo(Health.up().build());
+    when(clock.instant()).thenReturn(now.plusSeconds(300));
+    assertThat(indicator.health()).isEqualTo(Health.down().build());
+  }
+
+  @Test void refusesBasicAndEmptySessionCredentials() throws Exception {
+    String basic = "accessKeyId=" + UUID.randomUUID() + "\nsecretAccessKey=" + UUID.randomUUID();
+    for (String suffix : List.of("", "\nsessionToken=  ")) {
+      Path file = InstallerPeers.readOnly(dir.resolve(UUID.randomUUID().toString()), basic + suffix);
+      assertThatThrownBy(() -> S3LakeConfiguration.credentials(file))
+          .hasMessage("UDP_INSTALL_INVALID field=ouf.udp.lake.s3.credentials-file").hasNoCause();
+    }
+  }
+
+  @Test void catalogProbeUsesDeclaredTupleEvenWithExecutionEnabled() throws Exception {
+    var values = bindings();
+    values.put("OUF_UDP_EXECUTION_ENABLED", "true");
+    Path path = Path.of(values.get("OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH").toString());
+    var entries = JSON.readValue(path.toFile(), HistoricalContractCatalog.Entry[].class);
+    var first = Arrays.stream(entries).filter(entry -> entry.kind().equals("ADAPTER_PROFILE")).findFirst().orElseThrow();
+    var extra = new HistoricalContractCatalog.Entry(first.kind(), "unrelated", "2", first.contentHash(), "AVAILABLE");
+    var mixed = new ArrayList<>(List.of(entries));
+    mixed.addFirst(extra);
+    mixed.add(new HistoricalContractCatalog.Entry(first.kind(), "revoked", "3", first.contentHash(), "REVOKED"));
+    Path multi = InstallerPeers.readOnly(dir.resolve("multi.json"), JSON.writeValueAsString(mixed));
+    values.put("OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH", multi.toString());
+    for (String selection : List.of("", "absent", "revoked", first.ref())) {
+      if (!selection.isEmpty()) values.put("OUF_UDP_HISTORICAL_CONTRACTS_INSTALL_REFS", JSON.writeValueAsString(
+          Map.of("sourceSchemaRef", "source", "bundleRef", "bundle", "semanticPublicationSetRef", "publication",
+              "adapterProfileRef", selection)));
+      var env = config(values);
+      assertThat(env.getProperty("ouf.udp.execution.enabled")).isEqualTo("true");
+      String refs = env.getProperty("ouf.udp.historical-contracts.install-refs");
+      if (selection.equals(first.ref())) UdpInstallConfiguration.verifyCatalog(multi, refs);
+      else assertThatThrownBy(() -> UdpInstallConfiguration.verifyCatalog(multi, refs))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
   @Test void rejectsUnsafeValuesAndUnreadableOrInconsistentInputs() throws Exception {
     var values = bindings();
     for (var entry : Map.of("OUF_UDP_S3_ENDPOINT", "http://fixture.invalid", "OUF_UDP_S3_PATH_STYLE", "yes",
@@ -94,26 +181,23 @@ class UdpEmptyStartTest {
       assertThatThrownBy(() -> S3LakeConfiguration.credentials(invalid)).hasNoCause()
           .hasMessage("UDP_INSTALL_INVALID field=ouf.udp.lake.s3.credentials-file").hasMessageNotContaining(marker);
     var env = config(values);
-    var catalog = new HistoricalContractCatalog(JSON, env.getRequiredProperty("ouf.udp.historical-contracts.catalog-path"));
+    var authorization = new LocalAuthorization(Clock.systemUTC(), Duration.ofMinutes(5));
     var db = mock(JdbcClient.class, RETURNS_DEEP_STUBS);
+    when(db.sql(contains("pg_extension")).param("role", "fixture-app").param("srid", 4326)
+        .query(Boolean.class).single()).thenReturn(true);
     var gate = new UdpInstallConfiguration();
     var client = mock(software.amazon.awssdk.services.s3.S3Client.class);
     var ds = mock(javax.sql.DataSource.class);
     for (String field : List.of("ouf.udp.historical-contracts.catalog-path", "ouf.udp.spatial.grid-manifest")) {
       var broken = config(values);
       broken.getPropertySources().addFirst(new MapPropertySource("broken", Map.of(field, missing.toString())));
-      assertThatThrownBy(() -> gate.installPrerequisites(broken, ds, db, catalog, client).afterSingletonsInstantiated())
+      assertThatThrownBy(() -> gate.installPrerequisites(broken, ds, db, authorization, client).afterSingletonsInstantiated())
           .hasMessage("UDP_INSTALL_INVALID field=" + field).hasNoCause();
     }
-    String manifest = env.getRequiredProperty("ouf.udp.spatial.grid-manifest");
     var attestation = db.sql("select current_setting('ouf.proj_manifest_sha256',true)").query(String.class);
     when(attestation.optional()).thenReturn(Optional.of("changed"));
-    assertThatThrownBy(() -> gate.installPrerequisites(env, ds, db, catalog, client).afterSingletonsInstantiated())
+    assertThatThrownBy(() -> gate.installPrerequisites(env, ds, db, authorization, client).afterSingletonsInstantiated())
         .hasMessage("UDP_INSTALL_INVALID field=ouf.udp.spatial.grid-manifest");
-    when(attestation.optional()).thenReturn(Optional.of(RuntimeLakeApi.hash(Files.readAllBytes(Path.of(manifest)))));
-    when(db.sql(contains("pg_extension"))).thenThrow(new IllegalStateException("missing extension"));
-    assertThatThrownBy(() -> gate.installPrerequisites(env, ds, db, catalog, client).afterSingletonsInstantiated())
-        .hasMessage("UDP_INSTALL_INVALID field=storage.databases.extensions").hasNoCause();
     verifyNoInteractions(ds, client);
   }
 
@@ -121,7 +205,8 @@ class UdpEmptyStartTest {
     var values = bindings();
     var configuration = new S3LakeConfiguration();
     try (var first = new InstallerPeers(dir.resolve("first"), "fixture-alpha");
-         var second = new InstallerPeers(dir.resolve("second"), "fixture-beta")) {
+         var second = new InstallerPeers(dir.resolve("second"), "fixture-beta", alternateLoopback())) {
+      assertThat(URI.create(first.origin).getHost()).isNotEqualTo(URI.create(second.origin).getHost());
       for (var peer : List.of(first, second)) {
         projectPeer(values, peer);
         var env = config(values);
@@ -129,6 +214,12 @@ class UdpEmptyStartTest {
         try (var http = configuration.lakeTransport(peer.ca);
              var s3 = configuration.installS3Client(env, http)) {
           UdpInstallConfiguration.verifyBucket(s3, peer.bucket);
+          for (String invalidRegion : List.of("", "fixture-other")) {
+            peer.region = invalidRegion;
+            assertThatThrownBy(() -> UdpInstallConfiguration.verifyBucket(s3, peer.bucket))
+                .hasMessage("UDP_INSTALL_INVALID field=ouf.udp.lake.s3.bucket").hasNoCause();
+          }
+          peer.region = "fixture-1";
           assertThat(peer.writes.get()).isZero();
           var deniedBucket = new HashMap<>(values);
           deniedBucket.put("OUF_UDP_S3_BUCKET", "fixture-forbidden");
@@ -140,13 +231,8 @@ class UdpEmptyStartTest {
           String key = "lake/" + TENANT + "/raw/object";
           assertThat(storage.put(key, CONTENT, "application/json", HASH).contentHash()).isEqualTo(HASH);
           assertThat(RuntimeLakeApi.hash(storage.read(key))).isEqualTo(HASH);
-          var other = new HashMap<>(values);
-          other.put("OUF_UDP_S3_CREDENTIALS_FILE", (peer == first ? second : first).credentials.toString());
-          try (var denied = configuration.installS3Client(config(other), http)) {
-            assertThatThrownBy(() -> new S3LakeObjectStorageAdapter(denied, peer.bucket).read(key))
-                .isInstanceOfSatisfying(S3Exception.class, error -> assertThat(error.statusCode()).isEqualTo(403));
-          }
-          assertThat(peer.reads.get()).isEqualTo(1);
+          verifyTenantIsolation(values, peer, storage, key);
+          assertThat(peer.reads.get()).isEqualTo(2);
         }
       }
       try (var wrongTrust = configuration.lakeTransport(first.ca);
@@ -157,13 +243,85 @@ class UdpEmptyStartTest {
     }
   }
 
-  @Test @EnabledIfEnvironmentVariable(named = DB_FILE, matches = ".+")
-  @ExtendWith(OutputCaptureExtension.class)
-  void emptyPostgisThenApplicationRoleRestart(CapturedOutput output) throws Exception {
+  private static InetAddress alternateLoopback() throws Exception {
+    byte[] address = new byte[4];
+    new java.security.SecureRandom().nextBytes(address);
+    address[0] = 127;
+    address[2] = (byte) (1 + (address[2] & 63));
+    address[3] = 1;
+    var result = InetAddress.getByAddress(address);
+    assertThat(result.isLoopbackAddress()).isTrue();
+    return result;
+  }
+
+  private static void verifyTenantIsolation(Map<String,Object> values, InstallerPeers peer,
+      S3LakeObjectStorageAdapter storage, String key) {
+    var other = new HashMap<>(values);
+    other.put("OUF_UDP_TENANT_ID", "fixture-b");
+    other.put("OUF_UDP_S3_CREDENTIALS_FILE", peer.otherCredentials.toString());
+    var configuration = new S3LakeConfiguration();
+    try (var http = configuration.lakeTransport(peer.ca);
+         var client = configuration.installS3Client(config(other), http)) {
+      var otherStorage = new S3LakeObjectStorageAdapter(client, peer.bucket);
+      String otherKey = "lake/fixture-b/raw/object";
+      byte[] bytes = "{\"fixture\":2}".getBytes(StandardCharsets.UTF_8);
+      otherStorage.put(otherKey, bytes, "application/json", RuntimeLakeApi.hash(bytes));
+      assertThat(otherStorage.read(otherKey)).isEqualTo(bytes);
+      assertForbiddenRead(otherStorage, key);
+      assertForbiddenRead(storage, otherKey);
+      assertThat(peer.crossTenantDenials.get()).isEqualTo(2);
+    }
+  }
+
+  private static void assertForbiddenRead(S3LakeObjectStorageAdapter storage, String key) {
+    assertThatThrownBy(() -> storage.read(key))
+        .isInstanceOfSatisfying(S3Exception.class, error -> assertThat(error.statusCode()).isEqualTo(403));
+  }
+
+  private static Properties databaseFixture() throws Exception {
     var database = new Properties();
     try (var input = Files.newInputStream(UdpInstallConfiguration.readOnly(Path.of(System.getenv(DB_FILE))))) {
       database.load(input);
     }
+    return database;
+  }
+
+  @Test @EnabledIfEnvironmentVariable(named = DB_FILE, matches = ".+")
+  @ExtendWith(OutputCaptureExtension.class)
+  void postgisWithoutPgcryptoCannotStart(CapturedOutput output) throws Exception {
+    var database = databaseFixture();
+    String name = database.getProperty("missingExtensionName");
+    assertThat(name).matches("udp_install_test_[a-z0-9_]+").isNotEqualTo(database.getProperty("name"));
+    String url = jdbc(Integer.parseInt(database.getProperty("port")), name);
+    String app = database.getProperty("appUser");
+    String password = database.getProperty("appPassword");
+    var db = JdbcClient.create(new DriverManagerDataSource(url, app, password));
+    assertThat(db.sql("select extname from pg_extension where extname in ('postgis','pgcrypto')")
+        .query(String.class).list()).containsExactly("postgis");
+    var values = bindings();
+    values.put("OUF_UDP_DB_URL", url);
+    values.put("OUF_UDP_DB_USER", app);
+    values.put("SPRING_CONFIG_ADDITIONAL_LOCATION", privateFile("app.properties", password));
+    var previous = HttpsURLConnection.getDefaultSSLSocketFactory();
+    var previousContext = SSLContext.getDefault();
+    try (var peer = new InstallerPeers(dir.resolve("negative"), "fixture-objects")) {
+      projectPeer(values, peer);
+      SSLContext.setDefault(peer.trust);
+      HttpsURLConnection.setDefaultSSLSocketFactory(peer.trust.getSocketFactory());
+      assertThatThrownBy(() -> { try (var ignored = start(values)) {} })
+          .hasStackTraceContaining("UDP_INSTALL_INVALID field=storage.databases.extensions");
+      assertThat(peer.writes.get()).isZero();
+    } finally {
+      HttpsURLConnection.setDefaultSSLSocketFactory(previous);
+      SSLContext.setDefault(previousContext);
+      assertThat(output.getAll().contains(password)).as("private value in output").isFalse();
+    }
+  }
+
+  @Test @EnabledIfEnvironmentVariable(named = DB_FILE, matches = ".+")
+  @ExtendWith(OutputCaptureExtension.class)
+  void emptyPostgisThenApplicationRoleRestart(CapturedOutput output) throws Exception {
+    var database = databaseFixture();
     String name = database.getProperty("name");
     assertThat(name).matches("udp_install_test_[a-z0-9_]+");
     String url = jdbc(Integer.parseInt(database.getProperty("port")), name);
@@ -220,7 +378,14 @@ class UdpEmptyStartTest {
         assertThat(peer.reads.get()).isEqualTo(reads);
         assertThat(peer.writes.get()).isEqualTo(1);
       }
+      values.put("OUF_UDP_EXECUTION_ENABLED", "true");
+      values.put("OUF_UDP_EXECUTION_GATEWAY_URL", peer.origin);
+      values.put("OUF_UDP_EXECUTION_TOKEN_FILE", InstallerPeers.readOnly(dir.resolve("gateway-token"),
+          UUID.randomUUID().toString()).toString());
+      values.put("OUF_UDP_EXECUTION_INITIAL_DELAY_MS", "300000");
       try (var restarted = start(values)) {
+        assertThat(restarted.getBean(PublishedRuntimeConfiguration.class)).isNotNull();
+        assertThat(peer.publications.get()).isZero();
         assertThat(history(restarted.getBean(JdbcClient.class))).isEqualTo(history);
         var object = restarted.getBean(LakeCatalogRepository.class).get(id);
         assertThat(object.tenant()).isEqualTo(TENANT);
@@ -231,6 +396,7 @@ class UdpEmptyStartTest {
         assertThat(object.hash()).isEqualTo(HASH);
         assertThat(restarted.getBean(LakeLifecycleService.class).readSourceRaw(object, null)).isEqualTo(CONTENT);
         assertThat(peer.writes.get()).isEqualTo(1);
+        verifyTenantIsolation(values, peer, restarted.getBean(S3LakeObjectStorageAdapter.class), object.locator());
       }
     } finally {
       HttpsURLConnection.setDefaultSSLSocketFactory(previous);

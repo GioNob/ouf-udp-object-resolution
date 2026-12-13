@@ -22,6 +22,26 @@ ai segreti. I parametri che seguono non hanno un valore locale implicito in inst
 | Bucket persistente, custode S3 | `OUF_UDP_S3_ENDPOINT` origine HTTPS, `OUF_UDP_S3_BUCKET`, `OUF_UDP_S3_REGION`, `OUF_UDP_S3_PATH_STYLE` booleano esplicito. Oggetti e metadati privati, nessuna credenziale. | Catturare policy, inventario, versioni, byte e metadati con il backup DB. Ripristinare bucket e ACL del tenant prima di UDP. | Controllare destinazione e regione, poi PUT, HEAD, GET, dimensione e SHA-256. Ripetere GET dopo riavvio, negare un'identità estranea. |
 | File S3 ro, custodi PKI e S3 | `OUF_UDP_S3_CA_FILE` certificati X.509 pubblici, `OUF_UDP_S3_CREDENTIALS_FILE` file Java Properties segreto con `accessKeyId`, `secretAccessKey` e `sessionToken` per credenziali di sessione. | Catturare solo impronta CA e riferimenti in custodia. Riemettere credenziali temporanee per tenant, rimontare e riavviare prima della scadenza. Nessun rinnovo implicito SDK. | Rifiutare CA diversa, file mancante o incompleto e bucket negato. Verificare la scadenza presso il provider. |
 
+### Verifiche dei binding prima della readiness
+
+- Il custode IAM monta il file ro `OUF_AUTHORIZATION_BUNDLE_FILE` e proietta
+  `OUF_AUTHORIZATION_BUNDLE_ID`, `OUF_AUTHORIZATION_BUNDLE_VERSION` e
+  `OUF_AUTHORIZATION_BUNDLE_SHA256`. Conservare questa terna insieme alla revisione
+  della policy privata. Ripristinare da fonte autorizzata, senza riattivare grant
+  revocati. L'SDK verifica il bundle e la freschezza dello snapshot. All'avvio serve
+  uno snapshot valido. La sonda `installAuthorization` continua a verificarlo nella
+  readiness, separata dalla liveness. Verificare anche la scadenza e il ripristino
+  tramite aggiornamento autorizzato dell'SDK prima del limite di freschezza.
+- Con una sola voce disponibile per ciascuno dei quattro tipi obbligatori, il
+  titolare del catalogo fornisce un'unica combinazione. In caso di alternative
+  dichiara nel file Spring privato `ouf.udp.historical-contracts.install-refs`,
+  un oggetto JSON con le quattro stringhe `sourceSchemaRef`, `bundleRef`,
+  `semanticPublicationSetRef` e `adapterProfileRef`. È configurazione senza segreti.
+  Catturare e ripristinare insieme selezione e digest del catalogo. Provare la
+  risoluzione locale della combinazione approvata e il diniego per riferimenti
+  mancanti o revocati. La verifica di avvio non consulta il Gateway. Il controllo
+  delle pubblicazioni durante l'esecuzione rimane invariato.
+
 ### Precondizioni per i task 12, 13 e 23
 
 - **12** prepara ruoli distinti, PostGIS ≥ 3.4 e pgcrypto visibili dal migratore e
@@ -29,13 +49,21 @@ ai segreti. I parametri che seguono non hanno un valore locale implicito in inst
   [pacchetto PROJ attestato](R2D_GOVERNED_CRS.md) con rete PROJ disabilitata.
   Predisporre USAGE sullo schema, lettura della storia, DML applicativo e privilegi
   sulle sequenze anche per gli oggetti futuri. L'applicazione non deve poter creare
-  oggetti nello schema. Per DB remoto verificare DNS, SAN e TLS con `sslmode=verify-full`
-  e `sslrootcert` nell'URL. L'A2 del DB rileva i fatti.
+  oggetti nello schema. Solo il loopback numerico può omettere la query JDBC.
+  Negli altri casi servono esattamente `sslmode=verify-full` e `sslrootcert` con
+  percorso assoluto codificato nell'URL. Il custode PKI conserva l'impronta della
+  CA X.509 pubblica, rimonta il file ro e verifica validità, DNS e SAN con una
+  connessione reale. L'A2 del DB rileva i fatti.
 - **13** prepara bucket, CA, SAN per la modalità scelta e policy per servizio e tenant.
-  La verifica prima della readiness usa solo HeadBucket. La prova funzionale separata
+  Il file di sessione richiede tutti e tre i campi, incluso `sessionToken`.
+  La verifica prima della readiness usa solo HeadBucket e richiede
+  `x-amz-bucket-region` uguale alla regione configurata. La prova funzionale separata
   richiede PutObject, HeadObject e GetObject sul prefisso autorizzato. Con indirizzamento
-  virtuale occorre il DNS del bucket coperto dal certificato. Il doppio HTTPS del test
-  non qualifica SeaweedFS né la sua policy.
+  virtuale occorre il DNS del bucket coperto dal certificato. Ripetere con due
+  sessioni valide sullo stesso bucket, letture proprie riuscite e GET incrociati
+  negati in entrambe le direzioni. Il doppio HTTPS usa due destinazioni loopback
+  e verifica identificativo e token di sessione. Firma SigV4, scadenze, reti
+  instradate e policy SeaweedFS richiedono prove sul provider effettivo.
 - **23** applica le migrazioni esistenti con identità dedicata dopo approvazione e
   registra versioni, checksum ed esito in C6. Il profilo applicativo disattiva la
   migrazione automatica ed esegue Flyway validate prima della readiness. Registrare
@@ -51,8 +79,14 @@ locale. Per il caso PostgreSQL impostare solo il percorso `OUF_UDP_INSTALL_TEST_
 di un file Properties sintetico ro con `port`, `name` (prefisso `udp_install_test_`),
 `migrationUser`, `migrationPassword`, `appUser`, `appPassword` e `manifest` (percorso
 del manifest prodotto da `scripts/ci/r2d-grid-fixture.py` per il DB isolato).
-Il test usa loopback, richiede uno schema vuoto per esecuzione e conserva i dati fra
-i due avvii. Senza il file il caso DB è saltato. Il manifest delle prove di configurazione
+Includere anche `missingExtensionName` con lo stesso prefisso, per un secondo DB
+isolato e distinto sulla stessa porta, con lo stesso ruolo applicativo, PostGIS
+presente e pgcrypto assente. Il test controlla le estensioni prima dell'avvio e
+richiede il diniego specifico senza installare o rimuovere estensioni.
+Il test positivo usa loopback, richiede uno schema vuoto per ciascuna esecuzione
+Maven e conserva i dati fra i due avvii. Al riavvio abilita l'esecuzione senza
+pubblicazioni preesistenti. Senza il file entrambi i casi DB sono saltati.
+Il manifest delle prove di configurazione
 non contiene una griglia utilizzabile per trasformazioni. PET-udp-035 richiede evidenza
 di migrazione reale e PET-udp-014 richiede anche il ripristino congiunto sul banco.
 

@@ -25,21 +25,39 @@ final class InstallerPeers implements AutoCloseable {
   private final Map<String, String> hashes = new ConcurrentHashMap<>();
   final AtomicInteger writes = new AtomicInteger();
   final AtomicInteger reads = new AtomicInteger();
+  final AtomicInteger requests = new AtomicInteger();
+  final AtomicInteger publications = new AtomicInteger();
+  final AtomicInteger crossTenantDenials = new AtomicInteger();
+  volatile String region = "fixture-1";
   final String bucket;
   final String origin;
   final Path ca;
   final Path credentials;
+  final Path otherCredentials;
   final SSLContext trust;
-  private final String access = UUID.randomUUID().toString();
-  private final String session = UUID.randomUUID().toString();
+  private final Map<String, Session> sessions = new HashMap<>();
+
+  private record Session(String tenant, String token) {}
+
+  private Path issue(Path dir, String tenant) throws IOException {
+    var session = new Session(tenant, UUID.randomUUID().toString());
+    String access = UUID.randomUUID().toString();
+    sessions.put(access, session);
+    return readOnly(dir.resolve(tenant + ".properties"), "accessKeyId=" + access
+        + "\nsecretAccessKey=" + UUID.randomUUID() + "\nsessionToken=" + session.token());
+  }
 
   InstallerPeers(Path dir, String bucket) throws Exception {
+    this(dir, bucket, InetAddress.getLoopbackAddress());
+  }
+
+  InstallerPeers(Path dir, String bucket, InetAddress loopback) throws Exception {
+    if (!loopback.isLoopbackAddress()) throw new IllegalArgumentException();
     Files.createDirectories(dir);
     this.bucket = bucket;
     signingKey = new RSAKeyGenerator(2048).keyID("synthetic").generate();
-    credentials = readOnly(dir.resolve("session.properties"), "accessKeyId=" + access
-        + "\nsecretAccessKey=" + UUID.randomUUID() + "\nsessionToken=" + session);
-    var loopback = InetAddress.getLoopbackAddress();
+    credentials = issue(dir, "fixture-a");
+    otherCredentials = issue(dir, "fixture-b");
     var identity = keyPair(dir, loopback);
     var certificate = identity.certificate();
     ca = dir.resolve("ca.der");
@@ -74,7 +92,7 @@ final class InstallerPeers implements AutoCloseable {
       var builder = new ProcessBuilder(tool.toString(), "-genkeypair", "-alias", "test",
           "-keystore", file.toString(), "-storetype", "PKCS12", "-storepass:file", passwordFile.toString(),
           "-keyalg", "RSA", "-keysize", "2048", "-dname", "CN=fixture.invalid",
-          "-ext", "SAN=ip:" + address.getHostAddress(), "-validity", "1", "-noprompt");
+          "-ext", "SAN=ip:" + address.getHostAddress(), "-ext", "bc=ca:true", "-validity", "1", "-noprompt");
       builder.redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
       var process = builder.start();
       if (!process.waitFor(30, TimeUnit.SECONDS) || process.exitValue() != 0) {
@@ -113,7 +131,13 @@ final class InstallerPeers implements AutoCloseable {
 
   private void handle(HttpExchange exchange) throws IOException {
     try (exchange) {
+      requests.incrementAndGet();
       String path = exchange.getRequestURI().getPath();
+      if (path.startsWith("/api/onboarding/v1/runtime/publications/")) {
+        publications.incrementAndGet();
+        exchange.sendResponseHeaders(404, -1);
+        return;
+      }
       if (path.equals("/.well-known/openid-configuration")) {
         respond(exchange, json.writeValueAsBytes(Map.of("issuer", origin, "jwks_uri", origin + "/keys",
             "authorization_endpoint", origin + "/authorize", "token_endpoint", origin + "/token",
@@ -128,15 +152,25 @@ final class InstallerPeers implements AutoCloseable {
       var headers = exchange.getRequestHeaders();
       String signature = headers.getFirst("Authorization");
       String root = "/" + bucket;
-      if (signature == null || !signature.startsWith("AWS4-HMAC-SHA256 Credential=" + access + "/")
-          || !signature.contains("/fixture-1/s3/aws4_request") || !session.equals(headers.getFirst("x-amz-security-token"))
+      String prefix = "AWS4-HMAC-SHA256 Credential=";
+      int end = signature == null ? -1 : signature.indexOf('/');
+      Session session = end > prefix.length() && signature.startsWith(prefix)
+          ? sessions.get(signature.substring(prefix.length(), end)) : null;
+      if (session == null || !signature.contains("/fixture-1/s3/aws4_request")
+          || !session.token().equals(headers.getFirst("x-amz-security-token"))
           || !(path.equals(root) || path.startsWith(root + "/"))) {
         exchange.sendResponseHeaders(403, -1);
         return;
       }
       if ((path.equals(root) || path.equals(root + "/")) && exchange.getRequestMethod().equals("HEAD")) {
-        exchange.getResponseHeaders().set("x-amz-bucket-region", "fixture-1");
+        if (!region.isEmpty()) exchange.getResponseHeaders().set("x-amz-bucket-region", region);
         exchange.sendResponseHeaders(200, -1);
+        return;
+      }
+      if (!path.startsWith(root + "/lake/" + session.tenant() + "/")) {
+        if (exchange.getRequestMethod().equals("GET") && objects.containsKey(path))
+          crossTenantDenials.incrementAndGet();
+        exchange.sendResponseHeaders(403, -1);
         return;
       }
       String metadata = "x-amz-meta-ouf-content-hash";

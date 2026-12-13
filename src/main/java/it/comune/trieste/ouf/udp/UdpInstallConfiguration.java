@@ -3,10 +3,16 @@ package it.comune.trieste.ouf.udp;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.authorization.LocalAuthorization;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.util.*;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
@@ -14,6 +20,8 @@ import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyName;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.origin.TextResourceOrigin;
 import org.springframework.context.annotation.*;
 import org.springframework.core.env.ConfigurableEnvironment;
@@ -46,14 +54,13 @@ class UdpInstallConfiguration {
       var uri = URI.create(url.substring(5));
       require(uri.getHost() != null && uri.getPort() > 0 && uri.getPort() <= 65535
           && uri.getUserInfo() == null && uri.getFragment() == null && uri.getPath().matches("/[^/]+"));
-      if (uri.getRawQuery() != null) {
-        for (String option : uri.getRawQuery().split("&"))
-          require(option.matches("sslmode=verify-full|sslrootcert=[^&]+"));
-      }
+      verifyDatabaseTls(uri);
     });
     String issuer = binding(env, "IAM_ISSUER", "ouf.udp.iam.issuer");
     check("ouf.udp.iam.issuer", () -> https(issuer, false));
     binding(env, "IAM_AUDIENCE", "ouf.udp.iam.audience");
+    check("ouf.authorization.bundle-file", () ->
+        readOnly(Path.of(env.getRequiredProperty("ouf.authorization.bundle-file"))));
     String tenant = binding(env, "TENANT_ID", "ouf.udp.lake.tenant-id");
     check("ouf.udp.lake.tenant-id", () -> require(!Set.of(".", "..").contains(tenant)
         && !tenant.contains("/") && !tenant.contains("\\")));
@@ -84,6 +91,30 @@ class UdpInstallConfiguration {
       String field = S3 + name + "-file";
       String path = binding(env, "S3_" + name.toUpperCase(Locale.ROOT) + "_FILE", field);
       check(field, () -> readOnly(Path.of(path)));
+    }
+  }
+
+  private static void verifyDatabaseTls(URI uri) throws Exception {
+    String query = uri.getRawQuery();
+    if (query == null) {
+      // Only numeric loopback literals may omit TLS. Never resolve a DNS name to make this decision.
+      String host = uri.getHost();
+      require((host.matches("127(\\.(0|[1-9][0-9]{0,2})){3}") || host.matches("\\[[0-9a-fA-F:]+\\]"))
+          && InetAddress.getByName(host).isLoopbackAddress());
+      return;
+    }
+    String[] options = query.split("&", -1);
+    require(options.length == 2 && Arrays.asList(options).contains("sslmode=verify-full"));
+    String root = Arrays.stream(options).filter(value -> value.startsWith("sslrootcert=")).findFirst().orElseThrow();
+    Path ca = readOnly(Path.of(URLDecoder.decode(root.substring("sslrootcert=".length()), StandardCharsets.UTF_8)));
+    try (var input = Files.newInputStream(ca)) {
+      var anchors = CertificateFactory.getInstance("X.509").generateCertificates(input);
+      require(!anchors.isEmpty());
+      for (var anchor : anchors) {
+        var certificate = (X509Certificate) anchor;
+        require(certificate.getBasicConstraints() >= 0);
+        certificate.checkValidity();
+      }
     }
   }
 
@@ -142,21 +173,27 @@ class UdpInstallConfiguration {
     require(value.matches("[1-9][0-9]*") && Long.parseLong(value) <= max);
   }
 
+  @Bean HealthIndicator installAuthorization(LocalAuthorization authorization) {
+    return () -> authorization.health().ready() ? Health.up().build() : Health.down().build();
+  }
+
   @Bean SmartInitializingSingleton installPrerequisites(ConfigurableEnvironment env, DataSource dataSource,
-      JdbcClient db, HistoricalContractCatalog catalog, S3Client s3) {
+      JdbcClient db, LocalAuthorization authorization, S3Client s3) {
     return () -> {
       String catalogPath = env.getRequiredProperty("ouf.udp.historical-contracts.catalog-path");
-      check("ouf.udp.historical-contracts.catalog-path", () -> verifyCatalog(Path.of(catalogPath), catalog));
-      String manifest = env.getRequiredProperty("ouf.udp.spatial.grid-manifest");
-      check("ouf.udp.spatial.grid-manifest", () -> verifyManifest(Path.of(manifest), db));
+      check("ouf.udp.historical-contracts.catalog-path", () -> verifyCatalog(Path.of(catalogPath),
+          env.getProperty("ouf.udp.historical-contracts.install-refs")));
       check("storage.databases.extensions", () -> verifyDatabase(db,
           env.getRequiredProperty("spring.datasource.username"), env.getRequiredProperty("ouf.udp.spatial.canonical-srid", Integer.class)));
+      String manifest = env.getRequiredProperty("ouf.udp.spatial.grid-manifest");
+      check("ouf.udp.spatial.grid-manifest", () -> verifyManifest(Path.of(manifest), db));
       check("storage.databases.schema", () -> {
         require(db.sql("select not has_schema_privilege('ouf_udp','CREATE')").query(Boolean.class).single());
         Flyway.configure().dataSource(dataSource).schemas("ouf_udp").defaultSchema("ouf_udp")
             .createSchemas(false).ignoreMigrationPatterns(new String[0]).load().validate();
       });
       verifyBucket(s3, env.getRequiredProperty(S3 + "bucket"));
+      check("ouf.authorization.bundle-file", authorization::currentSnapshot);
     };
   }
 
@@ -175,8 +212,8 @@ class UdpInstallConfiguration {
   static void verifyBucket(S3Client s3, String bucket) {
     check(S3 + "bucket", () -> {
       var response = s3.headBucket(b -> b.bucket(bucket));
-      response.sdkHttpResponse().firstMatchingHeader("x-amz-bucket-region")
-          .ifPresent(region -> require(region.equals(s3.serviceClientConfiguration().region().id())));
+      String region = response.sdkHttpResponse().firstMatchingHeader("x-amz-bucket-region").orElseThrow();
+      require(region.equals(s3.serviceClientConfiguration().region().id()));
     });
   }
 
@@ -185,15 +222,32 @@ class UdpInstallConfiguration {
         .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
   }
 
-  static void verifyCatalog(Path path, HistoricalContractCatalog catalog) throws IOException {
-    var entries = strictJson().readValue(readOnly(path).toFile(), HistoricalContractCatalog.Entry[].class);
+  static void verifyCatalog(Path path, String selection) throws IOException {
+    var json = strictJson();
+    readOnly(path);
     var fields = Map.of("SOURCE_SCHEMA", "sourceSchemaRef", "BUNDLE", "bundleRef",
         "SEMANTIC_PUBLICATION_SET", "semanticPublicationSetRef", "ADAPTER_PROFILE", "adapterProfileRef");
     Map<String, Object> refs = new HashMap<>();
-    for (var entry : entries)
-      if ("AVAILABLE".equals(entry.status()) && fields.containsKey(entry.kind()))
-        refs.putIfAbsent(fields.get(entry.kind()), entry.ref());
-    require(catalog.resolve(refs).ready());
+    if (selection == null) {
+      // The flat catalog encodes no relationships. Only a unique tuple is unambiguous.
+      for (var entry : json.readValue(path.toFile(), HistoricalContractCatalog.Entry[].class)) {
+        String field = fields.get(entry.kind());
+        if (field == null || !"AVAILABLE".equals(entry.status())) continue;
+        require(!refs.containsKey(field));
+        refs.put(field, entry.ref());
+      }
+    } else {
+      var tuple = json.readTree(selection);
+      require(tuple.isObject() && tuple.size() == fields.size());
+      for (String field : fields.values()) {
+        var value = tuple.path(field);
+        require(value.isTextual() && !value.textValue().isBlank());
+        refs.put(field, value.textValue());
+      }
+    }
+    // Construct the native reader without the runtime Gateway publication provider.
+    var local = new HistoricalContractCatalog(json, path.toString());
+    require(local.resolve(refs).ready());
   }
 
   static void verifyManifest(Path path, JdbcClient db) throws IOException {

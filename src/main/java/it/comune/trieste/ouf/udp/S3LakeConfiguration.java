@@ -108,9 +108,9 @@ public class S3LakeConfiguration {
       String id = properties.getProperty("accessKeyId"), secret = properties.getProperty("secretAccessKey");
       String token = properties.getProperty("sessionToken");
       if (!Set.of("accessKeyId", "secretAccessKey", "sessionToken").containsAll(properties.stringPropertyNames())
-          || id == null || id.isBlank() || secret == null || secret.isBlank() || (token != null && token.isBlank()))
+          || id == null || id.isBlank() || secret == null || secret.isBlank() || token == null || token.isBlank())
         throw new IllegalArgumentException();
-      return token == null ? AwsBasicCredentials.create(id, secret) : AwsSessionCredentials.create(id, secret, token);
+      return AwsSessionCredentials.create(id, secret, token);
     } catch (Exception failure) {
       throw new IllegalStateException("UDP_INSTALL_INVALID field=ouf.udp.lake.s3.credentials-file");
     }

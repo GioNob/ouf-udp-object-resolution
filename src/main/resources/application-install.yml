@@ -3,6 +3,7 @@ spring:
   flyway.enabled: false
   datasource.password: ""
 server.port: ${PORT:}
+management.endpoint.health.group.readiness.include: readinessState,db,installAuthorization
 ouf.udp:
   iam.enabled: true
   lake:
