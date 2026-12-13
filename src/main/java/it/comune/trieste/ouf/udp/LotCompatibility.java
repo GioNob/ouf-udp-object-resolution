@@ -329,10 +329,10 @@ final class LotCompatibility {
   ResponseEntity<?> installed(@PathVariable("producer") String producer,HttpServletRequest request){
     if(head!=null && !head.enabled)return installedNative(producer,request);
     return LotHeadApi.response(()->{
-      if(head==null || !head.enabled())throw LotHead.denied();
+      if(head==null)throw LotHead.denied();
       if(!Set.of("ONBOARDING","AUTHORIZATION").contains(producer))throw LotHead.denied();
       String cap="ouf.udp.lot."+producer.toLowerCase(Locale.ROOT)+".installed.read";
-      auth.admitPeriodic(request,producer,cap);
+      auth.admitOwner(request,producer,cap);
       var query=LotHeadApi.body(request);
       String source=str(query,"sourceId");
       String tenant=auth.require(request,cap,source,null);
@@ -343,7 +343,10 @@ final class LotCompatibility {
       UUID id=UUID.fromString(uuid(query,"attestationRef"));
       return tx.execute(status->{
         ApiQuarantineService.lockSource(db,tenant,source);
-        head.installed(tenant,source,ref,id,digest);
+        if(LotHead.isPeriodic(db,tenant,source,ref)){
+          auth.admitPeriodic(request,producer,cap);
+          head.installed(tenant,source,ref,id,digest);
+        }else requireNative(tenant,source,ref,id,digest);
         return ((ObjectNode)query.deepCopy()).put("state","INSTALLED");
       });
     });
@@ -363,8 +366,15 @@ final class LotCompatibility {
     if(!tenant.equals(str(query,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
-      if(LotHead.isPeriodic(db,ref))return ResponseEntity.status(HttpStatus.FORBIDDEN).cacheControl(CacheControl.noStore()).build();
-      if(!db.sql("""
+      if(LotHead.isPeriodic(db,tenant,source,ref))return ResponseEntity.status(HttpStatus.FORBIDDEN).cacheControl(CacheControl.noStore()).build();
+      requireNative(tenant,source,ref,id,digest);
+      ObjectNode proof=query.deepCopy();
+      return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(proof.put("state","INSTALLED"));
+    });
+  }
+
+  private void requireNative(String tenant,String source,String ref,UUID id,String digest){
+    if(!db.sql("""
           select exists(select from ouf_udp.lot_install_job j join ouf_udp.lot_installation i using(attestation_ref)
             join ouf_udp.lot_attestation a using(attestation_ref)
             join ouf_udp.lot_authorized p on p.bundle_ref=i.bundle_ref
@@ -372,10 +382,7 @@ final class LotCompatibility {
               and a.source_id=:s and a.bundle_ref=:r and i.ingestion_attestation=:ing)
           """).param("id",id).param("hash",digest).param("t",tenant).param("s",source).param("r",ref)
           .param("ing","ingestion:"+digest.substring(7)).query(Boolean.class).single())
-        throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-      ObjectNode proof=query.deepCopy();
-      return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(proof.put("state","INSTALLED"));
-    });
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN);
   }
 
   @org.springframework.scheduling.annotation.Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}")

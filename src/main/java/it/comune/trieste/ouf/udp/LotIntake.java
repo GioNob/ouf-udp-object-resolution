@@ -147,20 +147,28 @@ final class LotIntake {
         LotContract.payload(bundle,body.get("payload"));
       }else LotContract.report(bundle,body);
 
-      boolean periodic=LotHead.isPeriodic(db,key.ref());
-      if(periodic && (previous.isEmpty()
+      boolean periodic=LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref());
+      boolean retirement=delivery && "TOMBSTONE".equals(body.at("/payload/operation").asText());
+      if(periodic && !retirement && (previous.isEmpty()
           || (delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"))))){
         if(head==null || !head.partitionKey.equals(str(lot,"partitionKey")))throw LotHead.denied();
         head.installed(key.tenant(),key.source(),key.ref(),null,null);
       }
       if(previous.isEmpty()){
-        if(draining)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+        if(draining && !retirement)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         var existing=db.sql("""
             select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
             """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
         if(existing.isPresent())return conflict(existing.get(),body);
         if(periodic){
-          if(LotCompatibility.uuid(lot,"lotId").equals(LotCompatibility.uuid(lot,"ingestionRunId")))throw invalid();
+          String run=LotCompatibility.uuid(lot,"ingestionRunId");
+          if(LotCompatibility.uuid(lot,"lotId").equals(run))throw invalid();
+          // The final-outcomes feed is scoped to tenant, source and run, across bundle versions.
+          if(db.sql("""
+              select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+                where p.tenant_id=:t and p.source_id=:s and c.lot->>'ingestionRunId'=:run)
+              """).param("t",key.tenant()).param("s",key.source()).param("run",run).query(Boolean.class).single())
+            throw new ResponseStatusException(HttpStatus.CONFLICT);
           var current=db.sql("select seq from ouf_udp.lot_partition where id=:p for update")
               .param("p",key.partition()).query(Long.class).optional();
           if(current.isPresent()?current.get()<=0:head.hasHistory(lot.get("scope")))throw LotHead.denied();

@@ -34,7 +34,7 @@ final class LotPromotion {
   }
 
   record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event){}
-  record Prepared(JsonNode document,List<LotGraph.Contribution> items){}
+  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash){}
 
   @Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}",
              initialDelayString="${ouf.udp.execution.initial-delay-ms:1000}")
@@ -184,7 +184,7 @@ final class LotPromotion {
     rules.forEach((iri,rule)->datatypes.put(iri,rule.datatype()));
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
     check(publications.lotPublication(b).bundle().equals(profiles.bundle()));
-    return new Prepared(document,items);
+    return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()));
   }
 
   void publish(Claim claim,Prepared prepared){
@@ -205,7 +205,7 @@ final class LotPromotion {
         .param("e",event.toString()).query().listOfRows();
     if(locked.isEmpty())return;
     var state=locked.getFirst();
-    boolean periodic=LotHead.isPeriodic(db,key.ref());
+    boolean periodic=LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref());
     if(periodic){
       if(head==null || !head.enabled() || !Boolean.TRUE.equals(state.get("complete_receipt")))return;
       check(head.partitionKey.equals(str(event.get("lot"),"partitionKey")));
@@ -276,12 +276,15 @@ final class LotPromotion {
           """).param("dependencies",document.get("dependencies").toString())
           .param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
     }
+    // Verify the exact serialization passed to PostgreSQL, including native decimal values.
+    String serialized=prepared.document().toString();
+    check(prepared.documentHash().equals(HistoricalContractCatalog.hash(serialized)));
     String visible=hash(List.of("visible",str(event,"outcomeHash")));
     db.sql("""
         insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
         values(:h,:id,:p,:seq,cast(:doc as jsonb))
         """).param("h",visible).param("id",key.id()).param("p",key.partition()).param("seq",seq)
-        .param("doc",prepared.document().toString()).update();
+        .param("doc",serialized).update();
     int objectCount=db.sql("""
         insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
         select g.visible_hash,o.key::uuid,o.value->>'classIri',
