@@ -127,7 +127,7 @@ final class LotHead {
       var pinned=installed(tenant,source,ref,null,null);
       if(!scope.equals(pinned.get("scope")))throw denied();
       var pointer=db.sql("select seq,visible_hash,denied from ouf_udp.lot_partition where id=:p for update")
-          .param("p",partition).query().optional();
+          .param("p",partition).query().listOfRows();
       ObjectNode proof=query.deepCopy();
       if(pointer.isEmpty()){
         // A differently keyed native lot for this vertical is evidence against a fresh origin.
@@ -135,7 +135,8 @@ final class LotHead {
         return proof.put("sequenceNo",0).putNull("lotId").putNull("ingestionRunId")
             .putNull("outcomeHash").putNull("visibleHash");
       }
-      var state=pointer.orElseThrow();
+      if(pointer.size()!=1)throw denied();
+      var state=pointer.getFirst();
       long sequence=(Long)state.get("seq");
       String visible=(String)state.get("visible_hash");
       if(Boolean.TRUE.equals(state.get("denied")))throw denied();
@@ -148,13 +149,15 @@ final class LotHead {
         throw denied();
       }
       if(sequence<=0 || visible==null)throw denied();
-      var row=db.sql("""
+      var current=db.sql("""
           select c.id,c.bundle_ref,c.lot::text,c.outcome::text from ouf_udp.lot_current g
           join ouf_udp.lot_candidate c on c.id=g.candidate_id and c.partition_id=g.partition_id
           where g.partition_id=:p and g.tenant_id=:t and g.source_id=:s and g.seq=:n and g.visible_hash=:h
             and c.state='PROMOTED' and c.receipt is not null and c.refused_hash is null
           """).param("p",partition).param("t",tenant).param("s",source).param("n",sequence).param("h",visible)
-          .query().optional().orElseThrow(LotHead::denied);
+          .query().listOfRows();
+      if(current.size()!=1)throw denied();
+      var row=current.getFirst();
       String currentRef=(String)row.get("bundle_ref");
       var currentPin=ref.equals(currentRef)?pinned:installed(tenant,source,currentRef,null,null);
       try{
