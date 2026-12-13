@@ -265,8 +265,11 @@ class LotHeadPostgresTest {
   private ObjectNode promoteEmpty(){
     var first=outcome(1,null);
     empty(first);
-    fixture.intake.accept(first,false,null);
-    fixture.worker.tick();
+    assertThat(fixture.intake.accept(first,false,null)).isNotNull();
+    var claim=fixture.worker.claim();
+    assertThat(claim).isNotNull();
+    var prepared=fixture.worker.prepare(claim);
+    tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared));
     assertThat(current()).isOne();
     return first;
   }
@@ -316,6 +319,7 @@ class LotHeadPostgresTest {
   private static X509Certificate certificate(String role) throws Exception {
     var certificate=mock(X509Certificate.class);
     when(certificate.getEncoded()).thenReturn(role.getBytes(StandardCharsets.UTF_8));
+    when(certificate.getExtendedKeyUsage()).thenReturn(List.of("1.3.6.1.5.5.7.3.2"));
     return certificate;
   }
   private MockHttpServletRequest request(String reader,String scope,JsonNode body) throws Exception {
