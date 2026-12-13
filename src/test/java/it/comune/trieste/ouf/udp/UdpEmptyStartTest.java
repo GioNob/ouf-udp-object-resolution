@@ -79,6 +79,28 @@ class UdpEmptyStartTest {
         .hasMessage("UDP_INSTALL_INVALID field=spring.datasource.password").hasNoCause();
   }
 
+  @Test void rejectsPasswordOverridesEvenWhenTheyRepeatThePrivateValue() throws Exception {
+    var values = bindings();
+    String marker = UUID.randomUUID().toString();
+    values.put("SPRING_CONFIG_ADDITIONAL_LOCATION", privateFile("projected.properties", marker));
+    var env = config(values);
+    String key = "spring.datasource.password";
+    assertThat(marker.equals(env.getProperty(key))).as("private file takes precedence").isTrue();
+    UdpInstallConfiguration.validate(env);
+    for (String variable : List.of("OUF_UDP_DB_PASSWORD", "SPRING_DATASOURCE_PASSWORD")) {
+      var overridden = new HashMap<>(values);
+      overridden.put(variable, marker);
+      assertThatThrownBy(() -> UdpInstallConfiguration.validate(config(overridden))).as(variable)
+          .hasMessage("UDP_INSTALL_INVALID field=" + key).hasNoCause().hasMessageNotContaining(marker);
+    }
+    env.getPropertySources().addFirst(new MapPropertySource("override", Map.of(key, marker)));
+    assertThatThrownBy(() -> UdpInstallConfiguration.validate(env))
+        .hasMessage("UDP_INSTALL_INVALID field=" + key).hasNoCause().hasMessageNotContaining(marker);
+    values.put("SPRING_CONFIG_ADDITIONAL_LOCATION", privateFile("indirect.properties", "${PORT}"));
+    assertThatThrownBy(() -> UdpInstallConfiguration.validate(config(values)))
+        .hasMessage("UDP_INSTALL_INVALID field=" + key).hasNoCause();
+  }
+
   @Test void remoteDatabaseRequiresFullTlsAndExplicitReadableCa() throws Exception {
     var values = bindings();
     String remote = "jdbc:postgresql://db.invalid:15432/fixture";

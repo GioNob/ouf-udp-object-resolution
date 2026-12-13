@@ -23,6 +23,7 @@ import org.springframework.boot.context.properties.source.ConfigurationPropertyN
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.health.contributor.HealthIndicator;
+import org.springframework.boot.origin.OriginLookup;
 import org.springframework.boot.origin.TextResourceOrigin;
 import org.springframework.context.annotation.*;
 import org.springframework.core.env.ConfigurableEnvironment;
@@ -124,8 +125,13 @@ class UdpInstallConfiguration {
   }
 
   private static void verifyPrivateSource(ConfigurableEnvironment env) throws IOException {
-    for (String forbidden : List.of("OUF_UDP_DB_PASSWORD", "SPRING_DATASOURCE_PASSWORD",
-        "spring.datasource.hikari.password", "spring.datasource.hikari.username",
+    // Check forbidden variable names on the concrete sources, independently
+    // of Boot's relaxed lookup of the permitted spring.datasource.password.
+    for (var source : env.getPropertySources()) {
+      if (ConfigurationPropertySources.isAttachedConfigurationPropertySource(source)) continue;
+      require(!source.containsProperty("OUF_UDP_DB_PASSWORD") && !source.containsProperty("SPRING_DATASOURCE_PASSWORD"));
+    }
+    for (String forbidden : List.of("spring.datasource.hikari.password", "spring.datasource.hikari.username",
         "spring.datasource.hikari.jdbc-url", "spring.datasource.hikari.data-source-properties.password",
         "spring.flyway.password"))
       require(!env.containsProperty(forbidden));
@@ -136,8 +142,12 @@ class UdpInstallConfiguration {
     for (var source : ConfigurationPropertySources.get(env)) {
       var password = source.getConfigurationProperty(name);
       if (password == null) continue;
-      require(password.getOrigin() instanceof TextResourceOrigin origin
-          && Files.isSameFile(expected, origin.getResource().getFile().toPath()));
+      // Only the winning source may attest the file, even for equal values.
+      var origin = password.getOrigin();
+      if (!(origin instanceof TextResourceOrigin))
+        origin = OriginLookup.getOrigin(source.getUnderlyingSource(), name.toString());
+      require(origin instanceof TextResourceOrigin text
+          && Files.isSameFile(expected, Path.of(text.getResource().getURI())));
       String value = password.getValue().toString();
       require(!value.isBlank() && !value.contains("${") && value.equals(env.getProperty(name.toString())));
       return;

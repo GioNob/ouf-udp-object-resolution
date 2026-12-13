@@ -1,5 +1,8 @@
 # Task 23 owns migration. The application role validates the resulting history.
 spring:
+  # Import the literal C3 location above this profile's empty password guard.
+  # A missing location is rejected by verifyPrivateSource before pool creation.
+  config.import: ${SPRING_CONFIG_ADDITIONAL_LOCATION:}
   flyway.enabled: false
   datasource.password: ""
 server.port: ${PORT:}
