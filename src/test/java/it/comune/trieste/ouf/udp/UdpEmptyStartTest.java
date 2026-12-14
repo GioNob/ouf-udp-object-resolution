@@ -14,7 +14,6 @@ import java.util.*;
 import javax.net.ssl.*;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -320,11 +319,22 @@ class UdpEmptyStartTest {
   }
 
   private static Properties databaseFixture() throws Exception {
+    String path = System.getenv(DB_FILE);
+    if (path == null || path.isEmpty()) {
+      if (inCi("CI") || inCi("GITHUB_ACTIONS"))
+        throw new AssertionError(DB_FILE + " is required in CI");
+      Assumptions.abort(DB_FILE + " not configured locally");
+    }
     var database = new Properties();
-    try (var input = Files.newInputStream(UdpInstallConfiguration.readOnly(Path.of(System.getenv(DB_FILE))))) {
+    try (var input = Files.newInputStream(UdpInstallConfiguration.readOnly(Path.of(path)))) {
       database.load(input);
     }
     return database;
+  }
+
+  private static boolean inCi(String variable) {
+    String value = System.getenv(variable);
+    return value != null && !value.isBlank() && !"false".equalsIgnoreCase(value) && !"0".equals(value);
   }
 
   private static String tlsUrl(Properties database, String name, Path ca) throws Exception {
@@ -343,7 +353,7 @@ class UdpEmptyStartTest {
         .query(Boolean.class).single()).isTrue();
   }
 
-  @Test @EnabledIfEnvironmentVariable(named = DB_FILE, matches = ".+")
+  @Test
   @ExtendWith(OutputCaptureExtension.class)
   void postgresRejectsForeignCaAndInstallRejectsFactoryOverride(CapturedOutput output) throws Exception {
     var database = databaseFixture();
@@ -378,7 +388,7 @@ class UdpEmptyStartTest {
     }
   }
 
-  @Test @EnabledIfEnvironmentVariable(named = DB_FILE, matches = ".+")
+  @Test
   @ExtendWith(OutputCaptureExtension.class)
   void postgisWithoutPgcryptoCannotStart(CapturedOutput output) throws Exception {
     var database = databaseFixture();
@@ -410,7 +420,7 @@ class UdpEmptyStartTest {
     }
   }
 
-  @Test @EnabledIfEnvironmentVariable(named = DB_FILE, matches = ".+")
+  @Test
   @ExtendWith(OutputCaptureExtension.class)
   void emptyPostgisThenApplicationRoleRestart(CapturedOutput output) throws Exception {
     var database = databaseFixture();

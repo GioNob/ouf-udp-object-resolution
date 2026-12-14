@@ -95,7 +95,22 @@ richiede il diniego specifico senza installare o rimuovere estensioni.
 Preparare una coppia di DB isolati con schema pulito per ciascun comando Maven.
 I tre casi DB usano TLS su loopback. Il test positivo conserva i dati fra i due
 avvii e al riavvio abilita l'esecuzione senza pubblicazioni preesistenti.
-Senza il file i tre casi DB sono saltati.
+In locale i tre casi DB si possono saltare solo se il percorso non è impostato.
+Un percorso fornito ma non valido fa fallire la prova. In CI (`CI` o
+`GITHUB_ACTIONS` attivo) anche l'assenza del percorso è un errore.
+
+Nel job `java21-postgresql17` di `module-ci.yml`, la CI prepara sul servizio
+PostGIS una coppia di DB da `template0` per `UdpEmptyStartTest` e una seconda
+per `clean verify`. Ogni coppia ha ruoli di migrazione e applicazione propri.
+La CI genera CA, chiavi, password e file Properties temporanei fuori dal
+workspace. Per ripetere la prova li rigenera con `scripts/ci/prepare-installer-postgres.sh`
+su un servizio effimero nuovo. Non sono dati da archiviare o ripristinare.
+La griglia sintetica è quella del generatore R2d, con rete PROJ disabilitata.
+Per entrambe le esecuzioni `scripts/ci/verify-installer-surefire.py` richiede
+un report della classe senza skip, errori o fallimenti e un solo esito positivo
+per ciascun caso DB. I report sono negli artefatti `udp-installer-focused-<run_id>`
+e `udp-evidence-<run_id>` rispettivamente.
+
 Il manifest delle prove di configurazione
 non contiene una griglia utilizzabile per trasformazioni. PET-udp-035 richiede evidenza
 di migrazione reale e PET-udp-014 richiede anche il ripristino congiunto sul banco.
