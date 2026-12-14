@@ -2,6 +2,10 @@ package it.comune.trieste.ouf.udp;
 
 import it.comune.trieste.ouf.authorization.*;
 import jakarta.servlet.http.HttpServletRequest;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.cert.CertificateEncodingException;
+import java.security.cert.X509Certificate;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -14,6 +18,55 @@ public class RuntimeIntakeAuthorization {
   private final String ingestionWorkload;
   @Value("${ouf.udp.onboarding-workload:}") String onboardingWorkload="";
   @Value("${ouf.udp.authorization-workload:}") String authorizationWorkload="";
+  @Value("${ouf.udp.iam.issuer:}") String issuer="";
+  @Value("${ouf.udp.iam.audience:}") String audience="";
+  @Value("${ouf.udp.deferred-visibility.periodic-onboarding-certificate-sha256:}") String onboardingCertificate="";
+  @Value("${ouf.udp.deferred-visibility.periodic-authorization-certificate-sha256:}") String authorizationCertificate="";
+  @Value("${ouf.udp.deferred-visibility.periodic-ingestion-certificate-sha256:}") String ingestionCertificate="";
+
+  void admitPeriodic(HttpServletRequest request,String reader,String capability){
+    if(!periodicIdentityConfigured())throw denied();
+    admit(request,capability);
+    String client=switch(reader){
+      case "ONBOARDING" -> onboardingWorkload;
+      case "AUTHORIZATION" -> authorizationWorkload;
+      case "INGESTION" -> ingestionWorkload;
+      default -> throw denied();
+    };
+    String pin=switch(reader){
+      case "ONBOARDING" -> onboardingCertificate;
+      case "AUTHORIZATION" -> authorizationCertificate;
+      default -> ingestionCertificate;
+    };
+    var principal=OwnerAuthorization.bind(request).principal();
+    if(!client.equals(principal.servicePrincipalId()) || !issuer.equals(principal.issuer())
+        || !audience.equals(principal.audience()) || !principal.scopes().equals(Set.of(capability))
+        || !pin.equals(fingerprint(certificate(request))))throw denied();
+  }
+
+  boolean periodicIdentityConfigured(){
+    return !tenant.isBlank() && !issuer.isBlank() && !audience.isBlank()
+        && distinct(List.of(onboardingWorkload,authorizationWorkload,ingestionWorkload))
+        && distinct(List.of(onboardingCertificate,authorizationCertificate,ingestionCertificate))
+        && List.of(onboardingCertificate,authorizationCertificate,ingestionCertificate).stream()
+            .allMatch(pin->pin.matches("sha256:[0-9a-f]{64}"));
+  }
+
+  boolean periodicTenant(String requestedTenant){return tenant.equals(requestedTenant);}
+
+  private static boolean distinct(List<String> values){
+    return values.stream().noneMatch(String::isBlank) && new HashSet<>(values).size()==values.size();
+  }
+
+  static String fingerprint(X509Certificate certificate){
+    try{
+      return "sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded()));
+    }catch(CertificateEncodingException invalid){
+      throw denied();
+    }catch(NoSuchAlgorithmException unavailable){
+      throw new IllegalStateException(unavailable);
+    }
+  }
   void admitOwner(HttpServletRequest request,String producer,String capability){
     admit(request,capability);
     String expected=switch(producer){
@@ -40,13 +93,14 @@ public class RuntimeIntakeAuthorization {
   private static ResponseStatusException denied(){
     return new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
   }
-  private static void certificate(HttpServletRequest request){
+  private static X509Certificate certificate(HttpServletRequest request){
     if(!request.isSecure() || !(request.getAttribute("jakarta.servlet.request.X509Certificate")
         instanceof java.security.cert.X509Certificate[] chain) || chain.length==0 || chain[0]==null)throw denied();
     try{
       chain[0].checkValidity();
       var usages=chain[0].getExtendedKeyUsage();
       if(usages!=null && !usages.contains("1.3.6.1.5.5.7.3.2"))throw denied();
+      return chain[0];
     }catch(java.security.cert.CertificateException invalid){throw denied();}
   }
   @org.springframework.beans.factory.annotation.Autowired

@@ -15,15 +15,21 @@ import org.springframework.web.server.ResponseStatusException;
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotIntake {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
+  @org.springframework.beans.factory.annotation.Autowired LotHead head;
   record Ack(String ref,boolean duplicate){}
   record Scope(String tenant,String source,String partition,String id,String ref){
     static Scope of(JsonNode lot){
       var s=lot.get("scope");
       String tenant=str(s,"tenant"),source=str(s,"sourceId");
-      var keys=new ArrayList<>(List.of(tenant,source,str(s,"typeCode"),str(lot,"partitionKey")));
+      var keys=new ArrayList<>(keys(lot));
       String partition=hash(keys);
       keys.add(str(lot,"lotId"));
       return new Scope(tenant,source,partition,hash(keys),str(s,"bundleRef"));
+    }
+    static String partition(JsonNode lotOrQuery){return hash(keys(lotOrQuery));}
+    private static List<String> keys(JsonNode lotOrQuery){
+      var scope=lotOrQuery.get("scope");
+      return List.of(str(scope,"tenant"),str(scope,"sourceId"),str(scope,"typeCode"),str(lotOrQuery,"partitionKey"));
     }
   }
   private final JdbcClient db;
@@ -83,10 +89,14 @@ final class LotIntake {
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
       var previous=db.sql("""
-          select lot::text,outcome::text,receipt,state,accepted,bytes from ouf_udp.lot_candidate where id=:id for update
+          select lot::text,outcome::text,receipt,state,reason,accepted,bytes from ouf_udp.lot_candidate where id=:id for update
           """).param("id",key.id()).query().listOfRows().stream().findFirst();
       var bundle=profile(key);
       contract.binding(bundle,lot);
+      // Retirements need the immutable CHECK key even when periodic admissions are off or expired.
+      var partition=LotHead.periodicPartition(db,key.tenant(),key.source(),key.ref());
+      boolean periodic=partition.isPresent();
+      if(periodic && !partition.get().equals(str(lot,"partitionKey")))throw LotHead.denied();
       if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
       boolean csv="CSV".equals(bundle.at("/source/mode").asText());
       if(delivery)check(csv==(fileHash!=null));
@@ -141,12 +151,35 @@ final class LotIntake {
         LotContract.payload(bundle,body.get("payload"));
       }else LotContract.report(bundle,body);
 
+      boolean retirement=delivery && "TOMBSTONE".equals(body.at("/payload/operation").asText());
+      boolean positive=delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"));
+      if(positive && previous.isPresent() && "DRAINING".equals(previous.get().get("reason")))
+        throw new ResponseStatusException(HttpStatus.CONFLICT);
+      if(periodic && !retirement && (previous.isEmpty() || positive)){
+        if(head==null || !head.partitionKey.equals(str(lot,"partitionKey")))throw LotHead.denied();
+        head.installed(key.tenant(),key.source(),key.ref(),null,null);
+      }
       if(previous.isEmpty()){
-        if(draining)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+        if(draining && !retirement)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         var existing=db.sql("""
             select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
             """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
         if(existing.isPresent())return conflict(existing.get(),body);
+        if(periodic){
+          String run=LotCompatibility.uuid(lot,"ingestionRunId");
+          if(LotCompatibility.uuid(lot,"lotId").equals(run))throw invalid();
+          // The final-outcomes feed is scoped to tenant, source and run, across bundle versions.
+          if(db.sql("""
+              select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+                where p.tenant_id=:t and p.source_id=:s and c.lot->>'ingestionRunId'=:run)
+              """).param("t",key.tenant()).param("s",key.source()).param("run",run).query(Boolean.class).single())
+            throw new ResponseStatusException(HttpStatus.CONFLICT);
+          var current=db.sql("select seq from ouf_udp.lot_partition where id=:p for update")
+              .param("p",key.partition()).query(Long.class).optional();
+          if(current.isPresent()?current.get()<=0:head.hasHistory(lot.get("scope")))throw LotHead.denied();
+          if(lot.path("sequenceNo").asLong()!=current.orElse(0L)+1)
+            throw new ResponseStatusException(HttpStatus.CONFLICT);
+        }
         if(!delivery || "UPSERT".equals(body.at("/payload/operation").asText())){
           boolean full=db.sql("""
               select count(*)>=128 or coalesce(sum(c.bytes),0)>=1073741824
@@ -160,6 +193,8 @@ final class LotIntake {
         db.sql("""
             insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:id,:p,:r,cast(:lot as jsonb))
             """).param("id",key.id()).param("p",key.partition()).param("r",key.ref()).param("lot",lot.toString()).update();
+        // Keep the withdrawal and its ACK without opening a slot for later positives.
+        if(draining)hold(db,key.id(),"DRAINING");
       }else if("PROMOTED".equals(previous.get().get("state")))return conflict(key,body);
 
       UUID receipt=UUID.randomUUID();
