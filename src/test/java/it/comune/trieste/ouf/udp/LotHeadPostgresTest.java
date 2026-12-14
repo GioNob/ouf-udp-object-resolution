@@ -128,16 +128,82 @@ class LotHeadPostgresTest {
     var deletion=fixture.tombstone(next);
     String key=str(deletion.get("item"),"handoffId");
     head.enabled=false;
+    head.partitionKey="";
     var ack=fixture.intake.accept(deletion,true,key);
     assertThat(ack.duplicate()).isFalse();
     assertThat(fixture.intake.accept(deletion,true,key)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
     assertThat(db.sql("select handoff_id from ouf_udp.lot_tombstone").query(String.class).single()).isEqualTo(key);
     assertThat(db.sql("select denied from ouf_udp.lot_partition").query(Boolean.class).single()).isTrue();
     assertThat(current()).isZero();
+    head.partitionKey=str(query,"partitionKey");
     assertThatThrownBy(()->fixture.intake.accept(next,false,null)).isInstanceOf(ResponseStatusException.class);
     assertThat(fixture.worker.claim()).isNull();
     head.enabled=true;
     assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+  }
+
+  @Test void firstTombstoneWhileDrainingRetiresButCannotOpenAPromotableLot() throws Exception {
+    var first=outcome(1,null);
+    stageWithRelations(first);
+    fixture.worker.tick();
+    assertThat(current()).isOne();
+    var next=outcome(2,visible(first));
+    var deletion=fixture.tombstone(next);
+    var upsert=fixture.deliveries(next).stream().filter(d->d.at("/payload/lotOccurrence/step").asInt()==0
+        && !d.at("/item/sourceObjectId").equals(deletion.at("/item/sourceObjectId"))).findFirst().orElseThrow();
+    var items=List.of(deletion.get("item"),upsert.get("item")).stream()
+        .sorted(Comparator.comparing(i->str(i,"handoffId"))).toList();
+    next.put("handoffCount",items.size()).put("handoffsHash",hash(items));
+    next.put("outcomeHash",unsigned(next,"outcomeHash"));
+    fixture.contract.envelope(next,false);
+    String key=str(deletion.get("item"),"handoffId");
+    fixture.intake.draining=true;
+    var ack=fixture.intake.accept(deletion,true,key);
+    assertThat(ack.duplicate()).isFalse();
+    assertThat(fixture.intake.accept(deletion,true,key)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
+    assertThat(current()).isZero();
+    assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+    for(boolean draining:List.of(true,false)){
+      fixture.intake.draining=draining;
+      assertThatThrownBy(()->fixture.intake.accept(upsert,true,str(upsert.get("item"),"handoffId")))
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+      assertThatThrownBy(()->fixture.intake.accept(next,false,null))
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+      assertThat(fixture.worker.claim()).isNull();
+    }
+    assertThat(db.sql("""
+        select c.state='HELD' and c.accepted=1 and c.outcome is null and c.receipt is null
+          and i.reason='DRAINING' and i.resolved_at is null
+        from ouf_udp.lot_candidate c join ouf_udp.lot_issue i on i.candidate_id=c.id where c.id=:id
+        """).param("id",LotIntake.Scope.of(next.get("lot")).id()).query(Boolean.class).single()).isTrue();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
+  @Test void lotAdmittedBeforeDrainingCanStillFinish() throws Exception {
+    var first=outcome(1,null);
+    var deliveries=fixture.deliveries(first);
+    assertThat(fixture.intake.accept(first,false,null)).isNotNull();
+    fixture.intake.draining=true;
+    for(var delivery:deliveries)
+      assertThat(fixture.intake.accept(delivery,true,str(delivery.get("item"),"handoffId"))).isNotNull();
+    fixture.worker.tick();
+    assertThat(proof(readHead("INGESTION",query)).path("visibleHash").asText()).isEqualTo(visible(first));
+  }
+
+  @Test void wrongPartitionTombstoneCannotConsumeVirginOrigin() throws Exception {
+    var closing=outcome(1,null);
+    head.partitionKey=str(query,"partitionKey")+"-other";
+    ((ObjectNode)closing.get("lot")).put("partitionKey",head.partitionKey);
+    var deletion=fixture.tombstone(closing);
+    assertThatThrownBy(()->fixture.intake.accept(deletion,true,str(deletion.get("item"),"handoffId")))
+        .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(403));
+    assertThat(db.sql("select count(*) from ouf_udp.lot_partition").query(Long.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_candidate").query(Long.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_tombstone").query(Long.class).single()).isZero();
+    head.partitionKey=str(query,"partitionKey");
+    assertThat(proof(readHead("INGESTION",query)).path("sequenceNo").asLong()).isZero();
+    var first=promoteEmpty();
+    assertThat(proof(readHead("INGESTION",query)).path("visibleHash").asText()).isEqualTo(visible(first));
   }
 
   @Test void runCannotBeReusedByAnotherLotEvenWhenEmpty(){

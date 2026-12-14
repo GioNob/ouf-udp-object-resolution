@@ -89,10 +89,14 @@ final class LotIntake {
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
       var previous=db.sql("""
-          select lot::text,outcome::text,receipt,state,accepted,bytes from ouf_udp.lot_candidate where id=:id for update
+          select lot::text,outcome::text,receipt,state,reason,accepted,bytes from ouf_udp.lot_candidate where id=:id for update
           """).param("id",key.id()).query().listOfRows().stream().findFirst();
       var bundle=profile(key);
       contract.binding(bundle,lot);
+      // Retirements need the immutable CHECK key even when periodic admissions are off or expired.
+      var partition=LotHead.periodicPartition(db,key.tenant(),key.source(),key.ref());
+      boolean periodic=partition.isPresent();
+      if(periodic && !partition.get().equals(str(lot,"partitionKey")))throw LotHead.denied();
       if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
       boolean csv="CSV".equals(bundle.at("/source/mode").asText());
       if(delivery)check(csv==(fileHash!=null));
@@ -147,10 +151,11 @@ final class LotIntake {
         LotContract.payload(bundle,body.get("payload"));
       }else LotContract.report(bundle,body);
 
-      boolean periodic=LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref());
       boolean retirement=delivery && "TOMBSTONE".equals(body.at("/payload/operation").asText());
-      if(periodic && !retirement && (previous.isEmpty()
-          || (delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"))))){
+      boolean positive=delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"));
+      if(positive && previous.isPresent() && "DRAINING".equals(previous.get().get("reason")))
+        throw new ResponseStatusException(HttpStatus.CONFLICT);
+      if(periodic && !retirement && (previous.isEmpty() || positive)){
         if(head==null || !head.partitionKey.equals(str(lot,"partitionKey")))throw LotHead.denied();
         head.installed(key.tenant(),key.source(),key.ref(),null,null);
       }
@@ -188,6 +193,8 @@ final class LotIntake {
         db.sql("""
             insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:id,:p,:r,cast(:lot as jsonb))
             """).param("id",key.id()).param("p",key.partition()).param("r",key.ref()).param("lot",lot.toString()).update();
+        // Keep the withdrawal and its ACK without opening a slot for later positives.
+        if(draining)hold(db,key.id(),"DRAINING");
       }else if("PROMOTED".equals(previous.get().get("state")))return conflict(key,body);
 
       UUID receipt=UUID.randomUUID();

@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -39,10 +40,15 @@ final class LotHead {
 
   // CHECK records the profile before INSTALL creates the installation row.
   static boolean isPeriodic(JdbcClient db,String tenant,String source,String ref){
+    return periodicPartition(db,tenant,source,ref).isPresent();
+  }
+
+  // An incomplete periodic CHECK must stay distinguishable from a native profile.
+  static Optional<String> periodicPartition(JdbcClient db,String tenant,String source,String ref){
     return db.sql("""
-        select exists(select from ouf_udp.lot_attestation a
-          where a.tenant_id=:t and a.source_id=:s and a.bundle_ref=:r and a.capabilities->'periodicApi'='true'::jsonb)
-        """).param("t",tenant).param("s",source).param("r",ref).query(Boolean.class).single();
+        select coalesce(a.capabilities->>'periodicPartitionKey','') from ouf_udp.lot_attestation a
+        where a.tenant_id=:t and a.source_id=:s and a.bundle_ref=:r and a.capabilities->'periodicApi'='true'::jsonb
+        """).param("t",tenant).param("s",source).param("r",ref).query(String.class).optional();
   }
 
   boolean hasHistory(JsonNode scope){
