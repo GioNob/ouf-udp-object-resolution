@@ -2,14 +2,14 @@ package it.comune.trieste.ouf.udp;
 
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.stereotype.Component;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 
 @Component
-@ConditionalOnExpression("'${ouf.udp.lake.s3.bucket:}'.length() > 0")
+@Conditional(S3LakeConfiguration.BucketConfigured.class)
 public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
   private static final String HASH="ouf-content-hash";
   private final S3Client s3;private final String bucket;

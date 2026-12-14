@@ -1,0 +1,16 @@
+# Task 23 owns migration. The application role validates the resulting history.
+spring:
+  # Import the literal C3 location above this profile's empty password guard.
+  # A missing location is rejected by verifyPrivateSource before pool creation.
+  config.import: ${SPRING_CONFIG_ADDITIONAL_LOCATION:}
+  flyway.enabled: false
+  datasource.password: ""
+server.port: ${PORT:}
+management.endpoint.health.group.readiness.include: readinessState,db,installAuthorization
+ouf.udp:
+  iam.enabled: true
+  lake:
+    required: true
+    s3:
+      credentials-file: ${OUF_UDP_S3_CREDENTIALS_FILE:}
+      ca-file: ${OUF_UDP_S3_CA_FILE:}
