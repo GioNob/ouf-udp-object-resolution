@@ -146,6 +146,11 @@ public class UdpIamSecurityConfiguration {
     TrustedJwtToken(Jwt jwt, TrustedPrincipal principal, Collection<? extends GrantedAuthority> authorities) {
       super(authorities); this.jwt = jwt; this.principal = principal; setAuthenticated(true);
     }
+    boolean validAt(Instant now) {
+      return isAuthenticated() && jwt.getExpiresAt()!=null && now.isBefore(jwt.getExpiresAt())
+          && (jwt.getNotBefore()==null || !now.isBefore(jwt.getNotBefore()))
+          && (jwt.getIssuedAt()==null || !now.isBefore(jwt.getIssuedAt()));
+    }
     @Override public Object getCredentials() { return ""; }
     @Override public TrustedPrincipal getPrincipal() { return principal; }
     @Override public String getName() { return principal.getName(); }

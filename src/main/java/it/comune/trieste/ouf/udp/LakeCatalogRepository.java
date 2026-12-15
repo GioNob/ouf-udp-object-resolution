@@ -4,7 +4,11 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.OffsetDateTime;
 import java.util.*;
+import java.util.function.Supplier;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -12,6 +16,33 @@ import org.springframework.transaction.annotation.Transactional;
 public class LakeCatalogRepository {
   private final JdbcClient db;private final ObjectMapper json;
   public LakeCatalogRepository(JdbcClient db,ObjectMapper json){this.db=db;this.json=json;}
+
+  // The caller holds the transaction-scoped source lock and has pinned the run to that source.
+  // Never look up a replay by content: another copy may now be the latest one.
+  @Transactional(propagation=Propagation.MANDATORY)
+  public LakeObject ownerRaw(CsvOwnerClient.Key key,String token,String fingerprint,
+                             Supplier<LakeObject> stage){
+    var run=UUID.fromString(key.run());
+    var prior=db.sql("""
+        select request_hash,lake_object_id from ouf_udp.lot_owner_raw
+        where tenant_id=:t and run_id=:run and idempotency_key=:key
+        """).param("t",key.tenant()).param("run",run).param("key",token).query().listOfRows().stream().findFirst();
+    if(prior.isPresent()){
+      if(!fingerprint.equals(prior.get().get("request_hash")))throw rawConflict();
+      return get((UUID)prior.get().get("lake_object_id"));
+    }
+    var object=stage.get();
+    if(db.sql("""
+        insert into ouf_udp.lot_owner_raw(tenant_id,run_id,idempotency_key,request_hash,lake_object_id)
+        values(:t,:run,:key,:hash,:id) on conflict do nothing
+        """).param("t",key.tenant()).param("run",run).param("key",token)
+        .param("hash",fingerprint).param("id",object.id()).update()!=1)throw rawConflict();
+    return object;
+  }
+
+  private static ResponseStatusException rawConflict(){
+    return new ResponseStatusException(HttpStatus.CONFLICT,"UDP_RAW_KEY_CONFLICT");
+  }
 
   @Transactional public LakeObject stage(UUID id,String tenant,String source,String type,String tier,String hash,
       String mediaType,long size,String locator,String retentionClass,String label,OffsetDateTime retentionUntil,String correlation){

@@ -16,12 +16,14 @@ import org.springframework.transaction.support.TransactionTemplate;
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotPromotion {
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
+  @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final LotContract contract;
   private final PublishedRuntimeConfiguration publications;
   private final HandoffIntakeService intake;
   private final CanonicalMaterializer types;
+  private final LotWorkerCycle worker=new LotWorkerCycle(LotPromotion.class);
 
   LotPromotion(JdbcClient db,TransactionTemplate tx,LotContract contract,PublishedRuntimeConfiguration publications,
                HandoffIntakeService intake,CanonicalMaterializer types){
@@ -33,12 +35,16 @@ final class LotPromotion {
     this.types=types;
   }
 
-  record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event){}
-  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash){}
+  record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event,boolean owner){}
+  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof){}
 
   @Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}",
              initialDelayString="${ouf.udp.execution.initial-delay-ms:1000}")
   public void tick(){
+    worker.run(this::promoteNext);
+  }
+
+  private void promoteNext(){
     var claim=claim();
     if(claim==null)return;
     try{
@@ -54,8 +60,9 @@ final class LotPromotion {
             where id=:id and state='READY' and fence=:f and due>clock_timestamp()
             """).param("id",claim.scope().id()).param("f",claim.fence()).update();
       }else stop(claim,relation.getMessage());
-    }catch(RuntimeException invalid){
-      stop(claim,"UDP_LOT_PROOF_FAILED");
+    }catch(RuntimeException failure){
+      if(worker.retryClaim(failure))pause(claim,failure);
+      else stop(claim,"UDP_LOT_PROOF_FAILED");
     }
   }
 
@@ -69,7 +76,9 @@ final class LotPromotion {
         """).update();
     return db.sql("""
         with work as (
-          select c.id,p.bundle,coalesce(v.generation,0) as observed from ouf_udp.lot_candidate c
+          select c.id,p.bundle,coalesce(v.generation,0) as observed,
+            exists(select from ouf_udp.lot_attestation a where a.bundle_ref=c.bundle_ref
+              and a.tenant_id=p.tenant_id and a.source_id=p.source_id and a.capabilities->>'sourceBinding'='OWNER') as owner_bound from ouf_udp.lot_candidate c
           join ouf_udp.lot_authorized p using(bundle_ref)
           left join ouf_udp.lot_availability v using(bundle_ref)
           join ouf_udp.lot_partition s on s.id=c.partition_id
@@ -86,10 +95,10 @@ final class LotPromotion {
             observed_generation=work.observed,total_attempts=total_attempts+1,state='READY',
             due=clock_timestamp()+interval '5 minutes',reason='VERIFYING'
           from work where c.id=work.id
-          returning c.fence,c.attempts,work.bundle::text,c.outcome::text
+          returning c.fence,c.attempts,work.bundle::text,c.outcome::text,work.owner_bound
         """).param("periodic",head!=null && head.enabled()).query((rs,i)->{
           var event=read(rs.getString(4));
-          return new Claim(Scope.of(event.get("lot")),rs.getLong(1),rs.getInt(2),read(rs.getString(3)),event);
+          return new Claim(Scope.of(event.get("lot")),rs.getLong(1),rs.getInt(2),read(rs.getString(3)),event,rs.getBoolean(5));
         }).optional().orElse(null);
   }
 
@@ -100,6 +109,7 @@ final class LotPromotion {
     contract.envelope(event,false);
     report(b,event);
     check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty());
+    var permission=claim.owner()?runs.promotion(event.get("lot"),null):null;
     String fileHash=null;
     JsonNode groups=null,columns=JSON.createObjectNode();
     if("CSV".equals(b.at("/source/mode").asText())){
@@ -115,7 +125,7 @@ final class LotPromotion {
       check(columns.isObject() && columns.size()==b.path("include").size());
       LotOccurrence.verifyOutcome(b,groups,event);
     }
-    var profiles=publications.lotPublication(b);
+    var profiles=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     LotCompatibility.nativePins(b,profiles);
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
     for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
@@ -153,7 +163,11 @@ final class LotPromotion {
       check(raw.id().equals(row.get("raw_id")) && Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
       rawBytes=Math.addExact(rawBytes,raw.size());
       check(rawBytes<=67108864L);
-      var record=intake.lotRaw(raw);
+      if(permission!=null){
+        if(runs.client.state(permission)!=CsvOwnerClient.State.CURRENT)permission=runs.promotion(event.get("lot"),permission);
+        runs.client.checkCurrent(permission);
+      }
+      var record=permission==null?intake.lotRaw(raw):S3LakeObjectStorageAdapter.ownerStorage(()->intake.lotRaw(raw));
       var proof=LotOccurrence.verify(b,event.get("lot"),p,record,raw);
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,b,p,record,fileHash);
@@ -198,8 +212,10 @@ final class LotPromotion {
     var datatypes=document.putObject("datatypes");
     rules.forEach((iri,rule)->datatypes.put(iri,rule.datatype()));
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
-    check(publications.lotPublication(b).bundle().equals(profiles.bundle()));
-    return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()));
+    var refreshed=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
+    check(refreshed.bundle().equals(profiles.bundle()));
+    var proof=claim.owner()?runs.promotion(event.get("lot"),permission):null;
+    return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()),proof);
   }
 
   void publish(Claim claim,Prepared prepared){
@@ -219,6 +235,7 @@ final class LotPromotion {
         """).param("id",key.id()).param("f",claim.fence()).param("b",claim.bundle().toString())
         .param("e",event.toString()).query().listOfRows();
     if(locked.isEmpty())return;
+    if(claim.owner())runs.client.protectCommit(prepared.proof(),()->{});
     var state=locked.getFirst();
     boolean periodic=LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref());
     boolean csv="CSV".equals(claim.bundle().at("/source/mode").asText());
@@ -302,6 +319,8 @@ final class LotPromotion {
     // Verify the exact serialization passed to PostgreSQL, including native decimal values.
     String serialized=prepared.document().toString();
     check(prepared.documentHash().equals(HistoricalContractCatalog.hash(serialized)));
+    if(csv && CsvRunAuthority.ownerProfile(db,key.tenant(),key.source(),key.ref())!=claim.owner())throw LotHead.denied();
+    if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
     String visible=hash(List.of("visible",str(event,"outcomeHash")));
     db.sql("""
         insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
@@ -334,6 +353,7 @@ final class LotPromotion {
     for(var item:prepared.items())if(item.payload().has("apiObservation"))finish(key,item);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
+    if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
     db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,denied=false where id=:p")
         .param("n",seq).param("h",visible).param("p",key.partition()).update();
     check(db.sql("""
@@ -386,13 +406,14 @@ final class LotPromotion {
         .param("outcome",result.name()).param("urban",item.deleted()?null:item.urban().toString(),java.sql.Types.VARCHAR).update();
   }
 
-  static OffsetDateTime nextAttempt(int attempt,PublicationAccessFailure failure){
+  static OffsetDateTime nextAttempt(int attempt,RuntimeException failure){
     long base=new long[]{5,15,60,300,900}[Math.min(4,attempt-1)];
     var after=Instant.now().plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
-    if(failure.retryNotBefore()!=null && after.isBefore(failure.retryNotBefore()))after=failure.retryNotBefore();
+    if(failure instanceof PublicationAccessFailure remote && remote.retryNotBefore()!=null
+        && after.isBefore(remote.retryNotBefore()))after=remote.retryNotBefore();
     return after.atOffset(ZoneOffset.UTC);
   }
-  private void pause(Claim claim,PublicationAccessFailure failure){
+  private void pause(Claim claim,RuntimeException failure){
     db.sql("""
         update ouf_udp.lot_candidate set due=:due,retry_after=:due,
           state=case when attempts>=attempt_limit or :due>=deadline then 'HELD' else 'READY' end,

@@ -7,7 +7,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /** Local lower bounds on the next read of a route. A quota observation grants no permits. */
 final class GatewayReadPacing {
-  enum Route { PUBLICATION, BATCH, LEGACY }
+  enum Route { PUBLICATION, BATCH, LEGACY, CSV_CONFIGURATION, CSV_OWNER }
   private final EnumMap<Route,Instant> next = new EnumMap<>(Route.class);
   private volatile long maxDelayMs = 60_000;
   private volatile long jitterMs = 1_000;

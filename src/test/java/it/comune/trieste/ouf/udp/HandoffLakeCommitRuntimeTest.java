@@ -42,7 +42,14 @@ class HandoffLakeCommitRuntimeTest {
 
   private static Map<String,Object> handoff(String id){return new LinkedHashMap<>(Map.ofEntries(Map.entry("handoffId",id),Map.entry("ingestionRunId","run-1"),Map.entry("ingestionId","ing-"+id),Map.entry("sourceIdentity",new LinkedHashMap<>(Map.of("sourceId","roads","typeCode","ROAD","sourceObjectId","object-1"))),Map.entry("operation","UPSERT"),Map.entry("canonicalPayload",Map.of("code","R1","name","Main Street")),Map.entry("contractRefs",Map.of("sourceSchemaRef","schema://road/1","bundleRef","bundle://road/1","semanticPublicationSetRef","semantic://publication/1","adapterProfileRef","adapter://rest/1")),Map.entry("lineageId","lineage-"+id),Map.entry("contentHash","sha256:"+id),Map.entry("acquiredAt","2026-09-12T00:00:00Z"),Map.entry("changeRepresentation",Map.of("mode","FULL_SNAPSHOT"))));}
   @TestConfiguration static class Config {@Bean Storage storage(){return new Storage();}}
-  static class Storage implements LakeObjectStoragePort {final Map<String,Entry> objects=new ConcurrentHashMap<>();boolean failDurability;public StoredObject put(String key,byte[] content,String media,String expected){objects.put(key,new Entry(content.clone(),expected));return new StoredObject(key,expected,content.length,!failDurability);}public Optional<StoredObject> head(String key){Entry e=objects.get(key);return e==null?Optional.empty():Optional.of(new StoredObject(key,e.hash,e.bytes.length,true));}public byte[] read(String key){return objects.get(key).bytes.clone();}public Collection<StoredObject> inventory(){return objects.entrySet().stream().map(e->new StoredObject(e.getKey(),e.getValue().hash,e.getValue().bytes.length,true)).toList();}public void delete(String key){objects.remove(key);}void clear(){objects.clear();failDurability=false;}record Entry(byte[] bytes,String hash){}}
+  static class Storage implements LakeObjectStoragePort {
+    @Override public RawPut prepareRaw(String key,byte[] content,String media,String hash){
+      return ()->{
+        objects.putIfAbsent(key,new Entry(content.clone(),hash));
+        return java.util.concurrent.CompletableFuture.completedFuture(null);
+      };
+    }
+    final Map<String,Entry> objects=new ConcurrentHashMap<>();boolean failDurability;public StoredObject put(String key,byte[] content,String media,String expected){objects.put(key,new Entry(content.clone(),expected));return new StoredObject(key,expected,content.length,!failDurability);}public Optional<StoredObject> head(String key){Entry e=objects.get(key);return e==null?Optional.empty():Optional.of(new StoredObject(key,e.hash,e.bytes.length,true));}public byte[] read(String key){return objects.get(key).bytes.clone();}public Collection<StoredObject> inventory(){return objects.entrySet().stream().map(e->new StoredObject(e.getKey(),e.getValue().hash,e.getValue().bytes.length,true)).toList();}public void delete(String key){objects.remove(key);}void clear(){objects.clear();failDurability=false;}record Entry(byte[] bytes,String hash){}}
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}
 }
 
