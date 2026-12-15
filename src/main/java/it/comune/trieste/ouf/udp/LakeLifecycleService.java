@@ -75,13 +75,11 @@ public class LakeLifecycleService {
       var uncertain=putRaw(port,staged,content,runs,proof,authorize);
       if(uncertain!=null && !uncertain.retryable())throw uncertain;
       authorize.run();
-      runs.client.checkCurrent(proof);
-      try{head=S3LakeObjectStorageAdapter.ownerStorage(()->port.head(staged.locator()));}
-      catch(PublicationAccessFailure failed){
-        if(!failed.retryable() || uncertain==null)throw failed;
-        throw PublicationAccessFailure.deferred(GatewayReadPacing.later(
-            uncertain.retryNotBefore(),failed.retryNotBefore()));
-      }
+      runs.client.checkCurrent(proof,uncertain);
+      // Respect storage pacing even if the proof is still valid. The next
+      // submission starts with HEAD on the committed locator.
+      if(uncertain!=null && uncertain.retryNotBefore()!=null)throw uncertain;
+      head=S3LakeObjectStorageAdapter.ownerStorage(()->port.head(staged.locator()));
       if(head.isEmpty())throw uncertain!=null?uncertain:PublicationAccessFailure.network();
     }
     var metadata=head.orElseThrow(()->new StoreRejected(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_MISSING"));
@@ -107,7 +105,7 @@ public class LakeLifecycleService {
       byte[] content,CsvRunAuthority runs,CsvOwnerClient.Proof proof,Runnable authorize){
     var request=port.prepareRaw(staged.locator(),content,staged.mediaType(),staged.hash());
     try{
-      var pending=runs.raw(proof,staged.type(),authorize,()->{
+      var pending=runs.dispatchRaw(proof,staged.type(),authorize,()->{
         var current=catalog.get(staged.id());
         if(!staged.equals(current)){
           if("VERIFIED".equals(current.state()))return CompletableFuture.<Void>completedFuture(null);

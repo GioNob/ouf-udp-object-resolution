@@ -18,7 +18,10 @@ import org.springframework.web.server.ResponseStatusException;
 class CsvOwnerEffectTest {
   final String run=UUID.randomUUID().toString();
   final PublishedRuntimeConfiguration owner=mock(PublishedRuntimeConfiguration.class);
-  final CsvOwnerClient client=new CsvOwnerClient(owner);
+  final Clock clock=mock(Clock.class);
+  final long now=1770000000000L;
+  final CsvOwnerClient client=new CsvOwnerClient(owner,clock);
+  final ObjectNode lot=JSON.createObjectNode().put("ingestionRunId",run).put("lotId",UUID.randomUUID().toString());
   final LakeObjectStoragePort storage=mock(LakeObjectStoragePort.class);
   final LakeCatalogRepository catalog=mock(LakeCatalogRepository.class);
   final byte[] bytes={1,2};
@@ -44,19 +47,21 @@ class CsvOwnerEffectTest {
     when(sql.query(Boolean.class)).thenReturn(allowed);
     var head=mock(LotHead.class);
     var mapping=JSON.createObjectNode();
-    mapping.putObject("scope").put("typeCode","root");
+    lot.set("scope",mapping.putObject("scope").put("typeCode","root").put("tenant","tenant")
+        .put("sourceId","source").put("bundleRef","ref"));
     var projections=mapping.putArray("projections");
     projections.addObject().put("typeCode","root").put("step",0);
     projections.addObject().put("typeCode","child").put("step",1);
     when(head.csvInstalled("tenant","source","ref",null,null)).thenReturn(mapping);
-    var lot=UUID.randomUUID().toString();
+    when(clock.millis()).thenReturn(now);
     var pub=UUID.randomUUID().toString();
     when(owner.ownerRead(eq("lot-runs"),any())).thenAnswer(call->{
       var request=call.<ObjectNode>getArgument(1);
-      if(!request.path("operation").asText().equals("RAW"))throw PublicationAccessFailure.status(403,null,Instant.now());
+      if(!Set.of("RAW","PROMOTE").contains(request.path("operation").asText()))
+        throw PublicationAccessFailure.status(403,null,Instant.now());
       return JSON.writeValueAsBytes(request.deepCopy().put("contract","ouf.lot-run.v1").put("mode","CSV")
-          .put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+29000).put("publicationId",pub)
-          .put("lotId",lot).put("grantHash",hash("grant")).put("bundleRef","ref"));
+          .put("state","ACTIVE").put("validUntil",clock.millis()+29000).put("publicationId",pub)
+          .put("lotId",str(lot,"lotId")).put("grantHash",hash("grant")).put("bundleRef","ref"));
     });
     runs=new CsvRunAuthority(db,tx,head,client);
     proof=client.run("tenant","source",run,RAW);
@@ -130,7 +135,7 @@ class CsvOwnerEffectTest {
 
   @Test void denialDuringSqlRollsBackBeforeCommit(){
     assertThatThrownBy(()->runs.raw(proof,"root",()->{},()->{
-      assertThatThrownBy(()->client.run("tenant","source",run,PROMOTE)).isInstanceOf(PublicationAccessFailure.class);
+      assertThatThrownBy(()->client.run("tenant","source",run,OUTCOME)).isInstanceOf(PublicationAccessFailure.class);
       return true;
     })).isInstanceOf(ResponseStatusException.class);
   }
@@ -156,22 +161,102 @@ class CsvOwnerEffectTest {
     verify(storage,times(1)).prepareRaw(any(),any(),any(),any());
   }
 
-  @Test void transientPutThenAbsentHeadPausesAndReconcilesOriginalLocator(){
+  private void waitForConfirmation(Throwable failure){
+    assertThat(failure).isInstanceOfSatisfying(PublicationAccessFailure.class,f->{
+      var response=new CsvOwnerFailures().failure(f);
+      assertThat(response.getStatusCode().value()).isEqualTo(503);
+      assertThat(response.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+    });
+  }
+
+  @Test void expiryAtCommitRollsBackAndCanBeRenewed(){
+    waitForConfirmation(catchThrowable(()->runs.raw(proof,"root",()->{},()->{
+      when(clock.millis()).thenReturn(proof.until());
+      return true;
+    })));
+    var renewed=client.run("tenant","source",run,RAW);
+    assertThat(runs.raw(renewed,"root",()->{},()->true)).isTrue();
+    waitForConfirmation(catchThrowable(()->client.dispatch(proof,()->{},()->{throw new AssertionError();})));
+  }
+
+  @Test void promotionRenewsAcrossFullCacheCleanupButNeverAcrossDenial(){
+    var original=runs.promotion(lot,null);
+    assertThat(client.state(original)).isEqualTo(CsvOwnerClient.State.CURRENT);
+    String other=UUID.randomUUID().toString();
+    var evicted=client.run("tenant","source",other,PROMOTE);
+    for(int i=3;i<4096;i++)client.run("tenant","source",UUID.randomUUID().toString(),RAW);
+    waitForConfirmation(catchThrowable(()->client.run("tenant","source",UUID.randomUUID().toString(),RAW)));
+    when(clock.millis()).thenReturn(original.until());
+    assertThat(client.state(original)).isEqualTo(CsvOwnerClient.State.EXPIRED);
+    client.run("tenant","source",UUID.randomUUID().toString(),RAW);
+    assertThat(client.state(original)).isEqualTo(CsvOwnerClient.State.EVICTED);
+    assertThat(client.state(evicted)).isEqualTo(CsvOwnerClient.State.EVICTED);
+    assertThatThrownBy(()->client.run("tenant","source",other,OUTCOME)).isInstanceOf(PublicationAccessFailure.class);
+    assertThat(client.state(evicted)).isEqualTo(CsvOwnerClient.State.DENIED);
+    var renewed=runs.promotion(lot,original);
+    assertThat(client.state(renewed)).isEqualTo(CsvOwnerClient.State.CURRENT);
+    waitForConfirmation(catchThrowable(()->client.checkCurrent(original)));
+    assertThat(renewed.until()).isGreaterThan(original.until());
+    assertThatThrownBy(()->client.run("tenant","source",run,OUTCOME)).isInstanceOf(PublicationAccessFailure.class);
+    assertThat(runs.promotion(lot,null)).isNotSameAs(renewed);
+    assertThat(client.state(original)).isEqualTo(CsvOwnerClient.State.DENIED);
+    assertThat(client.state(renewed)).isEqualTo(CsvOwnerClient.State.DENIED);
+    for(var stale:List.of(original,renewed))
+      assertThatThrownBy(()->runs.promotion(lot,stale)).isInstanceOfSatisfying(ResponseStatusException.class,
+          e->assertThat(e.getStatusCode().value()).isEqualTo(403));
+  }
+
+  @Test void successfulPutOutlivingProofDoesNotAuthorizeAnotherRead(){
+    when(storage.prepareRaw(any(),any(),any(),any())).thenReturn(()->{
+      when(clock.millis()).thenReturn(proof.until());
+      return CompletableFuture.completedFuture(null);
+    });
+    waitForConfirmation(catchThrowable(()->lake.finishRaw(staged,bytes,runs,proof,()->{})));
+    verify(storage).head("saved");
+    verify(storage,never()).read(any());
+    verify(catalog,never()).transition(any(),anyLong(),any(),any(),any(),any(),any(),any());
+  }
+
+  @Test void denialDuringTransientPutWinsOverExpiryAndRetryAfter(){
+    when(storage.prepareRaw(any(),any(),any(),any())).thenReturn(()->{
+      when(clock.millis()).thenReturn(proof.until());
+      assertThatThrownBy(()->client.run("tenant","source",run,OUTCOME)).isInstanceOf(PublicationAccessFailure.class);
+      return CompletableFuture.failedFuture(PublicationAccessFailure.status(503,"7200",Instant.now()));
+    });
+    assertThatThrownBy(()->lake.finishRaw(staged,bytes,runs,proof,()->{})).isInstanceOfSatisfying(
+        ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(403));
+    verify(storage).head("saved");
+    verify(storage,never()).read(any());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void transientPutPausesAndReconcilesOriginalLocator(boolean expires){
     var failure=PublicationAccessFailure.status(503,"7200",Instant.now());
-    when(storage.prepareRaw(eq("saved"),any(),any(),any())).thenReturn(()->CompletableFuture.failedFuture(failure));
+    when(clock.millis()).thenReturn(proof.until()-1000);
+    assertThat(client.run("tenant","source",run,RAW)).isSameAs(proof);
+    when(storage.prepareRaw(eq("saved"),any(),any(),any())).thenReturn(()->{
+      if(expires)when(clock.millis()).thenReturn(proof.until()+1000);
+      return CompletableFuture.failedFuture(failure);
+    });
     assertThatThrownBy(()->lake.finishRaw(staged,bytes,runs,proof,()->{}))
         .isInstanceOfSatisfying(PublicationAccessFailure.class,f->{
           var response=new CsvOwnerFailures().failure(f);
+          assertThat(f.retryNotBefore()).isEqualTo(failure.retryNotBefore());
           assertThat(response.getStatusCode().value()).isEqualTo(503);
           assertThat(Long.parseLong(response.getHeaders().getFirst("Retry-After"))).isGreaterThan(7100);
         });
+    verify(storage).head("saved");
+    verify(storage,never()).read(any());
+    when(clock.millis()).thenReturn(now+7200000);
+    var next=client.run("tenant","source",run,RAW);
     when(storage.head("saved")).thenReturn(Optional.of(new LakeObjectStoragePort.StoredObject("saved",digest,2,true)));
     when(storage.read("saved")).thenReturn(bytes);
     var verified=mock(LakeCatalogRepository.LakeObject.class);
     when(verified.state()).thenReturn("VERIFIED");
     when(catalog.transition(eq(staged.id()),anyLong(),eq("STAGED"),eq("DURABLE"),any(),any(),any(),any()))
         .thenReturn(verified);
-    assertThat(lake.finishRaw(staged,bytes,runs,proof,()->{})).isSameAs(verified);
+    assertThat(lake.finishRaw(staged,bytes,runs,next,()->{})).isSameAs(verified);
     verify(storage,times(1)).prepareRaw(any(),any(),any(),any());
   }
 }

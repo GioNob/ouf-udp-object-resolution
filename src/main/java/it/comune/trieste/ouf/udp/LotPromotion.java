@@ -55,8 +55,9 @@ final class LotPromotion {
             where id=:id and state='READY' and fence=:f and due>clock_timestamp()
             """).param("id",claim.scope().id()).param("f",claim.fence()).update();
       }else stop(claim,relation.getMessage());
-    }catch(RuntimeException invalid){
-      stop(claim,"UDP_LOT_PROOF_FAILED");
+    }catch(RuntimeException failure){
+      if(LotDatabaseFailure.transientDatabase(failure))pause(claim,failure);
+      else stop(claim,"UDP_LOT_PROOF_FAILED");
     }
   }
 
@@ -158,7 +159,7 @@ final class LotPromotion {
       rawBytes=Math.addExact(rawBytes,raw.size());
       check(rawBytes<=67108864L);
       if(permission!=null){
-        if(System.currentTimeMillis()>=permission.until())permission=runs.promotion(event.get("lot"),permission);
+        if(runs.client.state(permission)!=CsvOwnerClient.State.CURRENT)permission=runs.promotion(event.get("lot"),permission);
         runs.client.checkCurrent(permission);
       }
       var record=permission==null?intake.lotRaw(raw):S3LakeObjectStorageAdapter.ownerStorage(()->intake.lotRaw(raw));
@@ -400,13 +401,14 @@ final class LotPromotion {
         .param("outcome",result.name()).param("urban",item.deleted()?null:item.urban().toString(),java.sql.Types.VARCHAR).update();
   }
 
-  static OffsetDateTime nextAttempt(int attempt,PublicationAccessFailure failure){
+  static OffsetDateTime nextAttempt(int attempt,RuntimeException failure){
     long base=new long[]{5,15,60,300,900}[Math.min(4,attempt-1)];
     var after=Instant.now().plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
-    if(failure.retryNotBefore()!=null && after.isBefore(failure.retryNotBefore()))after=failure.retryNotBefore();
+    if(failure instanceof PublicationAccessFailure remote && remote.retryNotBefore()!=null
+        && after.isBefore(remote.retryNotBefore()))after=remote.retryNotBefore();
     return after.atOffset(ZoneOffset.UTC);
   }
-  private void pause(Claim claim,PublicationAccessFailure failure){
+  private void pause(Claim claim,RuntimeException failure){
     db.sql("""
         update ouf_udp.lot_candidate set due=:due,retry_after=:due,
           state=case when attempts>=attempt_limit or :due>=deadline then 'HELD' else 'READY' end,

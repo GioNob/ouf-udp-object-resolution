@@ -182,6 +182,11 @@ class Qualification(unittest.TestCase):
         checksum = zlib.crc32(b"".join(owner.splitlines()))
         self.assertEqual(rows[50], f"51|{int.from_bytes(checksum.to_bytes(4, 'big'), 'big', signed=True)}")
         self.assertEqual(len(rows), len(list(db.glob("*/V*__*.sql"))))
+        verify = module["verify_candidate_history"]
+        verify("\n".join(rows), db)
+        for bad in (rows[:50] + rows[51:], rows[:50] + ["51|0"] + rows[51:], ["1|0"] + rows[1:]):
+            with self.assertRaisesRegex(RuntimeError, "migration history drift"):
+                verify("\n".join(bad), db)
 
     def test_matrix(self):
         self.assertEqual((ROOT / "docs/LOT_MATRIX.md").read_text(encoding="utf-8"), "\n".join(matrix()) + "\n")

@@ -138,8 +138,17 @@ final class LotIntake {
               select exists(select from ouf_udp.lot_attestation a join ouf_udp.lot_installation i using(attestation_ref)
                 where i.bundle_ref=:r and a.capabilities->'rowGroups'->> :n = :g)
               """).param("r",key.ref()).param("n",(int)at.ordinal()).param("g",at.group()).query(Boolean.class).single());
-          if(previous.isPresent() && previous.get().get("outcome")!=null)
-            check(at.ordinal()<read((String)previous.get().get("outcome")).path("rows").asLong());
+          if(previous.isPresent() && previous.get().get("outcome")!=null){
+            var closing=read((String)previous.get().get("outcome"));
+            check(at.ordinal()<closing.path("rows").asLong());
+            // After BLOCKED only reconcile RAW copies already pinned to this run.
+            // New RAW pins are excluded under this same source lock.
+            if(owner!=null && "BLOCKED".equals(str(closing,"status")) && !db.sql("""
+                select exists(select from ouf_udp.lot_owner_raw where tenant_id=:t and run_id=:run
+                  and lake_object_id=:raw)
+                """).param("t",key.tenant()).param("run",UUID.fromString(owner.key().run()))
+                .param("raw",verifiedRaw.id()).query(Boolean.class).single())throw LotHead.denied();
+          }
         }else{
           LotContract.report(bundle,body);
           LotOccurrence.verifyOutcome(bundle,LotOccurrence.installedGroups(db,key.ref()),body);
@@ -302,7 +311,13 @@ final class LotIntake {
           var manifest=db.sql("select item::text from ouf_udp.lot_delivery where candidate_id=:id")
               .param("id",key.id()).query(String.class).list().stream().map(LotContract::read)
               .sorted(Comparator.comparing(i->str(i,"handoffId"))).toList();
-          if(!hash(manifest).equals(str(event,"handoffsHash")))return refused(key,body);
+          if(!hash(manifest).equals(str(event,"handoffsHash"))){
+            // Never consume the last slot (or leave a replayable receipt) for a
+            // different manifest while reconciling an already blocked CSV lot.
+            if(csv && delivery && "BLOCKED".equals(str(event,"status")))
+              throw new ResponseStatusException(HttpStatus.CONFLICT);
+            return refused(key,body);
+          }
         }
         if("BLOCKED".equals(str(event,"status")) || expected>10000){
           hold(db,key.id(),expected>10000?"CAPACITY":"BLOCKED");

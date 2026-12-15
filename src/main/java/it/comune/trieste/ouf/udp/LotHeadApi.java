@@ -59,6 +59,8 @@ final class LotHeadApi {
       var response=ResponseEntity.status(denied.getStatusCode()).headers(denied.getHeaders()).cacheControl(CacheControl.noStore());
       if(denied.getStatusCode().value()==503)response.header(HttpHeaders.RETRY_AFTER,"5");
       return response.build();
+    }catch(RuntimeException failure){
+      return CsvOwnerFailures.database(failure);
     }
   }
 }

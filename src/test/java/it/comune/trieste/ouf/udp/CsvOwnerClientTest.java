@@ -62,7 +62,8 @@ class CsvOwnerClientTest {
       verify(gateway).ownerRead("lot-runs",JSON.createObjectNode().put("sourceId","roads").put("ingestionRunId",run).put("operation",op.name()));
     }
     when(clock.millis()).thenReturn(now+30000);
-    assertThatThrownBy(()->client.run("tenant","roads",run,RAW)).isInstanceOf(PublicationAccessFailure.class);
+    assertThatThrownBy(()->client.run("tenant","roads",run,RAW)).isInstanceOfSatisfying(PublicationAccessFailure.class,
+        e->assertThat(e.retryable()).isTrue());
     verify(gateway,times(5)).ownerRead(any(),any());
   }
 
@@ -93,10 +94,26 @@ class CsvOwnerClientTest {
     assertThatThrownBy(()->client.candidate(scope,hash("candidate"),hash("other"))).isInstanceOf(PublicationAccessFailure.class);
     assertThatThrownBy(()->client.candidate(scope.deepCopy().put("tenant","other"),hash("candidate"),hash("evidence")))
         .isInstanceOf(PublicationAccessFailure.class);
+    when(clock.millis()).thenReturn(now+5000);
+    assertThatThrownBy(()->client.candidate(scope,hash("candidate"),hash("evidence")))
+        .isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isTrue());
+  }
+
+  @Test void expiredReplyDoesNotCancelOtherOperationsButDenialFencesExpiredProofs(){
+    var raw=client.run("tenant","roads",run,RAW);
+    reply.put("validUntil",now);
+    assertThatThrownBy(()->client.run("tenant","roads",run,HANDOFF))
+        .isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isTrue());
+    assertThat(client.run("tenant","roads",run,RAW)).isSameAs(raw);
+    when(clock.millis()).thenReturn(raw.until());
+    assertThat(client.state(raw)).isEqualTo(CsvOwnerClient.State.EXPIRED);
+    doThrow(PublicationAccessFailure.status(403,null,Instant.now())).when(gateway).ownerRead(any(),any());
+    assertThatThrownBy(()->client.run("tenant","roads",run,PROMOTE)).isInstanceOf(PublicationAccessFailure.class);
+    assertThat(client.state(raw)).isEqualTo(CsvOwnerClient.State.DENIED);
   }
 
   @Test void a21ClosedResponseAndNoPositiveCacheOnFailure(){
-    for(var bad:List.of(reply.deepCopy().put("validUntil",now),reply.deepCopy().put("validUntil",now+30001),
+    for(var bad:List.of(reply.deepCopy().put("validUntil",0),reply.deepCopy().put("validUntil",now+30001),
         reply.deepCopy().put("validUntil","1770000000001"),reply.deepCopy().put("state","REVOKED"),
         reply.deepCopy().put("mode","API"),reply.deepCopy().put("grantHash","invalid"),
         reply.deepCopy().put("lotId",run),reply.deepCopy().put("publicationId","x"),reply.deepCopy().put("extra",1))){

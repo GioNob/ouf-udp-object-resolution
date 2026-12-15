@@ -215,10 +215,14 @@ final class LotHead {
       if(Boolean.TRUE.equals(state.get("denied")))throw denied();
       if(sequence==0 && visible==null){
         boolean pending=db.sql("""
-            select exists(select from ouf_udp.lot_candidate where partition_id=:p and state in ('READY','WAITING')
+            select exists(select from ouf_udp.lot_candidate c where partition_id=:p
+                and (state in ('READY','WAITING') or
+                  (:csv and state='HELD' and reason='BLOCKED' and bundle_ref=:r
+                   and outcome->>'status'='BLOCKED' and outcome->'lot'=lot and receipt is not null
+                   and not exists(select from ouf_udp.lot_conflict f where f.candidate_id=c.id)))
                 and (not :csv or (lot->>'sequenceNo'='1' and refused_hash is null)))
               and not exists(select from ouf_udp.lot_generation where partition_id=:p)
-            """).param("p",partition).param("csv",csv).query(Boolean.class).single();
+            """).param("p",partition).param("csv",csv).param("r",ref).query(Boolean.class).single();
         // CSV owners recheck the promoted base before each remaining handoff.
         if(csv && pending)return origin(proof);
         if(pending)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);

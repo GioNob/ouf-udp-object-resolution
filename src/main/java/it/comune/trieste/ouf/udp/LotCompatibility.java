@@ -350,7 +350,7 @@ final class LotCompatibility {
       if(owner){
         Runnable authorize=()->{
           auth.require(request,CHECK,source,null);
-          if(System.currentTimeMillis()>=validUntil)throw LotHead.denied();
+          ownerClient.checkExpiry(validUntil);
         };
         authorize.run();
         RuntimeIntakeAuthorization.beforeCommit(authorize);
@@ -478,9 +478,9 @@ final class LotCompatibility {
           && unsigned(mapping,"bundleHash").equals(row.get("bundle_hash")));
       install(mapping,read((String)row.get("attestations")),row,attempt);
     }catch(RuntimeException failure){
-      boolean retry=failure instanceof PublicationAccessFailure remote && remote.retryable();
-      var due=OffsetDateTime.now();
-      if(retry)due=LotPromotion.nextAttempt(attempt,(PublicationAccessFailure)failure);
+      boolean retry=failure instanceof PublicationAccessFailure remote
+          ?remote.retryable():LotDatabaseFailure.transientDatabase(failure);
+      var due=retry?LotPromotion.nextAttempt(attempt,failure):OffsetDateTime.now();
       db.sql("""
           update ouf_udp.lot_install_job j set due=:due,
             state=case when :retry and attempts<128 and :due<a.expires_at then 'READY' else 'HELD' end,

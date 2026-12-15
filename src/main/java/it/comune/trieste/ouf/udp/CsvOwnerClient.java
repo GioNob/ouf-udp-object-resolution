@@ -4,6 +4,7 @@ import static it.comune.trieste.ouf.udp.LotContract.*;
 import static it.comune.trieste.ouf.udp.LotCompatibility.exact;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.lang.ref.WeakReference;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -22,8 +23,11 @@ final class CsvOwnerClient {
   enum Operation { RAW, HANDOFF, OUTCOME, PROMOTE }
   record Key(String tenant,String source,String run,Operation operation){}
   private record Run(String tenant,String id){}
-  // Object identity is the generation. Never reuse a generation after eviction or denial.
+  enum State { CURRENT, EXPIRED, EVICTED, DENIED }
+  // A generation fences a run, not the lifetime of a cached answer.
   static final class Generation {
+    final Run scope;
+    Generation(Run scope){this.scope=scope;}
     final ReentrantLock fence=new ReentrantLock(true);
     final Map<Key,CompletableFuture<Proof>> reads=new HashMap<>(); // guarded by cache
     volatile boolean denied;
@@ -33,6 +37,9 @@ final class CsvOwnerClient {
   private final PublishedRuntimeConfiguration gateway;
   private final Clock clock;
   private final Map<Run,Generation> cache=new HashMap<>();
+  // After pruning, keep only the fence of a still referenced proof. The generation
+  // holds its own scope alive. Neither the key nor the value pins abandoned runs.
+  private final Map<Run,WeakReference<Generation>> evicted=new WeakHashMap<>();
   private int entries;
   @Autowired CsvOwnerClient(PublishedRuntimeConfiguration gateway){this(gateway,Clock.systemUTC());}
   CsvOwnerClient(PublishedRuntimeConfiguration gateway,Clock clock){
@@ -48,9 +55,14 @@ final class CsvOwnerClient {
   private long expiry(JsonNode answer){
     var until=answer.path("validUntil");
     long now=clock.millis();
-    if(!until.isIntegralNumber() || until.longValue()<=now || until.longValue()>now+30000)
+    if(!until.isIntegralNumber() || !until.canConvertToLong() || until.longValue()<=0 || until.longValue()>now+30000)
       throw PublicationAccessFailure.invalid();
+    checkExpiry(until.longValue());
     return until.longValue();
+  }
+
+  void checkExpiry(long until){
+    if(clock.millis()>=until)throw PublicationAccessFailure.network();
   }
 
   long candidate(JsonNode scope,String digest,String evidence){
@@ -100,7 +112,9 @@ final class CsvOwnerClient {
           generation=cache.get(scope);
         }
         if(generation==null){
-          generation=new Generation();
+          var old=evicted.remove(scope);
+          generation=old==null?null:old.get();
+          if(generation==null)generation=new Generation(scope);
           cache.put(scope,generation);
         }
         pending=new CompletableFuture<>();
@@ -114,7 +128,10 @@ final class CsvOwnerClient {
         synchronized(cache){
           if(cache.get(scope)==generation && generation.reads.remove(key,pending)){
             entries--;
-            if(generation.reads.isEmpty())cache.remove(scope);
+            if(generation.reads.isEmpty()){
+              cache.remove(scope);
+              evicted.put(generation.scope,new WeakReference<>(generation));
+            }
           }
         }
         pending.completeExceptionally(failure);
@@ -122,8 +139,11 @@ final class CsvOwnerClient {
     }
     try{
       var proof=pending.get(11,TimeUnit.SECONDS);
-      if(!current(proof))throw PublicationAccessFailure.invalid();
-      return proof;
+      return switch(state(proof)){
+        case DENIED -> throw PublicationAccessFailure.invalid();
+        case EXPIRED,EVICTED -> throw PublicationAccessFailure.network();
+        case CURRENT -> proof;
+      };
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();
       throw PublicationAccessFailure.invalid();
@@ -140,15 +160,26 @@ final class CsvOwnerClient {
       generation.reads.values().removeIf(this::expired);
       entries+=generation.reads.size();
     }
-    cache.values().removeIf(g->g.reads.isEmpty());
+    cache.values().removeIf(g->{
+      if(!g.reads.isEmpty())return false;
+      evicted.put(g.scope,new WeakReference<>(g));
+      return true;
+    });
   }
 
   private void deny(Run scope,PublicationAccessFailure failure){
     // Even a late negative answer fences the generation current at its arrival.
     for(;;){
       Generation generation;
-      synchronized(cache){generation=cache.get(scope);}
-      if(generation==null)return;
+      synchronized(cache){
+        generation=cache.get(scope);
+        if(generation==null){
+          var old=evicted.remove(scope);
+          var retired=old==null?null:old.get();
+          if(retired!=null)retired.denied=true;
+          return;
+        }
+      }
       generation.fence.lock();
       try{
         synchronized(cache){
@@ -163,12 +194,26 @@ final class CsvOwnerClient {
     }
   }
 
-  private boolean current(Proof proof){
-    return !proof.generation().denied && clock.millis()<proof.until();
+  State state(Proof proof){
+    synchronized(cache){
+      var generation=proof.generation();
+      if(generation.denied)return State.DENIED;
+      var entry=generation.reads.get(proof.key());
+      if(entry==null || entry.getNow(null)!=proof)return State.EVICTED;
+      return clock.millis()>=proof.until()?State.EXPIRED:State.CURRENT;
+    }
   }
 
   void checkCurrent(Proof proof){
-    if(!current(proof))throw LotHead.denied();
+    checkCurrent(proof,null);
+  }
+
+  void checkCurrent(Proof proof,PublicationAccessFailure pending){
+    switch(state(proof)){
+      case DENIED -> throw LotHead.denied();
+      case EXPIRED,EVICTED -> throw pending!=null?pending:PublicationAccessFailure.network();
+      case CURRENT -> {}
+    }
   }
 
   // The only non-transactional mutation is dispatch. Never wait for its response here.

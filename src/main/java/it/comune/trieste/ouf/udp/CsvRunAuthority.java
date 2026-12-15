@@ -38,15 +38,26 @@ final class CsvRunAuthority {
   }
 
   <T> T raw(Proof proof,String type,Runnable authorize,Supplier<T> effect){
+    return raw(proof,type,authorize,effect,true);
+  }
+
+  // Dispatch uses an already committed pin and performs no local writes. Fence
+  // start() itself. A later expiry must not hide the in-flight response at commit.
+  <T> T dispatchRaw(Proof proof,String type,Runnable authorize,Supplier<T> dispatch){
+    return raw(proof,type,authorize,dispatch,false);
+  }
+
+  private <T> T raw(Proof proof,String type,Runnable authorize,Supplier<T> effect,boolean write){
     var key=proof.key();
     if(key.operation()!=Operation.RAW)throw LotHead.denied();
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
-      client.protectCommit(proof,authorize);
+      if(write)client.protectCommit(proof,authorize);
+      else client.checkCurrent(proof);
       authorize.run();
       var installed=head.csvInstalled(key.tenant(),key.source(),proof.ref(),null,null);
       if(!index(installed.get("projections"),"typeCode").containsKey(type))throw LotHead.denied();
-      bind(proof,str(installed.get("scope"),"typeCode"),true);
+      bind(proof,str(installed.get("scope"),"typeCode"),write);
       authorize.run();
       client.checkCurrent(proof);
       return effect.get();
@@ -56,9 +67,12 @@ final class CsvRunAuthority {
   // Scheduled promotion has no inbound servlet identity. Its own live grant and the
   // installed publication are rechecked even when preparation outlives the short TTL.
   Proof promotion(JsonNode lot,Proof previous){
-    if(previous!=null && previous.generation().denied)throw LotHead.denied();
+    if(previous!=null && client.state(previous)==State.DENIED)throw LotHead.denied();
     var next=confirm(lot,Operation.PROMOTE,()->{});
-    if(previous!=null && previous.generation()!=next.generation())throw LotHead.denied();
+    if(previous!=null && previous.generation()!=next.generation()){
+      if(client.state(previous)==State.DENIED)throw LotHead.denied();
+      throw PublicationAccessFailure.network();
+    }
     return next;
   }
 
@@ -103,10 +117,13 @@ final class CsvRunAuthority {
         insert into ouf_udp.lot_owner_run(tenant_id,run_id,source_id,type_code,bundle_ref,publication_id,lot_id,grant_hash)
         values(:t,:run,:s,:type,:r,:pub,:lot,:grant) on conflict do nothing
         """,proof,type).update();
+    // A cached RAW permission cannot reopen acquisition once the outcome is local.
     if(!params("""
         select exists(select from ouf_udp.lot_owner_run where tenant_id=:t and run_id=:run and source_id=:s
-          and type_code=:type and bundle_ref=:r and publication_id=:pub and lot_id=:lot and grant_hash=:grant)
-        """,proof,type).query(Boolean.class).single())throw LotHead.denied();
+          and type_code=:type and bundle_ref=:r and publication_id=:pub and lot_id=:lot and grant_hash=:grant
+          and (not :raw or not exists(select from ouf_udp.lot_candidate c where c.bundle_ref=:r
+            and c.lot->>'ingestionRunId'=cast(:run as text) and c.outcome is not null)))
+        """,proof,type).param("raw",k.operation()==Operation.RAW).query(Boolean.class).single())throw LotHead.denied();
     client.checkCurrent(proof);
   }
 

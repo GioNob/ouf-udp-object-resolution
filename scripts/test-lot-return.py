@@ -28,6 +28,10 @@ def migration_history(db):
     return [rows[n] for n in sorted(rows)]
 
 
+def verify_candidate_history(history, db):
+    require(history.splitlines() == migration_history(db), "migration history drift")
+
+
 def docker(*args):
     result = subprocess.run(["docker", *args], capture_output=True, timeout=180, text=True)
     require(result.returncode == 0, "docker " + args[0] + " failed")
@@ -113,7 +117,7 @@ def main():
     run(candidate, "candidate", "candidateProfile",
         ["read", "write", "retry", "v2Ack", "visible", "withdrawn", "admissionStopped", "drained", "denied"])
     expanded, written = history(), v1()
-    require(expanded.splitlines() == expected, "migration history drift")
+    verify_candidate_history(expanded, db)
     require(written > initial and denied(), "candidate not isolated")
     require(query("select exists(select from ouf_udp.lot_v62 where applies) "
                   "and exists(select from ouf_udp.lot_install_job where state='INSTALLED')") == "t",
