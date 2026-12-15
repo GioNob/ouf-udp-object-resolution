@@ -155,9 +155,19 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
         owner.require(route.capability, new ResourceContext("capability", null, tenant, null, Map.of()));
       }
     }catch(Exception e){res.sendError(403,"INVALID_UDP_SEARCH_RECEIPT_OR_POLICY");return;}
+    if(route==Route.SEARCH)wrapped.setAttribute(VERIFIED_BODY,body);
     wrapped.setAttribute(VERIFIED_RECEIPT, route.path);
     chain.doFilter(wrapped,res);
   }
+  private static final String VERIFIED_BODY=ObjectSearchReceiptFilter.class.getName()+".body";
+
+  static boolean matchesCsvBody(HttpServletRequest request,JsonNode parsed){
+    if(!(request.getAttribute(VERIFIED_BODY) instanceof byte[] bytes)
+        || java.util.Collections.list(request.getHeaders(HEADER)).size()!=1)return false;
+    try{return LotContract.decode(bytes).equals(parsed);}
+    catch(IllegalArgumentException malformed){return false;}
+  }
+
   static void requireVerifiedReceipt(HttpServletRequest request,String path){
     if(!path.equals(request.getAttribute(VERIFIED_RECEIPT)))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_VERIFIED_RECEIPT_REQUIRED");

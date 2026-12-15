@@ -10,8 +10,11 @@ paths:
           responses: {'200': {description: Authorized object page, content: {application/json: {schema: {$ref: '#/components/schemas/ObjectSearchPage'}}}}}}
   /api/udp/v1/objects/search:
     post: {operationId: searchObjectsMediated, x-ouf-capability: urban.object.search, x-ouf-mcp-eligible: true,
-           requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ObjectSearchQuery'}}}},
-           responses: {'200': {description: Authorized object page, content: {application/json: {schema: {$ref: '#/components/schemas/ObjectSearchPage'}}}}}}
+           requestBody: {required: true, content: {application/json: {schema: {oneOf: [
+             {$ref: '#/components/schemas/ObjectSearchQuery'}, {$ref: '#/components/schemas/CsvGenerationQuery'}]}}}},
+           responses: {'200': {description: Authorized page or aggregate CSV receipt, content: {application/json: {schema: {oneOf: [
+             {$ref: '#/components/schemas/ObjectSearchPage'}, {$ref: '#/components/schemas/CsvGenerationReceipt'}]}}}},
+                       '404': {description: No single readable current CSV generation}}}
   /api/udp/v1/operations/acquisition:
     post: {operationId: readAcquisitionEvidence, x-ouf-capability: urban.acquisition.read, x-ouf-max-page-size: 100, x-ouf-mcp-eligible: true,
            requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AcquisitionEvidenceQuery'}}}},
@@ -57,6 +60,28 @@ components:
       else:
         properties:
           pollAfterSeconds: false
+    CsvGenerationQuery:
+      description: Requires deferred visibility. The type code selects record roots and the practice is the onboarding version.
+      type: object
+      additionalProperties: false
+      required: [sourceId, canonicalType, publicationRef, practiceRef, limit]
+      properties:
+        sourceId: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'}
+        canonicalType: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'}
+        publicationRef: {type: string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]*:[A-Za-z0-9][A-Za-z0-9_.-]*:sha256:[0-9a-f]{64}$'}
+        practiceRef: {type: string, format: uuid}
+        limit: {type: integer, const: 1}
+    CsvGenerationReceipt:
+      type: object
+      additionalProperties: false
+      required: [publicationRef, lotId, sequenceNo, visibleHash, count, state]
+      properties:
+        publicationRef: {type: string}
+        lotId: {type: string, format: uuid}
+        sequenceNo: {type: integer, minimum: 1}
+        visibleHash: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        count: {type: integer, minimum: 1, description: Authorized record roots with a readable property}
+        state: {const: VISIBLE}
     ObjectSearchQuery:
       type: object
       additionalProperties: false

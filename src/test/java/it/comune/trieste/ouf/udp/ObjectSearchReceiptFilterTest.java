@@ -14,6 +14,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 class ObjectSearchReceiptFilterTest {
   @TempDir Path dir;
@@ -53,6 +59,103 @@ class ObjectSearchReceiptFilterTest {
     var forwarded=chain.getRequest() instanceof jakarta.servlet.http.HttpServletRequest r?r:null;
     return new Run(res.getStatus(),forwarded==null?null:forwarded.getUserPrincipal(),forwarded==null?null:new String(forwarded.getInputStream().readAllBytes(),StandardCharsets.UTF_8),forwarded==null?null:(String)forwarded.getAttribute("ouf.correlationId"));
   }
+  @Test void csvVariantRequiresVerifiedHumanReceiptExactBodyAndEnabledSwitch() throws Exception {
+    var bundle=LotContractTest.vector("esempi/bundle-liste");
+    var body=json.createObjectNode().put("limit",1);
+    body.set("canonicalType",bundle.at("/scope/typeCode"));
+    body.set("sourceId",bundle.at("/scope/sourceId"));
+    body.set("publicationRef",bundle.at("/scope/bundleRef"));
+    body.set("practiceRef",bundle.get("onboardingVersionId"));
+    byte[] bytes=json.writeValueAsBytes(body);
+    var req=new MockHttpServletRequest("POST",ObjectSearchReceiptFilter.PATH);
+    req.setContent(bytes);
+    req.addHeader(ObjectSearchReceiptFilter.HEADER,signed(payload(bytes)));
+    TestAuthorization.bind(req,"human-a","HUMAN",Set.of("urban.object.search"));
+    var chain=new MockFilterChain();
+    new ObjectSearchReceiptFilter(environment(),Clock.fixed(Instant.ofEpochSecond(1001),ZoneOffset.UTC))
+        .doFilter(req,new MockHttpServletResponse(),chain);
+    var verified=(jakarta.servlet.http.HttpServletRequest)chain.getRequest();
+    var service=org.mockito.Mockito.mock(GovernedServingService.class);
+    var api=new ServingApi(service);
+    assertThatThrownBy(()->api.searchPost(body,verified)).isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+    org.springframework.test.util.ReflectionTestUtils.setField(api,"deferred",true);
+    for(var bad:List.of(body.deepCopy().put("cursor","extra"),body.deepCopy().put("type","mix"),
+        body.deepCopy().put("limit",2),body.deepCopy().put("limit",1.5),body.deepCopy().put("practiceRef","unknown"),
+        body.deepCopy().retain("sourceId","canonicalType","publicationRef","limit"))){
+      assertThatThrownBy(()->api.searchPost(bad,verified)).isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+    }
+    org.mockito.Mockito.verifyNoInteractions(service);
+    api.searchPost(body,verified);
+    org.mockito.Mockito.verify(service).csvReceipt(org.mockito.Mockito.eq(body),org.mockito.Mockito.argThat(
+        auth->"HUMAN".equals(auth.principalType()) && "tenant-a".equals(auth.tenantId())));
+    assertThat(run(payload(bytes),"{}".getBytes(StandardCharsets.UTF_8),null).status()).isEqualTo(403);
+  }
+
+  @Test void verifiedHttpSearchReturnsOnlyTheCurrentAggregate() throws Exception {
+    var bundle=LotContractTest.vector("esempi/bundle-liste");
+    var selector=json.createObjectNode().put("limit",1);
+    selector.set("canonicalType",bundle.at("/scope/typeCode"));
+    selector.set("sourceId",bundle.at("/scope/sourceId"));
+    selector.set("publicationRef",bundle.at("/scope/bundleRef"));
+    selector.set("practiceRef",bundle.get("onboardingVersionId"));
+    var db=mock(JdbcClient.class);
+    var statement=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    when(db.sql(anyString())).thenReturn(statement);
+    var mapped=mock(JdbcClient.MappedQuerySpec.class);
+    var rs=mock(java.sql.ResultSet.class);
+    String lot=UUID.randomUUID().toString(),visible=LotContract.hash("visible");
+    when(rs.getString(1)).thenReturn(lot);
+    when(rs.getLong(2)).thenReturn(2L);
+    when(rs.getString(3)).thenReturn(visible);
+    when(rs.getInt(4)).thenReturn(1);
+    when(statement.query(any(RowMapper.class))).thenAnswer(call->{
+      RowMapper<?> mapper=call.getArgument(0);
+      var generation=mapper.mapRow(rs,0);
+      when(mapped.list()).thenReturn(List.of(generation));
+      return mapped;
+    });
+    var rows=mock(JdbcClient.ResultQuerySpec.class);
+    when(statement.query()).thenReturn(rows);
+    when(rows.listOfRows()).thenReturn(List.of(Map.of(
+        "urban_object_id",UUID.randomUUID(),"current_revision_id",UUID.randomUUID(),"canonical_type","urn:root",
+        "_policy_source",selector.get("sourceId").asText(),"_policy_job",UUID.randomUUID(),
+        "lot_body","{\"labels\":[{\"labelId\":\"OPEN\"}],\"properties\":{\"urn:title\":\"private value\"}}")));
+    var service=new GovernedServingService(db,json,null);
+    ReflectionTestUtils.setField(service,"lots",new LotServing(db));
+    var api=new ServingApi(service);
+    ReflectionTestUtils.setField(api,"deferred",true);
+    var filter=new ObjectSearchReceiptFilter(environment(),Clock.fixed(Instant.ofEpochSecond(1001),ZoneOffset.UTC));
+    var mvc=MockMvcBuilders.standaloneSetup(api).addFilters(filter).build();
+    var bytes=json.writeValueAsBytes(selector);
+    var response=mvc.perform(post(ObjectSearchReceiptFilter.PATH).contentType("application/json").content(bytes)
+        .header(ObjectSearchReceiptFilter.HEADER,signed(payload(bytes))).with(request->{
+          TestAuthorization.bind(request,"human-a","HUMAN",Set.of("urban.object.search"));
+          return request;
+        })).andReturn().getResponse();
+    assertThat(response.getStatus()).isEqualTo(200);
+    assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store");
+    var expected=json.createObjectNode().put("lotId",lot).put("sequenceNo",2).put("count",1)
+        .put("state","VISIBLE").put("visibleHash",visible);
+    expected.set("publicationRef",selector.get("publicationRef"));
+    assertThat(json.readTree(response.getContentAsByteArray())).isEqualTo(expected);
+    verify(mapped,times(2)).list();
+    // A concurrent promotion between the two SELECTs invalidates the first receipt.
+    String next=UUID.randomUUID().toString(),nextHash=LotContract.hash("successor");
+    when(rs.getString(1)).thenReturn(lot,next);
+    when(rs.getLong(2)).thenReturn(2L,3L);
+    when(rs.getString(3)).thenReturn(visible,nextHash);
+    for(int status:List.of(404,200)){
+      var reply=mvc.perform(post(ObjectSearchReceiptFilter.PATH).contentType("application/json").content(bytes)
+          .header(ObjectSearchReceiptFilter.HEADER,signed(payload(bytes))).with(request->{
+            TestAuthorization.bind(request,"human-a","HUMAN",Set.of("urban.object.search"));
+            return request;
+          })).andReturn().getResponse();
+      assertThat(reply.getStatus()).isEqualTo(status);
+      if(status==200)assertThat(json.readTree(reply.getContentAsByteArray()))
+          .isEqualTo(expected.put("lotId",next).put("sequenceNo",3).put("visibleHash",nextHash));
+    }
+  }
+
   @Test void validReceiptCreatesPrincipalOnlyAfterOwnerAdmission()throws Exception{
     byte[] body="{\"type\":\"ouf:Asset\"}".getBytes(StandardCharsets.UTF_8);
     Run result=run(payload(body),body,null);

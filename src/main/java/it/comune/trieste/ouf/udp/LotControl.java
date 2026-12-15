@@ -329,7 +329,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     if("CSV".equals(b.at("/source/mode").asText())){
       e.shape("candidate","asset");
       var asset=e.body().get("asset");
-      LotOccurrence.verifyAsset(candidate,asset);
+      check(asset.equals(candidate.get("asset")));
       db.sql("""
           insert into ouf_udp.lot_asset(attestation_ref,file_hash,unit_hash,row_hashes)
           values(:id,:h,:unit,cast(:rows as jsonb))

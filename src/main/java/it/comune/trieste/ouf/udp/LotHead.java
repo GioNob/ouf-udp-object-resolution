@@ -80,13 +80,39 @@ final class LotHead {
     }
   }
 
-  // Call with the source lock held. The same proof is used for installed, Q and publication.
+  // The immutable install request distinguishes CSV even before the worker commits.
+  static boolean isCsv(JdbcClient db,String tenant,String source,String ref){
+    return db.sql("""
+        select exists(select from ouf_udp.lot_attestation a
+          join ouf_udp.lot_install_request r using(attestation_ref)
+          where a.tenant_id=:t and a.source_id=:s and a.bundle_ref=:r and r.mapping#>>'{source,mode}'='CSV')
+        """).param("t",tenant).param("s",source).param("r",ref).query(Boolean.class).single();
+  }
+
+  // Call with the source lock held. Neither lookup claims or advances a job.
   JsonNode installed(String tenant,String source,String ref,UUID attestation,String digest){
     if(!enabled() || !auth.periodicTenant(tenant))throw denied();
+    return proof(tenant,source,ref,attestation,digest,false,null,false);
+  }
+
+  JsonNode csvInstalled(String tenant,String source,String ref,UUID attestation,String digest){
+    if(!auth.periodicTenant(tenant))throw denied();
+    return proof(tenant,source,ref,attestation,digest,true,null,false);
+  }
+
+  // Only for the promoted, pointer-selected base of a different CSV bundle.
+  JsonNode csvPredecessor(String tenant,String source,String ref){
+    if(!auth.periodicTenant(tenant))throw denied();
+    return proof(tenant,source,ref,null,null,true,null,true);
+  }
+
+  private JsonNode proof(String tenant,String source,String ref,UUID attestation,String digest,boolean csv,
+                         JsonNode headScope,boolean historical){
     var jobs=db.sql("""
         select j.state,r.mapping::text as mapping from ouf_udp.lot_attestation a
         join ouf_udp.lot_install_job j using(attestation_ref)
         join ouf_udp.lot_install_request r using(attestation_ref)
+        left join ouf_udp.lot_installation prior on prior.attestation_ref=a.attestation_ref and prior.bundle_ref=a.bundle_ref
         where a.tenant_id=:t and a.source_id=:s and a.bundle_ref=:r
           and (cast(:id as uuid) is null or a.attestation_ref=:id)
           and (cast(:h as text) is null or a.candidate_hash=:h)
@@ -94,18 +120,26 @@ final class LotHead {
           and r.mapping#>>'{scope,tenant}'=:t and r.mapping#>>'{scope,sourceId}'=:s
           and r.mapping#>>'{scope,bundleRef}'=:r and r.mapping->>'bundleHash'=a.bundle_hash
           and r.mapping->>'configurationHash'=a.configuration_hash and r.mapping->>'configRevision'=a.config_revision::text
-          and r.mapping#>>'{source,mode}'='SCHEMA' and r.mapping#>>'{model,contract}'='ouf.row-model.v2'
+          and r.mapping#>>'{model,contract}'='ouf.row-model.v2'
           and r.mapping->>'changeRepresentationProfile'='FULL_SNAPSHOT'
-          and a.capabilities->'periodicApi'='true'::jsonb
           and a.capabilities->'contracts'=cast(:contracts as jsonb)
-          and a.capabilities->>'periodicPartitionKey'=:key
-          and a.expires_at>clock_timestamp()
+          and ((not :csv and r.mapping#>>'{source,mode}'='SCHEMA'
+                and a.capabilities->'periodicApi'='true'::jsonb and a.capabilities->>'periodicPartitionKey'=:key)
+            or (:csv and r.mapping#>>'{source,mode}'='CSV'
+                and a.capabilities->'periodicApi' is null
+                and r.mapping->>'onboardingVersionId'=a.capabilities->>'onboardingVersionId'
+                and jsonb_array_length(a.capabilities->'rowGroups')::text=a.capabilities->>'rowCount'
+                and jsonb_typeof(a.capabilities->'csvColumns')='object'
+                and exists(select from ouf_udp.lot_asset x where x.attestation_ref=a.attestation_ref
+                  and x.file_hash=a.capabilities->>'fileHash' and x.unit_hash=a.capabilities->>'unitHash'
+                  and jsonb_array_length(x.row_hashes)::text=a.capabilities->>'rowCount')))
+          and a.expires_at>case when :historical then prior.installed_at else clock_timestamp() end
           and jsonb_array_length(r.attestations)=2
           and exists(select from jsonb_array_elements(r.attestations) x
               where x->>'consumer'='INGESTION_RUNTIME' and x->>'attestationRef'='ingestion:'||substring(a.candidate_hash from 8)
                 and x->'compatible'='true'::jsonb and x->>'bundleHash'=a.bundle_hash
                 and x->>'configurationHash'=a.configuration_hash and x->>'configRevision'=a.config_revision::text
-                and (x->>'expiresAt')::timestamptz>clock_timestamp())
+                and (x->>'expiresAt')::timestamptz>case when :historical then prior.installed_at else clock_timestamp() end)
           and exists(select from jsonb_array_elements(r.attestations) x
               where x->>'consumer'='UDP' and x->>'attestationRef'=a.attestation_ref::text
                 and x->'compatible'='true'::jsonb and x->>'bundleHash'=a.bundle_hash
@@ -120,7 +154,7 @@ final class LotHead {
               where p.tenant_id=:t and p.source_id=:s and p.bundle_ref=:r and p.bundle=r.mapping
                 and p.outcome_contract='ouf.lot-outcome.v1' and i.attestation_ref=a.attestation_ref
                 and i.ingestion_attestation='ingestion:'||substring(a.candidate_hash from 8)))
-            or (j.state='READY' and cast(:id as uuid) is not null
+            or (j.state='READY' and (cast(:id as uuid) is not null or :csvHead)
               and (j.reason is null or j.reason='PUBLICATION_UNAVAILABLE')
               and (j.attempts<128 or (j.attempts=128 and j.due>clock_timestamp()))
               and exists(select from ouf_udp.lot_control_ready ok where ok.attestation_ref=a.attestation_ref)
@@ -136,34 +170,39 @@ final class LotHead {
                     where leaf#>>'{target,propertyIri}'=d.property_iri)))
           )
         """).param("t",tenant).param("s",source).param("r",ref).param("key",partitionKey)
-        .param("contracts",JSON.valueToTree(LotCompatibility.CONTRACTS).toString())
+        .param("historical",historical).param("csvHead",headScope!=null)
+        .param("csv",csv).param("contracts",JSON.valueToTree(LotCompatibility.CONTRACTS).toString())
         .param("id",attestation,java.sql.Types.OTHER).param("h",digest,java.sql.Types.VARCHAR)
         .query().listOfRows();
     if(jobs.size()!=1)throw denied();
     var job=jobs.getFirst();
+    var mapping=LotContract.read((String)job.get("mapping"));
+    if(headScope!=null && !headScope.equals(mapping.get("scope")))throw denied();
     if("READY".equals(job.get("state")))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
-    return LotContract.read((String)job.get("mapping"));
+    return mapping;
   }
 
   ObjectNode readHead(JsonNode query){
     var scope=query.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId"),ref=str(scope,"bundleRef");
-    if(!partitionKey.equals(str(query,"partitionKey")))throw denied();
+    String requested=str(query,"partitionKey");
     String partition=LotIntake.Scope.partition(query);
     return tx.execute(status->{
       // Also fences the absent partition against first intake. The partition row lock
       // fences the present pointer against promotion, even across bundle versions.
       ApiQuarantineService.lockSource(db,tenant,source);
-      var pinned=installed(tenant,source,ref,null,null);
+      boolean csv=isCsv(db,tenant,source,ref);
+      if(!csv && !partitionKey.equals(requested))throw denied();
+      if(csv && !auth.periodicTenant(tenant))throw denied();
+      var pinned=csv?proof(tenant,source,ref,null,null,true,scope,false):installed(tenant,source,ref,null,null);
       if(!scope.equals(pinned.get("scope")))throw denied();
       var pointer=db.sql("select seq,visible_hash,denied from ouf_udp.lot_partition where id=:p for update")
           .param("p",partition).query().listOfRows();
       ObjectNode proof=query.deepCopy();
       if(pointer.isEmpty()){
         // A differently keyed native lot for this vertical is evidence against a fresh origin.
-        if(hasHistory(scope))throw denied();
-        return proof.put("sequenceNo",0).putNull("lotId").putNull("ingestionRunId")
-            .putNull("outcomeHash").putNull("visibleHash");
+        if(!csv && hasHistory(scope))throw denied();
+        return origin(proof);
       }
       if(pointer.size()!=1)throw denied();
       var state=pointer.getFirst();
@@ -172,9 +211,12 @@ final class LotHead {
       if(Boolean.TRUE.equals(state.get("denied")))throw denied();
       if(sequence==0 && visible==null){
         boolean pending=db.sql("""
-            select exists(select from ouf_udp.lot_candidate where partition_id=:p and state in ('READY','WAITING'))
+            select exists(select from ouf_udp.lot_candidate where partition_id=:p and state in ('READY','WAITING')
+                and (not :csv or (lot->>'sequenceNo'='1' and refused_hash is null)))
               and not exists(select from ouf_udp.lot_generation where partition_id=:p)
-            """).param("p",partition).query(Boolean.class).single();
+            """).param("p",partition).param("csv",csv).query(Boolean.class).single();
+        // CSV owners recheck the promoted base before each remaining handoff.
+        if(csv && pending)return origin(proof);
         if(pending)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         throw denied();
       }
@@ -189,7 +231,8 @@ final class LotHead {
       if(current.size()!=1)throw denied();
       var row=current.getFirst();
       String currentRef=(String)row.get("bundle_ref");
-      var currentPin=ref.equals(currentRef)?pinned:installed(tenant,source,currentRef,null,null);
+      var currentPin=ref.equals(currentRef)?pinned:
+          csv?csvPredecessor(tenant,source,currentRef):installed(tenant,source,currentRef,null,null);
       try{
         var lot=LotContract.read((String)row.get("lot"));
         var outcome=LotContract.read((String)row.get("outcome"));
@@ -210,6 +253,11 @@ final class LotHead {
         throw denied();
       }
     });
+  }
+
+  private static ObjectNode origin(ObjectNode proof){
+    return proof.put("sequenceNo",0).putNull("lotId").putNull("ingestionRunId")
+        .putNull("outcomeHash").putNull("visibleHash");
   }
 
   static ResponseStatusException denied(){return new ResponseStatusException(HttpStatus.FORBIDDEN);}

@@ -33,7 +33,9 @@ class LotRuntimeTest {
     r.add("ouf.udp.lake.tenant-id",()->TENANT);
   }
   @TestConfiguration static class Config {
-    @Bean HandoffLakeCommitRuntimeTest.Storage storage(){return new HandoffLakeCommitRuntimeTest.Storage();}
+    // Both lot contexts reuse VERIFIED locators in the same PostgreSQL catalog.
+    private static final HandoffLakeCommitRuntimeTest.Storage LOT_STORAGE=new HandoffLakeCommitRuntimeTest.Storage();
+    @Bean HandoffLakeCommitRuntimeTest.Storage storage(){return LOT_STORAGE;}
   }
   @Autowired JdbcClient db;
   @Autowired ApiQuarantineService quarantine;

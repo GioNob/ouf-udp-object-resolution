@@ -22,8 +22,11 @@ scope `ouf.udp.mapping.check`. La risposta 200 contiene solo `consumer` (UDP),
 l'installazione. La ripetizione del candidato restituisce la stessa attestazione.
 Il riferimento già usato con un altro digest viene respinto.
 
-Il preflight riceve `{publication,mapping,evidence}` come in
-`RowPublication.candidate`. `publication` contiene direttamente il documento
+Il preflight API riceve `{publication,mapping,evidence}`. Per CSV il candidato
+include anche `asset` con `fileHash`, `unitProfileRef`, `rowHashes` e
+`rowGroups`. La prova fa parte dell'impronta del candidato. La copia
+esterna di `asset` in INSTALL deve coincidere con quella del CHECK.
+`publication` contiene direttamente il documento
 nativo con checksum e `extractionProfile.projection`. `mapping` contiene il
 bundle. `evidence` contiene `contracts`, `scope`, `bundleHash`,
 `onboardingVersionId`, `configRevision`, `configurationHash`, `generation`,
@@ -68,6 +71,10 @@ non riapre un pin ritirato. Nessun produttore viene configurato dalla migrazione
   la ricevuta e un indice univoco sul digest per tenant e fonte. Il riuso
   divergente è conflitto.
 * `POST /api/internal/v1/udp/lot-outcomes` richiede `ouf.udp.lot-outcome.write`.
+  Per CSV serve un solo `Idempotency-Key` uguale a `outcomeHash`, verificato
+  prima di registrare conflitti. Per COMPLETE gli ordinali coprono tutto il
+  file. Per BLOCKED si verificano gruppi e conteggi del solo prefisso letto
+  e si isola il lotto senza promuoverlo.
   La ricevuta 200 vale anche se mancano consegne. Un conflitto restituisce 409.
 * Il feed esistente espone le conclusioni API tramite la stessa sequenza
   delle posizioni. Il GET storico per ID `api:` recupera separatamente
@@ -82,6 +89,34 @@ worker, il manifesto congelato, la base, la sequenza e le cancellazioni.
 Generazione, indici, archi e conclusioni vengono scritti in un solo commit.
 I lettori HUMAN usano `lot_current` e `lot_visible_object`. La ricerca mediata
 della chat non riceve istanze del nuovo ramo.
+
+### Verifica della generazione CSV
+
+Lo stato READY di un'installazione in corso con assensi validi e ambito
+esatto dà 503 con `Retry-After` sulla testa. I dinieghi restano 403.
+Se cambia il bundle, le attestazioni tecniche del predecessore devono
+essere valide all'istante della sua installazione. Si verificano ancora
+gli assensi in vigore, i ritiri, la custodia e la generazione corrente.
+Per il successore servono attestazioni valide al momento dell'effetto.
+
+Con visibilità differita abilitata, la variante CSV di `urban.object.search` su
+`POST /api/udp/v1/objects/search` richiede la ricevuta Gateway legata al corpo
+originale e una delega HUMAN. I cinque campi obbligatori sono `sourceId`,
+`canonicalType` (typeCode della radice), `publicationRef` (bundleRef),
+`practiceRef` (onboardingVersionId) e `limit` pari a 1. Il limite si riferisce
+alla ricevuta. Il conteggio riguarda tutte le radici autorizzate con almeno
+una proprietà leggibile, verificando etichette, fonte, run, revisione ed
+eventuale permesso geometrico. La verifica rilegge la generazione corrente
+dopo le decisioni. Una generazione cambiata, ambigua, assente o senza radici
+leggibili produce 404. La ricerca storica con `type` mantiene il suo percorso.
+
+La testa CSV usa tenant, fonte, tipo e chiave di partizione. Una partizione
+assente vale zero. Alla prima acquisizione la testa resta in attesa fino al
+commit. Cambiare bundle conserva il predecessore della stessa partizione.
+Il worker usa gli stati persistenti WAITING, READY, HELD e PROMOTED, il
+fence e il budget del lotto. Il job di installazione passa da READY a
+INSTALLED o HELD. Una lettura INSTALLED sul job pendente e autorizzato
+restituisce 503 con Retry-After. Le letture non consumano tentativi del job.
 
 ## Ripresa e limiti
 
@@ -122,8 +157,9 @@ incidente persistente in `lot_issue`, stessa operazione e nuovo fence.
 ## Grafo e limiti del profilo
 
 * Solo `FULL_SNAPSHOT`. Il riferimento di riga è H di lotto, unità, ID del
-  gruppo e ordinale. L'ID dei figli API e delle occorrenze CSV senza identità
-  stabile è H di riferimento riga, nodo, passo e indici, prefisso incluso.
+  gruppo e ordinale. L'ID dei figli API e di tutte le occorrenze CSV è H di
+  riferimento riga, nodo, passo e indici, prefisso incluso. La chiave di dominio
+  del gruppo CSV resta indipendente da questo ID.
   Per API il RAW contiene l'item nativo, per CSV la riga JSON dei soli INCLUDE.
   Il pin dell'unità e il riferimento RAW sono persistiti con la consegna.
 * Il profilo limita i lettori a quelli verificabili in `LotValues.READERS`.
