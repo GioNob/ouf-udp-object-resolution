@@ -17,7 +17,10 @@ final class LotIntake {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
-  record Ack(String ref,boolean duplicate){}
+  record Ack(String ref,boolean duplicate){
+    static final Ack PENDING=new Ack(null,false);
+    boolean pending(){return ref==null;}
+  }
   record Scope(String tenant,String source,String partition,String id,String ref){
     static Scope of(JsonNode lot){
       var s=lot.get("scope");
@@ -117,7 +120,8 @@ final class LotIntake {
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
       if(owner!=null)runs.client.protectCommit(owner,authorize);
       var previous=db.sql("""
-          select lot::text,outcome::text,receipt,state,reason,accepted,bytes from ouf_udp.lot_candidate where id=:id for update
+          select lot::text,outcome::text,receipt,state,reason,accepted,bytes,csv_manifest_verified,refused_hash
+          from ouf_udp.lot_candidate where id=:id for update
           """).param("id",key.id()).query().listOfRows().stream().findFirst();
       var bundle=profile(key);
       contract.binding(bundle,lot);
@@ -126,6 +130,7 @@ final class LotIntake {
       boolean periodic=partition.isPresent();
       if(periodic && !partition.get().equals(str(lot,"partitionKey")))throw LotHead.denied();
       boolean csv="CSV".equals(bundle.at("/source/mode").asText());
+      var closing=previous.map(row->(String)row.get("outcome")).map(LotContract::read).orElse(null);
       if(delivery)check(csv==(fileHash!=null));
       if(csv){
         if(!delivery)check(List.of(str(body,"outcomeHash")).equals(outcomeHeaders));
@@ -138,8 +143,7 @@ final class LotIntake {
               select exists(select from ouf_udp.lot_attestation a join ouf_udp.lot_installation i using(attestation_ref)
                 where i.bundle_ref=:r and a.capabilities->'rowGroups'->> :n = :g)
               """).param("r",key.ref()).param("n",(int)at.ordinal()).param("g",at.group()).query(Boolean.class).single());
-          if(previous.isPresent() && previous.get().get("outcome")!=null){
-            var closing=read((String)previous.get().get("outcome"));
+          if(closing!=null){
             check(at.ordinal()<closing.path("rows").asLong());
             // After BLOCKED only reconcile RAW copies already pinned to this run.
             // New RAW pins are excluded under this same source lock.
@@ -163,16 +167,20 @@ final class LotIntake {
         if(!csv)throw LotHead.denied();
         runs.client.checkCurrent(owner);
       }
-      if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
+      if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))
+        return csv && delivery?null:conflict(key,body);
+      // Ingestion already retries 202 independently of the outcome and sibling jobs.
+      // An early CSV handoff cannot reserve the sequence or issue a receipt.
+      if(csv && delivery && closing==null)return Ack.PENDING;
       // A refused closing message cannot turn into a successful ACK on a lost 409.
-      if(previous.isPresent() && db.sql("select 1 from ouf_udp.lot_candidate where id=:id and refused_hash=:h")
-          .param("id",key.id()).param("h",hash(body)).query(Integer.class).optional().isPresent())return null;
+      if(previous.isPresent() && previous.get().get("refused_hash")!=null
+          && hash(body).equals(previous.get().get("refused_hash")))return null;
       if(previous.isPresent()){
         var row=previous.get();
         if(!delivery && row.get("receipt")!=null){
           if(db.sql("select denied from ouf_udp.lot_partition where id=:p")
               .param("p",key.partition()).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-          return body.equals(read((String)row.get("outcome")))?new Ack(row.get("receipt").toString(),true):conflict(key,body);
+          return body.equals(closing)?new Ack(row.get("receipt").toString(),true):conflict(key,body);
         }
       }
       if(delivery){
@@ -190,14 +198,21 @@ final class LotIntake {
             nativeIntake.lockEvidenceRaw(verifiedRaw,segment);
             if(!db.sql("select exists(select from ouf_udp.lot_readable_delivery where handoff_id=:h)")
                 .param("h",handoff).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+            if(csv && !Boolean.TRUE.equals(previous.orElseThrow().get("csv_manifest_verified"))){
+              // A pre-V52 receipt alone does not establish membership.
+              var old=previous.get();
+              if(old.get("refused_hash")!=null)return null;
+              if((Integer)old.get("accepted")<closing.path("handoffCount").asLong())return Ack.PENDING;
+              if(!matchesManifest(key,closing,false))return null;
+            }
             return new Ack(row.get("receipt").toString(),true);
           }
+          if(csv)return null;
           if(previous.isPresent())return conflict(key,body);
           throw new ResponseStatusException(HttpStatus.CONFLICT);
         }
-        if(previous.isPresent() && previous.get().get("outcome")!=null &&
-            (Integer)previous.get().get("accepted")>=read((String)previous.get().get("outcome")).get("handoffCount").longValue()
-            && "UPSERT".equals(body.at("/payload/operation").asText()))return conflict(key,body);
+        if(closing!=null && (Integer)previous.orElseThrow().get("accepted")>=closing.get("handoffCount").longValue()
+            && "UPSERT".equals(body.at("/payload/operation").asText()))return csv?null:conflict(key,body);
         check(db.sql("select 1 from ouf_udp.handoff_intake where handoff_id=:h")
             .param("h",handoff).query(Integer.class).optional().isEmpty());
         check(proof!=null);
@@ -205,8 +220,22 @@ final class LotIntake {
             select exists(select from ouf_udp.lot_delivery where candidate_id=:id and
               (occurrence_key=:occ or (row_ref=:row and root_id<>:root)))
             """).param("id",key.id()).param("occ",proof.key()).param("row",proof.row())
-            .param("root",proof.root()).query(Boolean.class).single())return conflict(key,body);
+            .param("root",proof.root()).query(Boolean.class).single())return csv?null:conflict(key,body);
         LotContract.payload(bundle,body.get("payload"));
+        if(csv){
+          var candidate=previous.orElseThrow();
+          var item=body.get("item");
+          check(str(item,"payloadHash").equals(hash(body.get("payload"))));
+          if(Boolean.TRUE.equals(candidate.get("csv_manifest_verified"))){
+            var proven=db.sql("""
+                select item::text from ouf_udp.lot_csv_manifest where candidate_id=:id and occurrence_key=:occ
+                """).param("id",key.id()).param("occ",proof.key()).query(String.class).optional();
+            if(proven.isEmpty() || !item.equals(read(proven.get())))return null;
+          }else if(closing.get("handoffCount").longValue()==1){
+            // Only a singleton digest identifies the offending delivery directly.
+            if(!hash(List.of(item)).equals(str(closing,"handoffsHash")))return null;
+          }else if(!proveCsvManifest(key,proof.key(),item,closing,(Integer)candidate.get("accepted")))return Ack.PENDING;
+        }
       }else if(!csv)LotContract.report(bundle,body);
 
       boolean retirement=delivery && "TOMBSTONE".equals(body.at("/payload/operation").asText());
@@ -295,11 +324,12 @@ final class LotIntake {
       }
       var state=db.sql("""
           update ouf_udp.lot_candidate set accepted=accepted+:n,bytes=bytes+:bytes,
+            csv_manifest_verified=csv_manifest_verified or :verified,
             outcome=coalesce(outcome,cast(:outcome as jsonb)),receipt=coalesce(receipt,cast(:receipt as uuid))
           where id=:id and accepted+:n<=10000 and bytes+:bytes<=67108864
           returning accepted,outcome::text,state
           """).param("n",delivery?1:0).param("bytes",body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
-          .param("outcome",delivery?null:body.toString(),java.sql.Types.VARCHAR)
+          .param("verified",csv && delivery).param("outcome",delivery?null:body.toString(),java.sql.Types.VARCHAR)
           .param("receipt",delivery?null:receipt.toString(),java.sql.Types.VARCHAR).param("id",key.id())
           .query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.INSUFFICIENT_STORAGE));
       if(state.get("outcome")!=null){
@@ -308,16 +338,12 @@ final class LotIntake {
         long expected=event.get("handoffCount").longValue();
         if(count>expected)return refused(key,body);
         if(count==expected){
-          var manifest=db.sql("select item::text from ouf_udp.lot_delivery where candidate_id=:id")
-              .param("id",key.id()).query(String.class).list().stream().map(LotContract::read)
-              .sorted(Comparator.comparing(i->str(i,"handoffId"))).toList();
-          if(!hash(manifest).equals(str(event,"handoffsHash"))){
-            // Never consume the last slot (or leave a replayable receipt) for a
-            // different manifest while reconciling an already blocked CSV lot.
-            if(csv && delivery && "BLOCKED".equals(str(event,"status")))
+          if(!matchesManifest(key,event,false)){
+            if(csv && delivery)
               throw new ResponseStatusException(HttpStatus.CONFLICT);
             return refused(key,body);
           }
+          if(csv && delivery)clearManifest(key);
         }
         if("BLOCKED".equals(str(event,"status")) || expected>10000){
           hold(db,key.id(),expected>10000?"CAPACITY":"BLOCKED");
@@ -328,6 +354,43 @@ final class LotIntake {
       }
       return new Ack(receipt.toString(),false);
     });
+  }
+
+  // Called under the source lock and candidate FOR UPDATE. Only the transaction
+  // proving the entire set may freeze slots and write the first durable receipt.
+  private boolean proveCsvManifest(Scope key,String occurrence,JsonNode item,JsonNode event,int accepted){
+    long expected=event.get("handoffCount").longValue();
+    if(expected>10000)throw new ResponseStatusException(HttpStatus.INSUFFICIENT_STORAGE);
+    int changed=db.sql("""
+        insert into ouf_udp.lot_csv_manifest as m(candidate_id,occurrence_key,item)
+        values(:id,:occ,cast(:item as jsonb))
+        on conflict(candidate_id,occurrence_key) do update set item=excluded.item
+          where m.item<>excluded.item
+        """).param("id",key.id()).param("occ",occurrence).param("item",item.toString()).update();
+    if(changed==0)return false;
+    int pending=db.sql("select count(*) from ouf_udp.lot_csv_manifest where candidate_id=:id")
+        .param("id",key.id()).query(Integer.class).single();
+    if(pending+accepted<expected)return false;
+    if(!matchesManifest(key,event,true)){
+      // The digest cannot identify the offender. A 409 would permanently stop
+      // the last job even if it was genuine. Commit the reset and keep all retryable.
+      clearManifest(key);
+      return false;
+    }
+    return true;
+  }
+
+  private boolean matchesManifest(Scope key,JsonNode event,boolean includePending){
+    // Include immutable deliveries from before the migration, if any.
+    String sql="select item::text from ouf_udp.lot_delivery where candidate_id=:id";
+    if(includePending)sql+=" union all select item::text from ouf_udp.lot_csv_manifest where candidate_id=:id";
+    var items=db.sql(sql).param("id",key.id()).query(String.class).list().stream().map(LotContract::read)
+        .sorted(Comparator.comparing(i->str(i,"handoffId"))).toList();
+    return items.size()==event.path("handoffCount").asLong() && hash(items).equals(str(event,"handoffsHash"));
+  }
+
+  private void clearManifest(Scope key){
+    db.sql("delete from ouf_udp.lot_csv_manifest where candidate_id=:id").param("id",key.id()).update();
   }
 
   private JsonNode profile(Scope key){

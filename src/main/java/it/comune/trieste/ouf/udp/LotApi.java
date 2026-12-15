@@ -61,6 +61,7 @@ final class LotApi {
         :delivery?intake.accept(body,true,key,files.isEmpty()?null:files.getFirst()):
         intake.outcome(body,java.util.Collections.list(request.getHeaders("Idempotency-Key")));
     if(ack==null)return ResponseEntity.status(409).body(Map.of("code","UDP_LOT_CONFLICT"));
+    if(delivery && ack.pending())return ResponseEntity.accepted().build();
     return delivery?ResponseEntity.status(201).body(Map.of("receiptRef",ack.ref(),"durable",true,"duplicate",ack.duplicate()))
         :ResponseEntity.ok(Map.of("receiptRef",ack.ref(),"outcomeHash",str(body,"outcomeHash"),"duplicate",ack.duplicate()));
   }

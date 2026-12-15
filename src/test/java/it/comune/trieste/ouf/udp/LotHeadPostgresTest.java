@@ -386,8 +386,12 @@ class LotHeadPostgresTest {
   }
 
   private CsvLotFixture ownerCsv() throws Exception {
+    return ownerCsv(false);
+  }
+
+  private CsvLotFixture ownerCsv(boolean threeRows) throws Exception {
     head.enabled=false;
-    var csv=new CsvLotFixture(fixture,query.path("partitionKey").asText());
+    var csv=new CsvLotFixture(fixture,query.path("partitionKey").asText(),threeRows);
     var client=new CsvOwnerClient(fixture.owner);
     fixture.gate.ownerClient=client;
     when(fixture.authorization.ownerBound(any())).thenReturn(true);
@@ -419,6 +423,16 @@ class LotHeadPostgresTest {
         str(csv.asset,"fileHash"),null,()->{});
   }
 
+  private void completeOwner(CsvLotFixture csv){
+    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    reconcile(csv.deliveries,d->deliverOwner(csv,d));
+  }
+
+  private void reconcile(List<ObjectNode> deliveries,java.util.function.Function<ObjectNode,LotIntake.Ack> send){
+    var pending=deliveries.stream().filter(d->send.apply(d).pending()).toList();
+    for(var d:pending)assertThat(send.apply(d).ref()).isNotBlank();
+  }
+
   @Test void a03A10A11A23FirstGrantIsImmutableAndLocalDenialSurvivesRestart() throws Exception {
     var csv=ownerCsv();
     var one=csv.deliveries.getFirst();
@@ -435,6 +449,8 @@ class LotHeadPostgresTest {
     var restarted=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(changedOwner));
     var changed=restarted.client.run(TENANT,SOURCE,str(lot,"ingestionRunId"),CsvOwnerClient.Operation.RAW);
     assertThatThrownBy(()->restarted.raw(changed,csv.type,()->{},()->true)).isInstanceOf(ResponseStatusException.class);
+    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    assertThat(deliverOwner(csv,csv.deliveries.getLast()).pending()).isTrue();
     assertThat(deliverOwner(csv,one).duplicate()).isFalse();
     assertThat(deliverOwner(csv,one).duplicate()).isTrue();
     assertThat(csv.decide("AUTHORIZATION",2,true)).isEqualTo(200);
@@ -539,8 +555,10 @@ class LotHeadPostgresTest {
 
   @Test void denialAfterHandoffWritesRollsBackBeforeCommit() throws Exception {
     var csv=ownerCsv();
+    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    assertThat(deliverOwner(csv,csv.deliveries.getLast()).pending()).isTrue();
     assertThatThrownBy(()->tx.executeWithoutResult(status->{
-      deliverOwner(csv,csv.deliveries.getFirst());
+      assertThat(deliverOwner(csv,csv.deliveries.getFirst()).ref()).isNotBlank();
       denyRaw(csv);
     })).isInstanceOf(ResponseStatusException.class);
     assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single()).isZero();
@@ -548,8 +566,7 @@ class LotHeadPostgresTest {
 
   @Test void denialFromRawAfterPreparePreventsPromotionWithoutWithdrawalEvent() throws Exception {
     var csv=ownerCsv();
-    csv.deliveries.forEach(d->deliverOwner(csv,d));
-    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    completeOwner(csv);
     var claim=fixture.worker.claim();
     var prepared=fixture.worker.prepare(claim);
     denyRaw(csv);
@@ -588,8 +605,7 @@ class LotHeadPostgresTest {
 
   @Test void a21PromotionResumesWithFreshProofAndA19A20StillRequireLiveVisibilityAndHumanRights() throws Exception {
     var csv=ownerCsv();
-    csv.deliveries.forEach(d->deliverOwner(csv,d));
-    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    completeOwner(csv);
     var remote=fixture.worker.runs;
     var unavailable=mock(CsvOwnerClient.class);
     when(unavailable.run(any(),any(),any(),any())).thenThrow(PublicationAccessFailure.status(503,"7200",Instant.now()));
@@ -613,8 +629,7 @@ class LotHeadPostgresTest {
 
   @Test void a11A19VetoAfterPromoteConfirmationPreventsPublication() throws Exception {
     var csv=ownerCsv();
-    csv.deliveries.forEach(d->deliverOwner(csv,d));
-    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    completeOwner(csv);
     var claim=fixture.worker.claim();
     var prepared=fixture.worker.prepare(claim);
     verify(fixture.owner,times(3)).ownerRead(eq("lot-runs"),any());
@@ -669,20 +684,18 @@ class LotHeadPostgresTest {
 
   @Test void ownerHeadStaysVirginWhileWaitingAndReady() throws Exception {
     var csv=ownerCsv();
-    deliverOwner(csv,csv.deliveries.getFirst());
+    assertThat(deliverOwner(csv,csv.deliveries.getFirst()).pending()).isTrue();
     assertOwnerOrigin(csv);
     fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
     assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("WAITING");
-    for(var d:csv.deliveries)deliverOwner(csv,d);
+    reconcile(csv.deliveries,d->deliverOwner(csv,d));
     assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("READY");
     assertOwnerOrigin(csv);
     fixture.worker.tick();
     assertCsvHead(csv,csv.outcome);
   }
 
-  @Test void ownerBlockedFirstReconcilesOriginalHandoffsOnlyAndNeverPromotes() throws Exception {
-    var csv=ownerCsv();
-    var unrelated=csv.deliveries.getFirst().deepCopy();
+  private ObjectNode pinRaw(CsvLotFixture csv,String status) throws Exception {
     var api=new RuntimeLakeApi(fixture.authorization,fixture.lake,365,"AUDIT","OPEN");
     api.runs=fixture.intake.runs;
     var manifest=new ArrayList<JsonNode>();
@@ -692,19 +705,106 @@ class LotHeadPostgresTest {
       var bytes=JSON.writeValueAsBytes(new TreeMap<>(LotIntake.map(row)));
       String key=p.at("/sourceIdentity/sourceObjectId").asText();
       var request=new RuntimeLakeApi.Write(str(p,"ingestionRunId"),SOURCE,csv.type,key,"RAW",
-          Base64.getEncoder().encodeToString(bytes),RuntimeLakeApi.hash(bytes),"raw:"+key);
+          Base64.getEncoder().encodeToString(bytes),RuntimeLakeApi.hash(bytes),"raw:"+key.substring(7));
       var response=api.store(request,rawRequest(request));
       p.put("rawObjectRef",response.getBody().get("objectRef").toString());
       manifest.add(((ObjectNode)d.get("item")).put("payloadHash",hash(p)));
       fixture.contract.envelope(d,true);
     }
     manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
-    var event=csv.outcome.deepCopy().put("status","BLOCKED");
+    var event=csv.outcome.deepCopy().put("status",status);
     event.put("handoffsHash",hash(manifest));
-    event.putArray("blocks").addObject().put("code","QUALITY_FAILED").put("evidenceRef","trace");
+    if(status.equals("BLOCKED"))event.putArray("blocks").addObject().put("code","QUALITY_FAILED").put("evidenceRef","trace");
     event.put("outcomeHash",unsigned(event,"outcomeHash"));
-    var headers=List.of(str(event,"outcomeHash"));
     fixture.contract.envelope(event,false);
+    return event;
+  }
+
+  private void restartOwner(){
+    fixture.intake=new LotIntake(db,tx,fixture.nativeIntake,fixture.contract);
+    fixture.intake.head=head;
+    fixture.intake.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(fixture.owner));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"COMPLETE,0","COMPLETE,1","COMPLETE,2","BLOCKED,0","BLOCKED,1","BLOCKED,2"})
+  void ownerRejectsAlteredManifestAndReconcilesAllOriginals(String status,int index) throws Exception {
+    var csv=ownerCsv(true);
+    var event=pinRaw(csv,status);
+    var headers=List.of(str(event,"outcomeHash"));
+    var outcome=fixture.intake.ownerAccept(event,false,null,null,headers,()->{});
+    var changed=csv.altered(index);
+    for(int n=0;n<3;n++){
+      var d=n==index?changed:csv.deliveries.get(n);
+      assertThat(deliverOwner(csv,d).ref()).isNull();
+      if(n==0){
+        restartOwner();
+        assertThat(deliverOwner(csv,d).ref()).isNull();
+      }
+    }
+    assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Integer.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_csv_manifest").query(Integer.class).single()).isZero();
+    assertThat(db.sql("select accepted from ouf_udp.lot_candidate").query(Integer.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_conflict").query(Integer.class).single()).isZero();
+    assertThat(fixture.worker.claim()).isNull();
+    assertOwnerOrigin(csv);
+    restartOwner();
+    var replies=csv.deliveries.stream().map(d->deliverOwner(csv,d)).toList();
+    var last=replies.getLast();
+    assertThat(last.ref()).isNotBlank();
+    restartOwner();
+    assertThat(deliverOwner(csv,csv.deliveries.getLast())).isEqualTo(new LotIntake.Ack(last.ref(),true));
+    for(var d:csv.deliveries){
+      var ack=deliverOwner(csv,d);
+      assertThat(ack.ref()).isNotBlank();
+      assertThat(deliverOwner(csv,d)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
+    }
+    assertThat(db.sql("select count(distinct receipt) from ouf_udp.lot_delivery").query(Integer.class).single()).isEqualTo(3);
+    assertThat(db.sql("select accepted from ouf_udp.lot_candidate").query(Integer.class).single()).isEqualTo(3);
+    assertThat(fixture.intake.ownerAccept(event,false,null,null,headers,()->{})).isEqualTo(new LotIntake.Ack(outcome.ref(),true));
+    assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single())
+        .isEqualTo(status.equals("BLOCKED")?"HELD":"READY");
+    if(status.equals("BLOCKED")){
+      assertThat(reason(event)).isEqualTo("BLOCKED");
+      assertThat(fixture.worker.claim()).isNull();
+    }
+  }
+
+  private List<LotIntake.Ack> race(CsvLotFixture csv,ObjectNode a,ObjectNode b) throws Exception {
+    try(var pool=Executors.newFixedThreadPool(2)){
+      var start=new CyclicBarrier(2);
+      var results=List.of(a,b).stream().map(d->pool.submit(()->{
+        start.await(10,TimeUnit.SECONDS);
+        return deliverOwner(csv,d);
+      })).toList();
+      return List.of(results.getFirst().get(15,TimeUnit.SECONDS),results.getLast().get(15,TimeUnit.SECONDS));
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"COMPLETE","BLOCKED"})
+  void concurrentOwnerDeliveriesShareOnlyProvenReceipts(String status) throws Exception {
+    var csv=ownerCsv(true);
+    var event=pinRaw(csv,status);
+    fixture.intake.ownerAccept(event,false,null,null,List.of(str(event,"outcomeHash")),()->{});
+    var first=csv.deliveries.getFirst();
+    assertThat(race(csv,first,csv.altered(0))).allSatisfy(ack->assertThat(ack.ref()).isNull());
+    assertThat(db.sql("select count(*) from ouf_udp.lot_csv_manifest").query(Integer.class).single()).isOne();
+    assertThat(deliverOwner(csv,first).ref()).isNull();
+    assertThat(deliverOwner(csv,csv.deliveries.get(1)).ref()).isNull();
+    var last=csv.deliveries.getLast();
+    var receipts=race(csv,last,last);
+    assertThat(receipts).extracting(LotIntake.Ack::duplicate).containsExactlyInAnyOrder(false,true);
+    assertThat(receipts.getFirst().ref()).isNotBlank().isEqualTo(receipts.getLast().ref());
+    csv.deliveries.forEach(d->assertThat(deliverOwner(csv,d).ref()).isNotBlank());
+    assertThat(db.sql("select accepted from ouf_udp.lot_candidate").query(Integer.class).single()).isEqualTo(3);
+  }
+
+  @Test void ownerBlockedFirstReconcilesOriginalHandoffsOnlyAndNeverPromotes() throws Exception {
+    var csv=ownerCsv();
+    var unrelated=csv.deliveries.getFirst().deepCopy();
+    var event=pinRaw(csv,"BLOCKED");
+    var headers=List.of(str(event,"outcomeHash"));
     var receipt=fixture.intake.ownerAccept(event,false,null,null,headers,()->{});
     assertOwnerOrigin(csv);
     assertThatThrownBy(()->deliverOwner(csv,unrelated)).isInstanceOf(ResponseStatusException.class);
@@ -713,16 +813,12 @@ class LotHeadPostgresTest {
     var raw=runs.client.run(TENANT,SOURCE,str(lot,"ingestionRunId"),CsvOwnerClient.Operation.RAW);
     assertThatThrownBy(()->runs.raw(raw,csv.type,()->{},()->{throw new AssertionError();}))
         .isInstanceOf(ResponseStatusException.class);
+    assertThat(deliverOwner(csv,csv.deliveries.getFirst()).pending()).isTrue();
+    assertThat(deliverOwner(csv,csv.altered(1)).pending()).isTrue();
+    assertThat(deliverOwner(csv,csv.deliveries.getLast()).pending()).isTrue();
     for(var d:csv.deliveries){
-      if(d==csv.deliveries.getLast()){
-        var changed=d.deepCopy();
-        ((ObjectNode)changed.get("payload")).put("acquiredAt","2026-01-02T00:00:00Z");
-        ((ObjectNode)changed.get("item")).put("payloadHash",hash(changed.get("payload")));
-        fixture.contract.envelope(changed,true);
-        assertThatThrownBy(()->deliverOwner(csv,changed)).isInstanceOfSatisfying(
-            ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
-      }
       var ack=deliverOwner(csv,d);
+      assertThat(ack.ref()).isNotBlank();
       assertThat(ack.duplicate()).isFalse();
       assertOwnerOrigin(csv);
       fixture.intake.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(fixture.owner));
@@ -752,8 +848,10 @@ class LotHeadPostgresTest {
     assertThat(closeCsv(csv.outcome)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
     assertCsvHead(csv,null);
     var receipts=new ArrayList<LotIntake.Ack>();
+    assertThat(csv.accept(csv.deliveries.getLast()).pending()).isTrue();
     for(var delivery:csv.deliveries){
       var item=csv.accept(delivery);
+      assertThat(item.ref()).isNotBlank();
       assertThat(item.duplicate()).isFalse();
       receipts.add(new LotIntake.Ack(item.ref(),true));
       assertCsvHead(csv,null);
@@ -794,7 +892,7 @@ class LotHeadPostgresTest {
       var b=results.getLast().get(15,TimeUnit.SECONDS);
       assertThat(a==null).isNotEqualTo(b==null);
       var winner=a!=null?first:second;
-      (a!=null?deliveries:csv.deliveries).forEach(csv::accept);
+      reconcile(a!=null?deliveries:csv.deliveries,csv::accept);
       assertCsvHead(csv,null);
       promoteWithTwoWorkers();
       assertCsvHead(csv,winner);
@@ -808,7 +906,7 @@ class LotHeadPostgresTest {
     var csv=csv();
     csv.prepare(1,null);
     closeCsv(csv.outcome);
-    csv.deliveries.forEach(csv::accept);
+    reconcile(csv.deliveries,csv::accept);
     var claim=Objects.requireNonNull(fixture.worker.claim());
     var plan=fixture.worker.prepare(claim);
     for(String change:List.of("seq=1","visible_hash='"+hash("other")+"'")){
@@ -838,14 +936,14 @@ class LotHeadPostgresTest {
     var serving=new LotServing(db);
     first.prepare(1,null);
     var one=first.deliveries.getFirst();
-    var ack=first.accept(one);
+    assertThat(first.accept(one).pending()).isTrue();
     fixture.intake=new LotIntake(db,tx,fixture.nativeIntake,fixture.contract);
     fixture.intake.head=head;
-    assertThat(first.accept(one)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
+    assertThat(first.accept(one).pending()).isTrue();
     fixture.intake.outcome(first.outcome,List.of(str(first.outcome,"outcomeHash")));
     assertCsvHead(first,null);
     assertThatThrownBy(()->serving.csvReceipt(first.search,human())).isInstanceOf(ResponseStatusException.class);
-    first.deliveries.stream().skip(1).forEach(first::accept);
+    reconcile(first.deliveries,first::accept);
     promoteWithTwoWorkers();
     String base=visible(first.outcome);
     var receipt=serving.csvReceipt(first.search,human());
@@ -906,8 +1004,8 @@ class LotHeadPostgresTest {
       assertThat(predecessor.get("scope")).isEqualTo(second.query.get("scope"));
     }
     second.prepare(2,base);
-    second.deliveries.forEach(second::accept);
     fixture.intake.outcome(second.outcome,List.of(str(second.outcome,"outcomeHash")));
+    reconcile(second.deliveries,second::accept);
     assertThat(serving.csvReceipt(first.search,human())).isEqualTo(receipt);
     var racing=mock(ServingAuthorizationContext.class);
     when(racing.tenantId()).thenReturn(TENANT);
@@ -991,21 +1089,26 @@ class LotHeadPostgresTest {
     ((ObjectNode)substituted.at("/payload/sourceIdentity")).put("sourceObjectId","domain-id");
     ((ObjectNode)substituted.get("item")).put("sourceObjectId","domain-id").put("payloadHash",hash(substituted.get("payload")));
     assertThatThrownBy(()->fixture.intake.accept(substituted,true,key,str(csv.asset,"fileHash"))).isInstanceOf(IllegalArgumentException.class);
-    csv.accept(delivery);
+    closeCsv(csv.outcome);
+    assertThat(csv.accept(delivery).pending()).isTrue();
+    assertThat(csv.accept(csv.deliveries.getLast()).ref()).isNotBlank();
     var changed=delivery.deepCopy();
     ((ObjectNode)changed.get("payload")).put("acquiredAt",Instant.EPOCH.toString());
     ((ObjectNode)changed.get("item")).put("payloadHash",hash(changed.get("payload")));
     assertThat(csv.accept(changed)).isNull();
-    assertThat(reason(csv.outcome)).isEqualTo("CONFLICT");
-    assertThat(status(readHead("ONBOARDING",csv.query))).isEqualTo(403);
+    var receipt=csv.accept(delivery);
+    assertThat(receipt.ref()).isNotBlank();
+    assertThat(csv.accept(changed)).isNull();
+    assertThat(csv.accept(delivery)).isEqualTo(new LotIntake.Ack(receipt.ref(),true));
+    assertCsvHead(csv,null);
     assertThat(current()).isZero();
   }
 
   @Test void csvWithdrawalBeforeEffectFencesThePreparedWorker() throws Exception {
     var csv=csv();
     csv.prepare(1,null);
-    csv.deliveries.forEach(csv::accept);
     fixture.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
+    reconcile(csv.deliveries,csv::accept);
     var claim=fixture.worker.claim();
     var prepared=fixture.worker.prepare(claim);
     assertThat(csv.decide("AUTHORIZATION",2,true)).isEqualTo(200);
@@ -1018,7 +1121,7 @@ class LotHeadPostgresTest {
   @Test void csvBlockedOrFabricatedMeasuresCannotPublish() throws Exception {
     var csv=csv();
     csv.prepare(1,null);
-    csv.deliveries.forEach(csv::accept);
+    csv.deliveries.forEach(d->assertThat(csv.accept(d).pending()).isTrue());
     var forged=csv.outcome.deepCopy();
     ((ObjectNode)forged.at("/measures/0")).put("missing",1);
     forged.put("outcomeHash",unsigned(forged,"outcomeHash"));
@@ -1027,6 +1130,7 @@ class LotHeadPostgresTest {
     blocked.putArray("blocks").addObject().put("code","QUALITY_FAILED").put("evidenceRef","synthetic:quality");
     blocked.put("outcomeHash",unsigned(blocked,"outcomeHash"));
     assertThat(fixture.intake.outcome(blocked,List.of(str(blocked,"outcomeHash")))).isNotNull();
+    reconcile(csv.deliveries,csv::accept);
     assertThat(reason(blocked)).isEqualTo("BLOCKED");
     assertThat(fixture.worker.claim()).isNull();
     assertThat(current()).isZero();
@@ -1037,20 +1141,14 @@ class LotHeadPostgresTest {
     csv.prepare(1,null);
     var first=csv.deliveries.getFirst();
     csv.accept(first);
-    var prefix=csv.outcome.deepCopy().put("rows",1).put("represented",1).put("handoffCount",1)
-        .put("handoffsHash",hash(List.of(first.get("item"))));
-    for(var metric:prefix.withArray("measures")){
-      var m=(ObjectNode)metric;
-      m.put("observations",1).put("distinct",1);
-      m.putArray("distribution").addObject().put("bucketHash",hash(csv.rows.get(0).get(str(m,"field")))).put("count",1);
-      ((ObjectNode)m.get("coverage")).put("matchedRows",1).put("matched",1);
-    }
-    prefix.put("outcomeHash",unsigned(prefix,"outcomeHash"));
+    var prefix=csv.firstRowOutcome();
     assertThatThrownBy(()->fixture.intake.outcome(prefix,List.of(str(prefix,"outcomeHash")))).isInstanceOf(IllegalArgumentException.class);
     prefix.put("status","BLOCKED").putArray("blocks").addObject().put("code","QUALITY_FAILED").put("evidenceRef","trace");
     prefix.put("outcomeHash",unsigned(prefix,"outcomeHash"));
     fixture.contract.envelope(prefix,false);
     assertThat(fixture.intake.outcome(prefix,List.of(str(prefix,"outcomeHash")))).isNotNull();
+    assertThat(csv.accept(csv.altered(0))).isNull();
+    assertThat(csv.accept(first).ref()).isNotBlank();
     assertThatThrownBy(()->csv.accept(csv.deliveries.getLast())).isInstanceOf(IllegalArgumentException.class);
     assertThat(reason(prefix)).isEqualTo("BLOCKED");
     assertThat(fixture.worker.claim()).isNull();

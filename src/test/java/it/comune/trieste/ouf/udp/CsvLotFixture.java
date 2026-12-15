@@ -29,9 +29,17 @@ final class CsvLotFixture {
   final ObjectNode outcome=JSON.createObjectNode();
 
   CsvLotFixture(LotRuntimeTest runtime,String partition) throws Exception {
+    this(runtime,partition,false);
+  }
+
+  CsvLotFixture(LotRuntimeTest runtime,String partition,boolean threeRows) throws Exception {
     this.runtime=runtime;
     ObjectNode model=LotGiro25Test.verifiedExample("esempi/liste.json").deepCopy();
     ObjectNode source=(ObjectNode)model.get("source");
+    if(threeRows){
+      ((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla","M03").put("lista","A").put("voce","X");
+      ((ObjectNode)source.get("observed")).put("rowCount",3).put("fileHash",hash(rows));
+    }
     source.put("sourceId",SOURCE);
     ((ObjectNode)model.at("/result/binding")).put("profileHash",hash(source)).put("basisHash",unsigned(model,"result"));
     String decision=UUID.randomUUID().toString(),receipt="ths:row-model:"+decision;
@@ -189,5 +197,25 @@ final class CsvLotFixture {
 
   LotIntake.Ack accept(ObjectNode delivery){
     return runtime.intake.accept(delivery,true,"handoff:"+delivery.at("/item/sourceObjectId").asText().substring(7),str(asset,"fileHash"));
+  }
+
+  ObjectNode altered(int index){
+    var changed=deliveries.get(index).deepCopy();
+    ((ObjectNode)changed.get("payload")).put("acquiredAt","2026-01-02T00:00:00Z");
+    ((ObjectNode)changed.get("item")).put("payloadHash",hash(changed.get("payload")));
+    runtime.contract.envelope(changed,true);
+    return changed;
+  }
+
+  ObjectNode firstRowOutcome(){
+    var prefix=outcome.deepCopy().put("rows",1).put("represented",1).put("handoffCount",1)
+        .put("handoffsHash",hash(List.of(deliveries.getFirst().get("item"))));
+    for(var metric:prefix.withArray("measures")){
+      var m=(ObjectNode)metric;
+      m.put("observations",1).put("distinct",1);
+      m.putArray("distribution").addObject().put("bucketHash",hash(rows.get(0).get(str(m,"field")))).put("count",1);
+      ((ObjectNode)m.get("coverage")).put("matchedRows",1).put("matched",1);
+    }
+    return prefix.put("outcomeHash",unsigned(prefix,"outcomeHash"));
   }
 }
