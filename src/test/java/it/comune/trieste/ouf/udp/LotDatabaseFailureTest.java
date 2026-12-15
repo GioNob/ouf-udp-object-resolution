@@ -46,7 +46,7 @@ class LotDatabaseFailureTest {
     config.setMaximumPoolSize(1);
     config.setMinimumIdle(0);
     config.setInitializationFailTimeout(-1);
-    config.setConnectionTimeout(500);
+    config.setConnectionTimeout(1000);
     try (var ds = new HikariDataSource(config)) {
       var tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
       var failure = catchThrowableOfType(CannotCreateTransactionException.class,
@@ -81,6 +81,29 @@ class LotDatabaseFailureTest {
   @MethodSource("outages")
   void translatedOutagesResume(String state, RuntimeException failure) {
     assertThat(LotDatabaseFailure.transientDatabase(failure)).isTrue();
+  }
+
+  static Stream<Arguments> permanentConnections() {
+    return Stream.of(
+        arguments("TLS", new PSQLException(GT.tr("The hostname {0} could not be verified by hostnameverifier {1}.",
+            "db.invalid", "PgjdbcHostnameVerifier"), PSQLState.CONNECTION_FAILURE)),
+        arguments("sslmode", new PSQLException(GT.tr("Invalid sslmode value: {0}", "invalid"),
+            PSQLState.CONNECTION_UNABLE_TO_CONNECT)),
+        arguments("empty SCRAM", new PSQLException(GT.tr(
+            "The server requested SCRAM-based authentication, but the password is an empty string."),
+            PSQLState.CONNECTION_REJECTED)),
+        arguments("missing SCRAM", new PSQLException(GT.tr(
+            "The server requested SCRAM-based authentication, but no password was provided."),
+            PSQLState.CONNECTION_REJECTED)));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("permanentConnections")
+  void permanentDriverDiagnosisSurvivesPoolAndTransactionTimeout(String label, PSQLException driver) throws Exception {
+    var failure = pool(driver);
+    assertThat(LotDatabaseFailure.transientDatabase(failure)).isFalse();
+    assertThat(CsvOwnerFailures.database(failure).getHeaders().getFirst("Retry-After")).isNull();
+    assertThat(LotDatabaseFailure.transientDatabase(new TransactionTimedOutException("deadline", failure))).isFalse();
   }
 
   @ParameterizedTest

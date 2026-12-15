@@ -9,12 +9,16 @@ import java.time.OffsetDateTime;
 import java.util.*;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -28,6 +32,86 @@ class LotDatabaseRecoveryTest {
 
   private static CannotCreateTransactionException outage(){
     return new CannotCreateTransactionException("tx",new SQLTransientConnectionException("connect","08001",new java.net.ConnectException()));
+  }
+
+  enum Worker {
+    LotPromotion, LotCompatibility;
+
+    Runnable start(DataSource source){
+      var jdbc=JdbcClient.create(source);
+      return switch(this){
+        case LotPromotion -> new LotPromotion(jdbc,null,null,null,null,null)::tick;
+        case LotCompatibility -> new LotCompatibility(null,null,null,jdbc,null)::installNext;
+      };
+    }
+  }
+
+  @ParameterizedTest @EnumSource @ExtendWith(OutputCaptureExtension.class)
+  void permanentAcquisitionStopsUntilRestart(Worker worker,CapturedOutput output) throws Exception {
+    var source=mock(DataSource.class);
+    when(source.getConnection()).thenThrow(new PSQLException("Invalid sslmode value: fixture-only",
+        PSQLState.CONNECTION_UNABLE_TO_CONNECT));
+    var cycle=worker.start(source);
+    var first=catchThrowable(cycle::run);
+    var second=catchThrowable(cycle::run);
+    verify(source).getConnection();
+    assertThat(first).isNull();
+    assertThat(second).isNull();
+    assertThat(output.getAll()).containsOnlyOnce("UDP_LOT_DATABASE_BLOCKED").contains(worker.name())
+        .doesNotContain("fixture-only");
+    var restarted=worker.start(source);
+    restarted.run();
+    restarted.run();
+    verify(source,times(2)).getConnection();
+  }
+
+  @ParameterizedTest @EnumSource
+  void temporaryAcquisitionAllowsNextCycle(Worker worker) throws Exception {
+    var source=mock(DataSource.class);
+    when(source.getConnection()).thenThrow(new SQLTransientConnectionException());
+    var cycle=worker.start(source);
+    cycle.run();
+    cycle.run();
+    verify(source,times(2)).getConnection();
+  }
+
+  static java.util.stream.Stream<Arguments> outcomeFailures(){
+    return java.util.stream.Stream.of(
+        Arguments.of(outage(),2),
+        Arguments.of(new TransactionTimedOutException("timeout",new java.sql.SQLException("denied","42501")),1));
+  }
+
+  @ParameterizedTest @MethodSource("outcomeFailures")
+  void promotionClassifiesFailedHold(RuntimeException failure,int cycles){
+    when(db.sql(anyString())).thenReturn(sql);
+    when(sql.update()).thenThrow(failure);
+    var worker=spy(new LotPromotion(db,null,null,null,null,null));
+    var scope=new LotIntake.Scope("tenant","source","partition","candidate","bundle");
+    var claim=new LotPromotion.Claim(scope,7,2,null,null,true);
+    doReturn(claim).doReturn(null).when(worker).claim();
+    doThrow(new IllegalArgumentException()).when(worker).prepare(claim);
+    worker.tick();
+    worker.tick();
+    verify(db).sql(contains("state='HELD',reason=:r"));
+    verify(sql).update();
+    verify(worker,times(cycles)).claim();
+  }
+
+  @ParameterizedTest @MethodSource("outcomeFailures")
+  void installationClassifiesFailedOutcome(RuntimeException failure,int cycles){
+    when(db.sql(anyString())).thenReturn(sql);
+    var results=mock(JdbcClient.ResultQuerySpec.class);
+    when(sql.query()).thenReturn(results);
+    Map<String,Object> invalid=Map.of("attempts",1,"attestation_ref",UUID.randomUUID(),
+        "mapping","{}","expected_hash","expected","candidate_hash","changed");
+    when(results.listOfRows()).thenReturn(List.of(invalid)).thenReturn(List.of());
+    when(sql.update()).thenReturn(0).thenThrow(failure).thenReturn(0);
+    var worker=new LotCompatibility(null,null,null,db,null);
+    worker.installNext();
+    worker.installNext();
+    verify(sql).param("retry",false);
+    verify(sql,times(cycles+1)).update();
+    verify(results,times(cycles)).listOfRows();
   }
 
   static java.util.stream.Stream<Arguments> failures(){
@@ -57,7 +141,7 @@ class LotDatabaseRecoveryTest {
     var worker=spy(new LotPromotion(db,null,null,null,null,null));
     var scope=new LotIntake.Scope("tenant","source","partition","candidate","bundle");
     var claim=new LotPromotion.Claim(scope,7,2,LotContractTest.vector("esempi/bundle-liste"),null,true);
-    doReturn(claim).when(worker).claim();
+    doReturn(claim).doReturn(null).when(worker).claim();
     doThrow(failure).when(worker).prepare(claim);
     var start=OffsetDateTime.now();
     worker.tick();
@@ -72,6 +156,8 @@ class LotDatabaseRecoveryTest {
     verify(sql).param("id","candidate");
     verify(sql).param("f",7L);
     verify(sql).update();
+    worker.tick();
+    verify(worker,times(retry?2:1)).claim();
   }
 
   @ParameterizedTest @MethodSource("failures")
@@ -92,7 +178,7 @@ class LotDatabaseRecoveryTest {
     when(db.sql(anyString())).thenReturn(sql);
     var results=mock(JdbcClient.ResultQuerySpec.class);
     when(sql.query()).thenReturn(results);
-    when(results.listOfRows()).thenReturn(List.of(row));
+    when(results.listOfRows()).thenReturn(List.of(row)).thenReturn(List.of());
     TransactionTemplate tx;
     var source=mock(DataSource.class);
     if(failure instanceof CannotCreateTransactionException){
@@ -112,6 +198,8 @@ class LotDatabaseRecoveryTest {
     verify(sql).param("attempt",2);
     if(retry)verifySecondAttempt(start);
     verify(sql,times(2)).update();
+    gate.installNext();
+    verify(results,times(retry?2:1)).listOfRows();
   }
 
   @Test void headReturnsUnavailableWithDelayOnWrappedConnectionFailure() throws Exception {

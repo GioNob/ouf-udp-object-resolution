@@ -23,6 +23,7 @@ final class LotPromotion {
   private final PublishedRuntimeConfiguration publications;
   private final HandoffIntakeService intake;
   private final CanonicalMaterializer types;
+  private final LotWorkerCycle worker=new LotWorkerCycle(LotPromotion.class);
 
   LotPromotion(JdbcClient db,TransactionTemplate tx,LotContract contract,PublishedRuntimeConfiguration publications,
                HandoffIntakeService intake,CanonicalMaterializer types){
@@ -40,6 +41,10 @@ final class LotPromotion {
   @Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}",
              initialDelayString="${ouf.udp.execution.initial-delay-ms:1000}")
   public void tick(){
+    worker.run(this::promoteNext);
+  }
+
+  private void promoteNext(){
     var claim=claim();
     if(claim==null)return;
     try{
@@ -56,7 +61,7 @@ final class LotPromotion {
             """).param("id",claim.scope().id()).param("f",claim.fence()).update();
       }else stop(claim,relation.getMessage());
     }catch(RuntimeException failure){
-      if(LotDatabaseFailure.transientDatabase(failure))pause(claim,failure);
+      if(worker.retryClaim(failure))pause(claim,failure);
       else stop(claim,"UDP_LOT_PROOF_FAILED");
     }
   }

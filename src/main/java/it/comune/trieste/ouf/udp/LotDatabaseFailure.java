@@ -26,6 +26,13 @@ final class LotDatabaseFailure {
 
   private LotDatabaseFailure() {}
 
+  static boolean database(Throwable error) {
+    for (int i = 0; error != null && i < MAX_CAUSES; i++, error = error.getCause())
+      if (error instanceof DataAccessException || error instanceof org.springframework.transaction.TransactionException
+          || error instanceof SQLException) return true;
+    return false;
+  }
+
   static boolean transientDatabase(Throwable error) {
     return inspect(error, new IdentityHashMap<>()) == Fact.OUTAGE;
   }

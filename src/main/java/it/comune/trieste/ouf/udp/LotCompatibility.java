@@ -28,6 +28,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   private final PublishedRuntimeConfiguration publications;
   private final JdbcClient db;
   private final TransactionTemplate tx;
+  private final LotWorkerCycle worker=new LotWorkerCycle(LotCompatibility.class);
 
   LotCompatibility(RuntimeIntakeAuthorization auth,LotContract contract,PublishedRuntimeConfiguration publications,
                    JdbcClient db,TransactionTemplate tx){
@@ -450,6 +451,10 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
 
   @org.springframework.scheduling.annotation.Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}")
   void installNext(){
+    worker.run(this::installPending);
+  }
+
+  private void installPending(){
     db.sql("""
         update ouf_udp.lot_install_job j set state='HELD',reason='EXHAUSTED'
         from ouf_udp.lot_attestation a where a.attestation_ref=j.attestation_ref and j.state='READY'
@@ -479,7 +484,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       install(mapping,read((String)row.get("attestations")),row,attempt);
     }catch(RuntimeException failure){
       boolean retry=failure instanceof PublicationAccessFailure remote
-          ?remote.retryable():LotDatabaseFailure.transientDatabase(failure);
+          ?remote.retryable():worker.retryClaim(failure);
       var due=retry?LotPromotion.nextAttempt(attempt,failure):OffsetDateTime.now();
       db.sql("""
           update ouf_udp.lot_install_job j set due=:due,
