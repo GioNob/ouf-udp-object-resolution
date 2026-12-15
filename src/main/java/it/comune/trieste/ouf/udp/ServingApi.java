@@ -19,8 +19,14 @@ public class ServingApi {
   @GetMapping("/objects/{id}/history") GovernedServingService.Page<Map<String,Object>> history(@PathVariable UUID id,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,@RequestParam(required=false) OffsetDateTime asOf,HttpServletRequest r){return service.history(id,pageSize,cursor,asOf,context(r));}
   @GetMapping("/objects") GovernedServingService.SearchPage search(@RequestParam String type,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,HttpServletRequest r){return service.search(type,pageSize,cursor,context(r));}
   // The mediated MCP request is JSON; keep the same owner-side admission and row filtering as GET.
-  @PostMapping("/objects/search") GovernedServingService.SearchPage searchPost(@RequestBody(required=false) JsonNode body,HttpServletRequest r){
+  @PostMapping("/objects/search") Object searchPost(@RequestBody(required=false) JsonNode body,HttpServletRequest r){
     ObjectSearchReceiptFilter.requireVerifiedReceipt(r,ObjectSearchReceiptFilter.PATH);
+    if(deferred && body!=null && body.has("canonicalType")){
+      if(r.getQueryString()!=null || !csvSelector(body) || !ObjectSearchReceiptFilter.matchesCsvBody(r,body))
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
+      return org.springframework.http.ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+          .body(service.csvReceipt(body,context(r)));
+    }
     if(body==null||!body.isObject()||!body.has("type")||!body.get("type").isTextual()||body.get("type").asText().isBlank()||body.get("type").asText().length()>128||body.get("type").asText().contains("*")||body.get("type").asText().contains("%")
       ||body.has("pageSize")&&(!body.get("pageSize").canConvertToInt()||body.get("pageSize").asInt()<1||body.get("pageSize").asInt()>100)
       ||body.has("cursor")&&(!body.get("cursor").isTextual()||body.get("cursor").asText().isBlank()||body.get("cursor").asText().length()>128)
@@ -43,6 +49,15 @@ public class ServingApi {
         ?service.search(type,pageSize,cursor,publicationRef,auth)
         :service.search(type,pageSize,cursor,auth);
   }
+  private static boolean csvSelector(JsonNode body){
+    if(!body.isObject() || body.size()!=5 || !body.path("limit").isIntegralNumber()
+        || !body.path("limit").canConvertToInt() || body.path("limit").intValue()!=1)return false;
+    for(String key:List.of("sourceId","canonicalType","publicationRef","practiceRef"))
+      if(!reference(body.path(key)))return false;
+    return PUBLICATION_REF.matcher(body.get("publicationRef").textValue()).matches()
+        && body.get("practiceRef").textValue().matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}");
+  }
+
   private static boolean reference(JsonNode value){
     return value.isTextual()&&value.asText().matches("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}");
   }

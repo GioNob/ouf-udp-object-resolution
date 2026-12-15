@@ -37,6 +37,9 @@ final class LotCompatibility {
     this.tx=tx;
   }
 
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}")
+  int csvMaxRows=10000;
+
   static void plan(JsonNode b){
     boolean csv="CSV".equals(str(b.get("source"),"mode"));
     var nodes=index(b.get("nodes"),"id");
@@ -107,6 +110,8 @@ final class LotCompatibility {
     str(execution,"adapterProfileRef");
     var schema=b.at("/source/sourceSchemaRef");
     var authority=b.get("authorityPolicyRef");
+    if("CSV".equals(b.at("/source/mode").asText()))
+      check(b.at("/source/unitProfileRef").equals(extraction.at("/selection/unitProfileRef")));
     check(schema.equals(nativeBundle.at("/objectTypes/0/schemaRef")) && schema.equals(execution.get("sourceSchemaRef"))
         && authority.equals(execution.get("authorityPolicyRef")) && authority.asText().equals(profiles.materialization().policyRef())
         && b.at("/model/catalog/publicationSetId").equals(execution.get("semanticPublicationSetRef"))
@@ -191,7 +196,9 @@ final class LotCompatibility {
   }
 
   static void verifyCandidate(JsonNode candidate,LotContract contract){
-    exact(candidate,"publication","mapping","evidence");
+    if("CSV".equals(candidate.at("/mapping/source/mode").asText())){
+      exact(candidate,"publication","mapping","evidence","asset");
+    }else exact(candidate,"publication","mapping","evidence");
     var b=candidate.get("mapping");
     var proof=candidate.get("evidence");
     // RowPublication.check adds attestations only after both preflights.
@@ -232,6 +239,7 @@ final class LotCompatibility {
     decisions(b,proof);
     check(model.at("/plan/leaves").isArray());
     projection(b,model);
+    if("CSV".equals(b.at("/source/mode").asText()))LotOccurrence.verifyAsset(candidate,candidate.get("asset"));
     var leaves=index(model.at("/plan/leaves"),"field");
     var evidence=index(model.get("evidence"),"id");
     for(var leaf:b.get("include"))if(leaf.at("/nativeList/scope").isTextual()){
@@ -291,6 +299,21 @@ final class LotCompatibility {
     String tenant=auth.require(request,CHECK,source,null);
     if(!tenant.equals(str(scope,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
     verifyCandidate(candidate,contract);
+    boolean csv="CSV".equals(b.at("/source/mode").asText());
+    if(csv){
+      check(request.getHeader("Idempotency-Key")==null);
+      var model=candidate.at("/evidence/model");
+      LotOccurrence.verifyProfile(model.get("source"),csvMaxRows);
+      boolean observed=false,passed=false;
+      for(var evidence:model.get("evidence"))observed|="OBSERVED".equals(str(evidence,"kind"));
+      for(var rule:model.at("/result/rules")){
+        String status=str(rule,"status");
+        passed|="PASS".equals(status);
+        check("PASS".equals(status) || "FAIL".equals(status) && !"ERROR".equals(str(rule,"severity")));
+      }
+      check(observed && passed);
+      for(var leaf:b.get("include"))check(model.at("/source/projection/columns").has(str(leaf,"field")));
+    }
     var profiles=publications.lotCandidate(b,candidate.get("publication"));
     check(hash(profiles.bundle()).equals(hash(candidate.get("publication"))));
     nativePins(b,profiles);
@@ -299,6 +322,23 @@ final class LotCompatibility {
     ObjectNode caps=JSON.valueToTree(Map.of("contracts",CONTRACTS,"readers",new TreeSet<>(LotValues.READERS),
         "onboardingVersionId",str(b,"onboardingVersionId"),
         "adapterProfileRef",str(candidate.at("/publication/extractionProfile/runtime/execution"),"adapterProfileRef")));
+    if(csv){
+      var observed=candidate.at("/evidence/model/source/observed");
+      caps.put("fileHash",str(observed,"fileHash")).put("rowCount",observed.get("rowCount").intValue())
+          .put("unitHash",hash(b.at("/source/unitProfileRef")));
+      caps.set("rowGroups",candidate.at("/asset/rowGroups"));
+      // Retain the reader constraints needed to check TYPE/ENUM, without the cell literals.
+      var columns=caps.putObject("csvColumns");
+      for(var leaf:b.get("include")){
+        String field=str(leaf,"field");
+        var column=candidate.at("/evidence/model/source/projection/columns").path(field);
+        var pin=columns.putObject(field).put("type",str(column,"type"));
+        if(column.has("enum")){
+          var hashes=pin.putObject("enumHashes");
+          for(var value:column.get("enum"))hashes.put(hash(value),true);
+        }
+      }
+    }
     if(head!=null)head.recordProfile(caps,b,candidate.get("publication"));
     var row=tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
@@ -346,6 +386,8 @@ final class LotCompatibility {
         if(LotHead.isPeriodic(db,tenant,source,ref)){
           auth.admitPeriodic(request,producer,cap);
           head.installed(tenant,source,ref,id,digest);
+        }else if(LotHead.isCsv(db,tenant,source,ref)){
+          head.csvInstalled(tenant,source,ref,id,digest);
         }else requireNative(tenant,source,ref,id,digest);
         return ((ObjectNode)query.deepCopy()).put("state","INSTALLED");
       });
@@ -367,6 +409,11 @@ final class LotCompatibility {
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
       if(LotHead.isPeriodic(db,tenant,source,ref))return ResponseEntity.status(HttpStatus.FORBIDDEN).cacheControl(CacheControl.noStore()).build();
+      if(LotHead.isCsv(db,tenant,source,ref))return LotHeadApi.response(()->{
+        check(request.getHeader("Idempotency-Key")==null);
+        head.csvInstalled(tenant,source,ref,id,digest);
+        return ((ObjectNode)query.deepCopy()).put("state","INSTALLED");
+      });
       requireNative(tenant,source,ref,id,digest);
       ObjectNode proof=query.deepCopy();
       return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(proof.put("state","INSTALLED"));
@@ -378,7 +425,7 @@ final class LotCompatibility {
           select exists(select from ouf_udp.lot_install_job j join ouf_udp.lot_installation i using(attestation_ref)
             join ouf_udp.lot_attestation a using(attestation_ref)
             join ouf_udp.lot_authorized p on p.bundle_ref=i.bundle_ref
-            where j.state='INSTALLED' and j.attestation_ref=:id and a.candidate_hash=:hash and a.tenant_id=:t
+            where j.state='INSTALLED' and p.bundle#>>'{source,mode}'='SCHEMA' and j.attestation_ref=:id and a.candidate_hash=:hash and a.tenant_id=:t
               and a.source_id=:s and a.bundle_ref=:r and i.ingestion_attestation=:ing)
           """).param("id",id).param("hash",digest).param("t",tenant).param("s",source).param("r",ref)
           .param("ing","ingestion:"+digest.substring(7)).query(Boolean.class).single())

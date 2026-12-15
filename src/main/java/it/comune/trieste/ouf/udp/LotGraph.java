@@ -36,6 +36,14 @@ final class LotGraph {
   private final Map<String,String> dependencies=new TreeMap<>();
   private final Set<String> missingLists=new HashSet<>();
   private final boolean csv;
+  private final Map<String,JsonNode> csvReviews;
+  private final Map<String,NativeReview> nativeReviews=new HashMap<>();
+  private final Map<List<String>,Long> warnings=new HashMap<>();
+  private final Map<String,Set<String>> reviewLineages=new HashMap<>();
+  private final Map<String,Set<String>> listValues=new HashMap<>(),listLineages=new HashMap<>();
+  private final Map<String,Set<String>> unmatchedValues=new HashMap<>();
+  private final Map<String,Long> unmatchedRows=new HashMap<>();
+  private final JsonNode csvColumns;
 
   void available(String digest,UUID id,String visible){
     available.computeIfAbsent(digest,k->new ArrayList<>()).add(new External(id,visible));
@@ -64,8 +72,14 @@ final class LotGraph {
   LotGraph(JsonNode bundle,JsonNode event){this(bundle,event,JSON.createObjectNode());}
 
   LotGraph(JsonNode bundle,JsonNode event,JsonNode base){
+    this(bundle,event,base,JSON.createObjectNode());
+  }
+
+  LotGraph(JsonNode bundle,JsonNode event,JsonNode base,JsonNode csvColumns){
+    this.csvColumns=csvColumns;
     this.base=base;
     csv="CSV".equals(bundle.at("/source/mode").asText());
+    csvReviews=csv?index(event.path("reviews"),"field"):Map.of();
     this.bundle=bundle;
     this.event=event;
     projections=index(bundle.get("projections"),"typeCode");
@@ -109,6 +123,7 @@ final class LotGraph {
   private JsonNode group(JsonNode record){return group(bundle,record);}
   static JsonNode group(JsonNode bundle,JsonNode record){
     JsonNode matched=null,residual=null;
+    boolean csv="CSV".equals(bundle.at("/source/mode").asText());
     for(var g:bundle.get("groups")){
       if(g.get("when").isEmpty()){
         check(residual==null);
@@ -117,8 +132,8 @@ final class LotGraph {
       }
       boolean fits=true;
       for(var condition:g.get("when")){
-        var v=LotOccurrence.value(record,str(condition,"field"),List.of(),"CSV".equals(bundle.at("/source/mode").asText()));
-        if(v.isTextual())v=JSON.getNodeFactory().textNode(ValueWhitespace.trim(v.asText()));
+        var v=LotOccurrence.value(record,str(condition,"field"),List.of(),csv);
+        if(!csv && v.isTextual())v=JSON.getNodeFactory().textNode(ValueWhitespace.trim(v.asText()));
         boolean included=false;
         for(var allowed:condition.get("in"))included|=allowed.equals(v);
         fits&=included;
@@ -221,6 +236,94 @@ final class LotGraph {
     return value;
   }
 
+  private void warning(String field,String code){
+    warnings.merge(List.of(field,code),1L,Long::sum);
+  }
+
+  private static final class NativeReview {
+    final Set<String> values=new TreeSet<>();
+    String reason,lineage;
+    long ordinal;
+
+    void add(String next,String value,Contribution c){
+      values.add(value);
+      long row=c.position().ordinal();
+      // LotQuality keeps the first file occurrence of the highest priority reason.
+      if(reason==null || (next.equals(reason)?row<ordinal:"LIST_MISSING".equals(next))){
+        reason=next;
+        ordinal=row;
+        lineage=str(c.payload(),"lineageId");
+      }
+    }
+  }
+
+  private void observeNative(Contribution c,JsonNode leaf,String field,JsonNode comparison,boolean unresolved){
+    // A grant notice belongs to the producer, including when several concepts depend on it.
+    var producer=leaf.get("nativeList").path("listField").asText(field);
+    var notice=csvReviews.get(producer);
+    if(unresolved)warning(field,"UNRESOLVED_CODE");
+    if(!unresolved && notice==null)return;
+    String reason=unresolved?"LIST_MISSING":str(notice,"reason");
+    check("LIST_MISSING".equals(reason) || "LIST_CHANGED".equals(reason));
+    nativeReviews.computeIfAbsent(field,k->new NativeReview()).add(reason,comparison.asText(),c);
+  }
+
+  private void observedCsv(Contribution c,JsonNode leaf,JsonNode comparison,JsonNode value,boolean typeMatches){
+    String field=str(leaf,"field"),lineage=str(c.payload(),"lineageId");
+    boolean missing=LotValues.missing(comparison);
+    if(missing && !leaf.has("constructor"))return;
+    var column=csvColumns.path(field);
+    if(column.has("enumHashes") && (missing || !column.get("enumHashes").has(hash(comparison))))warning(field,"ENUM");
+    if(missing)return;
+    if(!typeMatches)warning(field,"TYPE");
+    if(value==null){
+      unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(hash(comparison));
+      unmatchedRows.merge(field,1L,Long::sum);
+    }
+    if(leaf.has("nativeList")){
+      if(typeMatches)observeNative(c,leaf,field,comparison,value==null);
+      return;
+    }
+    if(value==null){
+      if("VALUE_MAP_V2".equals(str(leaf,"reader"))){
+        warning(field,"UNRESOLVED_CODE");
+        reviewLineages.computeIfAbsent(field,k->new HashSet<>()).add(lineage);
+        residuals.computeIfAbsent(field,k->new TreeSet<>()).add(comparison.asText());
+      }else if(typeMatches && !leaf.has("constructor"))warning(field,"FORMAT");
+    }else if("VALUE_MAP_V2".equals(str(leaf,"reader"))){
+      listValues.computeIfAbsent(field,k->new TreeSet<>()).add(comparison.asText());
+      listLineages.computeIfAbsent(field,k->new HashSet<>()).add(lineage);
+    }
+  }
+
+  private void verifyCsvQuality(){
+    var declared=new HashMap<List<String>,Long>();
+    // report() enforces closed field names. Reconcile only the actual leaves of this graph.
+    for(var a:event.path("anomalies"))if(fields.containsKey(str(a,"field")))
+      check(declared.put(List.of(str(a,"field"),str(a,"code")),a.path("count").asLong())==null);
+    check(warnings.equals(declared));
+    for(var r:csvReviews.values()){
+      String field=str(r,"field"),reason=str(r,"reason");
+      var leaf=fields.get(field);
+      check(leaf!=null);
+      if(leaf.has("nativeList")){
+        var expected=nativeReviews.get(field);
+        check(expected!=null && reason.equals(expected.reason) && expected.lineage.equals(str(r,"lineageId"))
+            && hash(expected.values).equals(str(r,"distinctHash")));
+        continue;
+      }
+      boolean unresolved=reviewLineages.containsKey(field);
+      if(!unresolved)check(Set.of("LIST_MISSING","LIST_CHANGED").contains(reason));
+      // Grant notices are external. Even a notice must cover the observed field,
+      // the corresponding projection lineage and the exact sorted distinct set.
+      var ids=unresolved?reviewLineages:listLineages;
+      var values=unresolved?residuals:listValues;
+      check(ids.getOrDefault(field,Set.of()).contains(str(r,"lineageId"))
+          && hash(values.get(field)).equals(str(r,"distinctHash")));
+    }
+    check(csvReviews.keySet().containsAll(nativeReviews.keySet()) && csvReviews.keySet().containsAll(reviewLineages.keySet()));
+  }
+
   private void properties(Contribution c,String id){
     var actual=c.payload().path("canonicalPayload");
     check(actual.isObject());
@@ -236,12 +339,17 @@ final class LotGraph {
       var indices=c.position().indices();
       var original=raw(c.record(),field,indices);
       boolean missing=original.isMissingNode() || original.isNull() || original.isTextual() && original.asText().isEmpty();
-      if(!missing && !leaf.has("constructor") && !leaf.has("transformations")
+      if(!csv && !missing && !leaf.has("constructor") && !leaf.has("transformations")
           && Set.of("IDENTITY","VALUE_MAP_V2").contains(reader))
         observations.computeIfAbsent(field,k->new HashMap<>()).merge(hash(original),1L,Long::sum);
       if(value!=null)representedValues.merge(field,1L,Long::sum);
       if(!leaf.has("constructor") && missing)check(value==null);
-      if(reader.startsWith("VALUE_MAP_")){
+      boolean typeMatches=!csv || missing || "string".equals(csvColumns.path(field).path("type").asText("string"));
+      if(csv)observedCsv(c,leaf,original,value,typeMatches);
+      if(!typeMatches){
+        check(value==null && !"VALUE_MAP_V1".equals(reader));
+        if("VALUE_MAP_V2".equals(reader))unresolved.merge(field,1L,Long::sum);
+      }else if(reader.startsWith("VALUE_MAP_")){
         if(!missing)check(original.isTextual());
         var mapping=maps.get(str(leaf,"valueMapRef"));
         check(mapping!=null);
@@ -253,7 +361,9 @@ final class LotGraph {
           residuals.computeIfAbsent(field,k->new TreeSet<>()).add(original.asText());
         }else check(entry.get("concept").equals(value));
       }else if(leaf.has("nativeList")){
-        check(missing==(value==null));
+        boolean noScheme=csv && "CONCEPT".equals(leaf.at("/nativeList/kind").asText())
+            && LotValues.missing(raw(c.record(),str(leaf.get("nativeList"),"listField"),indices));
+        check((missing || noScheme)==(value==null));
         if(value!=null){
           check(value.isTextual() && value.equals(original));
           String key=localIdentity(leaf,c.record(),indices);
@@ -271,9 +381,12 @@ final class LotGraph {
           check(original.isTextual());
           input=JSON.valueToTree(transform(original.asText(),leaf.get("transformations")));
         }
-        JsonNode computed=leaf.has("constructor")
-            ?LotValues.construct(leaf.get("constructor"),name->cell(c.record(),name,indices))
-            :LotValues.scalar(reader,input);
+        JsonNode computed;
+        if(leaf.has("constructor")){
+          var result=LotValues.evaluate(leaf.get("constructor"),name->cell(c.record(),name,indices));
+          computed=result.value();
+          if(csv && result.formatError())warning(field,"FORMAT");
+        }else computed=LotValues.scalar(reader,input);
         check(Objects.equals(value,computed));
         if(value!=null && value.has("decimal") && input.isTextual() && !leaf.has("constructor"))
           decimalLexemes.set(iri,input);
@@ -336,12 +449,46 @@ final class LotGraph {
     check(edges.add(edge) && inverse.add(List.of(to,iri,from)));
   }
 
+  // CSV key comparisons use only Unicode trim, before any reader normalization.
+  private List<String> csvKey(JsonNode row,JsonNode names){
+    var tuple=new ArrayList<String>(names.size());
+    for(var name:names){
+      var value=raw(row,name.asText(),List.of());
+      check(value.isTextual() && !value.textValue().isEmpty());
+      tuple.add(value.textValue());
+    }
+    return tuple;
+  }
+
+  // A complete composite key is minimal iff dropping any one component creates a duplicate.
+  private static void verifyMinimalKey(Set<List<String>> tuples){
+    int width=tuples.iterator().next().size();
+    if(width==1)return;
+    for(int i=0;i<width;i++){
+      var seen=new HashSet<List<String>>();
+      for(var tuple:tuples){
+        var reduced=new ArrayList<>(tuple);
+        reduced.remove(i);
+        if(!seen.add(reduced))break;
+      }
+      check(seen.size()<tuples.size());
+    }
+  }
+
+  private void verifyDistribution(String field,JsonNode metric){
+    var distribution=observations.getOrDefault(field,Map.of());
+    check(distribution.size()==metric.get("distribution").size());
+    for(var bucket:metric.get("distribution"))
+      check(distribution.getOrDefault(str(bucket,"bucketHash"),0L)==bucket.get("count").longValue());
+  }
+
   ObjectNode build(List<Contribution> input){
     check("COMPLETE".equals(str(event,"status")) && event.get("handoffCount").longValue()==input.size());
     check("FULL_SNAPSHOT".equals(str(bundle,"changeRepresentationProfile")));
     var seen=new HashSet<String>();
     var lineages=new HashSet<String>();
     var ordinals=new HashSet<Long>();
+    var csvKeys=new HashMap<String,Set<List<String>>>();
     String root=terminal("record");
     var ordered=new ArrayList<>(input);
     ordered.sort(Comparator.comparingInt(c->c.type().equals(root)?0:1));
@@ -351,7 +498,17 @@ final class LotGraph {
       var at=c.position();
       check(p!=null && at.node().equals(str(p,"node")) && at.step()==p.get("step").intValue()
           && at.ordinal()<event.path("rows").asLong());
-      if(c.type().equals(root))check(ordinals.add(at.ordinal()));
+      if(c.type().equals(root)){
+        check(ordinals.add(at.ordinal()));
+        if(csv){
+          // Exactly once per represented row, before constructors or further projections.
+          for(String field:fields.keySet()){
+            var cell=raw(c.record(),field,List.of());
+            if(!LotValues.missing(cell))
+              observations.computeIfAbsent(field,k->new HashMap<>()).merge(hash(cell),1L,Long::sum);
+          }
+        }
+      }
       if(c.deleted())continue;
       check(c.record().isObject() && bindings.put(c.binding(),c.urban())==null);
       var group=group(c.record());
@@ -361,8 +518,14 @@ final class LotGraph {
       var contributors=rows.computeIfAbsent(row,ignored->new HashMap<>());
       if(contributors.put(new Slot(c.type(),at.indices()),c)!=null)throw new Unresolved("MULTIPLE_MATCHES");
       if(root.equals(c.type()) && !group.get("key").isEmpty()){
-        var k=groupKey(group,parts(c.record(),group.get("key"),false,List.of()));
-        if(keys.putIfAbsent(k,Set.of(c.urban()))!=null)throw new Unresolved("MULTIPLE_MATCHES");
+        var names=group.get("key");
+        var k=groupKey(group,parts(c.record(),names,false,List.of()));
+        if(csv){
+          var tuples=csvKeys.computeIfAbsent(at.group(),ignored->new HashSet<>());
+          if(!tuples.add(csvKey(c.record(),names)))throw new Unresolved("MULTIPLE_MATCHES");
+          // Distinct spellings may share a typed key. A reference must still resolve uniquely.
+          keys.computeIfAbsent(k,ignored->new HashSet<>()).add(c.urban());
+        }else if(keys.putIfAbsent(k,Set.of(c.urban()))!=null)throw new Unresolved("MULTIPLE_MATCHES");
       }
       if("CANONICAL_KEY".equals(str(p,"resolutionStrategy"))){
         var step=nodes.get(str(p,"node")).get("path").get(p.get("step").intValue()-1);
@@ -370,6 +533,7 @@ final class LotGraph {
         if(k!=null && !step.has("recordGroup"))keys.computeIfAbsent(k,ignored->new HashSet<>()).add(c.urban());
       }
     }
+    csvKeys.values().forEach(LotGraph::verifyMinimalKey);
     long deleted=input.stream().filter(c->c.deleted() && root.equals(c.type())).count();
     check(rows.size()+deleted==event.get("represented").longValue());
     for(var row:rows.values()){
@@ -410,7 +574,8 @@ final class LotGraph {
     }
     for(var edge:edges)check(triples.add(hash(edge)));
     check(triples.equals(expected) && new HashSet<>(bindings.values()).size()==objects.size());
-    for(var r:event.get("reviews")){
+    if(csv)verifyCsvQuality();
+    else for(var r:event.get("reviews")){
       check(lineages.contains(str(r,"lineageId")));
       var codes=residuals.get(str(r,"field"));
       if(codes!=null)check(hash(codes).equals(str(r,"distinctHash")));
@@ -418,14 +583,16 @@ final class LotGraph {
     for(var metric:event.get("measures")){
       String f=str(metric,"field");
       var leaf=fields.get(f);
-      if(!leaf.has("constructor") && !leaf.has("transformations") && deleted==0){
+      if(csv){
+        verifyDistribution(f,metric);
+        if(!leaf.has("constructor") && !leaf.has("transformations") && "IDENTITY".equals(str(leaf,"reader")))
+          check(representedValues.getOrDefault(f,0L)==metric.at("/coverage/matchedRows").asLong());
+        check(metric.at("/coverage/unmatchedRows").asLong()==unmatchedRows.getOrDefault(f,0L)
+            && metric.at("/coverage/unmatched").asLong()==unmatchedValues.getOrDefault(f,Set.of()).size());
+        check(metric.at("/coverage/ambiguous").asLong()==0 && metric.at("/coverage/ambiguousRows").asLong()==0);
+      }else if(!leaf.has("constructor") && !leaf.has("transformations") && deleted==0){
         check(representedValues.getOrDefault(f,0L)==metric.at("/coverage/matchedRows").longValue());
-        if(Set.of("IDENTITY","VALUE_MAP_V2").contains(str(leaf,"reader"))){
-          var distribution=observations.getOrDefault(f,Map.of());
-          check(distribution.size()==metric.get("distribution").size());
-          for(var bucket:metric.get("distribution"))
-            check(distribution.getOrDefault(str(bucket,"bucketHash"),0L)==bucket.get("count").longValue());
-        }
+        if(Set.of("IDENTITY","VALUE_MAP_V2").contains(str(leaf,"reader")))verifyDistribution(f,metric);
       }
       if("VALUE_MAP_V2".equals(str(fields.get(f),"reader")))
         check(unresolved.getOrDefault(f,0L)==metric.at("/coverage/unmatchedRows").longValue());

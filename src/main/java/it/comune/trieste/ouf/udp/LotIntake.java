@@ -51,6 +51,14 @@ final class LotIntake {
   }
 
   Ack accept(JsonNode body,boolean delivery,String idempotencyKey,String fileHash){
+    return accept(body,delivery,idempotencyKey,fileHash,null);
+  }
+
+  Ack outcome(JsonNode body,List<String> headers){
+    return accept(body,false,null,null,headers);
+  }
+
+  private Ack accept(JsonNode body,boolean delivery,String idempotencyKey,String fileHash,List<String> outcomeHeaders){
     check(delivery==(idempotencyKey!=null));
     if(delivery)check(!idempotencyKey.isBlank() && idempotencyKey.length()<=512);
     var lot=body.get("lot");
@@ -79,8 +87,11 @@ final class LotIntake {
       stored=raw;
       packed=nativeIntake.compactedSegment(raw);
       var original=nativeIntake.lotRaw(raw,packed);
-      LotOccurrence.verifyRow(db,pin,p,original,fileHash);
       evidence=LotOccurrence.verify(pin,lot,p,original,raw);
+      if(fileHash!=null){
+        LotOccurrence.verifyRow(db,pin,p,original,fileHash);
+        check(idempotencyKey.equals("handoff:"+evidence.key().substring(7)));
+      }
     }
     final var proof=evidence;
     final var verifiedRaw=stored;
@@ -97,15 +108,29 @@ final class LotIntake {
       var partition=LotHead.periodicPartition(db,key.tenant(),key.source(),key.ref());
       boolean periodic=partition.isPresent();
       if(periodic && !partition.get().equals(str(lot,"partitionKey")))throw LotHead.denied();
-      if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
       boolean csv="CSV".equals(bundle.at("/source/mode").asText());
       if(delivery)check(csv==(fileHash!=null));
-      if(csv)check(db.sql("""
-          select exists(select from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
-            where i.bundle_ref=:r and (cast(:file as text) is null or x.file_hash=:file)
-              and (:handoff or jsonb_array_length(x.row_hashes)=:n))
-          """).param("r",key.ref()).param("file",fileHash,java.sql.Types.VARCHAR)
-          .param("handoff",delivery).param("n",body.path("rows").asLong()).query(Boolean.class).single());
+      if(csv){
+        if(!delivery)check(List.of(str(body,"outcomeHash")).equals(outcomeHeaders));
+        head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
+        if(delivery){
+          var at=LotOccurrence.parse(body.get("payload"));
+          check(db.sql("""
+              select exists(select from ouf_udp.lot_attestation a join ouf_udp.lot_installation i using(attestation_ref)
+                where i.bundle_ref=:r and a.capabilities->'rowGroups'->> :n = :g)
+              """).param("r",key.ref()).param("n",(int)at.ordinal()).param("g",at.group()).query(Boolean.class).single());
+          if(previous.isPresent() && previous.get().get("outcome")!=null)
+            check(at.ordinal()<read((String)previous.get().get("outcome")).path("rows").asLong());
+        }else{
+          LotContract.report(bundle,body);
+          LotOccurrence.verifyOutcome(bundle,LotOccurrence.installedGroups(db,key.ref()),body);
+          check(!db.sql("""
+              select exists(select from ouf_udp.lot_delivery where candidate_id=:id
+                and (payload#>>'{lotOccurrence,ordinal}')::bigint>=:n)
+              """).param("id",key.id()).param("n",body.get("rows").asLong()).query(Boolean.class).single());
+        }
+      }
+      if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
       // A refused closing message cannot turn into a successful ACK on a lost 409.
       if(previous.isPresent() && db.sql("select 1 from ouf_udp.lot_candidate where id=:id and refused_hash=:h")
           .param("id",key.id()).param("h",hash(body)).query(Integer.class).optional().isPresent())return null;
@@ -149,7 +174,7 @@ final class LotIntake {
             """).param("id",key.id()).param("occ",proof.key()).param("row",proof.row())
             .param("root",proof.root()).query(Boolean.class).single())return conflict(key,body);
         LotContract.payload(bundle,body.get("payload"));
-      }else LotContract.report(bundle,body);
+      }else if(!csv)LotContract.report(bundle,body);
 
       boolean retirement=delivery && "TOMBSTONE".equals(body.at("/payload/operation").asText());
       boolean positive=delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"));
@@ -165,7 +190,7 @@ final class LotIntake {
             select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
             """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
         if(existing.isPresent())return conflict(existing.get(),body);
-        if(periodic){
+        if(periodic || csv){
           String run=LotCompatibility.uuid(lot,"ingestionRunId");
           if(LotCompatibility.uuid(lot,"lotId").equals(run))throw invalid();
           // The final-outcomes feed is scoped to tenant, source and run, across bundle versions.
@@ -174,10 +199,20 @@ final class LotIntake {
                 where p.tenant_id=:t and p.source_id=:s and c.lot->>'ingestionRunId'=:run)
               """).param("t",key.tenant()).param("s",key.source()).param("run",run).query(Boolean.class).single())
             throw new ResponseStatusException(HttpStatus.CONFLICT);
-          var current=db.sql("select seq from ouf_udp.lot_partition where id=:p for update")
-              .param("p",key.partition()).query(Long.class).optional();
-          if(current.isPresent()?current.get()<=0:head.hasHistory(lot.get("scope")))throw LotHead.denied();
-          if(lot.path("sequenceNo").asLong()!=current.orElse(0L)+1)
+          var current=db.sql("select seq,visible_hash,denied from ouf_udp.lot_partition where id=:p for update")
+              .param("p",key.partition()).query().listOfRows();
+          if(current.isEmpty() && periodic && head.hasHistory(lot.get("scope")))throw LotHead.denied();
+          long previousSequence=0;
+          String previousHash=null;
+          if(!current.isEmpty()){
+            var pointer=current.getFirst();
+            previousSequence=(Long)pointer.get("seq");
+            previousHash=(String)pointer.get("visible_hash");
+            if(previousSequence<=0 || csv && (previousHash==null || Boolean.TRUE.equals(pointer.get("denied"))))
+              throw LotHead.denied();
+          }
+          if(lot.path("sequenceNo").asLong()!=previousSequence+1
+              || csv && !Objects.equals(previousHash,lot.path("baseVisibleHash").textValue()))
             throw new ResponseStatusException(HttpStatus.CONFLICT);
         }
         if(!delivery || "UPSERT".equals(body.at("/payload/operation").asText())){

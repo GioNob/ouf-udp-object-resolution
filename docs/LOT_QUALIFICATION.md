@@ -77,10 +77,14 @@ sono a scadenza e i buchi osservati chiudono la lettura.
   attestationRef di U. Restituisce gli stessi pin con state INSTALLED
   solo dopo commit del worker e con profilo autorizzato. Il percorso e
   gli scope sono proposte da concordare con 41/44, privi di grant automatici.
-* Solo CSV richiede anche `asset={fileHash,unitProfileRef,rowHashes}`
-  da 32. SHA-256 dei byte con prefisso come nel modello approvato,
-  H di ogni oggetto JSON INCLUDE, stringhe originali e null, nell'ordine
-  da zero prima delle esclusioni, massimo 10.000 posizioni. Il file rimane
+* Solo CSV richiede anche `asset={fileHash,unitProfileRef,rowHashes,rowGroups}`
+  da Onboarding al CHECK e in INSTALL. SHA-256 dei byte con prefisso come nel modello approvato,
+  H di ogni oggetto JSON INCLUDE e ID del gruppo approvato, in due array
+  paralleli da zero prima delle esclusioni, massimo 10.000 posizioni.
+  La cella vuota vale null. Le condizioni e le impronte delle righe conservano
+  gli spazi originali. Le distribuzioni usano il valore di confronto di Ingestion.
+  I due hash del contenuto sono calcolati sui byte UTF-8 canonici.
+  Il file rimane
   presso 32. Ogni handoff CSV di 34 invia `X-OUF-File-Hash`. UDP verifica
   file, unità, posizione e H della riga riletta. Un cambio su colonne escluse
   si rileva tramite il digest del file verificato dai produttori. UDP non

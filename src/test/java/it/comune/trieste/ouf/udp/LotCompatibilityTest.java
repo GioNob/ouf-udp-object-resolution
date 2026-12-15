@@ -108,6 +108,16 @@ class LotCompatibilityTest {
       denied("/evidence",n->n.put(key,"drift"));
   }
 
+  @Test void csvNativeUnitDigestIsIndependentOfTheFullProjection() throws Exception {
+    ObjectNode source=LotGiro25Test.verifiedExample("esempi/liste.json").get("source").deepCopy();
+    int rows=source.at("/observed/rowCount").asInt();
+    ((ObjectNode)source.get("unitProfileRef")).put("schemaHash",hash("native selector"));
+    LotOccurrence.verifyProfile(source,rows);
+    assertThatThrownBy(()->LotOccurrence.verifyProfile(source,rows-1)).isInstanceOf(IllegalArgumentException.class);
+    ((ObjectNode)source.get("projection")).put("delimiter","|");
+    assertThatThrownBy(()->LotOccurrence.verifyProfile(source,rows)).isInstanceOf(IllegalArgumentException.class);
+  }
+
   @Test void csvApprovalUsesTheNativeDecisionWithoutAnApiVersion(){
     var b=vector("esempi/bundle-liste");
     var proof=JSON.createObjectNode();

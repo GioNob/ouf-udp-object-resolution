@@ -171,7 +171,12 @@ final class LotContract {
     }
     index(b.get("groups"),"id");
     for(var g:b.get("groups")){
-      for(var k:g.path("key"))check(fields.containsKey(k.asText()));
+      for(var k:g.path("key")){
+        var leaf=fields.get(k.asText());
+        check(leaf!=null);
+        if(!schema)check("record".equals(leaf.at("/target/node").asText())
+            && "IDENTITY".equals(leaf.at("/target/role").asText()));
+      }
       for(var condition:g.path("when"))check(fields.containsKey(str(condition,"field")));
     }
     var nodes=index(b.get("nodes"),"id");
@@ -224,6 +229,8 @@ final class LotContract {
     check(projection!=null && at.node().equals(str(projection,"node")) && at.step()==projection.path("step").asInt());
     check(index(b.get("groups"),"id").containsKey(at.group()));
     check("SCHEMA".equals(b.at("/source/mode").asText())==p.has("apiObservation"));
+    if("CSV".equals(b.at("/source/mode").asText()))
+      LotOccurrence.csvIdentity(p,str(p.get("sourceIdentity"),"sourceObjectId"));
     var refs=p.get("contractRefs");
     check(b.at("/source/sourceSchemaRef").equals(refs.get("sourceSchemaRef"))
         && b.at("/model/catalog/publicationSetId").equals(refs.get("semanticPublicationSetRef"))
@@ -238,6 +245,15 @@ final class LotContract {
 
   static void report(JsonNode b,JsonNode x){
     boolean complete="COMPLETE".equals(str(x,"status"));
+    boolean csv="CSV".equals(b.at("/source/mode").asText());
+    if(csv && complete){
+      // PASS has no deferred rules. Only approved EXCLUDE groups can account for absent roots.
+      check(b.path("obligations").isEmpty() && x.path("results").isEmpty());
+      var reasons=new HashSet<String>();
+      for(var group:b.get("groups"))if("EXCLUDE".equals(str(group,"action")))reasons.add(str(group,"reason"));
+      for(var entry:x.get("excluded"))check(reasons.contains(str(entry,"reason")));
+      check(x.get("handoffCount").asLong()>=x.get("represented").asLong());
+    }
     if(complete)check(x.path("duplicateRows").asLong()==0 && x.path("blocks").isEmpty());
     else check(!x.path("blocks").isEmpty());
     long remaining=x.path("rows").longValue()-x.path("represented").longValue();
@@ -262,11 +278,14 @@ final class LotContract {
     var anomalies=new HashMap<List<String>,Long>();
     for(var a:x.get("anomalies")){
       String f=str(a,"field");
+      if(csv && complete)check(a.get("count").asLong()<=x.get("represented").asLong());
       check(fields.containsKey(f) && anomalies.put(List.of(f,str(a,"code")),a.get("count").longValue())==null);
     }
     var reviews=new HashSet<String>();
     for(var r:x.get("reviews")){
       check(fields.containsKey(str(r,"field")));
+      if(csv && complete && "UNRESOLVED_CODE".equals(str(r,"reason")))
+        check(anomalies.containsKey(List.of(str(r,"field"),"UNRESOLVED_CODE")));
       reviews.add(str(r,"field"));
     }
     for(var f:fields.keySet()){
@@ -276,6 +295,7 @@ final class LotContract {
       if(m==null)continue;
       var c=m.get("coverage");
       long observations=m.get("observations").longValue(),distinct=m.get("distinct").longValue();
+      if(csv && complete)check(observations+m.get("missing").asLong()==x.get("represented").asLong());
       String last="";
       long left=observations;
       for(var bucket:m.get("distribution")){

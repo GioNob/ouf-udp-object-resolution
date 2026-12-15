@@ -27,8 +27,8 @@
       "useWhen": "Use when the object identifier is unknown but canonical type and bounded filters are known.",
       "doNotUseWhen": "Do not use for arbitrary expressions, unbounded wildcard scans, relationships or analytics.",
       "preferredAlternatives": ["urban.object.read", "urban.object.related_search"],
-      "operationalLimits": {"maxPageSize": 100, "indexedFilterRequired": "type", "correlationBudget": "QUERY"},
-      "resultSemantics": "Returns a bounded page of authorized current projections, an explicit outcome and a reread delay only for verified pending materialization.",
+      "operationalLimits": {"maxPageSize": 100, "indexedFilterRequired": "type", "csvVerification": {"required": ["sourceId", "canonicalType", "publicationRef", "practiceRef", "limit"], "limit": 1}, "correlationBudget": "QUERY"},
+      "resultSemantics": "Returns a bounded page of authorized current projections, an explicit outcome and a reread delay only for verified pending materialization. The mediated CSV verification variant returns one aggregate receipt for the promoted generation, with no instances.",
       "securityNotes": "Only allowlisted filters and projections are accepted; policy filtering precedes return."
     },
     {

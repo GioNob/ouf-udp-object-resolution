@@ -26,7 +26,7 @@ final class LotHeadApi {
   @PostMapping(path=PATH,consumes=MediaType.APPLICATION_JSON_VALUE)
   ResponseEntity<?> read(@PathVariable("reader") String reader,HttpServletRequest request){
     return response(()->{
-      if(!head.enabled())throw LotHead.denied();
+      // All three readers retain the pinned workload and certificate boundary, also for CSV.
       String capability="ouf.udp.lot."+reader.toLowerCase(Locale.ROOT)+".head.read";
       auth.admitPeriodic(request,reader,capability);
       var query=body(request);

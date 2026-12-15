@@ -27,10 +27,46 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
   }
   String key(String row){return hash(List.of(row,node,step,indices));}
 
+  static void verifyProfile(JsonNode source,int limit){
+    var observed=source.path("observed");
+    LotCompatibility.exact(source,"sourceId","mode","unitProfileRef","schemaVersion","projection","schemaHash","observed");
+    LotCompatibility.exact(observed,"fileHash","rowCount","columns");
+    var count=observed.path("rowCount");
+    check(count.isIntegralNumber() && count.canConvertToInt() && count.intValue()>0
+        && count.intValue()<=Math.min(limit,10000) && str(observed,"fileHash").matches("sha256:[0-9a-f]{64}"));
+    String schema=hash(Map.of("schemaVersion",source.path("schemaVersion"),"projection",source.path("projection")));
+    // unitProfileRef.schemaHash is the native producer pin, independent of the projection hash.
+    check(schema.equals(str(source,"schemaHash")) && source.at("/unitProfileRef/unitRef").asText().startsWith("table:"));
+    var projection=source.path("projection");
+    LotCompatibility.exact(projection,"encoding","delimiter","quote","header","columns");
+    var columns=projection.path("columns");
+    var header=projection.path("header");
+    check(columns.isObject() && header.isArray() && !header.isEmpty() && columns.size()==header.size()
+        && observed.path("columns").isObject() && observed.get("columns").size()==columns.size());
+    var seen=new HashSet<String>();
+    for(var name:header){
+      check(name.isTextual() && seen.add(name.textValue()) && columns.has(name.textValue()));
+      var stats=observed.get("columns").path(name.textValue());
+      LotCompatibility.exact(stats,"nullCount","distinctCount","frequenciesHash");
+      check(str(stats,"frequenciesHash").matches("sha256:[0-9a-f]{64}"));
+      for(String key:List.of("nullCount","distinctCount"))
+        check(stats.get(key).isIntegralNumber() && stats.get(key).asLong()>=0 && stats.get(key).asLong()<=count.asLong());
+      check(stats.get("nullCount").asLong()+stats.get("distinctCount").asLong()<=count.asLong());
+    }
+  }
+
   // The file owner supplies H of every INCLUDE projection in the original order,
   // including slots before exclusions. The ingestion sender cannot set these pins.
   static void verifyAsset(JsonNode candidate,JsonNode asset){
-    LotCompatibility.exact(asset,"fileHash","unitProfileRef","rowHashes");
+    // A CHECK or its archived copy must carry the classification. The standalone
+    // file proof predating CHECK only attests the row hashes.
+    if(candidate.has("asset") || asset.has("rowGroups")){
+      LotCompatibility.exact(asset,"fileHash","unitProfileRef","rowHashes","rowGroups");
+      var groups=index(candidate.at("/mapping/groups"),"id");
+      var ordered=asset.get("rowGroups");
+      check(ordered.isArray() && ordered.size()==asset.get("rowHashes").size());
+      for(var id:ordered)check(id.isTextual() && groups.containsKey(id.textValue()));
+    }else LotCompatibility.exact(asset,"fileHash","unitProfileRef","rowHashes");
     var source=candidate.at("/evidence/model/source");
     var count=source.at("/observed/rowCount");
     var hashes=asset.get("rowHashes");
@@ -43,6 +79,33 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     for(var digest:hashes)check(digest.isTextual() && digest.asText().matches("sha256:[0-9a-f]{64}"));
   }
 
+  static JsonNode installedGroups(org.springframework.jdbc.core.simple.JdbcClient db,String ref){
+    return db.sql("""
+        select (a.capabilities->'rowGroups')::text
+        from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
+        where i.bundle_ref=:r
+        """).param("r",ref).query(String.class).optional().map(LotContract::read).orElseThrow(LotContract::invalid);
+  }
+
+  static void verifyOutcome(JsonNode bundle,JsonNode ordered,JsonNode event){
+    long rows=event.path("rows").asLong(-1);
+    check(ordered.isArray() && rows>=0 && rows<=ordered.size()
+        && (rows==ordered.size() || "BLOCKED".equals(str(event,"status"))));
+    var groups=index(bundle.get("groups"),"id");
+    var expected=new HashMap<String,Long>();
+    long included=0;
+    for(int n=0;n<rows;n++){
+      var group=groups.get(ordered.get(n).textValue());
+      check(group!=null);
+      if("EXCLUDE".equals(str(group,"action")))expected.merge(str(group,"reason"),1L,Long::sum);
+      else included++;
+    }
+    check(included==event.path("represented").asLong(-1));
+    for(var entry:event.path("excluded"))
+      check(Objects.equals(expected.remove(str(entry,"reason")),entry.path("count").asLong()));
+    check(expected.isEmpty());
+  }
+
   static void verifyRow(org.springframework.jdbc.core.simple.JdbcClient db,JsonNode bundle,JsonNode payload,
                         JsonNode raw,String fileHash){
     if(!"CSV".equals(bundle.at("/source/mode").asText())){
@@ -52,7 +115,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     check(!payload.has("apiObservation") && raw.isObject() && raw.size()==bundle.path("include").size());
     for(var leaf:bundle.path("include")){
       var cell=raw.path(str(leaf,"field"));
-      check(cell.isNull() || cell.isTextual());
+      check(cell.isNull() || cell.isTextual() && !cell.textValue().isEmpty());
     }
     long ordinal=parse(payload).ordinal();
     check(ordinal<10000 && fileHash!=null && fileHash.matches("sha256:[0-9a-f]{64}") && db.sql("""
@@ -61,6 +124,20 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
         """).param("r",str(bundle.get("scope"),"bundleRef")).param("file",fileHash)
         .param("unit",hash(bundle.at("/source/unitProfileRef"))).param("n",(int)ordinal)
         .param("digest",hash(raw)).query(Boolean.class).single());
+  }
+
+  static void csvIdentity(JsonNode payload,String key){
+    // Appendix A uses name-based UUID v3 on canonical [K,kind], never a domain identifier.
+    for(String kind:List.of("handoff","lineage","ingestion")){
+      var name=new StringBuilder();
+      ApiObservation.appendCanonical(JSON.valueToTree(List.of(key,kind)),name);
+      var id=UUID.nameUUIDFromBytes(name.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      check(id.toString().equals(str(payload,kind+"Id")));
+    }
+    check(payload.path("publicationRef").equals(payload.at("/contractRefs/bundleRef")));
+    var values=payload.path("canonicalPayload");
+    check(values.isObject() && hash(values).equals(str(payload,"contentHash"))
+        && payload.get("contentHash").equals(payload.at("/changeRepresentation/canonicalContentHash")));
   }
 
   static String arrayPath(String pointer){
@@ -144,7 +221,10 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
       root=row;
       var fields=index(bundle.get("include"),"field");
       check(fields.size()==raw.size());
-      for(String field:fields.keySet())check(raw.has(field) && (raw.get(field).isNull() || raw.get(field).isTextual()));
+      for(String field:fields.keySet()){
+        var cell=raw.path(field);
+        check(cell.isNull() || cell.isTextual() && !cell.textValue().isEmpty());
+      }
     }
     if(upsert){
       check(at.group.equals(str(LotGraph.group(bundle,raw),"id")));

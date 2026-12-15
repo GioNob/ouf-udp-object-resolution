@@ -125,6 +125,31 @@ class Qualification(unittest.TestCase):
             self.assertEqual(digest(event["body"]), event["bodyHash"])
         self.assertEqual([x["body"]["sequence"] for x in streams["withdrawals"]], [1, 2])
 
+    def test_csv_profile_to_command_and_occurrences(self):
+        proof = exchange()["lot-control"]
+        bundle = read(CORPUS / "v2/esempi/bundle-liste.json")
+        model = read(CORPUS / "v2/esempi/liste.json")
+        asset, source = proof["asset"], model["source"]
+        self.assertEqual(set(asset), {"fileHash", "unitProfileRef", "rowHashes"})
+        self.assertEqual(source["schemaHash"], digest({k: source[k] for k in ("schemaVersion", "projection")}))
+        self.assertEqual(source["observed"]["fileHash"], asset["fileHash"])
+        self.assertEqual(source["observed"]["rowCount"], len(asset["rowHashes"]))
+        self.assertEqual(bundle["source"]["unitProfileRef"], asset["unitProfileRef"])
+        self.assertEqual(bundle["model"]["binding"]["profileHash"], digest(source))
+        self.assertEqual(bundle["model"]["approval"]["rulesHash"], digest(model["result"]["rules"]))
+        self.assertEqual(bundle["obligations"], [])
+        self.assertEqual(proof["csvHeaders"], {"X-OUF-File-Hash": asset["fileHash"]})
+        for item, original in zip(proof["csvRows"], proof["csvInclude"], strict=True):
+            lot = item["lot"]
+            self.assertEqual(lot["scope"], bundle["scope"])
+            self.assertEqual(lot["bundleHash"], bundle["bundleHash"])
+            self.assertEqual(lot["revision"], model["revision"])
+            self.assertNotEqual(lot["lotId"], lot["ingestionRunId"])
+            self.assertEqual(digest({"lot": lot}),
+                             "sha256:87e2d20e852fec5c77d3bef1fb732d5539885805bb10b6932f658342570c544c")
+            self.assertEqual(digest(original), asset["rowHashes"][item["lotOccurrence"]["ordinal"]])
+            self.assertNotIn(item["sourceObjectId"], original.values())
+
     def test_pack_and_segment_are_independent(self):
         raw = exchange()["lot-control"]["raw"]
         proof = raw["packProof"]

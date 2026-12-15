@@ -80,6 +80,29 @@ class LotAlignmentTest {
     assertThat(LotValues.construct(point,input::get)).isNull();
   }
 
+  @Test void pointCoordinatesFollowIngestionDecimalLengthAfterUnicodeTrim(){
+    var point=read("""
+        {"constructorId":"POINT_FROM_LAT_LON_V1","params":{},"inputs":[
+          {"role":"lat","fieldName":"lat","reader":"DECIMAL_DOT_V1"},
+          {"role":"lon","fieldName":"lon","reader":"DECIMAL_COMMA_V1"}]}
+        """);
+    var input=JSON.createObjectNode().put("lat","45.6").put("lon","13,8");
+    for(String field:List.of("lat","lon")){
+      String coordinate=input.get(field).textValue();
+      String limit="0".repeat(256-coordinate.length())+coordinate;
+      input.put(field,"\u0085"+limit+"\u3000");
+      var valid=LotValues.evaluate(point,input::get);
+      assertThat(valid.formatError()).isFalse();
+      assertThat(valid.value().at("/coordinates/0/decimal").asText()).isEqualTo("13.8");
+      assertThat(valid.value().at("/coordinates/1/decimal").asText()).isEqualTo("45.6");
+      input.put(field,"0"+limit);
+      var invalid=LotValues.evaluate(point,input::get);
+      assertThat(invalid.formatError()).isTrue();
+      assertThat(invalid.value()).isNull();
+      input.put(field,coordinate);
+    }
+  }
+
   @Test void ownerGrantIsSpecificToProducerRecipientSourceAndCertificate() throws Exception {
     var auth=new RuntimeIntakeAuthorization("tenant-a","ingestion");
     auth.onboardingWorkload="onboarding";
@@ -196,6 +219,112 @@ class LotAlignmentTest {
     assertThat(built.at("/edges/0/2").asText()).isEqualTo(second.urban().toString());
     ((ObjectNode)b.at("/include/2")).put("reader","INTEGER_V1");
     assertThatThrownBy(()->LotCompatibility.plan(b)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void csvSpecificBeforeResidualOverlapsAndBadKeysFail() throws Exception {
+    var bundle=vector("esempi/bundle-liste");
+    var row=LotGiro25Test.exchange("lot-control").at("/csvInclude/0");
+    ObjectNode group=bundle.at("/groups/0").deepCopy();
+    var key=group.at("/key/0").asText();
+    var wrong=bundle.deepCopy();
+    ((ObjectNode)wrong.at("/include/0/target")).put("role","PROPERTY");
+    wrong.put("bundleHash",unsigned(wrong,"bundleHash"));
+    var lot=JSON.createObjectNode();
+    lot.set("bundleHash",wrong.get("bundleHash"));
+    lot.set("scope",wrong.get("scope"));
+    lot.set("revision",wrong.at("/model/revision"));
+    var contract=new LotContract(new FrozenContractValidator(JSON));
+    assertThatThrownBy(()->contract.binding(wrong,lot)).isInstanceOf(IllegalArgumentException.class);
+    group.put("id","specific").putArray("when").addObject().put("field",key).putArray("in").add(row.get(key));
+    bundle.withArray("groups").add(group);
+    assertThat(LotGraph.group(bundle,row)).isEqualTo(group);
+    ObjectNode padded=row.deepCopy();
+    padded.put(key," "+row.get(key).textValue()+" ");
+    assertThat(LotGraph.group(bundle,padded)).isEqualTo(bundle.at("/groups/0"));
+    group.put("action","EXCLUDE");
+    assertThat(LotGraph.group(bundle,padded)).isEqualTo(bundle.at("/groups/0"));
+    assertThatThrownBy(()->LotGraph.group(bundle,row)).isInstanceOf(IllegalArgumentException.class);
+    group.put("action","INCLUDE");
+    assertThat(LotGraph.group(bundle,JSON.createObjectNode().put(key,"unmatched"))).isEqualTo(bundle.at("/groups/0"));
+    bundle.withArray("groups").add(group.deepCopy().put("id","overlap"));
+    assertThatThrownBy(()->LotGraph.group(bundle,row)).isInstanceOf(IllegalArgumentException.class);
+    bundle.withArray("groups").remove(2);
+    var values=JSON.createObjectNode();
+    for(var leaf:bundle.get("include"))values.set(str(leaf.get("target"),"propertyIri"),row.get(str(leaf,"field")));
+    var type=str(bundle.get("scope"),"typeCode");
+    var a=item(row,type,"record",0,null,values);
+    var paddedValues=values.deepCopy().put(str(bundle.at("/include/0/target"),"propertyIri"),padded.get(key).asText());
+    ((ObjectNode)group.at("/when/0")).withArray("in").add(padded.get(key));
+    var b=item(padded,type,"record",0,null,paddedValues);
+    ((ObjectNode)a.payload().get("lotOccurrence")).put("group","specific");
+    ((ObjectNode)b.payload().get("lotOccurrence")).put("group","specific").put("ordinal",1);
+    ((ObjectNode)b.payload().get("sourceIdentity")).put("sourceObjectId","another");
+    var closing=event(2).put("rows",2).put("represented",2);
+    assertThatThrownBy(()->new LotGraph(bundle,closing).build(List.of(a,b)))
+        .isInstanceOf(LotGraph.Unresolved.class).hasMessage("MULTIPLE_MATCHES");
+    ObjectNode missing=row.deepCopy();
+    missing.putNull(key);
+    var invalid=item(missing,type,"record",0,null,values);
+    assertThatThrownBy(()->new LotGraph(bundle,closing).prepareIdentities(new ArrayList<>(List.of(invalid))))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void csvCompositeKeyMustBeMinimalAfterUnicodeTrim(){
+    var bundle=vector("esempi/bundle-liste");
+    bundle.withArray("include").remove(2);
+    var second=(ObjectNode)bundle.at("/include/1");
+    second.remove("nativeList");
+    ((ObjectNode)second.get("target")).put("role","IDENTITY");
+    ((ObjectNode)bundle.at("/groups/0")).withArray("key").add("lista");
+    var items=new ArrayList<LotGraph.Contribution>();
+    for(var pair:List.of(List.of("A","X"),List.of("\u0085A\u00a0","Y"),List.of("B","\u2009X\u3000"))){
+      var row=JSON.createObjectNode().put("sigla",pair.get(0)).put("lista",pair.get(1));
+      var values=JSON.createObjectNode();
+      for(var leaf:bundle.get("include"))values.set(str(leaf.get("target"),"propertyIri"),row.get(str(leaf,"field")));
+      var c=item(row,str(bundle.get("scope"),"typeCode"),"record",0,null,values);
+      ((ObjectNode)c.payload().get("lotOccurrence")).put("ordinal",items.size());
+      items.add(c);
+    }
+    var closing=event(3).put("rows",3).put("represented",3);
+    new LotGraph(bundle,closing).build(items);
+    // sigla alone is now unique. The duplicate X still requires Unicode trim.
+    ((ObjectNode)items.get(1).record()).put("sigla","C");
+    ((ObjectNode)items.get(1).payload().get("canonicalPayload")).put(str(bundle.at("/include/0/target"),"propertyIri"),"C");
+    assertThatThrownBy(()->new LotGraph(bundle,closing).build(items)).hasMessage("UDP_LOT_INVALID");
+  }
+
+  private void buildDecimalCsvKey(boolean composite){
+    var bundle=vector("esempi/bundle-liste");
+    bundle.withArray("include").remove(2);
+    var weight=(ObjectNode)bundle.at("/include/1");
+    weight.remove("nativeList");
+    weight.put("field","peso").put("reader","DECIMAL_DOT_V1");
+    ((ObjectNode)weight.get("target")).put("role","IDENTITY");
+    var key=((ObjectNode)bundle.at("/groups/0")).putArray("key");
+    if(composite)key.add("sigla");
+    else ((ObjectNode)bundle.at("/include/0/target")).put("role","PROPERTY");
+    key.add("peso");
+    var items=new ArrayList<LotGraph.Contribution>();
+    record Sample(String sigla,String peso,String canonical){}
+    for(var sample:List.of(new Sample("X","1.0","1"),new Sample("Y","1.00","1"),new Sample("X","2","2"))){
+      var row=JSON.createObjectNode().put("sigla",sample.sigla()).put("peso",sample.peso());
+      var values=JSON.createObjectNode().put(str(bundle.at("/include/0/target"),"propertyIri"),sample.sigla());
+      values.putObject(str(weight.get("target"),"propertyIri")).put("decimal",sample.canonical());
+      var c=item(row,str(bundle.get("scope"),"typeCode"),"record",0,null,values);
+      ((ObjectNode)c.payload().get("lotOccurrence")).put("ordinal",items.size());
+      items.add(c);
+    }
+    var graph=new LotGraph(bundle,event(3).put("rows",3).put("represented",3));
+    graph.prepareIdentities(items);
+    graph.build(items);
+  }
+
+  @Test void decimalSpellingsAloneDistinguishCsvRows(){
+    buildDecimalCsvKey(false);
+  }
+
+  @Test void decimalSpellingsMakeCompositeCsvKeyRedundant(){
+    assertThatThrownBy(()->buildDecimalCsvKey(true)).hasMessage("UDP_LOT_INVALID");
   }
 
   @Test void occurrenceDigestMatchesTheIndependentPythonVector(){

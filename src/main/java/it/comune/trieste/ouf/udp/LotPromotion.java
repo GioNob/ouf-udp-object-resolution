@@ -100,10 +100,21 @@ final class LotPromotion {
     contract.envelope(event,false);
     report(b,event);
     check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty());
-    String fileHash="CSV".equals(b.at("/source/mode").asText())?db.sql("""
-        select file_hash from ouf_udp.lot_asset join ouf_udp.lot_installation using(attestation_ref)
-        where bundle_ref=:r and jsonb_array_length(row_hashes)=:n
-        """).param("r",claim.scope().ref()).param("n",event.get("rows").asLong()).query(String.class).single():null;
+    String fileHash=null;
+    JsonNode groups=null,columns=JSON.createObjectNode();
+    if("CSV".equals(b.at("/source/mode").asText())){
+      var pins=db.sql("""
+          select a.capabilities::text from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
+          join ouf_udp.lot_attestation a using(attestation_ref)
+          where i.bundle_ref=:r and jsonb_array_length(x.row_hashes)=:n and x.file_hash=a.capabilities->>'fileHash'
+          """).param("r",claim.scope().ref()).param("n",event.get("rows").asLong()).query(String.class).single();
+      var caps=read(pins);
+      fileHash=str(caps,"fileHash");
+      groups=caps.path("rowGroups");
+      columns=caps.path("csvColumns");
+      check(columns.isObject() && columns.size()==b.path("include").size());
+      LotOccurrence.verifyOutcome(b,groups,event);
+    }
     var profiles=publications.lotPublication(b);
     LotCompatibility.nativePins(b,profiles);
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
@@ -143,8 +154,12 @@ final class LotPromotion {
       rawBytes=Math.addExact(rawBytes,raw.size());
       check(rawBytes<=67108864L);
       var record=intake.lotRaw(raw);
-      LotOccurrence.verifyRow(db,b,p,record,fileHash);
       var proof=LotOccurrence.verify(b,event.get("lot"),p,record,raw);
+      if(fileHash!=null){
+        LotOccurrence.verifyRow(db,b,p,record,fileHash);
+        var at=LotOccurrence.parse(p);
+        check(at.group().equals(groups.path((int)at.ordinal()).textValue()));
+      }
       check(proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
           && proof.root().equals(row.get("root_id")));
       items.add(new LotGraph.Contribution((UUID)row.get("urban_id"),p,proof.properties()));
@@ -157,7 +172,7 @@ final class LotPromotion {
         where g.partition_id=:p and g.visible_hash=:h and c.bundle_ref=:ref
         """).param("p",claim.scope().partition()).param("h",event.at("/lot/baseVisibleHash").textValue(),java.sql.Types.VARCHAR)
         .param("ref",claim.scope().ref()).query(String.class).optional().map(LotContract::read).orElseGet(JSON::createObjectNode);
-    var graph=new LotGraph(b,event,base);
+    var graph=new LotGraph(b,event,base,columns);
     var external=db.sql("""
         select k.key,k.value->>'urban' as urban,g.visible_hash from ouf_udp.lot_current g
           join ouf_udp.lot_candidate c on c.id=g.candidate_id
@@ -206,10 +221,15 @@ final class LotPromotion {
     if(locked.isEmpty())return;
     var state=locked.getFirst();
     boolean periodic=LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref());
-    if(periodic){
-      if(head==null || !head.enabled() || !Boolean.TRUE.equals(state.get("complete_receipt")))return;
-      check(head.partitionKey.equals(str(event.get("lot"),"partitionKey")));
-      head.installed(key.tenant(),key.source(),key.ref(),null,null);
+    boolean csv="CSV".equals(claim.bundle().at("/source/mode").asText());
+    if(periodic || csv){
+      if(head==null || !Boolean.TRUE.equals(state.get("complete_receipt")))return;
+      if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
+      else{
+        if(!head.enabled())return;
+        check(head.partitionKey.equals(str(event.get("lot"),"partitionKey")));
+        head.installed(key.tenant(),key.source(),key.ref(),null,null);
+      }
       check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty()
           && prepared.items().size()==(Integer)state.get("accepted"));
     }
@@ -246,13 +266,16 @@ final class LotPromotion {
       check(db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
           .param("p",key.partition()).param("n",seq).query(Boolean.class).single());
     }
-    if(periodic && state.get("visible_hash")!=null){
+    if((periodic || csv) && state.get("visible_hash")!=null){
       String baseRef=db.sql("""
           select c.bundle_ref from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
           where g.visible_hash=:h and g.partition_id=:p and g.seq=:seq and c.state='PROMOTED'
           """).param("h",state.get("visible_hash")).param("p",key.partition()).param("seq",seq-1)
           .query(String.class).single();
-      if(!key.ref().equals(baseRef))head.installed(key.tenant(),key.source(),baseRef,null,null);
+      if(!key.ref().equals(baseRef)){
+        if(csv)head.csvPredecessor(key.tenant(),key.source(),baseRef);
+        else head.installed(key.tenant(),key.source(),baseRef,null,null);
+      }
     }
     if(!db.sql("""
         select exists(select from ouf_udp.lot_candidate c left join ouf_udp.lot_availability v using(bundle_ref)
@@ -262,7 +285,7 @@ final class LotPromotion {
           .param("id",key.id()).update();
       return;
     }
-    if(periodic){
+    if(periodic || csv){
       var document=prepared.document();
       for(String field:List.of("objects","bindings","typeIndex","geometries","aggregates","proofs",
           "nativeLists","stableKeys","dependencies","datatypes"))
@@ -310,6 +333,7 @@ final class LotPromotion {
     check(objectCount==prepared.document().get("objects").size() && edgeCount==prepared.document().get("edges").size());
     for(var item:prepared.items())if(item.payload().has("apiObservation"))finish(key,item);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
+    if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
     db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,denied=false where id=:p")
         .param("n",seq).param("h",visible).param("p",key.partition()).update();
     check(db.sql("""

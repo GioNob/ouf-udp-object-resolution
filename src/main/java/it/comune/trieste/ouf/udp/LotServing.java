@@ -7,6 +7,8 @@ import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 
 /** Only the pointer-selected generation is addressable. Never expose instances to chat. */
 @Component
@@ -26,6 +28,77 @@ final class LotServing {
         body::text as lot_body,visible_hash,recorded_at,bundle_ref
       from ouf_udp.lot_visible_object where tenant_id=:tenant
       """;
+
+  record CsvReceipt(String publicationRef,String lotId,long sequenceNo,String visibleHash,int count,String state){}
+  private record Generation(String lotId,long sequence,String visibleHash,int represented){}
+
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}")
+  int csvMaxRows=10000;
+
+  private static ResponseStatusException invisible(){
+    return new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_VISIBLE");
+  }
+
+  // The selector has no partition key. An ambiguous publication cannot attest a single lot.
+  private Generation generation(JsonNode selector,String tenant){
+    var matches=db.sql("""
+        select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer
+        from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
+        join ouf_udp.lot_installation i on i.bundle_ref=p.bundle_ref
+        join ouf_udp.lot_install_job j on j.attestation_ref=i.attestation_ref
+        where g.tenant_id=:tenant and g.source_id=:source and c.bundle_ref=:publication
+          and p.bundle->>'onboardingVersionId'=:practice and p.bundle#>>'{source,mode}'='CSV'
+          and p.bundle#>>'{scope,typeCode}'=:type and c.lot->'scope'=p.bundle->'scope'
+          and j.state='INSTALLED' and j.reason is null and c.state='PROMOTED'
+          and c.receipt is not null and c.refused_hash is null and c.outcome->>'status'='COMPLETE'
+          and c.outcome->'blocks'='[]'::jsonb and c.lot=c.outcome->'lot'
+        limit 2
+        """).param("tenant",tenant).param("source",str(selector,"sourceId"))
+        .param("publication",str(selector,"publicationRef")).param("practice",str(selector,"practiceRef"))
+        .param("type",str(selector,"canonicalType"))
+        .query((rs,i)->new Generation(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getInt(4))).list();
+    if(matches.size()!=1)throw invisible();
+    return matches.getFirst();
+  }
+
+  CsvReceipt csvReceipt(JsonNode selector,ServingAuthorizationContext auth){
+    String capability="urban.object.search";
+    auth.require(capability);
+    if(!"HUMAN".equals(auth.principalType()))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    var pinned=generation(selector,auth.tenantId());
+    // typeCode identifies the record projection. canonical_type in lot_object is its class IRI.
+    // Count only readable roots, even when a graph contains additional derived objects.
+    int bound=Math.min(csvMaxRows,10000);
+    if(pinned.represented()<=0 || pinned.represented()>bound)throw invisible();
+    var rows=db.sql(SELECT+"""
+         and visible_hash=:hash and body->>'typeCode'=:type
+         order by urban_object_id limit :bound
+        """).param("tenant",auth.tenantId()).param("hash",pinned.visibleHash())
+        .param("type",str(selector,"canonicalType")).param("bound",bound+1).query().listOfRows();
+    if(rows.size()!=pinned.represented())throw invisible();
+    int count=0;
+    for(var row:rows){
+      var body=stored((String)row.get("lot_body"));
+      var labels=body.path("labels");
+      var id=row.get("urban_object_id");
+      var type=Map.of("canonicalType",row.get("canonical_type").toString());
+      if(!allowed(row,labels,auth,capability,"object",id,type))continue;
+      var entries=body.path("properties").fields();
+      boolean readable=false;
+      while(entries.hasNext()){
+        var entry=entries.next();
+        var scope=Map.of("propertyIri",entry.getKey(),"revisionRef",row.get("current_revision_id").toString());
+        if(!allowed(row,labels,auth,capability,"object",id,scope))continue;
+        if(entry.getValue().has("geoJson") && !allowed(row,labels,auth,"urban.geometry.read","object",id,scope))continue;
+        readable=true;
+        break;
+      }
+      if(readable && allowed(row,labels,auth,capability,"object",id,type))count++;
+    }
+    if(count==0 || !pinned.equals(generation(selector,auth.tenantId())))throw invisible();
+    return new CsvReceipt(str(selector,"publicationRef"),pinned.lotId(),pinned.sequence(),pinned.visibleHash(),count,"VISIBLE");
+  }
 
   Optional<Map<String,Object>> current(UUID id,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return Optional.empty();
@@ -48,11 +121,16 @@ final class LotServing {
     if(!"HUMAN".equals(auth.principalType()) || !db.sql("""
         select exists(select from ouf_udp.lot_current where tenant_id=:t and visible_hash=:h)
         """).param("t",auth.tenantId()).param("h",row.get("visible_hash")).query(Boolean.class).single())return false;
+    return allowed(row,stored((String)row.get("lot_body")).path("labels"),auth,capability,kind,id,scope);
+  }
+
+  // Aggregate searches fence the entire evaluation with two reads of the same current generation.
+  private static boolean allowed(Map<String,Object> row,JsonNode labels,ServingAuthorizationContext auth,
+                                 String capability,String kind,Object id,Map<String,String> scope){
     var attributes=new HashMap<>(scope);
     attributes.put("sourceRef",row.get("_policy_source").toString());
     attributes.put("jobRef",row.get("_policy_job").toString());
-    JsonNode labels=stored((String)row.get("lot_body")).get("labels");
-    if(labels.isEmpty())return false;
+    if(!labels.isArray() || labels.isEmpty())return false;
     for(var label:labels)if(!auth.permits(capability,kind,id,str(label,"labelId"),attributes))return false;
     return true;
   }
