@@ -479,6 +479,8 @@ class LotHeadPostgresTest {
     for(String change:List.of("seq=1","visible_hash='"+hash("other")+"'")){
       // Isolate each half of the base check without persisting an inconsistent pointer.
       tx.executeWithoutResult(status->{
+        // The pointer names no real generation: lift its foreign key only inside this rolled back transaction.
+        db.sql("alter table ouf_udp.lot_partition drop constraint lot_partition_visible_hash_fkey").update();
         db.sql("update ouf_udp.lot_partition set "+change+" where id=:p").param("p",claim.scope().partition()).update();
         fixture.worker.publish(claim,plan);
         assertThat(reason(csv.outcome)).isEqualTo("STALE_BASE");
