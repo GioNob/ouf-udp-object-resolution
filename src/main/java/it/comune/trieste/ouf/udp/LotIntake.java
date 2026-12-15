@@ -189,7 +189,17 @@ final class LotIntake {
         var existing=db.sql("""
             select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
             """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
-        if(existing.isPresent())return conflict(existing.get(),body);
+        if(existing.isPresent()){
+          // A different CSV lot lost the sequence race. Its 409 must not quarantine
+          // the admitted lot. Changed replays of the same lot are fenced above.
+          if(csv && db.sql("""
+              select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+                where c.id=:id and p.bundle#>>'{source,mode}'='CSV'
+                  and c.lot->>'ingestionRunId'<>:run)
+              """).param("id",existing.get()).param("run",LotCompatibility.uuid(lot,"ingestionRunId"))
+              .query(Boolean.class).single())return null;
+          return conflict(existing.get(),body);
+        }
         if(periodic || csv){
           String run=LotCompatibility.uuid(lot,"ingestionRunId");
           if(LotCompatibility.uuid(lot,"lotId").equals(run))throw invalid();
