@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.*;
+import java.util.concurrent.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +28,32 @@ class CsvOwnerClientTest {
       LotCompatibility.exact(body,"ingestionRunId","sourceId","operation");
       return JSON.writeValueAsBytes(reply.deepCopy().set("operation",body.get("operation")));
     });
+  }
+
+  @Test void denialCancelsLateSuccessAndCannotResurrectAnOldProof() throws Exception {
+    var entered=new CountDownLatch(1);
+    var resume=new CountDownLatch(1);
+    var old=client.run("tenant","roads",run,RAW);
+    doAnswer(call->{
+      var op=call.<ObjectNode>getArgument(1).path("operation").asText();
+      if(op.equals("OUTCOME"))throw PublicationAccessFailure.status(403,null,Instant.now());
+      if(op.equals("HANDOFF")){
+        entered.countDown();
+        assertThat(resume.await(5,TimeUnit.SECONDS)).isTrue();
+      }
+      return JSON.writeValueAsBytes(reply.deepCopy().put("operation",op));
+    }).when(gateway).ownerRead(eq("lot-runs"),any());
+    try(var pool=Executors.newSingleThreadExecutor()){
+      var late=pool.submit(()->client.run("tenant","roads",run,HANDOFF));
+      try{
+        assertThat(entered.await(5,TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(()->client.run("tenant","roads",run,OUTCOME)).isInstanceOf(PublicationAccessFailure.class);
+        assertThat(client.run("tenant","roads",run,RAW)).isNotSameAs(old);
+      }finally{resume.countDown();}
+      assertThatThrownBy(()->late.get(5,TimeUnit.SECONDS)).hasCauseInstanceOf(PublicationAccessFailure.class);
+      assertThat(client.run("tenant","roads",run,HANDOFF).lot()).isEqualTo(lot);
+    }
+    verify(gateway,times(5)).ownerRead(eq("lot-runs"),any());
   }
 
   @Test void manyObjectsOneReadPerOperationAndNoReuseAtExpiry(){

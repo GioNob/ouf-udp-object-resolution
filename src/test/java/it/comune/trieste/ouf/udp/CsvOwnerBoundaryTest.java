@@ -2,7 +2,11 @@ package it.comune.trieste.ouf.udp;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
-import it.comune.trieste.ouf.authorization.TestAuthorization;
+import it.comune.trieste.ouf.authorization.*;
+import java.time.Instant;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.junit.jupiter.api.AfterEach;
 import java.security.cert.X509Certificate;
 import java.util.*;
 import org.junit.jupiter.api.Test;
@@ -44,7 +48,15 @@ class CsvOwnerBoundaryTest {
     assertThatThrownBy(()->auth.admitIngestion(r,"datalake.write")).isInstanceOf(ResponseStatusException.class);
   }
 
-  @Test void a15PinnedGatewayRequiresOneScopeAndCurrentOwnerBeforeRaw() throws Exception {
+  @AfterEach void clear(){SecurityContextHolder.clearContext();}
+
+  private void bearer(MockHttpServletRequest request,Instant expires){
+    var jwt=Jwt.withTokenValue("fixture").header("alg","RS256").expiresAt(expires).build();
+    SecurityContextHolder.getContext().setAuthentication(new UdpIamSecurityConfiguration.TrustedJwtToken(
+        jwt,(TrustedPrincipal)request.getUserPrincipal(),List.of()));
+  }
+
+  private MockHttpServletRequest ownerRequest() throws Exception {
     var request=request("OWNER");
     request.setSecure(true);
     var cert=mock(X509Certificate.class);
@@ -55,6 +67,47 @@ class CsvOwnerBoundaryTest {
     auth.gatewayCertificate=RuntimeIntakeAuthorization.fingerprint(cert);
     auth.issuer="fixture-issuer";
     auth.audience="fixture-audience";
+    request.addHeader("Idempotency-Key",raw.idempotencyKey());
+    bearer(request,Instant.now().plusSeconds(120));
+    return request;
+  }
+
+  @Test void rawKeyMustBePresentAndMatchTheSingleHeader() throws Exception {
+    var request=ownerRequest();
+    api.runs=mock(CsvRunAuthority.class);
+    for(var headers:List.of(List.<String>of(),List.of("raw:other"),List.of(raw.idempotencyKey(),raw.idempotencyKey()))){
+      request.removeHeader("Idempotency-Key");
+      headers.forEach(value->request.addHeader("Idempotency-Key",value));
+      assertThatThrownBy(()->api.store(raw,request)).isInstanceOfSatisfying(ResponseStatusException.class,
+          e->assertThat(e.getStatusCode().value()).isEqualTo(400));
+    }
+    verifyNoInteractions(lake);
+  }
+
+  @Test void ownerRejectsPolicyReplacementDuringConfirmation() throws Exception {
+    var request=ownerRequest();
+    auth.require(request,"datalake.write","roads",raw.runId());
+    var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+    var bundle=engine.currentSnapshot().bundle();
+    TestAuthorization.install(engine,new AuthorizationPolicy.PolicyBundle(bundle.bundleId(),2,Instant.now(),
+        bundle.capabilities(),List.of()));
+    assertThatThrownBy(()->auth.require(request,"datalake.write","roads",raw.runId()))
+        .isInstanceOf(ResponseStatusException.class);
+  }
+
+  @Test void ownerRejectsExpiredOrMissingBearerAfterConfirmation() throws Exception {
+    var request=ownerRequest();
+    auth.require(request,"datalake.write","roads",raw.runId());
+    bearer(request,Instant.now().minusSeconds(1));
+    assertThatThrownBy(()->auth.require(request,"datalake.write","roads",raw.runId()))
+        .isInstanceOf(ResponseStatusException.class);
+    clear();
+    assertThatThrownBy(()->auth.require(request,"datalake.write","roads",raw.runId()))
+        .isInstanceOf(ResponseStatusException.class);
+  }
+
+  @Test void a15PinnedGatewayRequiresOneScopeAndCurrentOwnerBeforeRaw() throws Exception {
+    var request=ownerRequest();
     var client=mock(CsvOwnerClient.class);
     api.runs=new CsvRunAuthority(null,null,null,client);
     doThrow(PublicationAccessFailure.status(403,null,java.time.Instant.now())).when(client).run(any(),any(),any(),any());

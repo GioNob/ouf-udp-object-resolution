@@ -348,8 +348,12 @@ final class LotCompatibility {
     var row=tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
       if(owner){
-        auth.require(request,CHECK,source,null);
-        if(System.currentTimeMillis()>=validUntil)throw LotHead.denied();
+        Runnable authorize=()->{
+          auth.require(request,CHECK,source,null);
+          if(System.currentTimeMillis()>=validUntil)throw LotHead.denied();
+        };
+        authorize.run();
+        RuntimeIntakeAuthorization.beforeCommit(authorize);
       }
       db.sql("""
           insert into ouf_udp.lot_attestation(tenant_id,source_id,bundle_ref,candidate_hash,publication_hash,bundle_hash,

@@ -54,16 +54,21 @@ public class RuntimeLakeApi {
     if(content.length>50_000_000||!hash(content).equals(body.contentHash()))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_LAKE_HASH_MISMATCH");
     LakeCatalogRepository.LakeObject object;
     if(owner){
+      String token=body.idempotencyKey();
+      if(token==null || !token.matches("raw:[!-~]{1,508}")
+          || !Collections.list(request.getHeaders("Idempotency-Key")).equals(List.of(token)))
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_RAW_KEY_INVALID");
+      String fingerprint=LotContract.hash(body);
       var proof=runs.client.run(tenant,body.sourceId(),body.runId(),CsvOwnerClient.Operation.RAW);
       Runnable authorize=()->authorization.require(request,"datalake.write",body.sourceId(),body.runId());
-      var staged=runs.raw(proof,body.typeCode(),()->{
-        authorize.run();
-        return lake.store(proof,body.typeCode(),body.contentHash(),content.length,retentionClass,accessLabel,
-            OffsetDateTime.now().plusDays(retentionDays));
-      });
-      object=lake.finishRaw(staged,content,runs,proof,authorize);
-    }else object=lake.store(content,tenant,body.sourceId(),body.typeCode(),body.zone(),"application/json",retentionClass,accessLabel,OffsetDateTime.now().plusDays(retentionDays),body.runId());
-    if("RAW".equals(body.zone()))object=lake.proveRaw(object.id(),tenant,body.sourceId(),body.typeCode(),body.contentHash());
+      var staged=runs.raw(proof,body.typeCode(),authorize,()->lake.store(proof,body,fingerprint,content.length,
+          retentionClass,accessLabel,OffsetDateTime.now().plusDays(retentionDays)));
+      object=S3LakeObjectStorageAdapter.ownerStorage(()->lake.finishRaw(staged,content,runs,proof,authorize));
+    }else{
+      object=lake.store(content,tenant,body.sourceId(),body.typeCode(),body.zone(),"application/json",
+          retentionClass,accessLabel,OffsetDateTime.now().plusDays(retentionDays),body.runId());
+      if("RAW".equals(body.zone()))object=lake.proveRaw(object.id(),tenant,body.sourceId(),body.typeCode(),body.contentHash());
+    }
     if(extended){
       var proof=object;
       String ref="lake://"+proof.id();
@@ -71,7 +76,7 @@ public class RuntimeLakeApi {
           .body(Map.of("objectRef",ref,"contentHash",proof.hash(),"durable",true,
               "typeCode",proof.type(),"state",proof.state()));
     }
-    if(!"VERIFIED".equals(object.state()))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LAKE_NOT_DURABLE");
+    if(!"VERIFIED".equals(object.state()) && !(owner && "COMPACTED".equals(object.state())))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LAKE_NOT_DURABLE");
     String ref="lake://"+object.id();return ResponseEntity.created(URI.create(ref)).body(Map.of("objectRef",ref,"contentHash",object.hash(),"durable",true));
   }
   @ExceptionHandler(LakeLifecycleService.StoreRejected.class)

@@ -151,13 +151,34 @@ public class RuntimeIntakeAuthorization {
     try{var owner=OwnerAuthorization.bind(request);ownerIdentity(request,capability,owner.principal());if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE||!owner.candidates().contains(capability))throw new SecurityException();}
     catch(SecurityException failure){throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");}
   }
+  static void beforeCommit(Runnable check){
+    org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+        new org.springframework.transaction.support.TransactionSynchronization(){
+          @Override public void beforeCommit(boolean readOnly){check.run();}
+        });
+  }
+
+  private static void currentIdentity(HttpServletRequest request,OwnerAuthorization owner){
+    var authentication=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+    if(!(authentication instanceof UdpIamSecurityConfiguration.TrustedJwtToken bearer)
+        || bearer.getPrincipal()!=request.getUserPrincipal())throw denied();
+    // ServletAuthorization intentionally pins a request snapshot. Fail closed on policy drift,
+    // allowing a refresh of the very same immutable version.
+    var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+    var active=engine.currentSnapshot().bundle();
+    if(!owner.decisionRef().equals(active.bundleId()+":"+active.version()) || !bearer.validAt(java.time.Instant.now()))
+      throw denied();
+  }
+
   public String require(HttpServletRequest request,String capability,String source,String run){
     try{
       var owner=OwnerAuthorization.bind(request);
       if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE)throw new SecurityException();
       ownerIdentity(request,capability,owner.principal());
       var scope=new LinkedHashMap<String,String>();scope.put("module","UDP");if(source!=null)scope.put("sourceRef",source);if(run!=null)scope.put("jobRef",run);
-      owner.require(capability,new ResourceContext("ingestion-intake",source,tenant,null,scope));return tenant;
+      owner.require(capability,new ResourceContext("ingestion-intake",source,tenant,null,scope));
+      if(ownerBound(request))currentIdentity(request,owner);
+      return tenant;
     }catch(SecurityException failure){throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");}
   }
 }

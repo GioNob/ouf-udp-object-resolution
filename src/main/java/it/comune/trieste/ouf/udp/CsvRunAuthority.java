@@ -37,25 +37,40 @@ final class CsvRunAuthority {
     if(!ownerProfile(db,tenant,source,ref))throw LotHead.denied();
   }
 
-  <T> T raw(Proof proof,String type,Supplier<T> effect){
+  <T> T raw(Proof proof,String type,Runnable authorize,Supplier<T> effect){
     var key=proof.key();
     if(key.operation()!=Operation.RAW)throw LotHead.denied();
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
+      client.protectCommit(proof,authorize);
+      authorize.run();
       var installed=head.csvInstalled(key.tenant(),key.source(),proof.ref(),null,null);
-      if(!type.equals(str(installed.get("scope"),"typeCode")))throw LotHead.denied();
-      bind(proof,type,true);
+      if(!index(installed.get("projections"),"typeCode").containsKey(type))throw LotHead.denied();
+      bind(proof,str(installed.get("scope"),"typeCode"),true);
+      authorize.run();
+      client.checkCurrent(proof);
       return effect.get();
     });
   }
 
-  Proof confirm(JsonNode lot,Operation operation){
+  // Scheduled promotion has no inbound servlet identity. Its own live grant and the
+  // installed publication are rechecked even when preparation outlives the short TTL.
+  Proof promotion(JsonNode lot,Proof previous){
+    if(previous!=null && previous.generation().denied)throw LotHead.denied();
+    var next=confirm(lot,Operation.PROMOTE,()->{});
+    if(previous!=null && previous.generation()!=next.generation())throw LotHead.denied();
+    return next;
+  }
+
+  Proof confirm(JsonNode lot,Operation operation,Runnable authorize){
     var scope=lot.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId");
     var proof=client.run(tenant,source,str(lot,"ingestionRunId"),operation);
     // Check before protected evidence reads. Repeat after all slow work in the write transaction.
     tx.executeWithoutResult(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
+      client.protectCommit(proof,authorize);
+      authorize.run();
       var mapping=head.csvInstalled(tenant,source,str(scope,"bundleRef"),null,null);
       if(!scope.equals(mapping.get("scope")))throw LotHead.denied();
       verify(proof,lot,operation);
@@ -83,6 +98,7 @@ final class CsvRunAuthority {
             and a.capabilities->>'sourceBinding'='OWNER')
         """).param("t",k.tenant()).param("s",k.source()).param("r",proof.ref())
         .param("pub",UUID.fromString(proof.publication())).query(Boolean.class).single())throw LotHead.denied();
+    client.checkCurrent(proof);
     if(mayInsert)params("""
         insert into ouf_udp.lot_owner_run(tenant_id,run_id,source_id,type_code,bundle_ref,publication_id,lot_id,grant_hash)
         values(:t,:run,:s,:type,:r,:pub,:lot,:grant) on conflict do nothing
@@ -90,7 +106,8 @@ final class CsvRunAuthority {
     if(!params("""
         select exists(select from ouf_udp.lot_owner_run where tenant_id=:t and run_id=:run and source_id=:s
           and type_code=:type and bundle_ref=:r and publication_id=:pub and lot_id=:lot and grant_hash=:grant)
-        """,proof,type).query(Boolean.class).single() || System.currentTimeMillis()>=proof.until())throw LotHead.denied();
+        """,proof,type).query(Boolean.class).single())throw LotHead.denied();
+    client.checkCurrent(proof);
   }
 
   private JdbcClient.StatementSpec params(String sql,Proof proof,String type){

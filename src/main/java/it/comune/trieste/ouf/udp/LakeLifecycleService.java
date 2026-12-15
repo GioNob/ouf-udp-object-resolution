@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.OffsetDateTime;
 import java.util.*;
+import java.util.concurrent.*;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -36,44 +37,96 @@ public class LakeLifecycleService {
 
   // OWNER only. Commit the locator before dispatch so a crash can be reconciled against
   // the same copy. No HTTP wait, backoff or verification read runs under the source lock.
-  LakeCatalogRepository.LakeObject store(CsvOwnerClient.Proof proof,String type,String digest,long size,
-      String retentionClass,String label,OffsetDateTime until){
+  LakeCatalogRepository.LakeObject store(CsvOwnerClient.Proof proof,RuntimeLakeApi.Write body,String fingerprint,
+      long size,String retentionClass,String label,OffsetDateTime until){
     validate("RAW",retentionClass,until);
     var key=proof.key();
-    var id=UUID.randomUUID();
-    var row=catalog.stage(id,key.tenant(),key.source(),type,"RAW",digest,"application/json",size,
-        "lake/"+key.tenant()+"/raw/"+digest.substring(7)+"/"+id,retentionClass,label,until,key.run());
-    if(System.currentTimeMillis()>=proof.until())throw LotHead.denied();
+    String digest=body.contentHash();
+    var row=catalog.ownerRaw(key,body.idempotencyKey(),fingerprint,()->{
+      var id=UUID.randomUUID();
+      return catalog.stage(id,key.tenant(),key.source(),body.typeCode(),"RAW",digest,"application/json",size,
+          "lake/"+key.tenant()+"/raw/"+digest.substring(7)+"/"+id,retentionClass,label,until,key.run());
+    });
+    if(!row.tenant().equals(key.tenant()) || !row.source().equals(key.source()) || !row.type().equals(body.typeCode())
+        || !"RAW".equals(row.tier()) || !row.hash().equals(digest) || row.size()!=size
+        || !label.equals(row.accessLabel()) || !retentionClass.equals(row.retentionClass())
+        || !"application/json".equals(row.mediaType()))throw new StoreRejected(HttpStatus.CONFLICT,"UDP_RAW_PIN_DRIFT");
     return row;
   }
 
   LakeCatalogRepository.LakeObject finishRaw(LakeCatalogRepository.LakeObject staged,byte[] content,
       CsvRunAuthority runs,CsvOwnerClient.Proof proof,Runnable authorize){
-    if("VERIFIED".equals(staged.state()))return staged;
-    var port=storage();
-    if("STAGED".equals(staged.state())){
-      var request=port.prepareRaw(staged.locator(),content,staged.mediaType(),staged.hash());
-      var pending=runs.raw(proof,staged.type(),()->{
-        authorize.run();
-        if(!staged.equals(catalog.get(staged.id())) || System.currentTimeMillis()>=proof.until())throw LotHead.denied();
-        return request.start();
-      });
-      try{pending.get(16,java.util.concurrent.TimeUnit.SECONDS);}
-      catch(InterruptedException interrupted){
-        Thread.currentThread().interrupt();
-        throw new IllegalStateException("UDP_RAW_PUT_INTERRUPTED");
-      }catch(java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException ambiguous){
-        // Reconcile below. Never mark FAILED or allocate a fresh locator on an ambiguous PUT.
-        if(port.head(staged.locator()).isEmpty())throw new IllegalStateException("UDP_RAW_PUT_UNCONFIRMED");
-      }
-    }else if(!"DURABLE".equals(staged.state()))throw LotHead.denied();
-    String error=invalidProof(port,staged,content);
-    if(error!=null)throw new IllegalStateException(error);
-    return runs.raw(proof,staged.type(),()->{
+    if(Set.of("VERIFIED","COMPACTED").contains(staged.state())){
       authorize.run();
+      runs.client.checkCurrent(proof);
+      var verified=proveRaw(staged.id(),staged.tenant(),staged.source(),staged.type(),staged.hash());
+      return runs.raw(proof,staged.type(),authorize,()->{
+        if(!verified.equals(catalog.get(staged.id())))throw new StoreRejected(HttpStatus.CONFLICT,"UDP_RAW_REFERENCE_CHANGED");
+        return verified;
+      });
+    }
+    if(!Set.of("STAGED","DURABLE").contains(staged.state()))throw LotHead.denied();
+    var port=storage();
+    authorize.run();
+    runs.client.checkCurrent(proof);
+    // Reconcile first, including on the very first call after a process restart.
+    var head=port.head(staged.locator());
+    if(head.isEmpty() && "STAGED".equals(staged.state())){
+      var uncertain=putRaw(port,staged,content,runs,proof,authorize);
+      if(uncertain!=null && !uncertain.retryable())throw uncertain;
+      authorize.run();
+      runs.client.checkCurrent(proof);
+      try{head=S3LakeObjectStorageAdapter.ownerStorage(()->port.head(staged.locator()));}
+      catch(PublicationAccessFailure failed){
+        if(!failed.retryable() || uncertain==null)throw failed;
+        throw PublicationAccessFailure.deferred(GatewayReadPacing.later(
+            uncertain.retryNotBefore(),failed.retryNotBefore()));
+      }
+      if(head.isEmpty())throw uncertain!=null?uncertain:PublicationAccessFailure.network();
+    }
+    var metadata=head.orElseThrow(()->new StoreRejected(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_MISSING"));
+    authorize.run();
+    runs.client.checkCurrent(proof);
+    if(!metadata.durable() || !staged.locator().equals(metadata.locator()) || !staged.hash().equals(metadata.contentHash())
+        || metadata.sizeBytes()!=content.length || !Arrays.equals(content,port.read(staged.locator())))
+      throw new StoreRejected(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_LAKE_CHECKSUM_MISMATCH");
+    return runs.raw(proof,staged.type(),authorize,()->{
+      // A simultaneous identical request may have finished while storage was being read.
+      // Avoid a losing transactional CAS, which would mark the enclosing transaction rollback-only.
+      var current=catalog.get(staged.id());
+      if("VERIFIED".equals(current.state()) && staged.locator().equals(current.locator())
+          && staged.hash().equals(current.hash()))return current;
+      if(!staged.equals(current))throw new StoreRejected(HttpStatus.CONFLICT,"UDP_RAW_REFERENCE_CHANGED");
       var durable="STAGED".equals(staged.state())?advanceCopy(staged,"DURABLE",proof.key().run()):staged;
       return "VERIFIED".equals(durable.state())?durable:advanceCopy(durable,"VERIFIED",proof.key().run());
     });
+  }
+
+  // A transient failure can still mean the conditional write reached storage.
+  private PublicationAccessFailure putRaw(LakeObjectStoragePort port,LakeCatalogRepository.LakeObject staged,
+      byte[] content,CsvRunAuthority runs,CsvOwnerClient.Proof proof,Runnable authorize){
+    var request=port.prepareRaw(staged.locator(),content,staged.mediaType(),staged.hash());
+    try{
+      var pending=runs.raw(proof,staged.type(),authorize,()->{
+        var current=catalog.get(staged.id());
+        if(!staged.equals(current)){
+          if("VERIFIED".equals(current.state()))return CompletableFuture.<Void>completedFuture(null);
+          throw LotHead.denied();
+        }
+        return runs.client.dispatch(proof,authorize,request::start);
+      });
+      pending.get(16,TimeUnit.SECONDS);
+      return null;
+    }catch(InterruptedException interrupted){
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("UDP_RAW_PUT_INTERRUPTED");
+    }catch(TimeoutException timeout){
+      return PublicationAccessFailure.network();
+    }catch(ExecutionException failed){
+      if(failed.getCause() instanceof PublicationAccessFailure f)return f;
+      else if(failed.getCause() instanceof TimeoutException)return PublicationAccessFailure.network();
+      else throw new IllegalStateException("UDP_RAW_PUT_UNCONFIRMED");
+    }catch(PublicationAccessFailure failed){return failed;}
   }
 
   private LakeCatalogRepository.LakeObject storeWithLease(LakeCatalogRepository.LakeObject object,byte[] content,

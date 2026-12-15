@@ -103,6 +103,7 @@ final class LotPromotion {
     contract.envelope(event,false);
     report(b,event);
     check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty());
+    var permission=claim.owner()?runs.promotion(event.get("lot"),null):null;
     String fileHash=null;
     JsonNode groups=null,columns=JSON.createObjectNode();
     if("CSV".equals(b.at("/source/mode").asText())){
@@ -118,7 +119,6 @@ final class LotPromotion {
       check(columns.isObject() && columns.size()==b.path("include").size());
       LotOccurrence.verifyOutcome(b,groups,event);
     }
-    if(claim.owner())runs.confirm(event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
     var profiles=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     LotCompatibility.nativePins(b,profiles);
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
@@ -157,7 +157,11 @@ final class LotPromotion {
       check(raw.id().equals(row.get("raw_id")) && Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
       rawBytes=Math.addExact(rawBytes,raw.size());
       check(rawBytes<=67108864L);
-      var record=intake.lotRaw(raw);
+      if(permission!=null){
+        if(System.currentTimeMillis()>=permission.until())permission=runs.promotion(event.get("lot"),permission);
+        runs.client.checkCurrent(permission);
+      }
+      var record=permission==null?intake.lotRaw(raw):S3LakeObjectStorageAdapter.ownerStorage(()->intake.lotRaw(raw));
       var proof=LotOccurrence.verify(b,event.get("lot"),p,record,raw);
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,b,p,record,fileHash);
@@ -204,7 +208,7 @@ final class LotPromotion {
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
     var refreshed=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     check(refreshed.bundle().equals(profiles.bundle()));
-    var proof=claim.owner()?runs.confirm(event.get("lot"),CsvOwnerClient.Operation.PROMOTE):null;
+    var proof=claim.owner()?runs.promotion(event.get("lot"),permission):null;
     return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()),proof);
   }
 
@@ -225,6 +229,7 @@ final class LotPromotion {
         """).param("id",key.id()).param("f",claim.fence()).param("b",claim.bundle().toString())
         .param("e",event.toString()).query().listOfRows();
     if(locked.isEmpty())return;
+    if(claim.owner())runs.client.protectCommit(prepared.proof(),()->{});
     var state=locked.getFirst();
     boolean periodic=LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref());
     boolean csv="CSV".equals(claim.bundle().at("/source/mode").asText());

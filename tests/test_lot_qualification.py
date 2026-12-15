@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import os
+import runpy
 from pathlib import Path
 import unittest
 import zlib
@@ -171,6 +172,16 @@ class Qualification(unittest.TestCase):
         migration = sql.with_name("V50__lot_exchange.sql")
         checksum = zlib.crc32(b"".join(migration.read_bytes().splitlines()))
         self.assertEqual(int.from_bytes(checksum.to_bytes(4, "big"), "big", signed=True), -1402417124)
+
+    def test_return_verifies_all_migrations_including_owner(self):
+        module = runpy.run_path(str(ROOT / "scripts/test-lot-return.py"))
+        db = ROOT / "src/main/resources/db"
+        rows = module["migration_history"](db)
+        self.assertEqual(rows[47:50], ["48|188485382", "49|989364107", "50|-1402417124"])
+        owner = (db / "lot/V51__csv_owner_run.sql").read_bytes()
+        checksum = zlib.crc32(b"".join(owner.splitlines()))
+        self.assertEqual(rows[50], f"51|{int.from_bytes(checksum.to_bytes(4, 'big'), 'big', signed=True)}")
+        self.assertEqual(len(rows), len(list(db.glob("*/V*__*.sql"))))
 
     def test_matrix(self):
         self.assertEqual((ROOT / "docs/LOT_MATRIX.md").read_text(encoding="utf-8"), "\n".join(matrix()) + "\n")

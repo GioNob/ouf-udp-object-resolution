@@ -425,14 +425,14 @@ class LotHeadPostgresTest {
     var lot=one.get("lot");
     var runs=fixture.intake.runs;
     var raw=runs.client.run(TENANT,SOURCE,str(lot,"ingestionRunId"),CsvOwnerClient.Operation.RAW);
-    assertThatThrownBy(()->runs.raw(raw,"wrong",()->true)).isInstanceOf(ResponseStatusException.class);
-    assertThat(runs.raw(raw,csv.type,()->true)).isTrue();
-    var changed=new CsvOwnerClient.Proof(raw.key(),hash("other"),raw.publication(),raw.lot(),raw.ref(),raw.until());
-    assertThatThrownBy(()->runs.raw(changed,csv.type,()->true)).isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(()->runs.raw(raw,"wrong",()->{},()->true)).isInstanceOf(ResponseStatusException.class);
+    assertThat(runs.raw(raw,csv.type,()->{},()->true)).isTrue();
+    var changed=new CsvOwnerClient.Proof(raw.key(),hash("other"),raw.publication(),raw.lot(),raw.ref(),raw.until(),raw.generation());
+    assertThatThrownBy(()->runs.raw(changed,csv.type,()->{},()->true)).isInstanceOf(ResponseStatusException.class);
     assertThat(deliverOwner(csv,one).duplicate()).isFalse();
     assertThat(deliverOwner(csv,one).duplicate()).isTrue();
     assertThat(csv.decide("AUTHORIZATION",2,true)).isEqualTo(200);
-    assertThatThrownBy(()->runs.raw(raw,csv.type,()->{throw new AssertionError();})).isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(()->runs.raw(raw,csv.type,()->{},()->{throw new AssertionError();})).isInstanceOf(ResponseStatusException.class);
     assertThatThrownBy(()->deliverOwner(csv,one)).isInstanceOf(ResponseStatusException.class);
     fixture.intake.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(fixture.owner));
     assertThatThrownBy(()->deliverOwner(csv,one)).isInstanceOf(ResponseStatusException.class);
@@ -455,6 +455,104 @@ class LotHeadPostgresTest {
         .param("r",csv.ref).query(Long.class).single()).isZero();
   }
 
+  private RuntimeLakeApi.Write rawBody(CsvLotFixture csv,String data,String object){
+    String run=str(csv.outcome.get("lot"),"ingestionRunId");
+    byte[] bytes=(run+data).getBytes(StandardCharsets.UTF_8);
+    return new RuntimeLakeApi.Write(run,SOURCE,csv.type,object,"RAW",Base64.getEncoder().encodeToString(bytes),
+        RuntimeLakeApi.hash(bytes),"raw:"+hash(run).substring(7));
+  }
+
+  private static MockHttpServletRequest rawRequest(RuntimeLakeApi.Write body){
+    var request=new MockHttpServletRequest();
+    request.addHeader("Idempotency-Key",body.idempotencyKey());
+    return request;
+  }
+
+  @Test void simultaneousRawKeysPinExactlyOneBodyAcrossRestart() throws Exception {
+    var csv=ownerCsv();
+    var lakeApi=new RuntimeLakeApi(fixture.authorization,fixture.lake,365,"AUDIT","OPEN");
+    lakeApi.runs=fixture.intake.runs;
+    var a=rawBody(csv,"a","row");
+    var b=rawBody(csv,"b","row");
+    var start=new CyclicBarrier(4);
+    var attempts=new ArrayList<Future<Integer>>();
+    try(var pool=Executors.newFixedThreadPool(4)){
+      for(var body:List.of(a,b,b,a))attempts.add(pool.submit(()->{
+        start.await(5,TimeUnit.SECONDS);
+        try{return lakeApi.store(body,rawRequest(body)).getStatusCode().value();}
+        catch(ResponseStatusException failure){return failure.getStatusCode().value();}
+      }));
+      var codes=new ArrayList<Integer>();
+      for(var attempt:attempts)codes.add(attempt.get(20,TimeUnit.SECONDS));
+      assertThat(codes).containsExactlyInAnyOrder(201,201,409,409);
+      var winner=codes.getFirst()==201?a:b;
+      var reference=lakeApi.store(winner,rawRequest(winner)).getBody();
+      lakeApi.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(fixture.owner));
+      assertThat(lakeApi.store(winner,rawRequest(winner)).getBody()).isEqualTo(reference);
+      var drift=rawBody(csv,winner==a?"a":"b","different");
+      assertThatThrownBy(()->lakeApi.store(drift,rawRequest(drift))).isInstanceOfSatisfying(
+          ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+      assertThat(db.sql("select count(*) from ouf_udp.lake_object where content_hash in (:a,:b)")
+          .param("a",a.contentHash()).param("b",b.contentHash()).query(Long.class).single()).isOne();
+    }
+  }
+
+  @Test void ambiguousRawResumesOnSavedLocatorAndRejectsChangedIntentWhilePaused() throws Exception {
+    var csv=ownerCsv();
+    var body=rawBody(csv,"lost","row");
+    var storage=spy(new HandoffLakeCommitRuntimeTest.Storage());
+    var provider=mock(org.springframework.beans.factory.ObjectProvider.class);
+    when(provider.getIfAvailable()).thenReturn(storage);
+    var lake=new LakeLifecycleService(beans.getBean(LakeCatalogRepository.class),provider);
+    var lakeApi=new RuntimeLakeApi(fixture.authorization,lake,365,"AUDIT","OPEN");
+    lakeApi.runs=fixture.intake.runs;
+    LakeObjectStoragePort.RawPut lost=()->CompletableFuture.failedFuture(new TimeoutException());
+    doReturn(lost).when(storage).prepareRaw(any(),any(),any(),any());
+    assertThatThrownBy(()->lakeApi.store(body,rawRequest(body))).isInstanceOfSatisfying(
+        PublicationAccessFailure.class,e->assertThat(e.retryable()).isTrue());
+    var row=db.sql("""
+        select lake_object_id,locator,state from ouf_udp.lot_owner_raw join ouf_udp.lake_object using(lake_object_id)
+        where run_id=:run and idempotency_key=:key
+        """).param("run",UUID.fromString(body.runId())).param("key",body.idempotencyKey()).query().singleRow();
+    assertThat(row.get("state")).isEqualTo("STAGED");
+    var other=rawBody(csv,"changed","row");
+    assertThatThrownBy(()->lakeApi.store(other,rawRequest(other))).isInstanceOfSatisfying(
+        ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+    storage.put((String)row.get("locator"),Base64.getDecoder().decode(body.contentBase64()),"application/json",body.contentHash());
+    lakeApi.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(fixture.owner));
+    assertThat(lakeApi.store(body,rawRequest(body)).getBody()).containsEntry("objectRef","lake://"+row.get("lake_object_id"));
+    verify(storage,times(1)).prepareRaw(any(),any(),any(),any());
+  }
+
+  private void denyRaw(CsvLotFixture csv){
+    var client=fixture.intake.runs.client;
+    doThrow(PublicationAccessFailure.status(403,null,Instant.now())).when(fixture.owner).ownerRead(eq("lot-runs"),any());
+    assertThatThrownBy(()->client.run(TENANT,SOURCE,str(csv.outcome.get("lot"),"ingestionRunId"),
+        CsvOwnerClient.Operation.RAW)).isInstanceOf(PublicationAccessFailure.class);
+  }
+
+  @Test void denialAfterHandoffWritesRollsBackBeforeCommit() throws Exception {
+    var csv=ownerCsv();
+    assertThatThrownBy(()->tx.executeWithoutResult(status->{
+      deliverOwner(csv,csv.deliveries.getFirst());
+      denyRaw(csv);
+    })).isInstanceOf(ResponseStatusException.class);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single()).isZero();
+  }
+
+  @Test void denialFromRawAfterPreparePreventsPromotionWithoutWithdrawalEvent() throws Exception {
+    var csv=ownerCsv();
+    csv.deliveries.forEach(d->deliverOwner(csv,d));
+    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    var claim=fixture.worker.claim();
+    var prepared=fixture.worker.prepare(claim);
+    denyRaw(csv);
+    assertThatThrownBy(()->tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared)))
+        .isInstanceOf(ResponseStatusException.class);
+    assertThat(current()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isZero();
+  }
+
   @Test void a15RawBeforeStoreAndA23ReplayAfterWithdrawal() throws Exception {
     var csv=ownerCsv();
     var lakeApi=new RuntimeLakeApi(fixture.authorization,fixture.lake,365,"AUDIT","OPEN");
@@ -464,6 +562,7 @@ class LotHeadPostgresTest {
     byte[] bytes=run.getBytes(StandardCharsets.UTF_8);
     var body=new RuntimeLakeApi.Write(run,SOURCE,csv.type,"row","RAW",Base64.getEncoder().encodeToString(bytes),
         RuntimeLakeApi.hash(bytes),"raw:example");
+    request.addHeader("Idempotency-Key",body.idempotencyKey());
     var other=new RuntimeLakeApi.Write(run,SOURCE,"wrong","row","RAW",body.contentBase64(),body.contentHash(),"raw:example");
     assertThatThrownBy(()->lakeApi.store(other,request)).isInstanceOf(ResponseStatusException.class);
     String count="select count(*) from ouf_udp.lake_object where content_hash=:h";

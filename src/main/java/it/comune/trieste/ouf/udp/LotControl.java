@@ -137,6 +137,9 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     if(matches.size()>1)throw forbidden();
     var previous=matches.stream().findFirst();
     if(auth.ownerBound(request)){
+      Runnable check=()->authorize(request,cap,e.tenant(),e.source(),null);
+      check.run();
+      RuntimeIntakeAuthorization.beforeCommit(check);
       // A negative event can arrive before CHECK. Never lose that veto for lack of a reservation.
       String ref=lookup?previous.map(row->(String)row.get("bundle_ref")).orElse(null):e.ref();
       boolean veto=!lookup && ("withdrawal".equals(e.kind()) || "authority".equals(e.kind())

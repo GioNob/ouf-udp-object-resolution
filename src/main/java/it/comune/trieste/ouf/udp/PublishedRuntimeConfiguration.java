@@ -288,7 +288,7 @@ public class PublishedRuntimeConfiguration {
       default -> throw PublicationAccessFailure.invalid();
     };
     byte[] body=request.toString().getBytes(StandardCharsets.UTF_8);
-    if(body.length>8192)throw PublicationAccessFailure.invalid();
+    if(body.length>4096)throw PublicationAccessFailure.invalid();
     var response=exchange("/api/internal/v1/onboarding/"+resource+"/resolve",body,scope);
     if(response.statusCode()!=200 || !response.headers().firstValue("Content-Type").orElse("")
         .split(";",2)[0].strip().equalsIgnoreCase("application/json"))throw PublicationAccessFailure.invalid();

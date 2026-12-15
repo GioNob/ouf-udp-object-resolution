@@ -61,8 +61,9 @@ final class LotIntake {
 
   Ack ownerAccept(JsonNode body,boolean delivery,String key,String fileHash,List<String> headers,Runnable authorize){
     if(runs==null)throw LotHead.denied();
-    var proof=runs.confirm(body.get("lot"),delivery?CsvOwnerClient.Operation.HANDOFF:CsvOwnerClient.Operation.OUTCOME);
+    var proof=runs.confirm(body.get("lot"),delivery?CsvOwnerClient.Operation.HANDOFF:CsvOwnerClient.Operation.OUTCOME,authorize);
     authorize.run();
+    runs.client.checkCurrent(proof);
     return accept(body,delivery,key,fileHash,headers,proof,authorize);
   }
 
@@ -94,8 +95,14 @@ final class LotIntake {
       var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
       check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()) && raw.size()<=67108864L);
       stored=raw;
-      packed=nativeIntake.compactedSegment(raw);
-      var original=nativeIntake.lotRaw(raw,packed);
+      var location=nativeIntake.compactedSegment(raw);
+      packed=location;
+      if(owner!=null){
+        authorize.run();
+        runs.client.checkCurrent(owner);
+      }
+      var original=owner==null?nativeIntake.lotRaw(raw,location):
+          S3LakeObjectStorageAdapter.ownerStorage(()->nativeIntake.lotRaw(raw,location));
       evidence=LotOccurrence.verify(pin,lot,p,original,raw);
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,pin,p,original,fileHash);
@@ -108,6 +115,7 @@ final class LotIntake {
     // Duplicate receipts are read under the same fence as new writes. No second RAW reservation.
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
+      if(owner!=null)runs.client.protectCommit(owner,authorize);
       var previous=db.sql("""
           select lot::text,outcome::text,receipt,state,reason,accepted,bytes from ouf_udp.lot_candidate where id=:id for update
           """).param("id",key.id()).query().listOfRows().stream().findFirst();
@@ -143,7 +151,8 @@ final class LotIntake {
       }
       if(owner!=null){
         authorize.run();
-        if(!csv || System.currentTimeMillis()>=owner.until())throw LotHead.denied();
+        if(!csv)throw LotHead.denied();
+        runs.client.checkCurrent(owner);
       }
       if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
       // A refused closing message cannot turn into a successful ACK on a lost 409.
@@ -292,7 +301,6 @@ final class LotIntake {
               .param("id",key.id()).update();
         }
       }
-      if(owner!=null && System.currentTimeMillis()>=owner.until())throw LotHead.denied();
       return new Ack(receipt.toString(),false);
     });
   }

@@ -28,6 +28,22 @@ class S3LakeObjectStorageAdapterTest {
         any(software.amazon.awssdk.core.async.AsyncRequestBody.class));
     verifyNoMoreInteractions(async);
   }
+  @Test void ownerPutPreservesTransientFailureWithoutDisclosingStorageDetails(){
+    var async=mock(software.amazon.awssdk.services.s3.S3AsyncClient.class);
+    var provider=mock(org.springframework.beans.factory.ObjectProvider.class);
+    when(provider.getObject()).thenReturn(async);
+    var adapter=new S3LakeObjectStorageAdapter(mock(S3Client.class),"bucket");
+    adapter.ownerRawClient=provider;
+    when(async.putObject(any(PutObjectRequest.class),any(software.amazon.awssdk.core.async.AsyncRequestBody.class)))
+        .thenReturn(java.util.concurrent.CompletableFuture.failedFuture(
+            S3Exception.builder().statusCode(503).message("private detail").build()));
+    var put=adapter.prepareRaw("key",new byte[]{1},"application/json","digest");
+    assertThatThrownBy(()->put.start().join()).cause().isInstanceOfSatisfying(PublicationAccessFailure.class,f->{
+      assertThat(f.retryable()).isTrue();
+      assertThat(f.getMessage()).doesNotContain("private detail");
+    });
+  }
+
   @Test void missingHeadIsNotInventedAsDurable(){S3Client s3=mock(S3Client.class);when(s3.headObject(any(HeadObjectRequest.class))).thenThrow(S3Exception.builder().statusCode(404).build());assertThat(new S3LakeObjectStorageAdapter(s3,"bucket").head("missing")).isEmpty();}
 }
 

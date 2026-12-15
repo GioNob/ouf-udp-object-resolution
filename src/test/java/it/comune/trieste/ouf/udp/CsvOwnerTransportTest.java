@@ -47,6 +47,13 @@ class CsvOwnerTransportTest {
     assertThat(gateway.ownerRead("lot-runs",query)).containsExactly(1);
     verify(cert).checkValidity();
     verify(gateway,times(2)).csvCredential("ouf.onboarding.lot-run.read");
+    var limit=query.deepCopy();
+    int padding=4096-LotContract.JSON.writeValueAsBytes(query).length;
+    limit.put("sourceId","s".repeat(1+padding));
+    assertThat(gateway.ownerRead("lot-runs",limit)).containsExactly(1);
+    limit.put("sourceId","s".repeat(2+padding));
+    assertThatThrownBy(()->gateway.ownerRead("lot-runs",limit)).isInstanceOf(PublicationAccessFailure.class);
+    verify(http,times(3)).sendAsync(any(),any());
     when(reply.statusCode()).thenReturn(403);
     assertThatThrownBy(()->gateway.ownerRead("lot-runs",query)).isInstanceOfSatisfying(PublicationAccessFailure.class,
         e->assertThat(e.retryable()).isFalse());

@@ -4,12 +4,28 @@ import json
 import re
 import subprocess
 import time
+import zlib
 from pathlib import Path
 
 
 def require(condition, reason):
     if not condition:
         raise RuntimeError(reason)
+
+
+def migration_history(db):
+    """Flyway SQL checksum over UTF-8 lines without line separators, as signed int32."""
+    rows = {}
+    for location in ("migration", "lot"):
+        for path in (db / location).glob("V*__*.sql"):
+            match = re.fullmatch(r"V([1-9][0-9]*)__.+[.]sql", path.name)
+            require(match is not None, "invalid migration name")
+            version = int(match[1])
+            require(version not in rows, "duplicate migration version")
+            crc = zlib.crc32(b"".join(path.read_bytes().splitlines()))
+            rows[version] = f"{version}|{crc if crc < 2**31 else crc - 2**32}"
+    require(sorted(rows) == list(range(1, len(rows) + 1)), "migration gap")
+    return [rows[n] for n in sorted(rows)]
 
 
 def docker(*args):
@@ -90,12 +106,14 @@ def main():
     run(pred, "seed-v1", "predecessorProfile", ["read", "write", "retry", "denied"])
     before, initial = history(), v1()
     require(initial > 0 and before.splitlines()[-1].split("|")[0] == str(p["previousSchema"]), "bad baseline")
-    require(int(p["previousSchema"]) <= 49, "expected predecessor through V49")
+    db = Path(__file__).resolve().parents[1] / "src/main/resources/db"
+    expected = migration_history(db)
+    require(before.splitlines() == expected[:int(p["previousSchema"])], "predecessor history drift")
+    require(int(p["previousSchema"]) < 50, "expected predecessor before lot exchange")
     run(candidate, "candidate", "candidateProfile",
         ["read", "write", "retry", "v2Ack", "visible", "withdrawn", "admissionStopped", "drained", "denied"])
     expanded, written = history(), v1()
-    require(expanded.startswith(before + "\n") and expanded.splitlines()[-3:] ==
-            ["48|188485382", "49|989364107", "50|-1402417124"], "migration history drift")
+    require(expanded.splitlines() == expected, "migration history drift")
     require(written > initial and denied(), "candidate not isolated")
     require(query("select exists(select from ouf_udp.lot_v62 where applies) "
                   "and exists(select from ouf_udp.lot_install_job where state='INSTALLED')") == "t",
