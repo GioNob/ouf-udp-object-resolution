@@ -182,6 +182,10 @@ final class LotHead {
     return mapping;
   }
 
+  void requireOwner(JsonNode scope){
+    CsvRunAuthority.requireOwner(db,str(scope,"tenant"),str(scope,"sourceId"),str(scope,"bundleRef"));
+  }
+
   ObjectNode readHead(JsonNode query){
     var scope=query.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId"),ref=str(scope,"bundleRef");

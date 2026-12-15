@@ -22,6 +22,7 @@ final class LotCompatibility {
   static final List<String> CONTRACTS=List.of("ouf.row-model.v2","ouf.mapping-bundle.v1","ouf.lot-outcome.v1");
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
+  @org.springframework.beans.factory.annotation.Autowired CsvOwnerClient ownerClient;
   private final RuntimeIntakeAuthorization auth;
   private final LotContract contract;
   private final PublishedRuntimeConfiguration publications;
@@ -314,10 +315,13 @@ final class LotCompatibility {
       check(observed && passed);
       for(var leaf:b.get("include"))check(model.at("/source/projection/columns").has(str(leaf,"field")));
     }
+    boolean owner=auth.ownerBound(request);
+    if(owner && !csv)throw LotHead.denied();
+    String digest=candidateHash(candidate);
+    long validUntil=owner?ownerClient.candidate(scope,digest,hash(candidate.get("evidence"))):0;
     var profiles=publications.lotCandidate(b,candidate.get("publication"));
     check(hash(profiles.bundle()).equals(hash(candidate.get("publication"))));
     nativePins(b,profiles);
-    String digest=candidateHash(candidate);
     String publicationHash=hash(candidate.get("publication"));
     ObjectNode caps=JSON.valueToTree(Map.of("contracts",CONTRACTS,"readers",new TreeSet<>(LotValues.READERS),
         "onboardingVersionId",str(b,"onboardingVersionId"),
@@ -339,9 +343,14 @@ final class LotCompatibility {
         }
       }
     }
+    if(owner)caps.put("sourceBinding","OWNER");
     if(head!=null)head.recordProfile(caps,b,candidate.get("publication"));
     var row=tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
+      if(owner){
+        auth.require(request,CHECK,source,null);
+        if(System.currentTimeMillis()>=validUntil)throw LotHead.denied();
+      }
       db.sql("""
           insert into ouf_udp.lot_attestation(tenant_id,source_id,bundle_ref,candidate_hash,publication_hash,bundle_hash,
             configuration_hash,config_revision,capabilities,expires_at)
@@ -355,10 +364,11 @@ final class LotCompatibility {
             config_revision as "configRevision",bundle_hash as "bundleHash",true as compatible,
             to_char(expires_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "expiresAt"
           from ouf_udp.lot_attestation where tenant_id=:t and source_id=:s and bundle_ref=:r and candidate_hash=:h
+            and coalesce(capabilities->>'sourceBinding'='OWNER',false)=:owner
             and expires_at>clock_timestamp() and not exists(select from ouf_udp.lot_profile where bundle_ref=:r and revoked)
             and not exists(select from ouf_udp.lot_control where tenant_id=:t and source_id=:s and bundle_ref=:r and kind='withdrawal')
             and not exists(select from ouf_udp.lot_authority_event where tenant_id=:t and source_id=:s and bundle_ref=:r and denied)
-          """).param("t",tenant).param("s",source).param("r",ref).param("h",digest).query().listOfRows()
+          """).param("t",tenant).param("s",source).param("r",ref).param("h",digest).param("owner",owner).query().listOfRows()
           .stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
     });
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(row);
@@ -383,6 +393,7 @@ final class LotCompatibility {
       UUID id=UUID.fromString(uuid(query,"attestationRef"));
       return tx.execute(status->{
         ApiQuarantineService.lockSource(db,tenant,source);
+        if(auth.ownerBound(request))CsvRunAuthority.requireOwner(db,tenant,source,ref);
         if(LotHead.isPeriodic(db,tenant,source,ref)){
           auth.admitPeriodic(request,producer,cap);
           head.installed(tenant,source,ref,id,digest);
@@ -408,6 +419,7 @@ final class LotCompatibility {
     if(!tenant.equals(str(query,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
+      if(auth.ownerBound(request))CsvRunAuthority.requireOwner(db,tenant,source,ref);
       if(LotHead.isPeriodic(db,tenant,source,ref))return ResponseEntity.status(HttpStatus.FORBIDDEN).cacheControl(CacheControl.noStore()).build();
       if(LotHead.isCsv(db,tenant,source,ref))return LotHeadApi.response(()->{
         check(request.getHeader("Idempotency-Key")==null);
@@ -442,7 +454,7 @@ final class LotCompatibility {
     var work=db.sql("""
         with pending as (
           select j.attestation_ref,r.mapping,r.attestations,r.candidate_hash,a.publication_hash,a.bundle_hash,
-                 a.candidate_hash as expected_hash
+                 a.candidate_hash as expected_hash,a.capabilities->>'sourceBinding' as binding
           from ouf_udp.lot_install_job j join ouf_udp.lot_install_request r using(attestation_ref)
           join ouf_udp.lot_attestation a using(attestation_ref)
           where j.state='READY' and j.due<=clock_timestamp() and j.attempts<128 and a.expires_at>clock_timestamp()
@@ -451,7 +463,7 @@ final class LotCompatibility {
         update ouf_udp.lot_install_job j set attempts=attempts+1,due=clock_timestamp()+interval '5 minutes'
         from pending p where p.attestation_ref=j.attestation_ref
         returning j.attestation_ref,j.attempts,p.mapping::text,p.attestations::text,p.candidate_hash,
-          p.publication_hash,p.bundle_hash,p.expected_hash
+          p.publication_hash,p.bundle_hash,p.expected_hash,p.binding
         """).query().listOfRows();
     if(work.isEmpty())return;
     var row=work.getFirst();
@@ -497,7 +509,7 @@ final class LotCompatibility {
     check(request.get("attestation_ref").toString().equals(str(pair.get("UDP"),"attestationRef")));
     check(("ingestion:"+request.get("candidate_hash").toString().substring(7))
         .equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
-    var live=publications.lotPublication(b);
+    var live="OWNER".equals(request.get("binding"))?publications.csvPublication(b):publications.lotPublication(b);
     nativePins(b,live);
     check(request.get("publication_hash").equals(hash(live.bundle())));
     tx.executeWithoutResult(status->{

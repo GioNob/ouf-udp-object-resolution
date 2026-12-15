@@ -84,6 +84,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
 
   private ResponseEntity<?> dispatch(String producer,String kind,HttpServletRequest request,boolean lookup){
     String cap=admit(auth,request,producer,kind);
+    if(auth.ownerBound(request) && "decision".equals(kind))throw forbidden();
     var bytes=boundedBody(request,lookup?4096:"install".equals(kind)?2097152:65536);
     var body=decode(bytes);
     String source=str(body,"sourceId"),tenant=str(body,"tenant"),event=uuid(body,"eventId");
@@ -135,6 +136,26 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         """).param("p",e.producer()).param("id",e.id()).query().listOfRows();
     if(matches.size()>1)throw forbidden();
     var previous=matches.stream().findFirst();
+    if(auth.ownerBound(request)){
+      // A negative event can arrive before CHECK. Never lose that veto for lack of a reservation.
+      String ref=lookup?previous.map(row->(String)row.get("bundle_ref")).orElse(null):e.ref();
+      boolean veto=!lookup && ("withdrawal".equals(e.kind()) || "authority".equals(e.kind())
+          && e.body().path("allowed").isBoolean() && !e.body().get("allowed").booleanValue());
+      if(ref!=null){
+        boolean negative=veto || lookup && ("withdrawal".equals(e.kind()) || "authority".equals(e.kind())
+            && db.sql("""
+                select exists(select from ouf_udp.lot_v62 where producer=:p and event_id=:id
+                  and wire_body::jsonb->>'allowed'='false')
+                """).param("p",e.producer()).param("id",e.id()).query(Boolean.class).single());
+        if(negative){
+          if(db.sql("""
+              select exists(select from ouf_udp.lot_attestation where tenant_id=:t and source_id=:s
+                and bundle_ref=:r and capabilities->>'sourceBinding' is distinct from 'OWNER')
+              """).param("t",e.tenant()).param("s",e.source()).param("r",ref).query(Boolean.class).single())
+            throw forbidden();
+        }else CsvRunAuthority.requireOwner(db,e.tenant(),e.source(),ref);
+      }
+    }
     if(lookup && "decision".equals(e.kind())){
       // The four-field lookup carries no run. Absence needs an unrestricted source grant.
       String run=previous.map(row->Objects.toString(row.get("decision_run"),null)).orElse(null);

@@ -16,6 +16,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotPromotion {
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
+  @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final LotContract contract;
@@ -33,8 +34,8 @@ final class LotPromotion {
     this.types=types;
   }
 
-  record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event){}
-  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash){}
+  record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event,boolean owner){}
+  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof){}
 
   @Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}",
              initialDelayString="${ouf.udp.execution.initial-delay-ms:1000}")
@@ -69,7 +70,9 @@ final class LotPromotion {
         """).update();
     return db.sql("""
         with work as (
-          select c.id,p.bundle,coalesce(v.generation,0) as observed from ouf_udp.lot_candidate c
+          select c.id,p.bundle,coalesce(v.generation,0) as observed,
+            exists(select from ouf_udp.lot_attestation a where a.bundle_ref=c.bundle_ref
+              and a.tenant_id=p.tenant_id and a.source_id=p.source_id and a.capabilities->>'sourceBinding'='OWNER') as owner_bound from ouf_udp.lot_candidate c
           join ouf_udp.lot_authorized p using(bundle_ref)
           left join ouf_udp.lot_availability v using(bundle_ref)
           join ouf_udp.lot_partition s on s.id=c.partition_id
@@ -86,10 +89,10 @@ final class LotPromotion {
             observed_generation=work.observed,total_attempts=total_attempts+1,state='READY',
             due=clock_timestamp()+interval '5 minutes',reason='VERIFYING'
           from work where c.id=work.id
-          returning c.fence,c.attempts,work.bundle::text,c.outcome::text
+          returning c.fence,c.attempts,work.bundle::text,c.outcome::text,work.owner_bound
         """).param("periodic",head!=null && head.enabled()).query((rs,i)->{
           var event=read(rs.getString(4));
-          return new Claim(Scope.of(event.get("lot")),rs.getLong(1),rs.getInt(2),read(rs.getString(3)),event);
+          return new Claim(Scope.of(event.get("lot")),rs.getLong(1),rs.getInt(2),read(rs.getString(3)),event,rs.getBoolean(5));
         }).optional().orElse(null);
   }
 
@@ -115,7 +118,8 @@ final class LotPromotion {
       check(columns.isObject() && columns.size()==b.path("include").size());
       LotOccurrence.verifyOutcome(b,groups,event);
     }
-    var profiles=publications.lotPublication(b);
+    if(claim.owner())runs.confirm(event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
+    var profiles=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     LotCompatibility.nativePins(b,profiles);
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
     for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
@@ -198,8 +202,10 @@ final class LotPromotion {
     var datatypes=document.putObject("datatypes");
     rules.forEach((iri,rule)->datatypes.put(iri,rule.datatype()));
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
-    check(publications.lotPublication(b).bundle().equals(profiles.bundle()));
-    return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()));
+    var refreshed=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
+    check(refreshed.bundle().equals(profiles.bundle()));
+    var proof=claim.owner()?runs.confirm(event.get("lot"),CsvOwnerClient.Operation.PROMOTE):null;
+    return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()),proof);
   }
 
   void publish(Claim claim,Prepared prepared){
@@ -302,6 +308,8 @@ final class LotPromotion {
     // Verify the exact serialization passed to PostgreSQL, including native decimal values.
     String serialized=prepared.document().toString();
     check(prepared.documentHash().equals(HistoricalContractCatalog.hash(serialized)));
+    if(csv && CsvRunAuthority.ownerProfile(db,key.tenant(),key.source(),key.ref())!=claim.owner())throw LotHead.denied();
+    if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
     String visible=hash(List.of("visible",str(event,"outcomeHash")));
     db.sql("""
         insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
@@ -334,6 +342,7 @@ final class LotPromotion {
     for(var item:prepared.items())if(item.payload().has("apiObservation"))finish(key,item);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
+    if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
     db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,denied=false where id=:p")
         .param("n",seq).param("h",visible).param("p",key.partition()).update();
     check(db.sql("""

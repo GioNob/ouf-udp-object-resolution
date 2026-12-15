@@ -12,6 +12,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 @RestController @RequestMapping("/api/internal/v1/lake/objects")
 public class RuntimeLakeApi {
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CsvRunAuthority runs;
   static final String RECEIPT_HEADER="X-OUF-Lake-Receipt";
   static final String RAW_RECEIPT="ouf.raw-receipt.v2";
   private final RuntimeIntakeAuthorization authorization;private final LakeLifecycleService lake;
@@ -33,6 +34,12 @@ public class RuntimeLakeApi {
   }
   @PostMapping(headers="!"+RECEIPT_HEADER)
   public ResponseEntity<Map<String,Object>> store(@RequestBody Write body,HttpServletRequest request){
+    boolean owner=authorization.ownerBound(request);
+    if(owner){
+      if(runs==null || !"RAW".equals(body.zone()) || body.runId()==null
+          || !body.runId().matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"))throw LotHead.denied();
+      authorization.admitIngestion(request,"datalake.write");
+    }
     var versions=Collections.list(request.getHeaders(RECEIPT_HEADER));
     boolean extended=!versions.isEmpty();
     if(extended){
@@ -45,7 +52,17 @@ public class RuntimeLakeApi {
     if(body.sourceId()==null||body.sourceId().isBlank()||body.typeCode()==null||body.typeCode().isBlank()||body.contentBase64()==null||body.contentBase64().length()>66_666_668||(body.zone()==null||!Set.of("RAW","NORMALIZED","CURATED").contains(body.zone())))throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_LAKE_INPUT_INVALID");
     UUID.fromString(body.runId());byte[] content;try{content=Base64.getDecoder().decode(body.contentBase64());}catch(IllegalArgumentException e){throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_LAKE_INPUT_INVALID");}
     if(content.length>50_000_000||!hash(content).equals(body.contentHash()))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_LAKE_HASH_MISMATCH");
-    var object=lake.store(content,tenant,body.sourceId(),body.typeCode(),body.zone(),"application/json",retentionClass,accessLabel,OffsetDateTime.now().plusDays(retentionDays),body.runId());
+    LakeCatalogRepository.LakeObject object;
+    if(owner){
+      var proof=runs.client.run(tenant,body.sourceId(),body.runId(),CsvOwnerClient.Operation.RAW);
+      Runnable authorize=()->authorization.require(request,"datalake.write",body.sourceId(),body.runId());
+      var staged=runs.raw(proof,body.typeCode(),()->{
+        authorize.run();
+        return lake.store(proof,body.typeCode(),body.contentHash(),content.length,retentionClass,accessLabel,
+            OffsetDateTime.now().plusDays(retentionDays));
+      });
+      object=lake.finishRaw(staged,content,runs,proof,authorize);
+    }else object=lake.store(content,tenant,body.sourceId(),body.typeCode(),body.zone(),"application/json",retentionClass,accessLabel,OffsetDateTime.now().plusDays(retentionDays),body.runId());
     if("RAW".equals(body.zone()))object=lake.proveRaw(object.id(),tenant,body.sourceId(),body.typeCode(),body.contentHash());
     if(extended){
       var proof=object;

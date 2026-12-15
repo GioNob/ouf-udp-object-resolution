@@ -37,6 +37,7 @@ final class LotHeadApi {
       str(query,"partitionKey");
       String tenant=auth.require(request,capability,str(scope,"sourceId"),null);
       if(!tenant.equals(str(scope,"tenant")))throw LotHead.denied();
+      if(auth.ownerBound(request))head.requireOwner(scope);
       return head.readHead(query);
     });
   }

@@ -19,6 +19,7 @@ import org.springframework.stereotype.Component;
 @Component @ConditionalOnProperty(name="ouf.udp.execution.enabled",havingValue="true")
 @org.springframework.boot.context.properties.EnableConfigurationProperties(ReferenceBatchSettings.class)
 public class PublishedRuntimeConfiguration {
+  @Value("${ouf.udp.execution.csv-token-directory:}") String csvTokens="";
   private final ReferenceBatchSettings limits;
   private final GatewayReadPacing pacing = new GatewayReadPacing();
   private final ObjectMapper json;private final URI gateway;private final Path token;private final String tenant;private final HttpClient http;
@@ -239,19 +240,24 @@ public class PublishedRuntimeConfiguration {
       return profile;
     });
   }
-  Profiles lotPublication(JsonNode pinned){
-    return secureLot(()->readLot(pinned));
+  Profiles csvPublication(JsonNode pinned){
+    if(!"CSV".equals(pinned.at("/source/mode").asText()))throw invalid();
+    return secureLot(()->readLot(pinned,true));
   }
-  private Profiles readLot(JsonNode pinned){
+  Profiles lotPublication(JsonNode pinned){
+    return secureLot(()->readLot(pinned,false));
+  }
+  private Profiles readLot(JsonNode pinned,boolean csv){
     var scope=pinned.get("scope");
     String ref=LotContract.str(scope,"bundleRef"),type=LotContract.str(scope,"typeCode");
     String source=LotContract.str(scope,"sourceId");
-    var historical=verifiedPublication(ref,type,publication(ref));
-    var mapping=LotContract.decode(exchange(
-        "/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+escape(ref),null).body());
+    var historical=verifiedPublication(ref,type,read(configuration(
+        "/api/onboarding/v1/runtime/publications/resolve?bundleRef="+escape(ref),csv)));
+    var mapping=LotContract.decode(configuration(
+        "/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+escape(ref),csv).body());
     if(!pinned.equals(mapping) || !scope.get("bundleVersion").asText().equals(text(historical,"bundleVersion")))
       throw invalid();
-    var activeEnvelope=read(exchange("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active",null));
+    var activeEnvelope=read(configuration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active",csv));
     if(!source.equals(activeEnvelope.get("sourceId")))throw invalid();
     var active=resolve(ref,type,activeEnvelope,null,pinned);
     if(!historical.equals(active.bundle()))throw invalid();
@@ -271,14 +277,54 @@ public class PublishedRuntimeConfiguration {
       if(found!=1)throw invalid();
     }
   }
+  private HttpResponse<byte[]> configuration(String path,boolean csv){
+    return csv?exchange(path,null,"ouf.onboarding.configuration.read"):exchange(path,null);
+  }
+
+  byte[] ownerRead(String resource,JsonNode request){
+    String scope=switch(resource){
+      case "lot-runs" -> "ouf.onboarding.lot-run.read";
+      case "lot-candidates" -> "ouf.onboarding.lot-candidate.read";
+      default -> throw PublicationAccessFailure.invalid();
+    };
+    byte[] body=request.toString().getBytes(StandardCharsets.UTF_8);
+    if(body.length>8192)throw PublicationAccessFailure.invalid();
+    var response=exchange("/api/internal/v1/onboarding/"+resource+"/resolve",body,scope);
+    if(response.statusCode()!=200 || !response.headers().firstValue("Content-Type").orElse("")
+        .split(";",2)[0].strip().equalsIgnoreCase("application/json"))throw PublicationAccessFailure.invalid();
+    return response.body();
+  }
+
+  String csvCredential(String scope){
+    if(csvTokens.isBlank() || !Set.of("ouf.onboarding.configuration.read","ouf.onboarding.lot-run.read",
+        "ouf.onboarding.lot-candidate.read").contains(scope))throw PublicationAccessFailure.credential();
+    try{
+      var file=Path.of(csvTokens).resolve(scope);
+      if(!Files.isRegularFile(file) || Files.exists(token) && Files.isSameFile(file,token))
+        throw PublicationAccessFailure.credential();
+      try(var input=Files.newInputStream(file)){
+        byte[] bytes=input.readNBytes(16385);
+        String value=new String(bytes,StandardCharsets.US_ASCII).strip();
+        if(bytes.length>16384 || !value.matches("[!-~]+"))throw PublicationAccessFailure.credential();
+        return value;
+      }
+    }catch(java.io.IOException | InvalidPathException failure){throw PublicationAccessFailure.credential();}
+  }
+
   HttpResponse<byte[]> exchange(String path,byte[] body){
+    return exchange(path,body,null);
+  }
+  private HttpResponse<byte[]> exchange(String path,byte[] body,String csvScope){
+    boolean csv=csvScope!=null;
+    if(csv && !"https".equals(gateway.getScheme()))throw PublicationAccessFailure.invalid();
     boolean publication=path.startsWith("/api/onboarding/") || path.startsWith("/api/internal/v1/onboarding/");
     boolean legacy=!publication && body==null;
-    var route=publication ? GatewayReadPacing.Route.PUBLICATION : legacy ? GatewayReadPacing.Route.LEGACY : GatewayReadPacing.Route.BATCH;
+    var route=csv ? (body==null ? GatewayReadPacing.Route.CSV_CONFIGURATION : GatewayReadPacing.Route.CSV_OWNER)
+        : publication ? GatewayReadPacing.Route.PUBLICATION : legacy ? GatewayReadPacing.Route.LEGACY : GatewayReadPacing.Route.BATCH;
     pacing.before(route,legacy ? limits.fallbackIntervalMs() : limits.gatewayIntervalMs());
 
     String credential;
-    try{credential=Files.readString(token).strip();}
+    try{credential=csv?csvCredential(csvScope):Files.readString(token).strip();}
     catch(java.io.IOException failure){throw PublicationAccessFailure.credential();}
     if(credential.isEmpty()||credential.length()>16384||credential.chars().anyMatch(Character::isWhitespace))
       throw PublicationAccessFailure.credential();
@@ -286,8 +332,8 @@ public class PublishedRuntimeConfiguration {
         .header("Authorization","Bearer "+credential);
     var request=body==null ? builder.GET().build() : builder.header("Content-Type","application/json")
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
-    var pending=http.sendAsync(request,info->info.statusCode()==200
-        ? new LimitedResponse(publication ? limits.bundleBytes() : 2*1024*1024)
+    var pending=http.sendAsync(request,info->csv || info.statusCode()==200
+        ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
     HttpResponse<byte[]> response;
     try{response=pending.get(5,TimeUnit.SECONDS);}
@@ -299,19 +345,29 @@ public class PublishedRuntimeConfiguration {
         if(item instanceof javax.net.ssl.SSLException)throw PublicationAccessFailure.invalid();
         if(item instanceof PublicationAccessFailure classified)throw classified;
       }
+      if(csv){
+        for(Throwable item=cause;item!=null;item=item.getCause()){
+          if(item instanceof HttpTimeoutException || item instanceof java.net.SocketException
+              || item instanceof java.net.SocketTimeoutException || item instanceof java.io.EOFException)
+            throw PublicationAccessFailure.network();
+        }
+        throw PublicationAccessFailure.invalid();
+      }
       if(cause instanceof java.io.IOException)throw PublicationAccessFailure.network();
       throw PublicationAccessFailure.invalid();
     }
-    if(Boolean.TRUE.equals(lotTransport.get())){
-      var certs=response.sslSession().orElseThrow(PublishedRuntimeConfiguration::invalid).getLocalCertificates();
-      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw invalid();
-      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw invalid();}
+    if(csv || Boolean.TRUE.equals(lotTransport.get())){
+      var certs=response.sslSession().orElseThrow(()->csv?PublicationAccessFailure.invalid():invalid()).getLocalCertificates();
+      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw csv?PublicationAccessFailure.invalid():invalid();
+      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw csv?PublicationAccessFailure.invalid():invalid();}
     }
     var now=java.time.Instant.now();
     String retryAfter=response.headers().firstValue("Retry-After").orElse(null);
     boolean throttled=response.statusCode()==429 || response.statusCode()==503;
     var admission=throttled ? pacing.deferral(route,response.headers(),retryAfter,now)
         : pacing.observe(route,response.headers(),now,null);
+    if(csv && response.statusCode()!=200)
+      throw PublicationAccessFailure.status(response.statusCode(),retryAfter,now,admission);
     if (response.statusCode()!=200 && !(body!=null && Set.of(404,405,413).contains(response.statusCode()))
         && !(legacy && Set.of(404,410).contains(response.statusCode()))) {
       throw PublicationAccessFailure.status(response.statusCode(),throttled?null:retryAfter,now,admission);

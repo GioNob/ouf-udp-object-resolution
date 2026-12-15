@@ -385,6 +385,140 @@ class LotHeadPostgresTest {
     return csv;
   }
 
+  private CsvLotFixture ownerCsv() throws Exception {
+    head.enabled=false;
+    var csv=new CsvLotFixture(fixture,query.path("partitionKey").asText());
+    var client=new CsvOwnerClient(fixture.owner);
+    fixture.gate.ownerClient=client;
+    when(fixture.authorization.ownerBound(any())).thenReturn(true);
+    when(fixture.owner.ownerRead(eq("lot-candidates"),any())).thenAnswer(call->{
+      var request=call.<ObjectNode>getArgument(1);
+      return JSON.writeValueAsBytes(request.deepCopy().put("contract","ouf.lot-candidate.v1")
+          .put("state","APPROVED").put("mode","CSV").put("validUntil",System.currentTimeMillis()+25000));
+    });
+    csv.checkAndGrant();
+    var profile=fixture.owner.lotPublication(csv.mapping);
+    when(fixture.owner.csvPublication(csv.mapping)).thenReturn(profile);
+    csv.enqueue();
+    fixture.gate.installNext();
+    csv.prepare(1,null);
+    var lot=csv.outcome.get("lot");
+    var pub=db.sql("select event_id from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
+        .param("r",csv.ref).query(UUID.class).single();
+    when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(call->JSON.writeValueAsBytes(
+        call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1").put("mode","CSV")
+          .put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+25000).put("publicationId",pub.toString())
+          .put("lotId",str(lot,"lotId")).put("grantHash",hash("grant")).put("bundleRef",csv.ref)));
+    fixture.intake.runs=new CsvRunAuthority(db,tx,head,client);
+    fixture.worker.runs=fixture.intake.runs;
+    return csv;
+  }
+
+  private LotIntake.Ack deliverOwner(CsvLotFixture csv,ObjectNode delivery){
+    return fixture.intake.ownerAccept(delivery,true,"handoff:"+delivery.at("/item/sourceObjectId").asText().substring(7),
+        str(csv.asset,"fileHash"),null,()->{});
+  }
+
+  @Test void a03A10A11A23FirstGrantIsImmutableAndLocalDenialSurvivesRestart() throws Exception {
+    var csv=ownerCsv();
+    var one=csv.deliveries.getFirst();
+    var lot=one.get("lot");
+    var runs=fixture.intake.runs;
+    var raw=runs.client.run(TENANT,SOURCE,str(lot,"ingestionRunId"),CsvOwnerClient.Operation.RAW);
+    assertThatThrownBy(()->runs.raw(raw,"wrong",()->true)).isInstanceOf(ResponseStatusException.class);
+    assertThat(runs.raw(raw,csv.type,()->true)).isTrue();
+    var changed=new CsvOwnerClient.Proof(raw.key(),hash("other"),raw.publication(),raw.lot(),raw.ref(),raw.until());
+    assertThatThrownBy(()->runs.raw(changed,csv.type,()->true)).isInstanceOf(ResponseStatusException.class);
+    assertThat(deliverOwner(csv,one).duplicate()).isFalse();
+    assertThat(deliverOwner(csv,one).duplicate()).isTrue();
+    assertThat(csv.decide("AUTHORIZATION",2,true)).isEqualTo(200);
+    assertThatThrownBy(()->runs.raw(raw,csv.type,()->{throw new AssertionError();})).isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(()->deliverOwner(csv,one)).isInstanceOf(ResponseStatusException.class);
+    fixture.intake.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(fixture.owner));
+    assertThatThrownBy(()->deliverOwner(csv,one)).isInstanceOf(ResponseStatusException.class);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single()).isOne();
+    assertThat(current()).isZero();
+  }
+
+  @Test void a13EarlyWithdrawalCannotBeOverriddenByCheckOrPositiveEvent() throws Exception {
+    var csv=new CsvLotFixture(fixture,head.partitionKey);
+    when(fixture.authorization.ownerBound(any())).thenReturn(true);
+    var veto=JSON.createObjectNode().put("eventId",UUID.randomUUID().toString()).put("tenant",TENANT)
+        .put("sourceId",SOURCE).put("bundleRef",csv.ref).put("sequence",1)
+        .put("version",csv.practice).put("effectiveAt",Instant.now().toString());
+    assertThat(status(fixture.deliver("onboarding","withdrawals",veto))).isEqualTo(200);
+    fixture.gate.ownerClient=mock(CsvOwnerClient.class);
+    when(fixture.gate.ownerClient.candidate(any(),anyString(),anyString())).thenReturn(System.currentTimeMillis()+25000);
+    assertThatThrownBy(csv::checkAndGrant).isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(()->csv.decide("ONBOARDING",1,false)).isInstanceOf(ResponseStatusException.class);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_attestation where bundle_ref=:r")
+        .param("r",csv.ref).query(Long.class).single()).isZero();
+  }
+
+  @Test void a15RawBeforeStoreAndA23ReplayAfterWithdrawal() throws Exception {
+    var csv=ownerCsv();
+    var lakeApi=new RuntimeLakeApi(fixture.authorization,fixture.lake,365,"AUDIT","OPEN");
+    lakeApi.runs=fixture.intake.runs;
+    var request=new MockHttpServletRequest();
+    String run=str(csv.outcome.get("lot"),"ingestionRunId");
+    byte[] bytes=run.getBytes(StandardCharsets.UTF_8);
+    var body=new RuntimeLakeApi.Write(run,SOURCE,csv.type,"row","RAW",Base64.getEncoder().encodeToString(bytes),
+        RuntimeLakeApi.hash(bytes),"raw:example");
+    var other=new RuntimeLakeApi.Write(run,SOURCE,"wrong","row","RAW",body.contentBase64(),body.contentHash(),"raw:example");
+    assertThatThrownBy(()->lakeApi.store(other,request)).isInstanceOf(ResponseStatusException.class);
+    String count="select count(*) from ouf_udp.lake_object where content_hash=:h";
+    assertThat(db.sql(count).param("h",body.contentHash()).query(Long.class).single()).isZero();
+    var ack=lakeApi.store(body,request);
+    assertThat(lakeApi.store(body,request).getBody()).isEqualTo(ack.getBody());
+    verify(fixture.owner,times(1)).ownerRead(eq("lot-runs"),any());
+    var veto=JSON.createObjectNode().put("eventId",UUID.randomUUID().toString()).put("tenant",TENANT)
+        .put("sourceId",SOURCE).put("bundleRef",csv.ref).put("sequence",1)
+        .put("version",csv.practice).put("effectiveAt",Instant.now().toString());
+    assertThat(status(fixture.deliver("onboarding","withdrawals",veto))).isEqualTo(200);
+    assertThatThrownBy(()->lakeApi.store(body,request)).isInstanceOf(ResponseStatusException.class);
+    lakeApi.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(fixture.owner));
+    assertThatThrownBy(()->lakeApi.store(body,request)).isInstanceOf(ResponseStatusException.class);
+    assertThat(db.sql(count).param("h",body.contentHash()).query(Long.class).single()).isOne();
+  }
+
+  @Test void a21PromotionResumesWithFreshProofAndA19A20StillRequireLiveVisibilityAndHumanRights() throws Exception {
+    var csv=ownerCsv();
+    csv.deliveries.forEach(d->deliverOwner(csv,d));
+    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    var remote=fixture.worker.runs;
+    var unavailable=mock(CsvOwnerClient.class);
+    when(unavailable.run(any(),any(),any(),any())).thenThrow(PublicationAccessFailure.status(503,"7200",Instant.now()));
+    fixture.worker.runs=new CsvRunAuthority(db,tx,head,unavailable);
+    fixture.worker.tick();
+    assertThat(db.sql("""
+        select state='READY' and reason='PUBLICATION_UNAVAILABLE' and attempts=1
+           and due>clock_timestamp()+interval '119 minutes' from ouf_udp.lot_candidate
+        """).query(Boolean.class).single()).isTrue();
+    assertThat(current()).isZero();
+    db.sql("update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=null").update();
+    fixture.worker.runs=remote;
+    fixture.worker.tick();
+    var serving=new LotServing(db);
+    assertThat(serving.csvReceipt(csv.search,human()).state()).isEqualTo("VISIBLE");
+    var denied=new ServingAuthorizationContext("HUMAN","other",TENANT,Set.of("urban.object.search"),Set.of(),"d","r");
+    assertThatThrownBy(()->serving.csvReceipt(csv.search,denied)).isInstanceOf(ResponseStatusException.class);
+    assertThat(csv.decide("ONBOARDING",2,true)).isEqualTo(200);
+    assertThatThrownBy(()->serving.csvReceipt(csv.search,human())).isInstanceOf(ResponseStatusException.class);
+  }
+
+  @Test void a11A19VetoAfterPromoteConfirmationPreventsPublication() throws Exception {
+    var csv=ownerCsv();
+    csv.deliveries.forEach(d->deliverOwner(csv,d));
+    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    var claim=fixture.worker.claim();
+    var prepared=fixture.worker.prepare(claim);
+    verify(fixture.owner,times(3)).ownerRead(eq("lot-runs"),any());
+    assertThat(csv.decide("ONBOARDING",2,true)).isEqualTo(200);
+    tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared));
+    assertThat(current()).isZero();
+    assertThatThrownBy(()->new LotServing(db).csvReceipt(csv.search,human())).isInstanceOf(ResponseStatusException.class);
+  }
+
   private static ServingAuthorizationContext human(){
     return new ServingAuthorizationContext("HUMAN","reader",TENANT,Set.of("urban.object.search"),Set.of("OPEN"),"decision","request");
   }

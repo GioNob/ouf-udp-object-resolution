@@ -16,6 +16,7 @@ import org.springframework.web.server.ResponseStatusException;
 final class LotIntake {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
+  @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
   record Ack(String ref,boolean duplicate){}
   record Scope(String tenant,String source,String partition,String id,String ref){
     static Scope of(JsonNode lot){
@@ -51,14 +52,22 @@ final class LotIntake {
   }
 
   Ack accept(JsonNode body,boolean delivery,String idempotencyKey,String fileHash){
-    return accept(body,delivery,idempotencyKey,fileHash,null);
+    return accept(body,delivery,idempotencyKey,fileHash,null,null,null);
   }
 
   Ack outcome(JsonNode body,List<String> headers){
-    return accept(body,false,null,null,headers);
+    return accept(body,false,null,null,headers,null,null);
   }
 
-  private Ack accept(JsonNode body,boolean delivery,String idempotencyKey,String fileHash,List<String> outcomeHeaders){
+  Ack ownerAccept(JsonNode body,boolean delivery,String key,String fileHash,List<String> headers,Runnable authorize){
+    if(runs==null)throw LotHead.denied();
+    var proof=runs.confirm(body.get("lot"),delivery?CsvOwnerClient.Operation.HANDOFF:CsvOwnerClient.Operation.OUTCOME);
+    authorize.run();
+    return accept(body,delivery,key,fileHash,headers,proof,authorize);
+  }
+
+  private Ack accept(JsonNode body,boolean delivery,String idempotencyKey,String fileHash,List<String> outcomeHeaders,
+                     CsvOwnerClient.Proof owner,Runnable authorize){
     check(delivery==(idempotencyKey!=null));
     if(delivery)check(!idempotencyKey.isBlank() && idempotencyKey.length()<=512);
     var lot=body.get("lot");
@@ -112,7 +121,9 @@ final class LotIntake {
       if(delivery)check(csv==(fileHash!=null));
       if(csv){
         if(!delivery)check(List.of(str(body,"outcomeHash")).equals(outcomeHeaders));
+        if(owner==null && CsvRunAuthority.ownerProfile(db,key.tenant(),key.source(),key.ref()))throw LotHead.denied();
         head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
+        if(owner!=null)runs.verify(owner,lot,delivery?CsvOwnerClient.Operation.HANDOFF:CsvOwnerClient.Operation.OUTCOME);
         if(delivery){
           var at=LotOccurrence.parse(body.get("payload"));
           check(db.sql("""
@@ -129,6 +140,10 @@ final class LotIntake {
                 and (payload#>>'{lotOccurrence,ordinal}')::bigint>=:n)
               """).param("id",key.id()).param("n",body.get("rows").asLong()).query(Boolean.class).single());
         }
+      }
+      if(owner!=null){
+        authorize.run();
+        if(!csv || System.currentTimeMillis()>=owner.until())throw LotHead.denied();
       }
       if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
       // A refused closing message cannot turn into a successful ACK on a lost 409.
@@ -277,6 +292,7 @@ final class LotIntake {
               .param("id",key.id()).update();
         }
       }
+      if(owner!=null && System.currentTimeMillis()>=owner.until())throw LotHead.denied();
       return new Ack(receipt.toString(),false);
     });
   }

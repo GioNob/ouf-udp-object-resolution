@@ -34,6 +34,48 @@ public class LakeLifecycleService {
     return storeWithLease(object,content,id.toString(),correlation);
   }
 
+  // OWNER only. Commit the locator before dispatch so a crash can be reconciled against
+  // the same copy. No HTTP wait, backoff or verification read runs under the source lock.
+  LakeCatalogRepository.LakeObject store(CsvOwnerClient.Proof proof,String type,String digest,long size,
+      String retentionClass,String label,OffsetDateTime until){
+    validate("RAW",retentionClass,until);
+    var key=proof.key();
+    var id=UUID.randomUUID();
+    var row=catalog.stage(id,key.tenant(),key.source(),type,"RAW",digest,"application/json",size,
+        "lake/"+key.tenant()+"/raw/"+digest.substring(7)+"/"+id,retentionClass,label,until,key.run());
+    if(System.currentTimeMillis()>=proof.until())throw LotHead.denied();
+    return row;
+  }
+
+  LakeCatalogRepository.LakeObject finishRaw(LakeCatalogRepository.LakeObject staged,byte[] content,
+      CsvRunAuthority runs,CsvOwnerClient.Proof proof,Runnable authorize){
+    if("VERIFIED".equals(staged.state()))return staged;
+    var port=storage();
+    if("STAGED".equals(staged.state())){
+      var request=port.prepareRaw(staged.locator(),content,staged.mediaType(),staged.hash());
+      var pending=runs.raw(proof,staged.type(),()->{
+        authorize.run();
+        if(!staged.equals(catalog.get(staged.id())) || System.currentTimeMillis()>=proof.until())throw LotHead.denied();
+        return request.start();
+      });
+      try{pending.get(16,java.util.concurrent.TimeUnit.SECONDS);}
+      catch(InterruptedException interrupted){
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("UDP_RAW_PUT_INTERRUPTED");
+      }catch(java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException ambiguous){
+        // Reconcile below. Never mark FAILED or allocate a fresh locator on an ambiguous PUT.
+        if(port.head(staged.locator()).isEmpty())throw new IllegalStateException("UDP_RAW_PUT_UNCONFIRMED");
+      }
+    }else if(!"DURABLE".equals(staged.state()))throw LotHead.denied();
+    String error=invalidProof(port,staged,content);
+    if(error!=null)throw new IllegalStateException(error);
+    return runs.raw(proof,staged.type(),()->{
+      authorize.run();
+      var durable="STAGED".equals(staged.state())?advanceCopy(staged,"DURABLE",proof.key().run()):staged;
+      return "VERIFIED".equals(durable.state())?durable:advanceCopy(durable,"VERIFIED",proof.key().run());
+    });
+  }
+
   private LakeCatalogRepository.LakeObject storeWithLease(LakeCatalogRepository.LakeObject object,byte[] content,
       String owner,String correlation){
     requireWritable(object);

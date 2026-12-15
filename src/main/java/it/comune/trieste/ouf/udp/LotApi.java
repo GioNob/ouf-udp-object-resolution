@@ -54,7 +54,11 @@ final class LotApi {
     }
     var files=java.util.Collections.list(request.getHeaders("X-OUF-File-Hash"));
     check(files.isEmpty() || delivery && files.size()==1 && files.getFirst().matches("sha256:[0-9a-f]{64}"));
-    var ack=delivery?intake.accept(body,true,key,files.isEmpty()?null:files.getFirst()):
+    var ack=auth.ownerBound(request)
+        ?intake.ownerAccept(body,delivery,key,files.isEmpty()?null:files.getFirst(),
+            java.util.Collections.list(request.getHeaders("Idempotency-Key")),
+            ()->auth.require(request,capability,str(scope,"sourceId"),str(lot,"ingestionRunId")))
+        :delivery?intake.accept(body,true,key,files.isEmpty()?null:files.getFirst()):
         intake.outcome(body,java.util.Collections.list(request.getHeaders("Idempotency-Key")));
     if(ack==null)return ResponseEntity.status(409).body(Map.of("code","UDP_LOT_CONFLICT"));
     return delivery?ResponseEntity.status(201).body(Map.of("receiptRef",ack.ref(),"durable",true,"duplicate",ack.duplicate()))

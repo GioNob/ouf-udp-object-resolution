@@ -24,8 +24,27 @@ public class RuntimeIntakeAuthorization {
   @Value("${ouf.udp.deferred-visibility.periodic-authorization-certificate-sha256:}") String authorizationCertificate="";
   @Value("${ouf.udp.deferred-visibility.periodic-ingestion-certificate-sha256:}") String ingestionCertificate="";
 
+  @Value("${ouf.udp.execution.gateway-certificate-sha256:}") String gatewayCertificate="";
+
+  boolean ownerBound(HttpServletRequest request){
+    String name="X-OUF-Source-Binding";
+    if(request.getHeader(name)==null)return false;
+    if(!deferred || !Collections.list(request.getHeaders(name)).equals(List.of("OWNER"))
+        || !gatewayCertificate.matches("sha256:[0-9a-f]{64}")
+        || !gatewayCertificate.equals(fingerprint(certificate(request))))throw denied();
+    return true;
+  }
+
+  private void ownerIdentity(HttpServletRequest request,String capability,PrincipalContext principal){
+    if(ownerBound(request) && (issuer.isBlank() || audience.isBlank() || !issuer.equals(principal.issuer())
+        || !audience.equals(principal.audience()) || !principal.scopes().equals(Set.of(capability))))throw denied();
+  }
+
   void admitPeriodic(HttpServletRequest request,String reader,String capability){
-    if(!periodicIdentityConfigured())throw denied();
+    boolean owner=ownerBound(request);
+    if(owner){
+      if(!distinct(List.of(onboardingWorkload,authorizationWorkload,ingestionWorkload)))throw denied();
+    }else if(!periodicIdentityConfigured())throw denied();
     admit(request,capability);
     String client=switch(reader){
       case "ONBOARDING" -> onboardingWorkload;
@@ -41,7 +60,7 @@ public class RuntimeIntakeAuthorization {
     var principal=OwnerAuthorization.bind(request).principal();
     if(!client.equals(principal.servicePrincipalId()) || !issuer.equals(principal.issuer())
         || !audience.equals(principal.audience()) || !principal.scopes().equals(Set.of(capability))
-        || !pin.equals(fingerprint(certificate(request))))throw denied();
+        || !owner && !pin.equals(fingerprint(certificate(request))))throw denied();
   }
 
   boolean periodicIdentityConfigured(){
@@ -129,13 +148,14 @@ public class RuntimeIntakeAuthorization {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
   }
   public void admit(HttpServletRequest request,String capability){
-    try{var owner=OwnerAuthorization.bind(request);if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE||!owner.candidates().contains(capability))throw new SecurityException();}
+    try{var owner=OwnerAuthorization.bind(request);ownerIdentity(request,capability,owner.principal());if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE||!owner.candidates().contains(capability))throw new SecurityException();}
     catch(SecurityException failure){throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");}
   }
   public String require(HttpServletRequest request,String capability,String source,String run){
     try{
       var owner=OwnerAuthorization.bind(request);
       if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE)throw new SecurityException();
+      ownerIdentity(request,capability,owner.principal());
       var scope=new LinkedHashMap<String,String>();scope.put("module","UDP");if(source!=null)scope.put("sourceRef",source);if(run!=null)scope.put("jobRef",run);
       owner.require(capability,new ResourceContext("ingestion-intake",source,tenant,null,scope));return tenant;
     }catch(SecurityException failure){throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");}

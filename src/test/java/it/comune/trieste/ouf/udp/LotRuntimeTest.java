@@ -49,6 +49,7 @@ class LotRuntimeTest {
   LotContract contract;
   PublishedRuntimeConfiguration owner;
   LotPromotion worker;
+  RuntimeIntakeAuthorization authorization;
   LotControl control;
   LotCompatibility gate;
   ObjectNode installedQuery;
@@ -115,7 +116,7 @@ class LotRuntimeTest {
     }
     when(owner.lotPublication(BUNDLE)).thenReturn(profiles);
     when(owner.lotCandidate(BUNDLE,candidate.get("publication"))).thenReturn(profiles);
-    var authorization=mock(RuntimeIntakeAuthorization.class);
+    authorization=mock(RuntimeIntakeAuthorization.class);
     when(authorization.require(any(),anyString(),eq(SOURCE),nullable(String.class))).thenReturn(TENANT);
     control=new LotControl(authorization,contract,db,tx);
     control.udpReader="synthetic-u";
