@@ -112,7 +112,8 @@ final class LotPromotion {
     var permission=claim.owner()?runs.promotion(event.get("lot"),null):null;
     String fileHash=null;
     JsonNode groups=null,columns=JSON.createObjectNode();
-    if("CSV".equals(b.at("/source/mode").asText())){
+    boolean csv="CSV".equals(b.at("/source/mode").asText());
+    if(csv){
       var pins=db.sql("""
           select a.capabilities::text from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
           join ouf_udp.lot_attestation a using(attestation_ref)
@@ -206,7 +207,7 @@ final class LotPromotion {
         // Local SKOS is proved by the LIST/CONCEPT pair. Exact Points have already
         // passed the geographic range and CRS proof. The v1 converter uses binary64.
         if(!e.getValue().has("localConcept") && !e.getValue().has("geoJson"))
-          types.validate(rule,JSON.convertValue(e.getValue(),Object.class));
+          validateProperty(csv,rule,e.getValue());
       }
     }
     var datatypes=document.putObject("datatypes");
@@ -216,6 +217,20 @@ final class LotPromotion {
     check(refreshed.bundle().equals(profiles.bundle()));
     var proof=claim.owner()?runs.promotion(event.get("lot"),permission):null;
     return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()),proof);
+  }
+
+  void validateProperty(boolean csv,UdpPorts.PropertyRule rule,JsonNode value){
+    // LotGraph already matched the cell against its pinned reader. A four-digit local
+    // year can cross either calendar boundary by at most one day in UTC.
+    String text=value.textValue();
+    if(csv && text!=null && (text.startsWith("-0001-12-31T") || text.startsWith("+10000-01-01T"))
+        && "datetime".equals(rule.canonicalType().type())){
+      try{
+        if(!Instant.parse(text).toString().equals(text))throw CanonicalValueType.dataError();
+        return;
+      }catch(DateTimeException invalid){throw CanonicalValueType.dataError();}
+    }
+    types.validate(rule,JSON.convertValue(value,Object.class));
   }
 
   void publish(Claim claim,Prepared prepared){

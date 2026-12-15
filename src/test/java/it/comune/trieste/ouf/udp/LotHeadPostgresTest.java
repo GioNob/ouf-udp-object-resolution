@@ -914,6 +914,18 @@ class LotHeadPostgresTest {
     assertThat(document.get("objects").size()).isEqualTo(csv.rows.size());
     for(var object:document.get("objects"))
       csv.expected.fields().forEachRemaining(e->assertThat(object.get("properties").get(e.getKey())).isEqualTo(e.getValue()));
+
+    // allReaders uses the first pair for each reader. Pin both UTC rollovers through lot_object.body.
+    var serving=new LotServing(db);
+    var reader=human();
+    var rows=serving.search(str(csv.mapping.at("/groups/0"),"classIri"),null,10,csv.ref,reader);
+    assertThat(rows).hasSize(csv.rows.size());
+    for(var row:rows){
+      var projected=serving.project(row,"urban.object.search",reader);
+      JsonNode properties=JSON.valueToTree(projected.get("properties"));
+      assertThat(properties.path("urn:fixture:datetime_local_rome_v1").textValue()).isEqualTo("-0001-12-31T23:10:04Z");
+      assertThat(properties.path("urn:fixture:datetime_iso_offset_v1").textValue()).isEqualTo("+10000-01-01T00:59:00Z");
+    }
   }
 
   @Test void csvOutcomeFirstAllowsBothOwnersToRecheckThroughReplayAndPromotion() throws Exception {

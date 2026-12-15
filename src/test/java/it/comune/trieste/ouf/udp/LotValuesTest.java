@@ -45,6 +45,24 @@ class LotValuesTest {
         .isEqualTo(read("{\"decimal\":\"1.2\"}"));
   }
 
+  @ParameterizedTest
+  @CsvSource({
+      "DATETIME_LOCAL_ROME_V1,0000-01-01T00:00",
+      "DATETIME_ISO_OFFSET_V1,9999-12-31T23:59-01:00",
+      "DATETIME_ISO_OFFSET_V1,0000-01-01T00:00+18:00",
+      "DATETIME_ISO_OFFSET_V1,9999-12-31T23:59:59.999999999-18:00"
+  })
+  void onlyCsvPromotionAcceptsUtcRollover(String reader,String cell){
+    var rule=new UdpPorts.PropertyRule("time","urn:time",CanonicalValueType.XSD+"dateTime","OPEN",List.of("source"));
+    var promotion=new LotPromotion(null,null,null,null,null,new CanonicalMaterializer(null,JSON,null));
+    var value=LotValues.lotScalar(reader,JSON.valueToTree(cell));
+    assertThat(value).isNotNull();
+    assertThatThrownBy(()->promotion.validateProperty(false,rule,value)).hasMessage("UDP_DATA_VALUE_NONCANONICAL");
+    promotion.validateProperty(true,rule,value);
+    var nonCanonical=JSON.getNodeFactory().textNode(value.textValue().replace("Z","+00:00"));
+    assertThatThrownBy(()->promotion.validateProperty(true,rule,nonCanonical)).hasMessage("UDP_DATA_VALUE_NONCANONICAL");
+  }
+
   @Test void onlyTheFrozenListExampleMayUseTheFixtureTerm(){
     var bundle=LotContractTest.vector("esempi/bundle-liste");
     LotCompatibility.plan(bundle);
