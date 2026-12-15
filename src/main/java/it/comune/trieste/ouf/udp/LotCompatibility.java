@@ -19,6 +19,9 @@ import org.springframework.web.server.ResponseStatusException;
 final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   static final String PATH="/api/internal/v1/udp/mapping-compatibility";
   static final String CHECK="ouf.udp.mapping.check";
+  private static final String LIST_IDENTIFIER="http://purl.org/dc/terms/identifier";
+  // Only the frozen v2 bundle-liste may use the old fixture namespace.
+  private static final String FROZEN_LIST_BUNDLE="sha256:177c52856a4919131a091022343d421f0064e1cfc67d9340a56361ae08d8fef3";
   static final List<String> CONTRACTS=List.of("ouf.row-model.v2","ouf.mapping-bundle.v1","ouf.lot-outcome.v1");
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
@@ -94,7 +97,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           && "FORWARD".equals(leaf.at("/target/direction").asText()) && "FIT".equals(str(leaf,"verdict"))
           && !leaf.has("constructor") && !leaf.has("transformations") && !leaf.has("valueMapRef"));
       if("LIST".equals(leaf.at("/nativeList/kind").asText())){
-        check(leaf.path("dependsOn").isEmpty() && "urn:ns:dcterms:identifier".equals(iri));
+        check(leaf.path("dependsOn").isEmpty() && (LIST_IDENTIFIER.equals(iri)
+            || "urn:ns:dcterms:identifier".equals(iri) && FROZEN_LIST_BUNDLE.equals(unsigned(b,"bundleHash"))));
       }else{
         String producer=str(leaf.get("nativeList"),"listField");
         check(fields.containsKey(producer) && "LIST".equals(fields.get(producer).at("/nativeList/kind").asText()));

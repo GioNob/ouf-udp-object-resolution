@@ -365,8 +365,11 @@ class LotHeadPostgresTest {
   }
 
   private CsvLotFixture csv() throws Exception {
+    return installCsv(new CsvLotFixture(fixture,query.path("partitionKey").asText()));
+  }
+
+  private CsvLotFixture installCsv(CsvLotFixture csv) throws Exception {
     head.enabled=false;
-    var csv=new CsvLotFixture(fixture,query.path("partitionKey").asText());
     csv.checkAndGrant();
     csv.enqueue();
     for(String reader:List.of("ONBOARDING","AUTHORIZATION","INGESTION")){
@@ -896,6 +899,21 @@ class LotHeadPostgresTest {
         .isEqualTo(event.path("handoffCount").asInt());
     verify(fixture.owner,never()).ownerRead(eq("lot-runs"),argThat(n->"PROMOTE".equals(n.path("operation").asText())));
     assertThat(current()).isZero();
+  }
+
+  @Test void promotesCsvWithEveryScalarReaderAndLocalLists() throws Exception {
+    var csv=installCsv(CsvLotFixture.allReaders(fixture,head.partitionKey));
+    csv.prepare(1,null);
+    closeCsv(csv.outcome);
+    reconcile(csv.deliveries,csv::accept);
+    var claim=Objects.requireNonNull(fixture.worker.claim());
+    var plan=fixture.worker.prepare(claim);
+    tx.executeWithoutResult(status->fixture.worker.publish(claim,plan));
+    assertCsvHead(csv,csv.outcome);
+    var document=read(db.sql("select document::text from ouf_udp.lot_current").query(String.class).single());
+    assertThat(document.get("objects").size()).isEqualTo(csv.rows.size());
+    for(var object:document.get("objects"))
+      csv.expected.fields().forEachRemaining(e->assertThat(object.get("properties").get(e.getKey())).isEqualTo(e.getValue()));
   }
 
   @Test void csvOutcomeFirstAllowsBothOwnersToRecheckThroughReplayAndPromotion() throws Exception {

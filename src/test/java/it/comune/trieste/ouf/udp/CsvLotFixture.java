@@ -27,15 +27,34 @@ final class CsvLotFixture {
   final String practice=UUID.randomUUID().toString();
   final List<ObjectNode> deliveries=new ArrayList<>();
   final ObjectNode outcome=JSON.createObjectNode();
+  final ObjectNode expected=JSON.createObjectNode();
 
   CsvLotFixture(LotRuntimeTest runtime,String partition) throws Exception {
     this(runtime,partition,false);
   }
 
   CsvLotFixture(LotRuntimeTest runtime,String partition,boolean threeRows) throws Exception {
+    this(runtime,partition,threeRows,null);
+  }
+
+  static JsonNode samples() throws Exception {
+    try(var in=CsvLotFixture.class.getResourceAsStream("/csv-readers-ingestion.json")){
+      return decode(in.readAllBytes());
+    }
+  }
+
+  static CsvLotFixture allReaders(LotRuntimeTest runtime,String partition) throws Exception {
+    return new CsvLotFixture(runtime,partition,false,samples());
+  }
+
+  private CsvLotFixture(LotRuntimeTest runtime,String partition,boolean threeRows,JsonNode samples) throws Exception {
     this.runtime=runtime;
     ObjectNode model=LotGiro25Test.verifiedExample("esempi/liste.json").deepCopy();
     ObjectNode source=(ObjectNode)model.get("source");
+    ((ObjectNode)mapping.at("/include/1/target")).put("propertyIri","http://purl.org/dc/terms/identifier");
+    if(samples!=null)addReaders(source,samples);
+    ((ObjectNode)model.get("plan")).set("leaves",mapping.get("include").deepCopy());
+    ((ObjectNode)model.at("/result/binding")).put("planHash",hash(model.get("plan")));
     if(threeRows){
       ((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla","M03").put("lista","A").put("voce","X");
       ((ObjectNode)source.get("observed")).put("rowCount",3).put("fileHash",hash(rows));
@@ -56,19 +75,26 @@ final class CsvLotFixture {
     var schema=mapping.at("/source/sourceSchemaRef");
     ((ObjectNode)extraction.at("/runtime/execution")).set("sourceSchemaRef",schema);
     ((ObjectNode)publication.at("/objectTypes/0")).set("schemaRef",schema);
-    var properties=((ObjectNode)extraction.at("/runtime/udp/materialization")).putArray("properties");
+    var materialization=(ObjectNode)extraction.at("/runtime/udp/materialization");
+    if(samples==null)materialization.put("checkpointInterval",1).putArray("bitemporalProperties");
+    var properties=materialization.putArray("properties");
     var policies=publication.putArray("dataAccessPolicies");
     var mappings=((ObjectNode)publication.get("semanticMapping")).putArray("propertyMappings");
-    var rules=new ArrayList<UdpPorts.PropertyRule>();
+    JsonNode types;
+    try(var in=getClass().getResourceAsStream("/contracts/ouf-value-types-v1.json")){
+      types=decode(in.readAllBytes());
+    }
+    var readers=index(types.get("readers"),"id");
+    var base=index(types.get("baseTypes"),"id");
     for(var leaf:mapping.get("include")){
       String field=str(leaf,"field"),iri=str(leaf.get("target"),"propertyIri"),label=str(leaf,"dataAccessLabel");
-      String datatype=CanonicalValueType.XSD+("CONCEPT".equals(leaf.at("/nativeList/kind").asText())?"anyURI":"string");
+      String output="CONCEPT".equals(leaf.at("/nativeList/kind").asText())?"concept":str(readers.get(str(leaf,"reader")),"output");
+      String datatype=str(base.get(output),"datatype");
       fields.add(field);
       properties.addObject().put("sourceField",iri).put("propertyIri",iri).put("datatype",datatype)
           .put("accessLabel",label).putArray("authorityOrder").add(SOURCE);
       policies.addObject().put("scope","PROPERTY").put("target",iri).put("label",label);
-      mappings.addObject().put("sourceField",field).put("targetPropertyIri",iri);
-      rules.add(new UdpPorts.PropertyRule(iri,iri,datatype,label,List.of(SOURCE),null));
+      mappings.addObject().put("sourceField",field).put("targetPropertyIri",iri).set("transform",leaf.get("reader"));
     }
     String checksum=PublishedRuntimeConfiguration.canonicalPublicationHash(JSON,LotIntake.map(publication));
     publication.put("checksum",checksum);
@@ -88,7 +114,7 @@ final class CsvLotFixture {
     evidence.putObject("thsApproval").put("channel","THS").put("decisionId",decision).put("receiptRef",receipt)
         .set("configurationHash",mapping.get("configurationHash"));
     var profile=new PublishedRuntimeConfiguration.Profiles(LotIntake.map(publication),null,
-        new UdpPorts.MaterializationProfile(str(mapping,"authorityPolicyRef"),rules),null);
+        PublishedRuntimeConfiguration.materialization(JSON,LotIntake.map(materialization),Map.of(),new PublishedValueTypes()),null);
     // Exact equality for both inputs. Any extra property fails the stub.
     when(runtime.owner.lotCandidate(mapping.deepCopy(),publication.deepCopy())).thenReturn(profile);
     when(runtime.owner.lotPublication(mapping.deepCopy())).thenReturn(profile);
@@ -103,6 +129,38 @@ final class CsvLotFixture {
     candidate.set("asset",asset.deepCopy());
     query.put("partitionKey",partition).set("scope",mapping.get("scope"));
     search.put("sourceId",SOURCE).put("canonicalType",type).put("publicationRef",ref).put("practiceRef",practice).put("limit",1);
+  }
+
+  private void addReaders(ObjectNode source,JsonNode samples) throws Exception {
+    // contratto-v2/csv-130/128-03-property.json, revision1.configuration.
+    try(var in=getClass().getResourceAsStream("/csv-130-property-configuration.json")){
+      var publication=(ObjectNode)decode(in.readAllBytes());
+      assertThat(unsigned(publication,"checksum")).isEqualTo(str(publication,"checksum"));
+      ((ObjectNode)publication.get("source")).put("sourceId",SOURCE);
+      ((ObjectNode)publication.at("/semanticMapping/sourceType")).put("sourceId",SOURCE).put("typeCode",type);
+      ((ObjectNode)publication.at("/objectTypes/0")).put("typeCode",type);
+      candidate.set("publication",publication);
+    }
+    for(var it=samples.fields();it.hasNext();){
+      var entry=it.next();
+      String reader=entry.getKey();
+      if("IDENTITY".equals(reader))continue; // sigla
+      String field=reader.toLowerCase(Locale.ROOT),iri="urn:fixture:"+field;
+      var pair=entry.getValue().get(0);
+      ObjectNode leaf=mapping.at("/include/0").deepCopy();
+      leaf.put("reader",reader).put("field",field);
+      ((ObjectNode)leaf.get("target")).put("propertyIri",iri).put("role","PROPERTY");
+      mapping.withArray("include").add(leaf);
+      ((ObjectNode)source.get("projection")).withArray("header").add(field);
+      ((ObjectNode)source.at("/projection/columns")).putObject(field).put("type","string").put("nullable",false);
+      ((ObjectNode)source.at("/observed/columns")).putObject(field).put("nullCount",0).put("distinctCount",1)
+          .put("frequenciesHash",hash(Map.of(pair.get(0).asText(),rows.size())));
+      rows.forEach(row->((ObjectNode)row).set(field,pair.get(0)));
+      expected.set(iri,pair.get(1));
+    }
+    ((ObjectNode)source.get("observed")).put("fileHash",hash(rows));
+    source.put("schemaHash",hash(Map.of("schemaVersion",source.get("schemaVersion"),"projection",source.get("projection"))));
+    ((ObjectNode)mapping.get("source")).set("schemaHash",source.get("schemaHash"));
   }
 
   void checkAndGrant() throws Exception {
@@ -143,11 +201,17 @@ final class CsvLotFixture {
     lot.set("bundleHash",mapping.get("bundleHash"));
     lot.set("revision",mapping.at("/model/revision"));
     var manifest=new ArrayList<JsonNode>();
-    var refs=candidate.at("/publication/extractionProfile/runtime/execution").deepCopy();
-    ((ObjectNode)refs).put("bundleRef",ref);
+    ObjectNode refs=candidate.at("/publication/extractionProfile/runtime/execution").deepCopy();
+    refs.retain("sourceSchemaRef","adapterProfileRef","semanticPublicationSetRef","authorityPolicyRef","mappingRefs");
+    refs.put("bundleRef",ref);
     for(var row:rows){
       var values=JSON.createObjectNode();
-      for(var leaf:mapping.get("include"))values.set(str(leaf.get("target"),"propertyIri"),row.get(str(leaf,"field")));
+      for(var leaf:mapping.get("include")){
+        String iri=str(leaf.get("target"),"propertyIri");
+        var value=expected.has(iri)?expected.get(iri):row.get(str(leaf,"field"));
+        if(str(leaf,"reader").startsWith("DECIMAL_"))values.putObject(iri).set("decimal",value);
+        else values.set(iri,value);
+      }
       var payload=JSON.createObjectNode().put("operation","UPSERT").put("publicationRef",ref)
           .put("contentHash",hash(values)).put("acquiredAt",OffsetDateTime.now().toInstant().toString());
       payload.set("ingestionRunId",lot.get("ingestionRunId"));
