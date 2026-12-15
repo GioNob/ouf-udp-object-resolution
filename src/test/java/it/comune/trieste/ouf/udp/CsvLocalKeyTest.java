@@ -11,6 +11,8 @@ import java.util.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionTemplate;
 
 class CsvLocalKeyTest {
   static final String DIR="/giro25/v2/", DATA=DIR+"csv-130/";
@@ -165,7 +167,7 @@ class CsvLocalKeyTest {
   }
 
   @Test void exactCopies() throws Exception {
-    assertThat(digest(DATA+"impronte.json")).isEqualTo("sha256:884668fabcd37720fe16bb45b29d7b1d3eeb86e0e92b35538a7b89911b27c9a2");
+    assertThat(digest(DATA+"impronte.json")).isEqualTo("sha256:7aabb1cc7a05feab2e8b6ca2ac4688175248d6141369d44295d6697893cb5c02");
     var manifest=decode(bytes(DATA+"impronte.json"));
     assertThat(manifest.size()).isEqualTo(6);
     for(var file:manifest.properties()){
@@ -369,9 +371,13 @@ class CsvLocalKeyTest {
   }
 
   static void graph(JsonNode v,JsonNode r,LotContract contract){
-    var b=r.get("mapping");
     var event=outcome(v,r);
     contract.envelope(event,false);
+    graphWithManifest(v,r,event);
+  }
+
+  private static void graphWithManifest(JsonNode v,JsonNode r,JsonNode event){
+    var b=r.get("mapping");
     LotContract.report(b,event);
     var items=new ArrayList<LotGraph.Contribution>();
     var manifest=new ArrayList<JsonNode>();
@@ -470,6 +476,114 @@ class CsvLocalKeyTest {
     contract.envelope(event,false);
     contract.envelope(h,true);
     assertThatThrownBy(()->LotContract.payload(r.get("mapping"),p)).hasMessage("UDP_LOT_INVALID");
+  }
+
+  @Test void technicalCheckPinsTheVerifiedPublication() throws Exception {
+    var r=vector(1).get("revision2");
+    var candidate=candidate(r);
+    var mapping=r.get("mapping");
+    var pub=r.get("configuration");
+    var scope=mapping.get("scope");
+    var contract=new LotContract(new FrozenContractValidator(JSON),true);
+    var runtime=resolver(pub,str(scope,"tenant"));
+    runtime.lotContract=contract;
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    var auth=mock(RuntimeIntakeAuthorization.class);
+    when(auth.require(request,LotCompatibility.CHECK,str(scope,"sourceId"),null)).thenReturn(str(scope,"tenant"));
+    when(auth.ownerBound(request)).thenReturn(true);
+    var gate=new LotCompatibility(auth,contract,runtime,null,mock(TransactionTemplate.class));
+    gate.csvPartitionKey="configured";
+    gate.ownerClient=mock(CsvOwnerClient.class);
+    gate.head=mock(LotHead.class);
+    gate.checkMapping(JSON.writeValueAsBytes(candidate),request);
+    var caps=org.mockito.ArgumentCaptor.forClass(ObjectNode.class);
+    verify(gate.head).recordProfile(caps.capture(),eq(mapping),eq(pub));
+    assertThat(caps.getValue().get("mappingRefs")).isEqualTo(pub.at("/extractionProfile/runtime/execution/mappingRefs"));
+    assertThat(str(caps.getValue(),"csvPartitionKey")).isEqualTo("configured");
+  }
+
+  @ParameterizedTest @org.junit.jupiter.params.provider.EnumSource(value=CsvOwnerClient.Operation.class,names={"HANDOFF","OUTCOME"})
+  void technicalConfirmationDoesNotInsertBeforeValidation(CsvOwnerClient.Operation operation) throws Exception {
+    var r=vector(1).get("revision2");
+    var lot=r.at("/handoffs/0/lot");
+    var scope=lot.get("scope");
+    var key=new CsvOwnerClient.Key(str(scope,"tenant"),str(scope,"sourceId"),str(lot,"ingestionRunId"),operation);
+    var proof=new CsvOwnerClient.Proof(key,hash("grant"),UUID.randomUUID().toString(),str(lot,"lotId"),
+        str(scope,"bundleRef"),Long.MAX_VALUE,null);
+    var client=mock(CsvOwnerClient.class);
+    when(client.run(key.tenant(),key.source(),key.run(),operation)).thenReturn(proof);
+    var head=mock(LotHead.class);
+    when(head.csvInstalled(key.tenant(),key.source(),proof.ref(),null,null)).thenReturn(r.get("mapping"));
+    var db=CsvColumnAccessTest.database();
+    var sql=db.sql("setup");
+    when(sql.query()).thenReturn(mock(JdbcClient.ResultQuerySpec.class));
+    var tx=mock(TransactionTemplate.class);
+    doAnswer(call->{ call.<java.util.function.Consumer<org.springframework.transaction.TransactionStatus>>getArgument(0)
+        .accept(null); return null; }).when(tx).executeWithoutResult(any());
+    var authority=new CsvRunAuthority(db,tx,head,client);
+    assertThat(authority.confirm(lot,operation,()->{})).isSameAs(proof);
+    verify(sql,never()).update();
+    if(operation==CsvOwnerClient.Operation.HANDOFF)verify(db).sql(contains("select exists(select from ouf_udp.lot_owner_run"));
+    else {
+      authority.verify(proof,lot,operation);
+      verify(sql).update();
+    }
+  }
+
+  @ParameterizedTest @CsvSource({"append","replace","remove","reverse","missingPin","partition","item","source","bundle","time","raw","valid"})
+  void technicalIntakeBeforeRaw(String change) throws Exception {
+    var v=vector(1);
+    var r=v.get("revision2");
+    var h=r.at("/handoffs/0");
+    var p=(ObjectNode)h.get("payload");
+    var refs=(ObjectNode)p.get("contractRefs");
+    var sent=refs.withArray("mappingRefs");
+    var expected=(ArrayNode)r.at("/configuration/extractionProfile/runtime/execution/mappingRefs");
+    String code=str(r.get("firstRaw"),"id_sede");
+    switch(change){
+      case "append" -> sent.add(code);
+      case "replace" -> sent.set(0,TextNode.valueOf(code));
+      case "remove" -> sent.removeAll();
+      case "reverse" -> { expected.add("second"); sent.insert(0,"second"); }
+      case "item" -> ((ObjectNode)h.get("item")).put("typeCode",code);
+      case "source" -> ((ObjectNode)p.get("sourceIdentity")).put("sourceId",code);
+      case "bundle" -> { refs.put("bundleRef",code); p.put("publicationRef",code); }
+      case "time" -> p.put("acquiredAt","2026-01-02T00:01:00+00:00");
+      case "raw" -> p.put("rawObjectRef","lake://"+str(p,"rawObjectRef").substring(7).toUpperCase(Locale.ROOT));
+    }
+    var event=outcome(v,r);
+    refreshManifest(r.get("handoffs"),event);
+    var contract=new LotContract(new FrozenContractValidator(JSON),true);
+    contract.envelope(event,false);
+    if(change.equals("append")){
+      contract.envelope(h,true);
+      LotContract.payload(r.get("mapping"),p);
+      graphWithManifest(v,r,event);
+    }
+    var db=CsvColumnAccessTest.database();
+    var sql=db.sql("setup");
+    var profile=mock(JdbcClient.MappedQuerySpec.class);
+    when(sql.query(String.class)).thenReturn(profile);
+    when(profile.optional()).thenReturn(Optional.of(r.get("mapping").toString()));
+    var pins=mock(JdbcClient.ResultQuerySpec.class);
+    when(sql.query()).thenReturn(pins);
+    var row=new HashMap<String,Object>();
+    row.put("mapping_refs",change.equals("missingPin")?null:expected.toString());
+    row.put("partition_key",change.equals("partition")?"other":"part-0");
+    row.put("columns",r.at("/model/source/projection/columns").toString());
+    when(pins.singleRow()).thenReturn(row);
+    var lake=mock(HandoffIntakeService.class);
+    var reachedRaw=new IllegalStateException("RAW");
+    when(lake.sourceRaw(any(),any())).thenThrow(reachedRaw);
+    var tx=mock(TransactionTemplate.class);
+    var intake=new LotIntake(db,tx,lake,contract);
+    intake.runs=spy(new CsvRunAuthority(null,null,null,mock(CsvOwnerClient.class)));
+    doReturn(mock(CsvOwnerClient.Proof.class)).when(intake.runs).confirm(any(),any(),any());
+    var failure=catchThrowable(()->intake.ownerAccept(h,true,"handoff:"+str(r,"K").substring(7),
+        str(r.get("asset"),"fileHash"),null,()->{}));
+    if(change.equals("valid"))assertThat(failure).isSameAs(reachedRaw);
+    else assertThat(failure).isInstanceOf(IllegalArgumentException.class).hasMessage("UDP_LOT_INVALID");
+    verifyNoInteractions(tx);
   }
 
   @Test void sameTextInApprovedPropertyIsAllowed() throws Exception {

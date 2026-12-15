@@ -93,16 +93,25 @@ final class CsvRunAuthority {
       authorize.run();
       var mapping=head.csvInstalled(tenant,source,str(scope,"bundleRef"),null,null);
       if(!scope.equals(mapping.get("scope")))throw LotHead.denied();
-      verify(proof,lot,operation);
+      if(CsvLocalKey.present(mapping)){
+        verifyIdentity(proof,lot,operation);
+        // A technical handoff must already have the run pinned by RAW. An outcome
+        // can be first (no RAW), so bind it only in the validated intake transaction.
+        if(operation!=Operation.OUTCOME)bind(proof,str(scope,"typeCode"),false);
+      }else verify(proof,lot,operation);
     });
     return proof;
   }
 
   void verify(Proof proof,JsonNode lot,Operation operation){
+    verifyIdentity(proof,lot,operation);
+    bind(proof,str(lot.get("scope"),"typeCode"),operation!=Operation.PROMOTE);
+  }
+
+  private static void verifyIdentity(Proof proof,JsonNode lot,Operation operation){
     var scope=lot.get("scope");
     if(proof==null || !proof.key().equals(new Key(str(scope,"tenant"),str(scope,"sourceId"),str(lot,"ingestionRunId"),operation))
         || !proof.lot().equals(str(lot,"lotId")) || !proof.ref().equals(str(scope,"bundleRef")))throw LotHead.denied();
-    bind(proof,str(scope,"typeCode"),operation!=Operation.PROMOTE);
   }
 
   // Publication is the first ONBOARDING PUBLISH event in grant26. The lot wire format has

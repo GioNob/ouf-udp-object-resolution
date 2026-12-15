@@ -276,6 +276,11 @@ final class LotContract {
           "mappingRefs","semanticPublicationSetRef","sourceSchemaRef");
       LotCompatibility.exact(p.get("changeRepresentation"),"mode","canonicalContentHash");
       for(var label:p.get("dataAccessLabels"))LotCompatibility.exact(label,"labelId");
+      // Keep only the producer's UTC instant and the canonical lake locator, including on replay.
+      String acquired=str(p,"acquiredAt"),raw=str(p,"rawObjectRef");
+      try{check(java.time.Instant.parse(acquired).toString().equals(acquired));}
+      catch(java.time.format.DateTimeParseException invalidTime){throw invalid();}
+      check(raw.startsWith("lake://") && ("lake://"+UUID.fromString(raw.substring(7))).equals(raw));
     }
     var at=LotOccurrence.parse(p);
     var projection=index(b.get("projections"),"typeCode").get(str(p.get("sourceIdentity"),"typeCode"));

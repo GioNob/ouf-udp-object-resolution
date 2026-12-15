@@ -557,16 +557,24 @@ class LotHeadPostgresTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(strings={"","/item","/payload/sourceIdentity"})
+  @org.junit.jupiter.params.provider.ValueSource(strings={"","/item","/payload/sourceIdentity","/payload/contractRefs/mappingRefs"})
   void technicalMetadataCannotReserveManifestSlot(String path) throws Exception {
     var csv=localCsv(1,2);
     var h=csv.deliveries.getFirst();
-    ((ObjectNode)h.at(path)).put("sourceRevision","another-revision");
+    if(path.endsWith("mappingRefs")){
+      ((com.fasterxml.jackson.databind.node.ArrayNode)h.at(path)).add(str(csv.rows.get(0),"id_sede"));
+      assertThat(read(db.sql("select (capabilities->'mappingRefs')::text from ouf_udp.lot_attestation where bundle_ref=:r")
+          .param("r",csv.ref).query(String.class).single()))
+          .isEqualTo(csv.candidate.at("/publication/extractionProfile/runtime/execution/mappingRefs"));
+    }else ((ObjectNode)h.at(path)).put("sourceRevision","another-revision");
     CsvLocalKeyTest.refreshManifest(csv.deliveries,csv.outcome);
+    if(path.endsWith("mappingRefs"))fixture.contract.envelope(h,true);
+    fixture.contract.envelope(csv.outcome,false);
     fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
     assertThatThrownBy(()->deliverOwner(csv,h)).isInstanceOfAny(
         FrozenContractValidator.ContractViolation.class,IllegalArgumentException.class);
     assertThat(db.sql("select count(*) from ouf_udp.lot_csv_manifest").query(Integer.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Integer.class).single()).isZero();
   }
 
   // The lake normally reuses a VERIFIED copy. Seed a second locator with exactly the same bytes,

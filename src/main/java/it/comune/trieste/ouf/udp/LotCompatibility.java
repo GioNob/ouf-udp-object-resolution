@@ -41,6 +41,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
 
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}")
   int csvMaxRows=10000;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-partition-key:part-0}")
+  String csvPartitionKey="part-0";
 
   static void plan(JsonNode b){
     if(CsvColumnAccess.enabled(b))CsvColumnAccess.classification(b);
@@ -366,7 +368,14 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       }
     }
     if(owner)caps.put("sourceBinding","OWNER");
-    if(CsvLocalKey.present(b))caps.put("evidenceHash",evidenceHash);
+    if(CsvLocalKey.present(b)){
+      var refs=candidate.at("/publication/extractionProfile/runtime/execution/mappingRefs");
+      check(refs.isArray() && !csvPartitionKey.isBlank());
+      var seen=new HashSet<String>();
+      for(var refId:refs)check(refId.isTextual() && !refId.textValue().isBlank() && seen.add(refId.textValue()));
+      caps.put("evidenceHash",evidenceHash).put("csvPartitionKey",csvPartitionKey);
+      caps.set("mappingRefs",refs);
+    }
     if(CsvColumnAccess.enabled(b))
       caps.set("columnLabels",CsvColumnAccess.handoffLabels(candidate.at("/publication/dataAccessPolicies"),b));
     if(head!=null)head.recordProfile(caps,b,candidate.get("publication"));
