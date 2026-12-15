@@ -35,7 +35,11 @@ final class LotServing {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}")
   int csvMaxRows=10000;
 
-  private static ResponseStatusException invisible(){
+  static boolean classified(Map<String,Object> row){
+    return stored((String)row.get("lot_body")).has("columnAccess");
+  }
+
+  static ResponseStatusException invisible(){
     return new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_VISIBLE");
   }
 
@@ -80,6 +84,10 @@ final class LotServing {
     int count=0;
     for(var row:rows){
       var body=stored((String)row.get("lot_body"));
+      if(body.has("columnAccess")){
+        if(anyReadable(row,body,auth,capability))count++;
+        continue;
+      }
       var labels=body.path("labels");
       var id=row.get("urban_object_id");
       var type=Map.of("canonicalType",row.get("canonical_type").toString());
@@ -118,10 +126,46 @@ final class LotServing {
 
   private boolean permits(Map<String,Object> row,ServingAuthorizationContext auth,String capability,
                                  String kind,Object id,Map<String,String> scope){
-    if(!"HUMAN".equals(auth.principalType()) || !db.sql("""
-        select exists(select from ouf_udp.lot_current where tenant_id=:t and visible_hash=:h)
-        """).param("t",auth.tenantId()).param("h",row.get("visible_hash")).query(Boolean.class).single())return false;
+    if(!live(row,auth))return false;
     return allowed(row,stored((String)row.get("lot_body")).path("labels"),auth,capability,kind,id,scope);
+  }
+
+  private boolean live(Map<String,Object> row,ServingAuthorizationContext auth){
+    return "HUMAN".equals(auth.principalType()) && db.sql("""
+        select exists(select from ouf_udp.lot_current where tenant_id=:t and visible_hash=:h)
+        """).param("t",auth.tenantId()).param("h",row.get("visible_hash")).query(Boolean.class).single();
+  }
+
+  // Inputs can be suppressed by materialization (e.g. a local vocabulary).
+  // Authorize their IRIs from the frozen mapping even when absent from properties.
+  private static boolean readable(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,
+                                  String capability,String property){
+    var access=body.path("columnAccess");
+    var pending=new ArrayDeque<String>();
+    pending.add(property);
+    var seen=new HashSet<String>();
+    while(!pending.isEmpty()){
+      String iri=pending.remove();
+      if(!seen.add(iri))continue;
+      var deps=access.path("inputs").path(iri);
+      String label=access.path("labels").path(iri).asText("");
+      if(!deps.isArray() || !Set.of("OPEN","RESTRICTED").contains(label))return false;
+      var scope=Map.of("sourceRef",row.get("_policy_source").toString(),"jobRef",row.get("_policy_job").toString(),
+          "canonicalType",row.get("canonical_type").toString(),"revisionRef",row.get("current_revision_id").toString(),
+          "propertyIri",iri);
+      var id=row.get("urban_object_id");
+      if(!auth.permits(capability,"object",id,label,scope))return false;
+      if((access.path("geometries").has(iri) || body.path("properties").path(iri).has("geoJson"))
+          && !auth.permits("urban.geometry.read","object",id,label,scope))return false;
+      for(var dep:deps)pending.add(dep.asText());
+    }
+    return true;
+  }
+
+  private static boolean anyReadable(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String capability){
+    var names=body.path("properties").fieldNames();
+    while(names.hasNext())if(readable(row,body,auth,capability,names.next()))return true;
+    return false;
   }
 
   // Aggregate searches fence the entire evaluation with two reads of the same current generation.
@@ -138,16 +182,23 @@ final class LotServing {
   Map<String,Object> project(Map<String,Object> row,String capability,ServingAuthorizationContext auth){
     var id=row.get("urban_object_id");
     var revision=row.get("current_revision_id");
-    if(!permits(row,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString())))return null;
     var body=stored((String)row.get("lot_body"));
+    boolean columns=body.has("columnAccess");
+    if(columns){
+      if(!live(row,auth))return null;
+    }else if(!permits(row,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString())))return null;
     var properties=new LinkedHashMap<String,Object>();
     var datatypes=new LinkedHashMap<String,String>();
     var entries=body.get("properties").fields();
     while(entries.hasNext()){
       var e=entries.next();
-      var attributes=Map.of("propertyIri",e.getKey(),"revisionRef",revision.toString());
-      if(!permits(row,auth,capability,"object",id,attributes))continue;
-      if(e.getValue().has("geoJson") && !permits(row,auth,"urban.geometry.read","object",id,attributes))continue;
+      if(columns){
+        if(!readable(row,body,auth,capability,e.getKey()))continue;
+      }else{
+        var attributes=Map.of("propertyIri",e.getKey(),"revisionRef",revision.toString());
+        if(!permits(row,auth,capability,"object",id,attributes))continue;
+        if(e.getValue().has("geoJson") && !permits(row,auth,"urban.geometry.read","object",id,attributes))continue;
+      }
       properties.put(e.getKey(),JSON.convertValue(e.getValue(),Object.class));
       datatypes.put(e.getKey(),str(body.get("datatypes"),e.getKey()));
     }
@@ -159,11 +210,15 @@ final class LotServing {
     if(!capability.equals("urban.object.search"))out.put("revisionId",revision);
     out.put("properties",properties);
     out.put("propertyDatatypes",datatypes);
+    if(columns)return !properties.isEmpty() && live(row,auth)?out:null;
     return permits(row,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString()))?out:null;
   }
 
   GovernedServingService.Page<Map<String,Object>> history(Map<String,Object> current,long before,
       java.time.OffsetDateTime asOf,int size,ServingAuthorizationContext auth){
+    var body=stored((String)current.get("lot_body"));
+    if(body.has("columnAccess") && (!live(current,auth) || !anyReadable(current,body,auth,"urban.object.history.read")))
+      throw invisible();
     var rows=db.sql("""
         select o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,g.seq as revision,
           live.visible_hash,g.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
@@ -192,15 +247,20 @@ final class LotServing {
   List<Map<String,Object>> lineage(Map<String,Object> origin,String property,ServingAuthorizationContext auth){
     String cap=property==null?"lineage.object.read":"lineage.property.read";
     var object=stored((String)origin.get("lot_body"));
+    boolean columns=object.has("columnAccess");
+    if(columns && (!live(origin,auth) || !anyReadable(origin,object,auth,cap)))throw invisible();
     var id=origin.get("urban_object_id");
     var result=new ArrayList<Map<String,Object>>();
     var values=object.get("properties").fieldNames();
     while(values.hasNext() && result.size()<200){
       String iri=values.next();
-      var scope=Map.of("propertyIri",iri);
-      if(property!=null && !property.equals(iri) || !permits(origin,auth,cap,"object",id,scope))continue;
+      if(property!=null && !property.equals(iri))continue;
+      if(columns){
+        if(!readable(origin,object,auth,cap,iri))continue;
+      }else if(!permits(origin,auth,cap,"object",id,Map.of("propertyIri",iri)))continue;
       result.add(Map.of("propertyIri",iri,"lineageRef",str(object,"lineageId"),"handoffRef",str(object,"handoffId")));
     }
+    if(columns && !live(origin,auth))throw invisible();
     return result;
   }
 
@@ -211,7 +271,11 @@ final class LotServing {
   GovernedServingService.Page<Map<String,Object>> relationships(Map<String,Object> origin,boolean inbound,
       UUID after,int size,ServingAuthorizationContext auth){
     var id=origin.get("urban_object_id");
-    if(!permits(origin,auth,"urban.object.read","object",id,Map.of()))throw new SecurityException("UDP_AUTHORIZATION_DENIED");
+    var body=stored((String)origin.get("lot_body"));
+    boolean columns=body.has("columnAccess");
+    if(columns){
+      if(!live(origin,auth) || !anyReadable(origin,body,auth,"urban.object.read"))throw invisible();
+    }else if(!permits(origin,auth,"urban.object.read","object",id,Map.of()))throw new SecurityException("UDP_AUTHORIZATION_DENIED");
     String anchor=inbound?"target_object_id":"source_object_id";
     var edges=db.sql("""
         select e.relationship_id,e.source_object_id,e.relation_iri,e.target_object_id
@@ -234,6 +298,15 @@ final class LotServing {
       var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
           "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
       var target=current((UUID)other,auth);
+      if(columns){
+        if(target.isEmpty())continue;
+        var opposite=target.get();
+        var otherBody=stored((String)opposite.get("lot_body"));
+        if(anyReadable(opposite,otherBody,auth,"urban.object.read")
+            && endpoint(origin,body,inbound?"target":"source",edge,scope,auth)
+            && endpoint(opposite,otherBody,inbound?"source":"target",edge,scope,auth))visible.add(edge);
+        continue;
+      }
       if(target.isPresent() && permits(target.get(),auth,"urban.object.read","object",other,Map.of())
           && permits(target.get(),auth,"urban.relationship.read","relationship",edge.get("relationship_id"),scope)
           && permits(origin,auth,"urban.relationship.read","relationship",edge.get("relationship_id"),scope))
@@ -242,5 +315,18 @@ final class LotServing {
     boolean partial=visible.size()!=Math.min(size,edges.size());
     String next=more&&!partial?cursor(visible.getLast().get("relationship_id")):null;
     return new GovernedServingService.Page<>(visible,next,partial);
+  }
+
+  private boolean endpoint(Map<String,Object> row,JsonNode body,String side,Map<String,Object> edge,
+                           Map<String,String> scope,ServingAuthorizationContext auth){
+    var rule=body.path("columnAccess").path("relations").path(scope.get("relationIri"));
+    if(!CsvColumnAccess.RESTRICTED.equals(rule.path("label").textValue()) || !rule.path(side).isArray())return false;
+    for(var input:rule.get(side))if(!readable(row,body,auth,"urban.object.read",input.asText()))return false;
+    var attributes=new HashMap<>(scope);
+    attributes.put("sourceRef",row.get("_policy_source").toString());
+    attributes.put("jobRef",row.get("_policy_job").toString());
+    attributes.put("revisionRef",row.get("current_revision_id").toString());
+    return auth.permits("urban.relationship.read","relationship",edge.get("relationship_id"),
+        CsvColumnAccess.RESTRICTED,attributes) && live(row,auth);
   }
 }

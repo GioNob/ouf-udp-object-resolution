@@ -61,8 +61,8 @@ public class RuntimeLakeApi implements CsvOwnerFailures.DatabaseHandler {
       String fingerprint=LotContract.hash(body);
       var proof=runs.client.run(tenant,body.sourceId(),body.runId(),CsvOwnerClient.Operation.RAW);
       Runnable authorize=()->authorization.require(request,"datalake.write",body.sourceId(),body.runId());
-      var staged=runs.raw(proof,body.typeCode(),authorize,()->lake.store(proof,body,fingerprint,content.length,
-          retentionClass,accessLabel,OffsetDateTime.now().plusDays(retentionDays)));
+      var staged=runs.stageRaw(proof,body.typeCode(),authorize,accessLabel,label->lake.store(proof,body,fingerprint,content.length,
+          retentionClass,label,OffsetDateTime.now().plusDays(retentionDays)));
       object=S3LakeObjectStorageAdapter.ownerStorage(()->lake.finishRaw(staged,content,runs,proof,authorize));
     }else{
       object=lake.store(content,tenant,body.sourceId(),body.typeCode(),body.zone(),"application/json",

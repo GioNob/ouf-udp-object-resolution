@@ -86,17 +86,21 @@ final class LotIntake {
       var p=body.get("payload");
       var pin=profile(key);
       contract.binding(pin,lot);
+      boolean columns=CsvColumnAccess.enabled(pin);
+      if(columns && owner==null)throw LotHead.denied();
       check("CSV".equals(pin.at("/source/mode").asText())==(fileHash!=null));
       LotContract.payload(pin,p);
       check(db.sql("""
           select exists(select from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
-            where i.bundle_ref=:r and a.capabilities->>'adapterProfileRef'=:adapter)
+            where i.bundle_ref=:r and a.capabilities->>'adapterProfileRef'=:adapter
+              and (not :columns or a.capabilities->'columnLabels'=cast(:labels as jsonb)))
           """).param("r",key.ref()).param("adapter",str(p.get("contractRefs"),"adapterProfileRef"))
+          .param("columns",columns).param("labels",p.path("dataAccessLabels").toString())
           .query(Boolean.class).single());
       var payload=map(p);
       if(p.has("apiObservation"))nativeIntake.validateApiEnvelope(payload);
       var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
-      check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()) && raw.size()<=67108864L);
+      check(CsvColumnAccess.rawAllowed(pin,raw.accessLabel()) && raw.size()<=67108864L);
       stored=raw;
       var location=nativeIntake.compactedSegment(raw);
       packed=location;
@@ -311,7 +315,7 @@ final class LotIntake {
         if(p.has("apiObservation"))nativeIntake.validateApiEnvelope(payload);
         else if(p.has(RowPropertyProvenance.KEY))check(!RowPropertyProvenance.read(payload).isEmpty());
         var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
-        check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
+        check(CsvColumnAccess.rawAllowed(bundle,raw.accessLabel()));
         check(raw.id().equals(verifiedRaw.id()));
         nativeIntake.retainEvidenceRaw(verifiedRaw,segment);
         db.sql("""

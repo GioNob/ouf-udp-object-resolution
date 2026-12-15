@@ -147,8 +147,9 @@ final class LotContract {
       }
     }
     var used=new HashSet<>(Set.of("record"));
+    boolean columns=CsvColumnAccess.enabled(b);
     for(var leaf:fields.values()){
-      check(Set.of("OPEN","ANONYMOUS").contains(str(leaf,"dataAccessLabel"))
+      check((columns || Set.of("OPEN","ANONYMOUS").contains(str(leaf,"dataAccessLabel")))
           && "INCLUDE".equals(str(leaf,"action")) && leaf.path("alternatives").isEmpty());
       str(leaf,"accessReason");
       for(var dep:leaf.path("dependsOn"))check(fields.containsKey(dep.asText()));
@@ -239,8 +240,12 @@ final class LotContract {
         && index(b.get("projections"),"typeCode").containsKey(str(p.get("sourceIdentity"),"typeCode")));
     var labels=new HashSet<String>();
     for(var label:p.path("dataAccessLabels"))check(labels.add(str(label,"labelId")));
-    for(var leaf:b.get("include"))check(labels.contains(str(leaf,"dataAccessLabel")));
-    check(Set.of("OPEN","ANONYMOUS").containsAll(labels));
+    var expected=new HashSet<String>();
+    for(var leaf:b.get("include"))expected.add(str(leaf,"dataAccessLabel"));
+    if(CsvColumnAccess.enabled(b)){
+      if(!b.path("nodes").isEmpty())expected.add(CsvColumnAccess.RESTRICTED);
+      check(expected.equals(labels));
+    }else check(labels.containsAll(expected) && Set.of("OPEN","ANONYMOUS").containsAll(labels));
   }
 
   static void report(JsonNode b,JsonNode x){

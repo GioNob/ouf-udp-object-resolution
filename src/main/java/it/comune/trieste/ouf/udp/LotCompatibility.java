@@ -43,6 +43,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   int csvMaxRows=10000;
 
   static void plan(JsonNode b){
+    if(CsvColumnAccess.enabled(b))CsvColumnAccess.classification(b);
     boolean csv="CSV".equals(str(b.get("source"),"mode"));
     var nodes=index(b.get("nodes"),"id");
     var fields=index(b.get("include"),"field");
@@ -151,6 +152,11 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         for(var code:leaf.at("/codelist/sentinels"))check(codes.containsKey(code.asText()));
       }
     }
+    if(CsvColumnAccess.enabled(b)){
+      CsvColumnAccess.verifyPublication(b,nativeBundle);
+      check(rules.size()==b.get("include").size());
+      return;
+    }
     for(var n:b.get("nodes"))for(var hop:n.get("path")){
       int matched=0;
       for(var policy:nativeBundle.path("dataAccessPolicies"))
@@ -241,6 +247,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     decisions(b,proof);
     check(model.at("/plan/leaves").isArray());
     projection(b,model);
+    if(CsvColumnAccess.enabled(b))CsvColumnAccess.verifyPublication(b,candidate.get("publication"));
     if("CSV".equals(b.at("/source/mode").asText()))LotOccurrence.verifyAsset(candidate,candidate.get("asset"));
     var leaves=index(model.at("/plan/leaves"),"field");
     var evidence=index(model.get("evidence"),"id");
@@ -260,6 +267,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
 
   static void projection(JsonNode b,JsonNode model){
     var plan=model.path("plan");
+    CsvColumnAccess.verifyPlan(b,model);
     for(String name:List.of("groups","roots","valueMaps"))check(plan.path(name).equals(b.get(name)));
     var included=JSON.createArrayNode();
     var nodes=index(plan.path("nodes"),"id");
@@ -317,7 +325,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       for(var leaf:b.get("include"))check(model.at("/source/projection/columns").has(str(leaf,"field")));
     }
     boolean owner=auth.ownerBound(request);
-    if(owner && !csv)throw LotHead.denied();
+    if((owner && !csv) || (!owner && CsvColumnAccess.enabled(b)))throw LotHead.denied();
     String digest=candidateHash(candidate);
     long validUntil=owner?ownerClient.candidate(scope,digest,hash(candidate.get("evidence"))):0;
     var profiles=publications.lotCandidate(b,candidate.get("publication"));
@@ -345,6 +353,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       }
     }
     if(owner)caps.put("sourceBinding","OWNER");
+    if(CsvColumnAccess.enabled(b))
+      caps.set("columnLabels",CsvColumnAccess.handoffLabels(candidate.at("/publication/dataAccessPolicies")));
     if(head!=null)head.recordProfile(caps,b,candidate.get("publication"));
     var row=tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
@@ -518,7 +528,9 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     check(request.get("attestation_ref").toString().equals(str(pair.get("UDP"),"attestationRef")));
     check(("ingestion:"+request.get("candidate_hash").toString().substring(7))
         .equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
-    var live="OWNER".equals(request.get("binding"))?publications.csvPublication(b):publications.lotPublication(b);
+    boolean owner="OWNER".equals(request.get("binding"));
+    check(owner || !CsvColumnAccess.enabled(b));
+    var live=owner?publications.csvPublication(b):publications.lotPublication(b);
     nativePins(b,live);
     check(request.get("publication_hash").equals(hash(live.bundle())));
     tx.executeWithoutResult(status->{

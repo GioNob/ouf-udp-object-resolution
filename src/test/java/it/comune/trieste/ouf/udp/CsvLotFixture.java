@@ -14,16 +14,17 @@ import org.springframework.mock.web.MockHttpServletRequest;
 /** Synthetic owner archive built from the pinned CSV model. No precomputed publication or outcome. */
 final class CsvLotFixture {
   final LotRuntimeTest runtime;
-  final ObjectNode mapping=LotContractTest.vector("esempi/bundle-liste");
+  final ObjectNode mapping;
   final ObjectNode candidate=LotContractTest.vector("onboarding");
-  final JsonNode rows=LotGiro25Test.exchange("lot-control").get("csvInclude");
+  final JsonNode rows;
   final ObjectNode asset=JSON.createObjectNode();
   final ObjectNode query=JSON.createObjectNode();
   final ObjectNode install=JSON.createObjectNode();
   final ObjectNode proof=JSON.createObjectNode();
   final ObjectNode search=JSON.createObjectNode();
   final String ref;
-  final String type=str(mapping.get("scope"),"typeCode");
+  final String type;
+  final boolean columns;
   final String practice=UUID.randomUUID().toString();
   final List<ObjectNode> deliveries=new ArrayList<>();
   final ObjectNode outcome=JSON.createObjectNode();
@@ -33,8 +34,34 @@ final class CsvLotFixture {
   }
 
   CsvLotFixture(LotRuntimeTest runtime,String partition,boolean threeRows) throws Exception {
+    this(runtime,partition,threeRows,null);
+  }
+
+  CsvLotFixture(LotRuntimeTest runtime,String partition,boolean threeRows,Set<String> opened) throws Exception {
     this.runtime=runtime;
-    ObjectNode model=LotGiro25Test.verifiedExample("esempi/liste.json").deepCopy();
+    columns=opened!=null;
+    mapping=LotContractTest.vector(columns?"esempi/bundle-esclusione":"esempi/bundle-liste");
+    type=str(mapping.get("scope"),"typeCode");
+    ObjectNode model;
+    if(columns){
+      model=LotGiro25Test.verifiedExample("casi-riferimento/esclusione.json").get("model").deepCopy();
+      rows=JSON.valueToTree(List.of(Map.of("sigla","M01","titolo","Luce"),Map.of("sigla","M02","titolo","Ombra")));
+      var includes=mapping.putArray("include");
+      for(var leaf:model.at("/plan/leaves")){
+        classify((ObjectNode)leaf,opened.contains(str(leaf,"field")));
+        if("INCLUDE".equals(str(leaf,"action")))includes.add(leaf.deepCopy());
+      }
+      if(opened.equals(Set.of("titolo"))){
+        assertThat(hash(model.get("plan"))).isEqualTo("sha256:ddb294e47ee81a9a54a39cb4840a2b60480ff48ef7f772976965a2d524871441");
+        assertThat(unsigned(model,"result")).isEqualTo("sha256:48107e16a2c5287532fd2135b563a9767726f0be789483ad1f5f13a704c12124");
+      }
+      ((ObjectNode)model.at("/plan/roots")).put("dataset","http://www.w3.org/ns/dcat#Dataset");
+      mapping.set("roots",model.at("/plan/roots"));
+      ((ObjectNode)model.at("/result/binding")).put("planHash",hash(model.get("plan")));
+    }else{
+      rows=LotGiro25Test.exchange("lot-control").get("csvInclude");
+      model=LotGiro25Test.verifiedExample("esempi/liste.json").deepCopy();
+    }
     ObjectNode source=(ObjectNode)model.get("source");
     if(threeRows){
       ((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla","M03").put("lista","A").put("voce","X");
@@ -105,6 +132,11 @@ final class CsvLotFixture {
     search.put("sourceId",SOURCE).put("canonicalType",type).put("publicationRef",ref).put("practiceRef",practice).put("limit",1);
   }
 
+  static void classify(ObjectNode leaf,boolean open){
+    leaf.put("policyRef","urn:ouf:csv:access:v1").put("dataAccessLabel",open?"OPEN":"RESTRICTED")
+        .put("accessReason",open?"Apertura esplicita in THS.":"Riservata per difetto.");
+  }
+
   void checkAndGrant() throws Exception {
     String digest=hash(candidate);
     var response=runtime.gate.checkMapping(JSON.writeValueAsBytes(candidate),new MockHttpServletRequest());
@@ -154,7 +186,10 @@ final class CsvLotFixture {
       payload.set("contractRefs",refs);
       payload.set("canonicalPayload",values);
       payload.putObject("changeRepresentation").put("mode","FULL_SNAPSHOT").put("canonicalContentHash",hash(values));
-      payload.putArray("dataAccessLabels").addObject().put("labelId","OPEN");
+      var labels=payload.putArray("dataAccessLabels");
+      var seen=new HashSet<String>();
+      for(var policy:candidate.at("/publication/dataAccessPolicies"))
+        if(seen.add(str(policy,"label")))labels.addObject().set("labelId",policy.get("label"));
       var pos=payload.putObject("lotOccurrence").put("ordinal",manifest.size()).put("node","record").put("step",0);
       pos.putArray("indices");
       pos.set("group",mapping.at("/groups/0/id"));
@@ -164,7 +199,7 @@ final class CsvLotFixture {
       for(String kind:List.of("handoff","lineage","ingestion"))
         payload.put(kind+"Id",UUID.nameUUIDFromBytes(JSON.writeValueAsBytes(List.of(key,kind))).toString());
       var raw=runtime.lake.store(JSON.writeValueAsBytes(new TreeMap<>(LotIntake.map(row))),TENANT,SOURCE,type,"RAW",
-          "application/json","AUDIT","OPEN",OffsetDateTime.now().plusDays(365),str(payload,"lineageId"));
+          "application/json","AUDIT",columns?"RESTRICTED":"OPEN",OffsetDateTime.now().plusDays(365),str(payload,"lineageId"));
       payload.put("rawObjectRef","lake://"+raw.id());
       var envelope=JSON.createObjectNode().put("contract","ouf.lot-handoff.v1");
       envelope.set("lot",lot);

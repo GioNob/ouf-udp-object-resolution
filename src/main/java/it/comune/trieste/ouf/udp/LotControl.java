@@ -87,6 +87,8 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     if(auth.ownerBound(request) && "decision".equals(kind))throw forbidden();
     var bytes=boundedBody(request,lookup?4096:"install".equals(kind)?2097152:65536);
     var body=decode(bytes);
+    if(!lookup && "install".equals(kind) && CsvColumnAccess.enabled(body.at("/candidate/mapping"))
+        && !auth.ownerBound(request))throw forbidden();
     String source=str(body,"sourceId"),tenant=str(body,"tenant"),event=uuid(body,"eventId");
     check(request.getQueryString()==null && Collections.list(request.getHeaders("Idempotency-Key")).equals(List.of(event)));
     if(lookup)exact(body,"eventId","bodyHash","tenant","sourceId");

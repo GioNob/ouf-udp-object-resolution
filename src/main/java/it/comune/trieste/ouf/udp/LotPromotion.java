@@ -106,6 +106,8 @@ final class LotPromotion {
     var b=claim.bundle();
     var event=claim.event();
     contract.binding(b,event.get("lot"));
+    boolean classified=CsvColumnAccess.enabled(b);
+    check(!classified || claim.owner());
     contract.envelope(event,false);
     report(b,event);
     check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty());
@@ -130,8 +132,9 @@ final class LotPromotion {
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
     for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
     JsonNode policies=JSON.valueToTree(profiles.bundle().get("dataAccessPolicies"));
+    var handoffLabels=classified?CsvColumnAccess.handoffLabels(policies):null;
     var edgeLabels=new HashSet<String>();
-    for(var node:b.get("nodes"))for(var hop:node.get("path")){
+    if(!classified)for(var node:b.get("nodes"))for(var hop:node.get("path")){
       String label=null;
       for(var policy:policies){
         if(!"RELATIONSHIP".equals(policy.path("scope").asText())
@@ -154,13 +157,14 @@ final class LotPromotion {
       check(hash(p).equals(str(item,"payloadHash")));
       manifest.add(item);
       LotContract.payload(b,p);
-      check(index(p.get("dataAccessLabels"),"labelId").keySet().containsAll(edgeLabels));
+      if(classified)check(handoffLabels.equals(p.get("dataAccessLabels")));
+      else check(index(p.get("dataAccessLabels"),"labelId").keySet().containsAll(edgeLabels));
       PublishedRuntimeConfiguration.verifyExecutionRefs(profiles.bundle(),map(p.get("contractRefs")));
       var payload=map(p);
       RowPropertyProvenance.verify(payload,profiles.bundle());
       var source=map(p.get("sourceIdentity"));
       var raw=intake.sourceRaw(payload,source);
-      check(raw.id().equals(row.get("raw_id")) && Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
+      check(raw.id().equals(row.get("raw_id")) && CsvColumnAccess.rawAllowed(b,raw.accessLabel()));
       rawBytes=Math.addExact(rawBytes,raw.size());
       check(rawBytes<=67108864L);
       if(permission!=null){
@@ -197,6 +201,7 @@ final class LotPromotion {
     for(var row:external)graph.available((String)row.get("key"),UUID.fromString((String)row.get("urban")),(String)row.get("visible_hash"));
     graph.prepareIdentities(items);
     var document=graph.build(items);
+    if(classified)document.set("columnAccess",CsvColumnAccess.classification(b));
     for(var object:document.get("objects")){
       var entries=object.get("properties").fields();
       while(entries.hasNext()){
@@ -213,6 +218,7 @@ final class LotPromotion {
     rules.forEach((iri,rule)->datatypes.put(iri,rule.datatype()));
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
     var refreshed=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
+    if(classified)LotCompatibility.nativePins(b,refreshed);
     check(refreshed.bundle().equals(profiles.bundle()));
     var proof=claim.owner()?runs.promotion(event.get("lot"),permission):null;
     return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()),proof);
@@ -256,9 +262,11 @@ final class LotPromotion {
         join ouf_udp.lot_delivery d on d.raw_id=l.lake_object_id
         where d.candidate_id=:id and l.state in ('VERIFIED','COMPACTED')
           and l.tenant_id=:tenant and l.source_id=:source and l.tier='RAW'
+          and (not :classified or l.access_label='RESTRICTED')
           and l.type_code=d.item->>'typeCode'
         order by l.lake_object_id for share of l
-        """).param("id",key.id()).param("tenant",key.tenant()).param("source",key.source()).query(UUID.class).list();
+        """).param("id",key.id()).param("tenant",key.tenant()).param("source",key.source())
+        .param("classified",CsvColumnAccess.enabled(claim.bundle())).query(UUID.class).list();
     check(authorized.size()==prepared.items().size());
     long seq=event.at("/lot/sequenceNo").longValue();
     if(seq!=(Long)state.get("seq")+1 || !Objects.equals(state.get("visible_hash"),event.at("/lot/baseVisibleHash").textValue())){
@@ -330,7 +338,9 @@ final class LotPromotion {
     int objectCount=db.sql("""
         insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
         select g.visible_hash,o.key::uuid,o.value->>'classIri',
-          o.value||jsonb_build_object('datatypes',g.document->'datatypes')
+          o.value||jsonb_build_object('datatypes',g.document->'datatypes')||
+            case when jsonb_exists(g.document,'columnAccess')
+              then jsonb_build_object('columnAccess',g.document->'columnAccess') else '{}'::jsonb end
         from ouf_udp.lot_generation g cross join lateral jsonb_each(g.document->'objects') o
         where g.visible_hash=:h
         """).param("h",visible).update();

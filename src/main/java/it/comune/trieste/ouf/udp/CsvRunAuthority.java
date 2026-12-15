@@ -5,6 +5,7 @@ import static it.comune.trieste.ouf.udp.LotContract.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.function.Function;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
@@ -38,16 +39,21 @@ final class CsvRunAuthority {
   }
 
   <T> T raw(Proof proof,String type,Runnable authorize,Supplier<T> effect){
-    return raw(proof,type,authorize,effect,true);
+    return raw(proof,type,authorize,ignored->effect.get(),true);
+  }
+
+  <T> T stageRaw(Proof proof,String type,Runnable authorize,String configured,Function<String,T> stage){
+    return raw(proof,type,authorize,installed->stage.apply(
+        CsvColumnAccess.enabled(installed)?CsvColumnAccess.RESTRICTED:configured),true);
   }
 
   // Dispatch uses an already committed pin and performs no local writes. Fence
   // start() itself. A later expiry must not hide the in-flight response at commit.
   <T> T dispatchRaw(Proof proof,String type,Runnable authorize,Supplier<T> dispatch){
-    return raw(proof,type,authorize,dispatch,false);
+    return raw(proof,type,authorize,ignored->dispatch.get(),false);
   }
 
-  private <T> T raw(Proof proof,String type,Runnable authorize,Supplier<T> effect,boolean write){
+  private <T> T raw(Proof proof,String type,Runnable authorize,Function<JsonNode,T> effect,boolean write){
     var key=proof.key();
     if(key.operation()!=Operation.RAW)throw LotHead.denied();
     return tx.execute(status->{
@@ -60,7 +66,7 @@ final class CsvRunAuthority {
       bind(proof,str(installed.get("scope"),"typeCode"),write);
       authorize.run();
       client.checkCurrent(proof);
-      return effect.get();
+      return effect.apply(installed);
     });
   }
 
