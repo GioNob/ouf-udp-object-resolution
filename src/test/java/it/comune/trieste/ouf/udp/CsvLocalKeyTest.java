@@ -85,11 +85,19 @@ class CsvLocalKeyTest {
     assertThat(CsvLocalKey.tuple(variant.put("id_sede","\ufeff007"),group)).containsExactly("\ufeff007");
   }
 
-  @Test void mixedKeyOnlyMaterializesTheSemanticComponent() throws Exception {
+  @ParameterizedTest
+  @CsvSource({"IDENTITY,A,B,A,B", "INTEGER_GROUP_DOT_V1,1.234,2.345,1234,2345"})
+  void mixedKeyOnlyMaterializesTheSemanticComponent(String reader,String first,String second,
+                                                    String expectedFirst,String expectedSecond) throws Exception {
     var v=vector(2);
     var r=v.get("revision2");
     var b=(ObjectNode)r.get("mapping");
     ObjectNode zone=(ObjectNode)b.at("/include/0");
+    zone.put("reader",reader);
+    for(var row:v.get("rawRows")){
+      var raw=(ObjectNode)row;
+      raw.put("zona","A".equals(str(raw,"zona"))?first:second);
+    }
     ((ObjectNode)zone.get("target")).put("role","IDENTITY").put("propertyIri",CsvColumnAccessTest.CODE);
     b.put("bundleHash",unsigned(b,"bundleHash"));
     new LotContract(new FrozenContractValidator(JSON),true).verifyStoredMapping(b);
@@ -98,7 +106,9 @@ class CsvLocalKeyTest {
     for(var h:r.get("handoffs")){
       var raw=v.get("rawRows").get(items.size());
       var p=h.get("payload");
-      ((ObjectNode)p.get("canonicalPayload")).set(CsvColumnAccessTest.CODE,raw.get("zona"));
+      ((ObjectNode)p.get("canonicalPayload")).put(CsvColumnAccessTest.CODE,
+          first.equals(str(raw,"zona"))?expectedFirst:expectedSecond);
+      LotGraph.verifyProjection(b,h.get("lot"),p,raw,r.at("/model/source/projection/columns"));
       items.add(new LotGraph.Contribution(UUID.randomUUID(),p,raw));
     }
     var graph=new LotGraph(b,event);

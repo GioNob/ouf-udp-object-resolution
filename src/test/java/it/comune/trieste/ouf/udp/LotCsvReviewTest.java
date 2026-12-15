@@ -25,15 +25,15 @@ class LotCsvReviewTest {
     runtime.contract=contract=new LotContract(new FrozenContractValidator(JSON));
     runtime.owner=mock(PublishedRuntimeConfiguration.class);
     runtime.lake=mock(LakeLifecycleService.class);
-    var raw=mock(LakeCatalogRepository.LakeObject.class);
-    when(raw.id()).thenAnswer(call->UUID.randomUUID());
-    when(runtime.lake.store(any(),anyString(),anyString(),anyString(),eq("RAW"),eq("application/json"),
-        eq("AUDIT"),eq("OPEN"),any(),anyString())).thenReturn(raw);
     load(new CsvLotFixture(runtime,"partition"));
   }
 
   private void load(CsvLotFixture fixture) throws Exception {
     csv=fixture;
+    var raw=mock(LakeCatalogRepository.LakeObject.class);
+    when(raw.id()).thenAnswer(call->UUID.randomUUID());
+    when(csv.runtime.lake.store(any(),anyString(),anyString(),anyString(),eq("RAW"),eq("application/json"),
+        eq("AUDIT"),eq(csv.columns?"RESTRICTED":"OPEN"),any(),anyString())).thenReturn(raw);
     csv.prepare(1,null);
     event=csv.outcome;
     items.clear();
@@ -47,20 +47,84 @@ class LotCsvReviewTest {
     csv.mapping.get("include").forEach(leaf->readers.add(str(leaf,"reader")));
     assertThat(readers).containsExactlyInAnyOrderElementsOf(LotValues.READERS.stream()
         .filter(reader->!reader.startsWith("VALUE_MAP_")).toList());
-    LotCompatibility.verifyCandidate(csv.candidate,contract);
-    var source=csv.candidate.at("/evidence/model/source");
-    LotOccurrence.verifyProfile(source,10000);
-    LotCompatibility.nativePins(csv.mapping,csv.runtime.owner.lotPublication(csv.mapping));
-    report(csv.mapping,event);
-    var graph=new LotGraph(csv.mapping,event,JSON.createObjectNode(),source.at("/projection/columns"));
-    graph.prepareIdentities(items);
-    var document=graph.build(items);
-    assertThat(document.get("objects").size()).isEqualTo(csv.rows.size());
+    var document=verifiedGraph();
     for(var object:document.get("objects")){
       var props=object.get("properties");
       assertThat(props.has("http://purl.org/dc/terms/identifier")).isFalse();
       csv.expected.fields().forEachRemaining(e->assertThat(props.get(e.getKey())).isEqualTo(e.getValue()));
     }
+  }
+
+  private JsonNode verifiedGraph(){
+    LotCompatibility.verifyCandidate(csv.candidate,contract);
+    var source=csv.candidate.at("/evidence/model/source");
+    LotOccurrence.verifyProfile(source,10000);
+    LotCompatibility.nativePins(csv.mapping,csv.runtime.owner.lotPublication(csv.mapping));
+    report(csv.mapping,event);
+    for(var item:items){
+      LotContract.payload(csv.mapping,item.payload());
+      LotGraph.verifyProjection(csv.mapping,event.get("lot"),item.payload(),item.record(),source.at("/projection/columns"));
+    }
+    var graph=new LotGraph(csv.mapping,event,JSON.createObjectNode(),source.at("/projection/columns"));
+    graph.prepareIdentities(items);
+    var document=graph.build(items);
+    assertThat(document.get("objects").size()).isEqualTo(csv.rows.size());
+    return document;
+  }
+
+  private JsonNode localLists() throws Exception {
+    csv.runtime.contract=contract=new LotContract(new FrozenContractValidator(JSON),true);
+    load(CsvLotFixture.localLists(csv.runtime,"partition",Set.of("date_dmy_v1")));
+    return verifiedGraph();
+  }
+
+  @Test void technicalKeyStaysPrivateAlongsideItalianReaders() throws Exception {
+    var doc=localLists();
+    assertThat(doc.get("stableKeys").size()).isZero();
+    for(var object:doc.get("objects")){
+      var props=object.get("properties");
+      assertThat(props.has(CsvColumnAccessTest.CODE)).isFalse();
+      assertThat(props.path("urn:fixture:decimal_group_dot_comma_v1").textValue()).isEqualTo("1234.5");
+    }
+    // The pinned schema only permits IDENTITY on LOCAL_KEY itself.
+    ((ObjectNode)csv.mapping.at("/include/0")).put("reader","INTEGER_GROUP_DOT_V1");
+    csv.mapping.put("bundleHash",unsigned(csv.mapping,"bundleHash"));
+    assertThatThrownBy(()->contract.verifyStoredMapping(csv.mapping)).hasMessage(CsvLocalKey.INVALID);
+  }
+
+  @Test void columnAccessProjectsOnlyTheOpenItalianDate() throws Exception {
+    var doc=localLists();
+    var serving=new LotServing(CsvColumnAccessTest.database());
+    var reader=new ServingAuthorizationContext("HUMAN","user","tenant",
+        Set.of("urban.object.read"),Set.of("OPEN"),"d","r");
+    var access=CsvColumnAccess.classification(csv.mapping);
+    for(var object:doc.get("objects")){
+      var body=(ObjectNode)object;
+      body.set("columnAccess",access);
+      var datatypes=body.putObject("datatypes");
+      for(var rule:csv.runtime.owner.lotPublication(csv.mapping).materialization().properties())
+        datatypes.put(rule.propertyIri(),rule.datatype());
+      assertThat(body.at("/properties/urn:fixture:boolean_it_v1").booleanValue()).isTrue();
+      var view=serving.project(CsvColumnAccessTest.row(body),"urban.object.read",reader);
+      assertThat(view.get("properties")).isEqualTo(Map.of("urn:fixture:date_dmy_v1","2026-01-15"));
+      assertThat(view.get("propertyDatatypes")).isEqualTo(Map.of("urn:fixture:date_dmy_v1",CanonicalValueType.XSD+"date"));
+    }
+  }
+
+  @Test void localKeyKeepsConceptsInDistinctListsWithTheDublinCoreIdentifier() throws Exception {
+    var doc=localLists();
+    String identifier="http://purl.org/dc/terms/identifier";
+    var lists=doc.get("nativeLists");
+    var schemes=new HashSet<String>();
+    for(var object:doc.get("objects")){
+      assertThat(object.get("properties").has(identifier)).isFalse();
+      var concept=lists.get(object.at("/properties/urn:fixture:prisma:voce/localConcept").textValue());
+      assertThat(str(concept,"notation")).isEqualTo("X");
+      schemes.add(str(lists.get(str(concept,"scheme")),"identifier"));
+    }
+    assertThat(schemes).containsExactlyInAnyOrder("A","B");
+    ((ObjectNode)csv.mapping.at("/include/1/target")).put("propertyIri","urn:ns:dcterms:identifier");
+    assertThatThrownBy(()->LotCompatibility.plan(csv.mapping)).hasMessage("UDP_LOT_INVALID");
   }
 
   private void build(){

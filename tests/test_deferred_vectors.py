@@ -8,6 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 VECTORS = ROOT / "src/test/resources/deferred"
 SCHEMAS = ROOT / "contracts/deferred"
+CSV_130 = ROOT / "src/test/resources/giro25/v2/csv-130"
 
 
 def unique(pairs):
@@ -36,17 +37,32 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
 
 
+def csv_pins():
+    # CsvLocalKeyTest.exactCopies pins the original bytes, unlike the canonical v2 inventory.
+    manifest = CSV_130 / "impronte.json"
+    if hashlib.sha256(manifest.read_bytes()).hexdigest() != "7aabb1cc7a05feab2e8b6ca2ac4688175248d6141369d44295d6697893cb5c02":
+        raise ValueError("CSV_130_INVENTORY")
+    return read(manifest)
+
+
 class DeferredVectors(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         hashes = read(VECTORS / "impronte.json")
+        schemas = {name: pin for name, pin in csv_pins().items() if name.endswith(".schema.json")}
         for root in (VECTORS, SCHEMAS):
             for file in root.rglob("*.json"):
                 if file.name == "impronte.json":
                     continue
                 key = file.relative_to(root).as_posix()
+                if root == SCHEMAS and key in schemas:
+                    if "sha256:" + hashlib.sha256(file.read_bytes()).hexdigest() != schemas.pop(key):
+                        raise AssertionError(key)
+                    continue
                 if digest(read(file)) != hashes[key]:
                     raise AssertionError(key)
+        if schemas:
+            raise AssertionError(sorted(schemas))
         cls.bundle = read(VECTORS / "esempi/bundle-attesa.json")
 
     def test_onboarding_binding_and_graph_obligations(self):
