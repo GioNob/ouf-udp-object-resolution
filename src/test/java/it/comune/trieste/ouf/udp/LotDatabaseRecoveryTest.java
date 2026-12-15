@@ -9,11 +9,17 @@ import java.time.OffsetDateTime;
 import java.util.*;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class LotDatabaseRecoveryTest {
@@ -21,7 +27,22 @@ class LotDatabaseRecoveryTest {
   private final JdbcClient.StatementSpec sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
 
   private static CannotCreateTransactionException outage(){
-    return new CannotCreateTransactionException("tx",new SQLTransientConnectionException("connect","08001"));
+    return new CannotCreateTransactionException("tx",new SQLTransientConnectionException("connect","08001",new java.net.ConnectException()));
+  }
+
+  static java.util.stream.Stream<Arguments> failures(){
+    return java.util.stream.Stream.of(
+        Arguments.of(outage(),true),
+        Arguments.of(new TransactionTimedOutException("timeout"),true),
+        Arguments.of(new IllegalStateException(new TransactionTimedOutException("timeout")),true),
+        Arguments.of(new org.springframework.dao.DataAccessResourceFailureException("read",
+            new PSQLException("read",PSQLState.CONNECTION_FAILURE,new java.io.EOFException())),true),
+        Arguments.of(new CannotCreateTransactionException("tx",new SQLTransientConnectionException("unknown","08001")),false),
+        Arguments.of(new CannotCreateTransactionException("tx",new PSQLException("configuration",PSQLState.CONNECTION_FAILURE)),false),
+        Arguments.of(new TransactionTimedOutException("timeout",new java.sql.SQLException("integrity","23505")),false),
+        Arguments.of(new CannotCreateTransactionException("tx",new SecurityException("configuration")),false),
+        Arguments.of(new CannotCreateTransactionException("tx",new IllegalArgumentException("configuration")),false),
+        Arguments.of(new RuntimeException(new java.sql.SQLException("auth","28P01")),false));
   }
 
   private void verifySecondAttempt(OffsetDateTime start){
@@ -30,23 +51,31 @@ class LotDatabaseRecoveryTest {
     assertThat(due.getValue()).isBetween(start.plusSeconds(15),OffsetDateTime.now().plusSeconds(18));
   }
 
-  @Test void promotionPausesOnWrappedConnectionFailureDuringPreparation(){
+  @ParameterizedTest @MethodSource("failures")
+  void promotionOnlyPausesOnProvenOutage(RuntimeException failure,boolean retry){
     when(db.sql(anyString())).thenReturn(sql);
     var worker=spy(new LotPromotion(db,null,null,null,null,null));
     var scope=new LotIntake.Scope("tenant","source","partition","candidate","bundle");
     var claim=new LotPromotion.Claim(scope,7,2,LotContractTest.vector("esempi/bundle-liste"),null,true);
     doReturn(claim).when(worker).claim();
-    doThrow(outage()).when(worker).prepare(claim);
+    doThrow(failure).when(worker).prepare(claim);
     var start=OffsetDateTime.now();
     worker.tick();
-    verify(db).sql(contains("retry_after=:due"));
+    if(retry){
+      verify(db).sql(contains("retry_after=:due"));
+      verifySecondAttempt(start);
+    }else{
+      verify(db).sql(contains("state='HELD',reason=:r"));
+      verify(sql).param("r","UDP_LOT_PROOF_FAILED");
+      verify(sql,never()).param(eq("due"),any());
+    }
     verify(sql).param("id","candidate");
     verify(sql).param("f",7L);
-    verifySecondAttempt(start);
     verify(sql).update();
   }
 
-  @Test void installPausesWhenOpeningItsTransactionFails() throws Exception {
+  @ParameterizedTest @MethodSource("failures")
+  void installOnlyPausesOnProvenOutage(RuntimeException failure,boolean retry) throws Exception {
     var runtime=new LotRuntimeTest();
     runtime.owner=mock(PublishedRuntimeConfiguration.class);
     var csv=new CsvLotFixture(runtime,"partition");
@@ -64,17 +93,24 @@ class LotDatabaseRecoveryTest {
     var results=mock(JdbcClient.ResultQuerySpec.class);
     when(sql.query()).thenReturn(results);
     when(results.listOfRows()).thenReturn(List.of(row));
+    TransactionTemplate tx;
     var source=mock(DataSource.class);
-    when(source.getConnection()).thenThrow(new SQLTransientConnectionException("connect","08001"));
-    var tx=new TransactionTemplate(new DataSourceTransactionManager(source));
+    if(failure instanceof CannotCreateTransactionException){
+      when(source.getConnection()).thenThrow(failure.getCause());
+      tx=new TransactionTemplate(new DataSourceTransactionManager(source));
+    }else{
+      tx=mock(TransactionTemplate.class);
+      doThrow(failure).when(tx).executeWithoutResult(any());
+    }
     var gate=new LotCompatibility(null,null,runtime.owner,db,tx);
     var start=OffsetDateTime.now();
     gate.installNext();
-    verify(source).getConnection();
-    verify(sql).param("retry",true);
+    if(failure instanceof CannotCreateTransactionException)verify(source).getConnection();
+    else verify(tx).executeWithoutResult(any());
+    verify(sql).param("retry",retry);
     verify(sql).param("ref",ref);
     verify(sql).param("attempt",2);
-    verifySecondAttempt(start);
+    if(retry)verifySecondAttempt(start);
     verify(sql,times(2)).update();
   }
 
@@ -94,37 +130,51 @@ class LotDatabaseRecoveryTest {
     assertThat(response.getBody()).isNull();
   }
 
-  @Test void databaseAdviceCoversCheckInstallReceiptsAndRaw() throws Exception {
+  @ParameterizedTest @MethodSource("failures")
+  void springSelectsDatabaseHandlerAcrossOwnerRoutes(RuntimeException failure,boolean retry) throws Exception {
     var auth=mock(RuntimeIntakeAuthorization.class);
-    doThrow(outage()).when(auth).admitMapping(any());
-    doThrow(outage()).when(auth).admitOwner(any(),anyString(),anyString());
-    doThrow(outage()).when(auth).admitIngestion(any(),anyString());
-    when(auth.ownerBound(any())).thenThrow(outage());
+    doThrow(failure).when(auth).admitMapping(any());
+    doThrow(failure).when(auth).admitOwner(any(),anyString(),anyString());
+    doThrow(failure).when(auth).admitIngestion(any(),anyString());
+    doThrow(failure).when(auth).admitPeriodic(any(),anyString(),anyString());
+    when(auth.ownerBound(any())).thenThrow(failure);
     var gate=new LotCompatibility(auth,null,null,db,null);
     gate.head=mock(LotHead.class);
     var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
-        gate,new LotControl(auth,null,db,null),
+        gate,new LotControl(auth,null,db,null),new LotHeadApi(auth,gate.head),
         new LotApi(auth,null,null),new RuntimeLakeApi(auth,null,1,"AUDIT","OPEN"))
-        .setControllerAdvice(new CsvOwnerFailures()).build();
+        .setControllerAdvice(new OwnerAuthorizationErrors(),new CsvOwnerFailures()).build();
     for(String path:List.of(LotCompatibility.PATH,LotCompatibility.PATH+"/installed/ONBOARDING",
         "/api/internal/v1/udp/lot-control/ONBOARDING/install",LotApi.HANDOFFS,LotApi.OUTCOMES,
-        "/api/internal/v1/lake/objects")){
+        "/api/internal/v1/udp/lot-head/INGESTION","/api/internal/v1/lake/objects")){
       var request=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
           .contentType("application/json").content("{\"runId\":\""+UUID.randomUUID()+"\",\"zone\":\"RAW\"}");
       if(path.endsWith("/objects"))request.header(RuntimeLakeApi.RECEIPT_HEADER,RuntimeLakeApi.RAW_RECEIPT);
       var response=mvc.perform(request).andReturn().getResponse();
-      assertThat(response.getStatus()).as(path).isEqualTo(503);
-      assertThat(response.getHeader("Retry-After")).isEqualTo("5");
+      assertThat(response.getStatus()).as(path).isEqualTo(retry?503:500);
+      assertThat(response.getHeader("Retry-After")).isEqualTo(retry?"5":null);
       assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store");
       assertThat(response.getContentAsByteArray()).isEmpty();
+    }
+  }
+
+  @Test void genuineDenialAndMalformedInputKeepTheirHandlers() throws Exception {
+    var auth=mock(RuntimeIntakeAuthorization.class);
+    doThrow(new SecurityException(),new IllegalArgumentException()).when(auth).admitIngestion(any(),anyString());
+    var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new LotApi(auth,null,null))
+        .setControllerAdvice(new OwnerAuthorizationErrors(),new CsvOwnerFailures()).build();
+    for(int status:List.of(403,422)){
+      var request=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(LotApi.HANDOFFS)
+          .contentType("application/json").content("{}");
+      assertThat(mvc.perform(request).andReturn().getResponse().getStatus()).isEqualTo(status);
     }
   }
 
   @Test void permanentDatabaseFailuresAreNotConvertedToServiceOutages(){
     for(String state:List.of("23505","28P01","42P01")){
       var error=new CannotCreateTransactionException("tx",new SQLTransientConnectionException("fixture",state));
-      assertThatThrownBy(()->CsvOwnerFailures.database(error)).isSameAs(error);
-      assertThatThrownBy(()->LotHeadApi.response(()->{throw error;})).isSameAs(error);
+      assertThat(CsvOwnerFailures.database(error).getStatusCode().value()).isEqualTo(500);
+      assertThat(LotHeadApi.response(()->{throw error;}).getStatusCode().value()).isEqualTo(500);
     }
   }
 }

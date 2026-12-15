@@ -13,7 +13,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
-final class LotHeadApi {
+final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
   static final String PATH="/api/internal/v1/udp/lot-head/{reader:INGESTION|ONBOARDING|AUTHORIZATION}";
   private final RuntimeIntakeAuthorization auth;
   private final LotHead head;
@@ -59,7 +59,7 @@ final class LotHeadApi {
       var response=ResponseEntity.status(denied.getStatusCode()).headers(denied.getHeaders()).cacheControl(CacheControl.noStore());
       if(denied.getStatusCode().value()==503)response.header(HttpHeaders.RETRY_AFTER,"5");
       return response.build();
-    }catch(RuntimeException failure){
+    }catch(org.springframework.dao.DataAccessException | org.springframework.transaction.TransactionException failure){
       return CsvOwnerFailures.database(failure);
     }
   }

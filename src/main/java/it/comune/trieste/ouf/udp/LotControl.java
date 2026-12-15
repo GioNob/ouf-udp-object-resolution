@@ -17,7 +17,7 @@ import org.springframework.web.server.ResponseStatusException;
 /** Private owner inbox. The path selects the authenticated producer, never a body claim. */
 @RestController
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
-final class LotControl implements org.springframework.beans.factory.SmartInitializingSingleton {
+final class LotControl implements org.springframework.beans.factory.SmartInitializingSingleton, CsvOwnerFailures.DatabaseHandler {
   private final RuntimeIntakeAuthorization auth;
   private final LotContract contract;
   private final JdbcClient db;

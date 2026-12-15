@@ -11,7 +11,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 @RestController @RequestMapping("/api/internal/v1/lake/objects")
-public class RuntimeLakeApi {
+public class RuntimeLakeApi implements CsvOwnerFailures.DatabaseHandler {
   @org.springframework.beans.factory.annotation.Autowired(required=false) CsvRunAuthority runs;
   static final String RECEIPT_HEADER="X-OUF-Lake-Receipt";
   static final String RAW_RECEIPT="ouf.raw-receipt.v2";

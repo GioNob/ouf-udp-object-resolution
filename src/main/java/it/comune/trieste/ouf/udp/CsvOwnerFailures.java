@@ -7,11 +7,19 @@ import org.springframework.web.bind.annotation.*;
 /** Let the submitting durable job own its retry budget. No nested retries or credential details. */
 @RestControllerAdvice(assignableTypes={RuntimeLakeApi.class,LotApi.class,LotCompatibility.class,LotControl.class})
 final class CsvOwnerFailures {
-  @ExceptionHandler({org.springframework.dao.DataAccessException.class,
-      org.springframework.transaction.TransactionException.class,java.sql.SQLException.class})
-  static <E extends Exception> ResponseEntity<Void> database(E failure) throws E{
-    if(!LotDatabaseFailure.transientDatabase(failure))throw failure;
-    return unavailable(5);
+  // Spring searches local handlers (including nested causes) before advice.
+  // Resolve the database exception before a nested validation or authorization error.
+  interface DatabaseHandler {
+    @ExceptionHandler({org.springframework.dao.DataAccessException.class,
+        org.springframework.transaction.TransactionException.class,java.sql.SQLException.class})
+    default ResponseEntity<Void> databaseFailure(Exception failure){
+      return database(failure);
+    }
+  }
+
+  static ResponseEntity<Void> database(Exception failure){
+    return LotDatabaseFailure.transientDatabase(failure) ? unavailable(5)
+        : ResponseEntity.internalServerError().cacheControl(CacheControl.noStore()).build();
   }
 
   @ExceptionHandler(PublicationAccessFailure.class)

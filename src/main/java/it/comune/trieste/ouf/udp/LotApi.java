@@ -10,7 +10,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
-final class LotApi {
+final class LotApi implements CsvOwnerFailures.DatabaseHandler {
   static final String HANDOFFS="/api/internal/v1/udp/lot-handoffs";
   static final String OUTCOMES="/api/internal/v1/udp/lot-outcomes";
   static final String WRITE="ouf.udp.lot-outcome.write";

@@ -19,6 +19,7 @@ import org.springframework.dao.*;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.support.SQLExceptionSubclassTranslator;
 import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class LotDatabaseFailureTest {
@@ -63,6 +64,10 @@ class LotDatabaseFailureTest {
     var read = translated(new PSQLException("read", PSQLState.CONNECTION_FAILURE, new SocketTimeoutException()));
     assertThat(read).isInstanceOf(DataAccessResourceFailureException.class);
     return Stream.of(
+        arguments("transaction", new TransactionTimedOutException("timeout")),
+        arguments("nested transaction", new RuntimeException(new TransactionTimedOutException("timeout"))),
+        arguments("pg EOF", translated(new PSQLException("read", PSQLState.CONNECTION_FAILURE, new java.io.EOFException()))),
+        arguments("driver timeout", pool(new PSQLException("Connection attempt timed out.", PSQLState.CONNECTION_UNABLE_TO_CONNECT))),
         arguments("57014", cancelled("canceling statement due to statement timeout")),
         arguments("08001", pool(new PSQLException("connect", PSQLState.CONNECTION_UNABLE_TO_CONNECT,
             new SocketTimeoutException()))),
@@ -79,7 +84,39 @@ class LotDatabaseFailureTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"08000","08001","08003","08004","08006","08007","53000","53100","53200","53300",
+  @ValueSource(strings = {"08000","08001","08003","08004","08006","08007"})
+  void copiedConnectionStateNeedsIndependentEvidence(String state) {
+    var copy = new SQLTransientConnectionException("Connection attempt timed out.", state);
+    assertThat(LotDatabaseFailure.transientDatabase(copy)).isFalse();
+    copy.setNextException(new SQLException("read", state, new ConnectException()));
+    assertThat(LotDatabaseFailure.transientDatabase(copy)).isTrue();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"This connection has been closed.", "Connection has been closed.", "PGStream is closed"})
+  void driverClosedConnection(String message) {
+    assertThat(LotDatabaseFailure.transientDatabase(
+        new PSQLException(GT.tr(message), PSQLState.CONNECTION_DOES_NOT_EXIST))).isTrue();
+  }
+
+  @Test void onlyDriverResponseEofAndExactDiagnosticsCount() throws SQLException {
+    var eof = new java.io.EOFException();
+    assertThat(LotDatabaseFailure.transientDatabase(new SQLException("read", "08006", eof))).isFalse();
+    assertThat(LotDatabaseFailure.transientDatabase(
+        new PSQLException("connect", PSQLState.CONNECTION_UNABLE_TO_CONNECT, eof))).isFalse();
+    assertThat(LotDatabaseFailure.transientDatabase(pool(
+        new PSQLException("invalid configuration", PSQLState.CONNECTION_UNABLE_TO_CONNECT)))).isFalse();
+    for (var veto : java.util.List.of(
+        new PSQLException("Connection attempt timed out. extra", PSQLState.CONNECTION_UNABLE_TO_CONNECT),
+        new PSQLException("unknown", PSQLState.CONNECTION_FAILURE),
+        new PSQLException(new ServerErrorMessage("SFATAL\0C08004\0MConnection attempt timed out.\0\0")))) {
+      var timeout = new TransactionTimedOutException("timeout", veto);
+      assertThat(LotDatabaseFailure.transientDatabase(timeout)).isFalse();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"53000","53100","53200","53300",
       "53400","57P01","57P02","57P03","40001","40P01","55P03","HYT00","HYT01"})
   void arbitraryWrappersAndNextDoNotHideAnOutage(String state) {
     var batch = new BatchUpdateException();
@@ -129,10 +166,10 @@ class LotDatabaseFailureTest {
   }
 
   @Test void malformedGraphsDoNotAuthorizeRetries() {
-    var cycle = new SQLException("fixture", "08006");
+    var cycle = new SQLException("fixture", "53300");
     cycle.setNextException(new SQLException(cycle));
     assertThat(LotDatabaseFailure.transientDatabase(cycle)).isFalse();
-    var deep = new SQLException("fixture", "08006");
+    var deep = new SQLException("fixture", "53300");
     for (int i = 0; i < 64; i++) deep.setNextException(new SQLException());
     assertThat(LotDatabaseFailure.transientDatabase(deep)).isFalse();
   }

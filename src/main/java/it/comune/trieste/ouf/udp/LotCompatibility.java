@@ -16,7 +16,7 @@ import org.springframework.web.server.ResponseStatusException;
 /** Preflight never installs a pin and never reads an item. */
 @RestController
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
-final class LotCompatibility {
+final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   static final String PATH="/api/internal/v1/udp/mapping-compatibility";
   static final String CHECK="ouf.udp.mapping.check";
   static final List<String> CONTRACTS=List.of("ouf.row-model.v2","ouf.mapping-bundle.v1","ouf.lot-outcome.v1");

@@ -800,16 +800,77 @@ class LotHeadPostgresTest {
     assertThat(db.sql("select accepted from ouf_udp.lot_candidate").query(Integer.class).single()).isEqualTo(3);
   }
 
+  private Map<String,Object> blockedState(UUID raw){
+    return db.sql("""
+        select (select to_jsonb(c)::text from ouf_udp.lot_candidate c) as candidate,
+          (select count(*) from ouf_udp.lot_csv_manifest) as manifest,
+          (select count(*) from ouf_udp.lot_delivery) as deliveries,
+          (select count(*) from ouf_udp.lot_conflict) as conflicts,
+          (select count(*) from ouf_udp.lot_owner_run) as runs,
+          (select count(*) from ouf_udp.lot_owner_raw) as pins,
+          state_version,blocking_lineage_refs from ouf_udp.lake_object where lake_object_id=:raw
+        """).param("raw",raw).query().singleRow();
+  }
+
+  private List<UUID> rawRuns(UUID raw){
+    return db.sql("select run_id from ouf_udp.lot_owner_raw where tenant_id=:t and lake_object_id=:raw")
+        .param("t",TENANT).param("raw",raw).query(UUID.class).list();
+  }
+
+  private void assertForeignRawDenied(CsvLotFixture csv,ObjectNode unrelated,UUID raw,List<UUID> pinnedRuns){
+    assertThat(rawRuns(raw)).isEqualTo(pinnedRuns);
+    var before=blockedState(raw);
+    assertThatThrownBy(()->deliverOwner(csv,unrelated)).isInstanceOfSatisfying(ResponseStatusException.class,
+        error->assertThat(error.getStatusCode().value()).isEqualTo(403));
+    assertThat(blockedState(raw)).isEqualTo(before);
+  }
+
   @Test void ownerBlockedFirstReconcilesOriginalHandoffsOnlyAndNeverPromotes() throws Exception {
     var csv=ownerCsv();
-    var unrelated=csv.deliveries.getFirst().deepCopy();
     var event=pinRaw(csv,"BLOCKED");
     var headers=List.of(str(event,"outcomeHash"));
     var receipt=fixture.intake.ownerAccept(event,false,null,null,headers,()->{});
     assertOwnerOrigin(csv);
-    assertThatThrownBy(()->deliverOwner(csv,unrelated)).isInstanceOf(ResponseStatusException.class);
     var lot=event.get("lot");
     var runs=fixture.intake.runs;
+    // Same row and occurrence, different bytes so the lake cannot reuse the original copy.
+    var first=csv.deliveries.getFirst();
+    var unrelated=first.deepCopy();
+    var payload=(ObjectNode)unrelated.get("payload");
+    var bytes=JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(csv.rows.get(0));
+    var foreign=fixture.lake.store(bytes,TENANT,SOURCE,csv.type,"RAW","application/json","AUDIT","OPEN",
+        OffsetDateTime.now().plusDays(365),str(payload,"lineageId"));
+    String ref="lake://"+foreign.id();
+    var original=fixture.nativeIntake.sourceRaw(LotIntake.map(payload),LotIntake.map(payload.get("sourceIdentity")));
+    assertThat(foreign.id()).isNotEqualTo(original.id());
+    assertThat(rawRuns(original.id())).containsExactly(UUID.fromString(str(lot,"ingestionRunId")));
+    payload.put("rawObjectRef",ref);
+    ((ObjectNode)unrelated.get("item")).put("payloadHash",hash(payload));
+    assertThat(unrelated.get("item")).isNotEqualTo(first.get("item"));
+    fixture.contract.envelope(unrelated,true);
+    var row=fixture.nativeIntake.lotRaw(foreign);
+    assertThat(row).isEqualTo(csv.rows.get(0));
+    LotOccurrence.verify(csv.mapping,lot,payload,row,foreign);
+    LotOccurrence.verifyRow(db,csv.mapping,payload,row,str(csv.asset,"fileHash"));
+    assertForeignRawDenied(csv,unrelated,foreign.id(),List.of());
+
+    // Pin that exact same copy through the owner API, exclusively for another run.
+    var otherRun=UUID.randomUUID();
+    var otherLot=UUID.randomUUID();
+    var publication=runs.client.run(TENANT,SOURCE,str(lot,"ingestionRunId"),CsvOwnerClient.Operation.HANDOFF).publication();
+    doAnswer(call->JSON.writeValueAsBytes(call.<ObjectNode>getArgument(1).deepCopy()
+        .put("contract","ouf.lot-run.v1").put("mode","CSV").put("state","ACTIVE")
+        .put("validUntil",System.currentTimeMillis()+25000).put("publicationId",publication)
+        .put("lotId",otherLot.toString()).put("grantHash",hash(otherRun.toString())).put("bundleRef",csv.ref)))
+        .when(fixture.owner).ownerRead(eq("lot-runs"),argThat(n->otherRun.toString().equals(n.path("ingestionRunId").asText())));
+    var lakeApi=new RuntimeLakeApi(fixture.authorization,fixture.lake,365,"AUDIT","OPEN");
+    lakeApi.runs=runs;
+    String key=str(payload.get("sourceIdentity"),"sourceObjectId");
+    var write=new RuntimeLakeApi.Write(otherRun.toString(),SOURCE,csv.type,key,"RAW",
+        Base64.getEncoder().encodeToString(bytes),RuntimeLakeApi.hash(bytes),"raw:"+key.substring(7));
+    assertThat(lakeApi.store(write,rawRequest(write)).getBody()).containsEntry("objectRef",ref);
+    assertForeignRawDenied(csv,unrelated,foreign.id(),List.of(otherRun));
+
     var raw=runs.client.run(TENANT,SOURCE,str(lot,"ingestionRunId"),CsvOwnerClient.Operation.RAW);
     assertThatThrownBy(()->runs.raw(raw,csv.type,()->{},()->{throw new AssertionError();}))
         .isInstanceOf(ResponseStatusException.class);
