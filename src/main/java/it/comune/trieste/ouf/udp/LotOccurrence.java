@@ -124,6 +124,16 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
         """).param("r",str(bundle.get("scope"),"bundleRef")).param("file",fileHash)
         .param("unit",hash(bundle.at("/source/unitProfileRef"))).param("n",(int)ordinal)
         .param("digest",hash(raw)).query(Boolean.class).single());
+    if(CsvLocalKey.present(bundle)){
+      // Both intake and promotion have verified K and loaded this exact lake object.
+      String key=str(payload.get("sourceIdentity"),"sourceObjectId");
+      rowPin(bundle,db.sql("""
+          select exists(select from ouf_udp.lot_owner_raw
+            where tenant_id=:tenant and run_id=:run and idempotency_key=:key and lake_object_id=:raw)
+          """).param("tenant",str(bundle.get("scope"),"tenant"))
+          .param("run",UUID.fromString(str(payload,"ingestionRunId"))).param("key","raw:"+key.substring(7))
+          .param("raw",UUID.fromString(str(payload,"rawObjectRef").substring(7))).query(Boolean.class).single());
+    }
   }
 
   static void rowPin(JsonNode bundle,boolean valid){
@@ -222,7 +232,8 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
         included(raw,"",paths);
       }
     }else{
-      rowPin(bundle,upsert && object.equals(key));
+      rowPin(bundle,upsert && object.equals(key) && (!CsvLocalKey.present(bundle)
+          || lot.get("ingestionRunId").equals(payload.get("ingestionRunId"))));
       root=row;
       var fields=index(bundle.get("include"),"field");
       check(fields.size()==raw.size());

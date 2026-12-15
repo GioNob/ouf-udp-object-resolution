@@ -285,6 +285,14 @@ final class CsvLotFixture {
     return runtime.intake.accept(delivery,true,"handoff:"+delivery.at("/item/sourceObjectId").asText().substring(7),str(asset,"fileHash"));
   }
 
+  RuntimeLakeApi.Write rawWrite(JsonNode payload) throws Exception {
+    var row=rows.get(payload.at("/lotOccurrence/ordinal").asInt());
+    var bytes=JSON.writeValueAsBytes(new TreeMap<>(LotIntake.map(row)));
+    String key=str(payload.get("sourceIdentity"),"sourceObjectId");
+    return new RuntimeLakeApi.Write(str(payload,"ingestionRunId"),SOURCE,type,key,"RAW",
+        Base64.getEncoder().encodeToString(bytes),RuntimeLakeApi.hash(bytes),"raw:"+key.substring(7));
+  }
+
   ObjectNode altered(int index){
     var changed=deliveries.get(index).deepCopy();
     ((ObjectNode)changed.get("payload")).put("acquiredAt","2026-01-02T00:00:00Z");

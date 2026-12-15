@@ -17,7 +17,7 @@ final class LotContract {
       .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
   private final FrozenContractValidator validator;
-  private final JsonNode bundle, outcome, handoff, localBundle, localLeaf;
+  private final JsonNode bundle, outcome, handoff, localBundle, localModel;
 
   LotContract(FrozenContractValidator validator) throws IOException {
     this(validator,false);
@@ -29,7 +29,7 @@ final class LotContract {
       throws IOException {
     this.validator=validator;
     localBundle=enabled?schema("mapping-bundle.v1.csv-key-128.schema.json"):null;
-    localLeaf=enabled?expand(localBundle,localBundle.at("/$defs/include")):null;
+    localModel=enabled?schema("row-model.v2.csv-key-128.schema.json"):null;
     var doc=schema("lot-outcome.v1.schema.json");
     outcome=expand(doc,doc);
     handoff=expand(doc,doc.at("/$defs/lotHandoff"));
@@ -108,12 +108,21 @@ final class LotContract {
     return map;
   }
 
+  void handoffShape(JsonNode body){
+    validator.validateLocal(handoff,body);
+  }
+
+  void storedItem(JsonNode item){
+    validator.validateLocal(handoff.at("/properties/item"),item);
+  }
+
   void envelope(JsonNode body,boolean delivery){
-    validator.validateLocal(delivery?handoff:outcome,body);
     if(!delivery){
+      validator.validateLocal(outcome,body);
       check(unsigned(body,"outcomeHash").equals(str(body,"outcomeHash")));
       return;
     }
+    handoffShape(body);
     var item=body.get("item");
     var p=body.get("payload");
     validator.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",p);
@@ -134,20 +143,11 @@ final class LotContract {
     LotOccurrence.parse(p);
   }
 
-  // Check before projection, which intentionally erases the alternatives of ordinary leaves.
+  // Validate the approval before projection, including leaves and alternatives absent from the mapping.
   void verifyCsvModel(JsonNode model){
-    check(localLeaf!=null);
-    for(var leaf:model.at("/plan/leaves")){
-      if(CsvLocalKey.technical(leaf)){
-        try{validator.validateLocal(localLeaf,leaf);}
-        catch(FrozenContractValidator.ContractViolation invalid){throw new IllegalArgumentException(CsvLocalKey.INVALID);}
-      }else if("INCLUDE".equals(leaf.path("action").textValue())){
-        CsvLocalKey.require(leaf.at("/target/propertyIri").isTextual(),CsvLocalKey.INVALID);
-      }
-      for(var alternative:leaf.path("alternatives"))
-        CsvLocalKey.require(!CsvLocalKey.technical(alternative),CsvLocalKey.INVALID);
-    }
-    CsvLocalKey.model(model);
+    if(localModel==null)return;
+    try{validator.validateDocument(localModel,model);}
+    catch(FrozenContractValidator.ContractViolation invalid){throw new IllegalArgumentException(CsvLocalKey.INVALID);}
   }
 
   void verifyStoredMapping(JsonNode b){
@@ -266,6 +266,17 @@ final class LotContract {
   }
 
   static void payload(JsonNode b,JsonNode p){
+    if(CsvLocalKey.present(b)){
+      // §4.8 narrows the generic handoff. Occurrence and canonical properties are closed by parse and the graph.
+      LotCompatibility.exact(p,"handoffId","lineageId","ingestionRunId","ingestionId","operation","rawObjectRef",
+          "acquiredAt","publicationRef","lotOccurrence","sourceIdentity","contractRefs","dataAccessLabels",
+          "changeRepresentation","canonicalPayload","contentHash");
+      LotCompatibility.exact(p.get("sourceIdentity"),"sourceId","typeCode","sourceObjectId");
+      LotCompatibility.exact(p.get("contractRefs"),"adapterProfileRef","authorityPolicyRef","bundleRef",
+          "mappingRefs","semanticPublicationSetRef","sourceSchemaRef");
+      LotCompatibility.exact(p.get("changeRepresentation"),"mode","canonicalContentHash");
+      for(var label:p.get("dataAccessLabels"))LotCompatibility.exact(label,"labelId");
+    }
     var at=LotOccurrence.parse(p);
     var projection=index(b.get("projections"),"typeCode").get(str(p.get("sourceIdentity"),"typeCode"));
     check(projection!=null && at.node().equals(str(projection,"node")) && at.step()==projection.path("step").asInt());

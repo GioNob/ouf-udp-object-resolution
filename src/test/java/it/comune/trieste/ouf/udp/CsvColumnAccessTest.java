@@ -92,6 +92,47 @@ class CsvColumnAccessTest {
     assertThatThrownBy(()->CsvColumnAccess.verifyPlan(csv.mapping,model)).hasMessage("UDP_LOT_INVALID");
   }
 
+  @Test void columnClassificationRequiresCompleteUniqueHeader(){
+    var model=csv.candidate.at("/evidence/model");
+    var header=(com.fasterxml.jackson.databind.node.ArrayNode)model.at("/source/projection/header");
+    var last=header.remove(2);
+    assertThatThrownBy(()->CsvColumnAccess.verifyPlan(csv.mapping,model)).hasMessage("UDP_LOT_INVALID");
+    header.add(header.get(0));
+    assertThatThrownBy(()->CsvColumnAccess.verifyPlan(csv.mapping,model)).hasMessage("UDP_LOT_INVALID");
+    header.set(2,JSON.getNodeFactory().textNode("another"));
+    assertThatThrownBy(()->CsvColumnAccess.verifyPlan(csv.mapping,model)).hasMessage("UDP_LOT_INVALID");
+    header.set(2,last);
+    CsvColumnAccess.verifyPlan(csv.mapping,model);
+  }
+
+  @Test void classificationRejectsCyclesAndConflictingRelationInputs(){
+    var mapping=csv.mapping;
+    var field=(ObjectNode)mapping.at("/include/0");
+    field.withArray("dependsOn").add("sigla");
+    assertThatThrownBy(()->CsvColumnAccess.classification(mapping)).hasMessage("UDP_LOT_INVALID");
+    field.putArray("dependsOn");
+    var path=mapping.withArray("nodes").addObject().putArray("path");
+    var hop=path.addObject().put("direction","FORWARD").put("propertyIri","urn:related");
+    hop.putArray("key").add("sigla");
+    var repeated=hop.deepCopy();
+    path.add(repeated);
+    CsvColumnAccess.classification(mapping);
+    repeated.putArray("key").add("titolo");
+    assertThatThrownBy(()->CsvColumnAccess.classification(mapping)).hasMessage("UDP_LOT_INVALID");
+  }
+
+  @Test void equalCountsCannotHideDuplicateTargets(){
+    var pub=csv.candidate.get("publication");
+    for(String path:List.of("/dataAccessPolicies","/extractionProfile/runtime/udp/materialization/properties")){
+      ObjectNode copy=pub.deepCopy();
+      var list=copy.withArray(path);
+      list.set(1,list.get(0).deepCopy());
+      assertThatThrownBy(()->CsvColumnAccess.verifyPublication(csv.mapping,copy)).as(path).hasMessage("UDP_LOT_INVALID");
+    }
+    ((ObjectNode)csv.mapping.at("/include/1/target")).put("propertyIri",CODE);
+    assertThatThrownBy(()->CsvColumnAccess.classification(csv.mapping)).hasMessage("UDP_LOT_INVALID");
+  }
+
   @Test void excludedAndDerivedCannotBypassThePolicy(){
     for(String label:List.of("ANONYMOUS","PERSONAL","SENSITIVE")){
       var model=csv.candidate.at("/evidence/model").deepCopy();

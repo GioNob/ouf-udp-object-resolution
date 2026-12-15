@@ -171,7 +171,7 @@ class CsvLocalKeyTest {
     for(var file:manifest.properties()){
       String name=file.getKey();
       assertThat(digest((name.contains(".schema.")?DIR:DATA)+name)).isEqualTo(file.getValue().asText());
-      if(name.startsWith("ouf.mapping"))assertThat(digest("/contracts/deferred/"+name)).isEqualTo(file.getValue().asText());
+      if(name.contains(".schema."))assertThat(digest("/contracts/deferred/"+name)).isEqualTo(file.getValue().asText());
     }
   }
 
@@ -180,6 +180,90 @@ class CsvLocalKeyTest {
     candidate.set("publication",r.get("configuration"));
     for(String k:List.of("evidence","mapping","asset"))candidate.set(k,r.get(k));
     return candidate;
+  }
+
+  private static void rebind(ObjectNode candidate){
+    var model=(ObjectNode)candidate.at("/evidence/model");
+    var binding=(ObjectNode)model.at("/result/binding");
+    binding.put("planHash",hash(model.get("plan"))).put("profileHash",hash(model.get("source")))
+        .put("basisHash",unsigned(model,"result"));
+    ((ObjectNode)model.at("/result/approval")).put("basisHash",str(binding,"basisHash"))
+        .put("rulesHash",hash(model.at("/result/rules")));
+    var b=(ObjectNode)candidate.get("mapping");
+    for(String k:List.of("binding","approval"))((ObjectNode)b.get("model")).set(k,model.get("result").get(k));
+    var pub=(ObjectNode)candidate.get("publication");
+    pub.put("checksum",unsigned(pub,"checksum"));
+    ((ObjectNode)b.get("scope")).put("bundleRef",str(pub,"bundleId")+":"+str(pub,"bundleVersion")+":"+str(pub,"checksum"));
+    b.put("bundleHash",unsigned(b,"bundleHash"));
+    for(String k:List.of("scope","bundleHash"))((ObjectNode)candidate.get("evidence")).set(k,b.get(k));
+  }
+
+  @ParameterizedTest @CsvSource({"1,PROPERTY","3,LOCAL_KEY"})
+  void rejectsAlternativeBeforeProjection(int vector,String role) throws Exception {
+    var candidate=candidate(vector(vector).get("revision2"));
+    var contract=new LotContract(new FrozenContractValidator(JSON),true);
+    var leaf=(ObjectNode)candidate.at("/evidence/model/plan/leaves/1");
+    var alternative=leaf.withArray("alternatives").addObject().put("fact","f").put("scope","s")
+        .put("unknown","u").put("reason","r");
+    var target=alternative.putObject("target").put("node","record").put("direction","FORWARD")
+        .put("role","PROPERTY").put("propertyIri",CsvColumnAccessTest.TITLE);
+    rebind(candidate);
+    LotCompatibility.verifyCandidate(candidate,contract);
+    target.put("role",role).remove("propertyIri");
+    rebind(candidate);
+    if(vector==3)LotCompatibility.verifyCandidate(candidate,new LotContract(new FrozenContractValidator(JSON)));
+    assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate,contract)).hasMessage(CsvLocalKey.INVALID);
+  }
+
+  @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings={"column","name","evidence","rules"})
+  void checksWholeApprovedModel(String change) throws Exception {
+    var candidate=candidate(vector(3).get("revision2"));
+    var model=candidate.at("/evidence/model");
+    var columns=(ObjectNode)model.at("/source/projection/columns");
+    switch(change){
+      case "column" -> ((ObjectNode)columns.get("titolo")).put("unexpected",true);
+      case "name" -> columns.set("",columns.get("titolo"));
+      case "evidence" -> ((ObjectNode)model.at("/evidence/0")).put("kind","ATTESTED");
+      case "rules" -> model.at("/result/rules").forEach(rule->
+          ((ObjectNode)rule).put("status","FAIL").put("counterexample","example").remove("proof"));
+    }
+    rebind(candidate);
+    LotCompatibility.verifyCandidate(candidate,new LotContract(new FrozenContractValidator(JSON)));
+    var contract=new LotContract(new FrozenContractValidator(JSON),true);
+    assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate,contract)).hasMessage(CsvLocalKey.INVALID);
+  }
+
+  @Test void publicationMustPinTheAssetFile() throws Exception {
+    var candidate=candidate(vector(1).get("revision2"));
+    var contract=new LotContract(new FrozenContractValidator(JSON),true);
+    ((ObjectNode)candidate.at("/publication/extractionProfile/runtime")).put("contentHash",hash("other-file"));
+    rebind(candidate);
+    assertThat(candidate.at("/asset/fileHash")).isEqualTo(candidate.at("/evidence/model/source/observed/fileHash"));
+    assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate,contract)).hasMessage(CsvLocalKey.PINS);
+  }
+
+  @Test void conceptLengthStillAppliesAlongsideIriReference() throws Exception {
+    var validator=new FrozenContractValidator(JSON);
+    var schema=decode(bytes(DIR+"ouf.row-model.v2.csv-key-128.schema.json"));
+    var model=vector(1).at("/revision2/evidence/model");
+    String id=UUID.randomUUID().toString(),pin="urn:vocab@"+id;
+    var map=((ObjectNode)model.get("plan")).withArray("valueMaps").addObject()
+        .put("revisionId",id).put("valueMapRef",pin).put("targetVocabulary",pin).put("definitionSha256","a".repeat(64));
+    var entry=map.putObject("definition").put("targetVocabulary",pin).putArray("entries").addObject()
+        .put("code","one").put("concept","urn:"+"a".repeat(508));
+    validator.validateDocument(schema,model);
+    entry.put("concept","urn:"+"a".repeat(509));
+    assertThatThrownBy(()->validator.validateDocument(schema,model)).isInstanceOf(FrozenContractValidator.ContractViolation.class);
+  }
+
+  @Test void approvedFileEvidenceMustStillMatchAfterRebinding() throws Exception {
+    var candidate=candidate(vector(1).get("revision2"));
+    var contract=new LotContract(new FrozenContractValidator(JSON),true);
+    ((ObjectNode)candidate.at("/evidence/model/evidence/0")).put("detail",hash("other-file"));
+    rebind(candidate);
+    new FrozenContractValidator(JSON).validateDocument(decode(bytes(DIR+"ouf.row-model.v2.csv-key-128.schema.json")),
+        candidate.at("/evidence/model"));
+    assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate,contract)).hasMessage(CsvLocalKey.INVALID);
   }
 
   // Keep the native resolver, including checksum and binding checks. Only the registry is offline.
@@ -344,6 +428,91 @@ class CsvLocalKeyTest {
     }
   }
 
+  static void refreshManifest(Iterable<? extends JsonNode> deliveries,ObjectNode event){
+    var manifest=new ArrayList<JsonNode>();
+    for(var h:deliveries)manifest.add(((ObjectNode)h.get("item")).put("payloadHash",hash(h.get("payload"))));
+    manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
+    event.put("handoffsHash",hash(manifest));
+    event.put("outcomeHash",unsigned(event,"outcomeHash"));
+  }
+
+  @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings={"","/lot","/lot/scope","/item","/payload/lotOccurrence"})
+  void closedEnvelope(String path) throws Exception {
+    var v=vector(1);
+    var r=v.get("revision2");
+    var h=r.at("/handoffs/0");
+    ((ObjectNode)h.at(path)).put("extra","unrelated");
+    refreshManifest(r.get("handoffs"),outcome(v,r));
+    var contract=new LotContract(new FrozenContractValidator(JSON),true);
+    assertThatThrownBy(()->contract.envelope(h,true))
+        .isInstanceOfAny(FrozenContractValidator.ContractViolation.class,IllegalArgumentException.class);
+  }
+
+  @ParameterizedTest @CsvSource({"extra","qualitySummary","sourceRevision","relationshipResolutionStrategyRefs",
+      "baseRevisionRef","version","missingMappingRefs"})
+  void closedTechnicalPayload(String field) throws Exception {
+    var v=vector(1);
+    var r=v.get("revision2");
+    var h=r.at("/handoffs/0");
+    var p=(ObjectNode)h.get("payload");
+    switch(field){
+      case "qualitySummary" -> p.putObject(field).put("note","unrelated");
+      case "sourceRevision" -> ((ObjectNode)p.get("sourceIdentity")).put(field,"unrelated");
+      case "relationshipResolutionStrategyRefs" -> ((ObjectNode)p.get("contractRefs")).putArray(field).add("unrelated");
+      case "missingMappingRefs" -> ((ObjectNode)p.get("contractRefs")).remove("mappingRefs");
+      case "baseRevisionRef" -> ((ObjectNode)p.get("changeRepresentation")).put(field,"unrelated");
+      case "version" -> ((ObjectNode)p.at("/dataAccessLabels/0")).put(field,"unrelated");
+      default -> p.put(field,"unrelated");
+    }
+    var event=outcome(v,r);
+    refreshManifest(r.get("handoffs"),event);
+    var contract=new LotContract(new FrozenContractValidator(JSON),true);
+    contract.envelope(event,false);
+    contract.envelope(h,true);
+    assertThatThrownBy(()->LotContract.payload(r.get("mapping"),p)).hasMessage("UDP_LOT_INVALID");
+  }
+
+  @Test void sameTextInApprovedPropertyIsAllowed() throws Exception {
+    var v=vector(1);
+    var r=v.get("revision2");
+    var row=(ObjectNode)v.at("/rawRows/0");
+    var p=(ObjectNode)r.at("/handoffs/0/payload");
+    row.set("titolo",row.get("id_sede"));
+    ((ObjectNode)p.get("canonicalPayload")).set(CsvColumnAccessTest.TITLE,row.get("titolo"));
+    p.put("contentHash",hash(p.get("canonicalPayload")));
+    ((ObjectNode)p.get("changeRepresentation")).set("canonicalContentHash",p.get("contentHash"));
+    refreshManifest(r.get("handoffs"),outcome(v,r));
+    LotContract.payload(r.get("mapping"),p);
+    LotGraph.verifyProjection(r.get("mapping"),r.at("/handoffs/0/lot"),p,row,r.at("/model/source/projection/columns"));
+  }
+
+  @Test void assetMatchAloneCannotProveRawOwnership() throws Exception {
+    var r=vector(1).get("revision2");
+    var db=CsvColumnAccessTest.database();
+    var query=mock(org.springframework.jdbc.core.simple.JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var missing=mock(org.springframework.jdbc.core.simple.JdbcClient.MappedQuerySpec.class);
+    when(db.sql(contains("lot_owner_raw"))).thenReturn(query);
+    when(query.query(Boolean.class)).thenReturn(missing);
+    when(missing.single()).thenReturn(false);
+    var p=r.at("/handoffs/0/payload");
+    String file=str(r.get("asset"),"fileHash");
+    assertThatThrownBy(()->LotOccurrence.verifyRow(db,r.get("mapping"),p,r.get("firstRaw"),file))
+        .hasMessage(CsvLocalKey.MISMATCH);
+    verify(query).param(anyString(),eq(str(r.at("/mapping/scope"),"tenant")));
+    verify(query).param(anyString(),eq(UUID.fromString(str(p,"ingestionRunId"))));
+    verify(query).param(anyString(),eq("raw:"+str(r,"K").substring(7)));
+    verify(query).param(anyString(),eq(UUID.fromString(str(p,"rawObjectRef").substring(7))));
+  }
+
+  @Test void occurrenceMustBelongToTheLotRun() throws Exception {
+    var r=vector(1).get("revision2");
+    var h=r.at("/handoffs/0");
+    var p=(ObjectNode)h.get("payload");
+    p.put("ingestionRunId",UUID.randomUUID().toString());
+    assertThatThrownBy(()->LotOccurrence.verify(r.get("mapping"),h.get("lot"),p,r.get("firstRaw"),null))
+        .hasMessage(CsvLocalKey.MISMATCH);
+  }
+
   @TestFactory List<DynamicTest> mutations() throws Exception {
     var tests=new ArrayList<DynamicTest>();
     var validator=new FrozenContractValidator(JSON);
@@ -378,19 +547,30 @@ class CsvLocalKeyTest {
             if(id.equals("open-mcp"))assertThatThrownBy(()->LotCompatibility.projection(b,model)).hasMessage("UDP_LOT_INVALID");
             else assertThatThrownBy(()->CsvColumnAccess.verifyPlan(b,model)).hasMessage("UDP_LOT_INVALID");
           }
-          case "plan","binding" -> assertThatThrownBy(()->contract.verifyCsvModel(model)).hasMessage(code);
+          case "plan","binding" -> assertThatThrownBy(()->CsvLocalKey.model(model)).hasMessage(code);
           case "values" -> {
-            var keys=new CsvLocalKey.Index();
-            // The producer names the combined Semantic rule. UDP already reports duplicate matches separately.
-            assertThatThrownBy(()->{
-              for(var row:v.get("rawRows"))keys.add(b.get("scope"),LotGraph.group(b,row),row,UUID.randomUUID());
-              keys.verify();
-            }).hasMessage(id.equals("trim-duplicate")?"MULTIPLE_MATCHES":code);
+            if(id.equals("trim-duplicate") || id.equals("non-minimal")){
+              var event=outcome(v,r);
+              contract.envelope(event,false);
+              LotContract.report(b,event);
+              var items=new ArrayList<LotGraph.Contribution>();
+              for(var h:r.get("handoffs"))
+                items.add(new LotGraph.Contribution(UUID.randomUUID(),h.get("payload"),v.get("rawRows").get(items.size())));
+              var graph=new LotGraph(b,event);
+              graph.prepareIdentities(items);
+              assertThatThrownBy(()->graph.build(items)).hasMessage(id.equals("trim-duplicate")?"MULTIPLE_MATCHES":code);
+            }else assertThatThrownBy(()->CsvLocalKey.tuple(v.at("/rawRows/0"),b.at("/groups/0"))).hasMessage(code);
           }
           case "publication" -> assertThatThrownBy(()->CsvLocalKey.publication(b,r.get("configuration"))).hasMessage(code);
           case "install" -> assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate(r),contract))
               .isInstanceOfAny(IllegalArgumentException.class,FrozenContractValidator.ContractViolation.class);
-          case "delivery" -> assertThatThrownBy(()->delivery(contract,r)).hasMessage(code);
+          case "delivery" -> {
+            if(id.equals("label-omitted")){
+              refreshManifest(r.get("handoffs"),outcome(v,r));
+              contract.envelope(r.at("/handoffs/0"),true);
+              assertThatThrownBy(()->LotContract.payload(b,r.at("/handoffs/0/payload"))).hasMessage(code);
+            }else assertThatThrownBy(()->delivery(contract,r)).hasMessage(code);
+          }
           case "read" -> invisible(v,r,m);
           default -> throw new AssertionError(stage);
         }

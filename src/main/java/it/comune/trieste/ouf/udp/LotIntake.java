@@ -90,6 +90,7 @@ final class LotIntake {
       if(columns && owner==null)throw LotHead.denied();
       check("CSV".equals(pin.at("/source/mode").asText())==(fileHash!=null));
       if(CsvLocalKey.present(pin)){
+        contract.handoffShape(body);
         var at=LotOccurrence.parse(p);
         LotOccurrence.rowPin(pin,at.key(at.row(lot,pin)).equals(p.at("/sourceIdentity/sourceObjectId").textValue()));
       }

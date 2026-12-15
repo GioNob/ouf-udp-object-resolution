@@ -154,6 +154,7 @@ final class LotPromotion {
     for(var row:rows){
       var item=read((String)row.get("item"));
       var p=read((String)row.get("payload"));
+      if(CsvLocalKey.present(b))contract.storedItem(item);
       check(hash(p).equals(str(item,"payloadHash")));
       manifest.add(item);
       LotContract.payload(b,p);

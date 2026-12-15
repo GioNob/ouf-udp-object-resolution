@@ -225,7 +225,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     pins.set("revision",model.get("revision"));
     pins.set("bundleHash",proof.get("bundleHash"));
     contract.binding(b,pins);
-    if(CsvLocalKey.present(b))contract.verifyCsvModel(model);
+    if("CSV".equals(b.at("/source/mode").asText()))contract.verifyCsvModel(model);
+    if(CsvLocalKey.present(b))CsvLocalKey.model(model);
     for(String key:List.of("onboardingVersionId","configRevision","configurationHash","generation","authorityPolicyRef","changeRepresentationProfile"))
       check(b.get(key).equals(proof.get(key)));
     check(JSON.valueToTree(CONTRACTS).equals(proof.get("contracts"))
@@ -251,8 +252,11 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     decisions(b,proof);
     check(model.at("/plan/leaves").isArray());
     projection(b,model);
-    if(CsvLocalKey.present(b))CsvLocalKey.publication(b,candidate.get("publication"));
-    else if(CsvColumnAccess.enabled(b))CsvColumnAccess.verifyPublication(b,candidate.get("publication"));
+    if(CsvLocalKey.present(b)){
+      CsvLocalKey.publication(b,candidate.get("publication"));
+      CsvLocalKey.require(candidate.at("/asset/fileHash").equals(candidate.at("/publication/extractionProfile/runtime/contentHash")),
+          CsvLocalKey.PINS);
+    }else if(CsvColumnAccess.enabled(b))CsvColumnAccess.verifyPublication(b,candidate.get("publication"));
     if("CSV".equals(b.at("/source/mode").asText())){
       PublishedRuntimeConfiguration.csvMaterialization(candidate.at("/publication/extractionProfile/runtime/udp/materialization"));
       LotOccurrence.verifyAsset(candidate,candidate.get("asset"));
