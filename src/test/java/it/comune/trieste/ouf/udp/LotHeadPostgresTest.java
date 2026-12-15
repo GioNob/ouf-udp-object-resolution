@@ -622,6 +622,108 @@ class LotHeadPostgresTest {
     return new ServingAuthorizationContext("HUMAN","reader",TENANT,Set.of("urban.object.search"),Set.of("OPEN"),"decision","request");
   }
 
+  private void assertCsvHead(CsvLotFixture csv,JsonNode promoted) throws Exception {
+    var expected=csv.query.deepCopy().put("sequenceNo",0).putNull("lotId").putNull("ingestionRunId")
+        .putNull("outcomeHash").putNull("visibleHash");
+    if(promoted!=null){
+      var lot=promoted.get("lot");
+      expected.put("sequenceNo",lot.path("sequenceNo").asLong()).put("lotId",str(lot,"lotId"))
+          .put("ingestionRunId",str(lot,"ingestionRunId")).put("outcomeHash",str(promoted,"outcomeHash"))
+          .put("visibleHash",visible(promoted));
+    }
+    for(String reader:List.of("ONBOARDING","AUTHORIZATION","INGESTION"))
+      assertThat(proof(readHead(reader,csv.query))).as(reader).isEqualTo(expected);
+  }
+
+  private LotIntake.Ack closeCsv(JsonNode event){
+    return fixture.intake.outcome(event,List.of(str(event,"outcomeHash")));
+  }
+
+  @Test void csvOutcomeFirstAllowsBothOwnersToRecheckThroughReplayAndPromotion() throws Exception {
+    var csv=csv();
+    csv.prepare(1,null);
+    assertCsvHead(csv,null);
+    var ack=closeCsv(csv.outcome);
+    assertThat(ack.duplicate()).isFalse();
+    assertThat(fixture.worker.claim()).isNull();
+    assertCsvHead(csv,null);
+    assertThat(closeCsv(csv.outcome)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
+    assertCsvHead(csv,null);
+    var receipts=new ArrayList<LotIntake.Ack>();
+    for(var delivery:csv.deliveries){
+      var item=csv.accept(delivery);
+      assertThat(item.duplicate()).isFalse();
+      receipts.add(new LotIntake.Ack(item.ref(),true));
+      assertCsvHead(csv,null);
+      assertThat(csv.accept(delivery)).isEqualTo(receipts.getLast());
+      assertCsvHead(csv,null);
+    }
+    var claim=Objects.requireNonNull(fixture.worker.claim());
+    var plan=fixture.worker.prepare(claim);
+    assertCsvHead(csv,null);
+    tx.executeWithoutResult(status->fixture.worker.publish(claim,plan));
+    assertCsvHead(csv,csv.outcome);
+    assertThat(closeCsv(csv.outcome)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
+    assertCsvHead(csv,csv.outcome);
+    for(int i=0;i<receipts.size();i++){
+      assertThat(csv.accept(csv.deliveries.get(i))).isEqualTo(receipts.get(i));
+      assertCsvHead(csv,csv.outcome);
+    }
+    assertThat(fixture.worker.claim()).isNull();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
+  @Test void twoCsvLotsOnTheSameOriginPromoteOnlyTheWinner() throws Exception {
+    var csv=csv();
+    csv.prepare(1,null);
+    var first=csv.outcome.deepCopy();
+    var deliveries=List.copyOf(csv.deliveries);
+    csv.deliveries.clear();
+    csv.prepare(1,null);
+    var second=csv.outcome;
+    assertThat(first.at("/lot/lotId")).isNotEqualTo(second.at("/lot/lotId"));
+    var start=new CyclicBarrier(2);
+    try(var pool=Executors.newFixedThreadPool(2)){
+      var results=List.of(first,second).stream().map(event->pool.submit(()->{
+        start.await(10,TimeUnit.SECONDS);
+        return closeCsv(event);
+      })).toList();
+      var a=results.getFirst().get(15,TimeUnit.SECONDS);
+      var b=results.getLast().get(15,TimeUnit.SECONDS);
+      assertThat(a==null).isNotEqualTo(b==null);
+      var winner=a!=null?first:second;
+      (a!=null?deliveries:csv.deliveries).forEach(csv::accept);
+      assertCsvHead(csv,null);
+      promoteWithTwoWorkers();
+      assertCsvHead(csv,winner);
+      assertThat(closeCsv(a==null?first:second)).isNull();
+      assertCsvHead(csv,winner);
+      assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+    }
+  }
+
+  @Test void csvPublishRechecksSequenceAndHashAfterPreparation() throws Exception {
+    var csv=csv();
+    csv.prepare(1,null);
+    closeCsv(csv.outcome);
+    csv.deliveries.forEach(csv::accept);
+    var claim=Objects.requireNonNull(fixture.worker.claim());
+    var plan=fixture.worker.prepare(claim);
+    for(String change:List.of("seq=1","visible_hash='"+hash("other")+"'")){
+      // Isolate each half of the base check without persisting an inconsistent pointer.
+      tx.executeWithoutResult(status->{
+        // The pointer names no real generation: lift its foreign key only inside this rolled back transaction.
+        db.sql("alter table ouf_udp.lot_partition drop constraint lot_partition_visible_hash_fkey").update();
+        db.sql("update ouf_udp.lot_partition set "+change+" where id=:p").param("p",claim.scope().partition()).update();
+        fixture.worker.publish(claim,plan);
+        assertThat(reason(csv.outcome)).isEqualTo("STALE_BASE");
+        assertThat(current()).isZero();
+        status.setRollbackOnly();
+      });
+    }
+    assertCsvHead(csv,null);
+  }
+
   @Test void csvCheckInstallThreeReadersRestartAndSwitch() throws Exception {
     var first=csv();
     for(String reader:List.of("ONBOARDING","AUTHORIZATION","INGESTION")){
@@ -639,7 +741,7 @@ class LotHeadPostgresTest {
     fixture.intake.head=head;
     assertThat(first.accept(one)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
     fixture.intake.outcome(first.outcome,List.of(str(first.outcome,"outcomeHash")));
-    assertThat(status(readHead("INGESTION",first.query))).isEqualTo(503);
+    assertCsvHead(first,null);
     assertThatThrownBy(()->serving.csvReceipt(first.search,human())).isInstanceOf(ResponseStatusException.class);
     first.deliveries.stream().skip(1).forEach(first::accept);
     promoteWithTwoWorkers();
@@ -793,6 +895,7 @@ class LotHeadPostgresTest {
     ((ObjectNode)changed.get("item")).put("payloadHash",hash(changed.get("payload")));
     assertThat(csv.accept(changed)).isNull();
     assertThat(reason(csv.outcome)).isEqualTo("CONFLICT");
+    assertThat(status(readHead("ONBOARDING",csv.query))).isEqualTo(403);
     assertThat(current()).isZero();
   }
 

@@ -206,8 +206,7 @@ final class LotHead {
       if(pointer.isEmpty()){
         // A differently keyed native lot for this vertical is evidence against a fresh origin.
         if(!csv && hasHistory(scope))throw denied();
-        return proof.put("sequenceNo",0).putNull("lotId").putNull("ingestionRunId")
-            .putNull("outcomeHash").putNull("visibleHash");
+        return origin(proof);
       }
       if(pointer.size()!=1)throw denied();
       var state=pointer.getFirst();
@@ -216,9 +215,12 @@ final class LotHead {
       if(Boolean.TRUE.equals(state.get("denied")))throw denied();
       if(sequence==0 && visible==null){
         boolean pending=db.sql("""
-            select exists(select from ouf_udp.lot_candidate where partition_id=:p and state in ('READY','WAITING'))
+            select exists(select from ouf_udp.lot_candidate where partition_id=:p and state in ('READY','WAITING')
+                and (not :csv or (lot->>'sequenceNo'='1' and refused_hash is null)))
               and not exists(select from ouf_udp.lot_generation where partition_id=:p)
-            """).param("p",partition).query(Boolean.class).single();
+            """).param("p",partition).param("csv",csv).query(Boolean.class).single();
+        // CSV owners recheck the promoted base before each remaining handoff.
+        if(csv && pending)return origin(proof);
         if(pending)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         throw denied();
       }
@@ -255,6 +257,11 @@ final class LotHead {
         throw denied();
       }
     });
+  }
+
+  private static ObjectNode origin(ObjectNode proof){
+    return proof.put("sequenceNo",0).putNull("lotId").putNull("ingestionRunId")
+        .putNull("outcomeHash").putNull("visibleHash");
   }
 
   static ResponseStatusException denied(){return new ResponseStatusException(HttpStatus.FORBIDDEN);}

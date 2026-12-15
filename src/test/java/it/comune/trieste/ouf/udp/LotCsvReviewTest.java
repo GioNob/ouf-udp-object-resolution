@@ -259,6 +259,27 @@ class LotCsvReviewTest {
     verify(sql,never()).update();
   }
 
+  @Test void installedCsvStillAttestsOriginWhileFirstLotIsPending(){
+    var db=mock(JdbcClient.class);
+    var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    when(db.sql(anyString())).thenReturn(sql);
+    var rows=mock(JdbcClient.ResultQuerySpec.class);
+    when(sql.query()).thenReturn(rows);
+    when(rows.listOfRows()).thenReturn(List.of(Map.of("mapping",csv.mapping.toString(),"state","INSTALLED")),
+        List.of(Map.of("seq",0L,"denied",false)));
+    var bool=mock(JdbcClient.MappedQuerySpec.class);
+    when(sql.query(Boolean.class)).thenReturn(bool);
+    when(bool.single()).thenReturn(true);
+    var auth=mock(RuntimeIntakeAuthorization.class);
+    when(auth.periodicTenant(LotRuntimeTest.TENANT)).thenReturn(true);
+    var tx=new TransactionTemplate(mock(org.springframework.transaction.PlatformTransactionManager.class));
+    var head=new LotHead(db,tx,auth);
+    var response=LotHeadApi.response(()->head.readHead(csv.query));
+    assertThat(response.getStatusCode().value()).isEqualTo(200);
+    assertThat(response.getBody()).isEqualTo(csv.query.deepCopy().put("sequenceNo",0)
+        .putNull("lotId").putNull("ingestionRunId").putNull("outcomeHash").putNull("visibleHash"));
+  }
+
   @Test void pendingInstallationOnlySignalsRetryToTheExactCsvScope(){
     var db=mock(JdbcClient.class);
     var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
