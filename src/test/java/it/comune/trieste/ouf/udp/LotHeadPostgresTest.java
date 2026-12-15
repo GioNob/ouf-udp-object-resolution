@@ -365,8 +365,11 @@ class LotHeadPostgresTest {
   }
 
   private CsvLotFixture csv() throws Exception {
+    return installCsv(new CsvLotFixture(fixture,query.path("partitionKey").asText()));
+  }
+
+  private CsvLotFixture installCsv(CsvLotFixture csv) throws Exception {
     head.enabled=false;
-    var csv=new CsvLotFixture(fixture,query.path("partitionKey").asText());
     csv.checkAndGrant();
     csv.enqueue();
     for(String reader:List.of("ONBOARDING","AUTHORIZATION","INGESTION")){
@@ -1282,6 +1285,33 @@ class LotHeadPostgresTest {
         .isEqualTo(event.path("handoffCount").asInt());
     verify(fixture.owner,never()).ownerRead(eq("lot-runs"),argThat(n->"PROMOTE".equals(n.path("operation").asText())));
     assertThat(current()).isZero();
+  }
+
+  @Test void promotesCsvWithEveryScalarReaderAndLocalLists() throws Exception {
+    var csv=installCsv(CsvLotFixture.allReaders(fixture,head.partitionKey));
+    csv.prepare(1,null);
+    closeCsv(csv.outcome);
+    reconcile(csv.deliveries,csv::accept);
+    var claim=Objects.requireNonNull(fixture.worker.claim());
+    var plan=fixture.worker.prepare(claim);
+    tx.executeWithoutResult(status->fixture.worker.publish(claim,plan));
+    assertCsvHead(csv,csv.outcome);
+    var document=read(db.sql("select document::text from ouf_udp.lot_current").query(String.class).single());
+    assertThat(document.get("objects").size()).isEqualTo(csv.rows.size());
+    for(var object:document.get("objects"))
+      csv.expected.fields().forEachRemaining(e->assertThat(object.get("properties").get(e.getKey())).isEqualTo(e.getValue()));
+
+    // allReaders uses the first pair for each reader. Pin both UTC rollovers through lot_object.body.
+    var serving=new LotServing(db);
+    var reader=human();
+    var rows=serving.search(str(csv.mapping.at("/groups/0"),"classIri"),null,10,csv.ref,reader);
+    assertThat(rows).hasSize(csv.rows.size());
+    for(var row:rows){
+      var projected=serving.project(row,"urban.object.search",reader);
+      JsonNode properties=JSON.valueToTree(projected.get("properties"));
+      assertThat(properties.path("urn:fixture:datetime_local_rome_v1").textValue()).isEqualTo("-0001-12-31T23:10:04Z");
+      assertThat(properties.path("urn:fixture:datetime_iso_offset_v1").textValue()).isEqualTo("+10000-01-01T00:59:00Z");
+    }
   }
 
   @Test void csvOutcomeFirstAllowsBothOwnersToRecheckThroughReplayAndPromotion() throws Exception {

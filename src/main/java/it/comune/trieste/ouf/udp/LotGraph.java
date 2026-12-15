@@ -104,7 +104,7 @@ final class LotGraph {
       var v=raw(row,field.asText(),indices);
       if(LotValues.missing(v))continue;
       String reader=str(fields.get(field.asText()),"reader");
-      JsonNode typed=reader.startsWith("VALUE_MAP_")?v:LotValues.scalar(reader,v);
+      JsonNode typed=reader.startsWith("VALUE_MAP_")?v:LotValues.lotScalar(reader,v);
       check(typed!=null);
       values.add(JSON.valueToTree(List.of(reader,typed)));
     }
@@ -411,7 +411,7 @@ final class LotGraph {
           var result=LotValues.evaluate(leaf.get("constructor"),name->cell(c.record(),name,indices));
           computed=result.value();
           if(csv && result.formatError())warning(field,"FORMAT");
-        }else computed=LotValues.scalar(reader,input);
+        }else computed=LotValues.lotScalar(reader,input);
         if(local!=null)CsvLocalKey.require(Objects.equals(value,computed),CsvLocalKey.MATERIALIZED);
         else check(Objects.equals(value,computed));
         if(value!=null && value.has("decimal") && input.isTextual() && !leaf.has("constructor"))

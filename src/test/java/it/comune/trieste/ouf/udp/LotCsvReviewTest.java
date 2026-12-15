@@ -29,11 +29,38 @@ class LotCsvReviewTest {
     when(raw.id()).thenAnswer(call->UUID.randomUUID());
     when(runtime.lake.store(any(),anyString(),anyString(),anyString(),eq("RAW"),eq("application/json"),
         eq("AUDIT"),eq("OPEN"),any(),anyString())).thenReturn(raw);
-    csv=new CsvLotFixture(runtime,"partition");
+    load(new CsvLotFixture(runtime,"partition"));
+  }
+
+  private void load(CsvLotFixture fixture) throws Exception {
+    csv=fixture;
     csv.prepare(1,null);
     event=csv.outcome;
+    items.clear();
     for(int i=0;i<csv.rows.size();i++)items.add(new LotGraph.Contribution(UUID.randomUUID(),
         csv.deliveries.get(i).get("payload"),csv.rows.get(i)));
+  }
+
+  @Test void everyScalarReaderMatchesTheApprovedCsvAndItsHandoffs() throws Exception {
+    load(CsvLotFixture.allReaders(csv.runtime,"partition"));
+    var readers=new HashSet<String>();
+    csv.mapping.get("include").forEach(leaf->readers.add(str(leaf,"reader")));
+    assertThat(readers).containsExactlyInAnyOrderElementsOf(LotValues.READERS.stream()
+        .filter(reader->!reader.startsWith("VALUE_MAP_")).toList());
+    LotCompatibility.verifyCandidate(csv.candidate,contract);
+    var source=csv.candidate.at("/evidence/model/source");
+    LotOccurrence.verifyProfile(source,10000);
+    LotCompatibility.nativePins(csv.mapping,csv.runtime.owner.lotPublication(csv.mapping));
+    report(csv.mapping,event);
+    var graph=new LotGraph(csv.mapping,event,JSON.createObjectNode(),source.at("/projection/columns"));
+    graph.prepareIdentities(items);
+    var document=graph.build(items);
+    assertThat(document.get("objects").size()).isEqualTo(csv.rows.size());
+    for(var object:document.get("objects")){
+      var props=object.get("properties");
+      assertThat(props.has("http://purl.org/dc/terms/identifier")).isFalse();
+      csv.expected.fields().forEachRemaining(e->assertThat(props.get(e.getKey())).isEqualTo(e.getValue()));
+    }
   }
 
   private void build(){
