@@ -150,10 +150,21 @@ final class LotServing {
       var deps=access.path("inputs").path(iri);
       String label=access.path("labels").path(iri).asText("");
       if(!deps.isArray() || !Set.of("OPEN","RESTRICTED").contains(label))return false;
+      Object id=row.get("urban_object_id");
+      String type=row.get("canonical_type").toString(),revision=row.get("current_revision_id").toString();
+      if(!property.equals(iri)){
+        var ref=body.path("inputRefs").path(iri);
+        type=ref.path("canonicalType").textValue();
+        revision=ref.path("revisionId").textValue();
+        String object=ref.path("objectId").textValue();
+        if(type==null || type.isBlank() || revision==null || object==null)return false;
+        try{
+          id=UUID.fromString(object);
+          if(!id.toString().equals(object) || !UUID.fromString(revision).toString().equals(revision))return false;
+        }catch(IllegalArgumentException malformed){return false;}
+      }
       var scope=Map.of("sourceRef",row.get("_policy_source").toString(),"jobRef",row.get("_policy_job").toString(),
-          "canonicalType",row.get("canonical_type").toString(),"revisionRef",row.get("current_revision_id").toString(),
-          "propertyIri",iri);
-      var id=row.get("urban_object_id");
+          "canonicalType",type,"revisionRef",revision,"propertyIri",iri);
       if(!auth.permits(capability,"object",id,label,scope))return false;
       if((access.path("geometries").has(iri) || body.path("properties").path(iri).has("geoJson"))
           && !auth.permits("urban.geometry.read","object",id,label,scope))return false;

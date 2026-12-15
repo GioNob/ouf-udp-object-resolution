@@ -1,0 +1,429 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.net.http.HttpResponse;
+import java.security.MessageDigest;
+import java.util.*;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+class CsvLocalKeyTest {
+  static final String DIR="/giro25/v2/", DATA=DIR+"csv-130/";
+  static final List<String> VECTORS=List.of("128-01-local.json","128-02-composite.json","128-03-property.json");
+
+  static byte[] bytes(String path) throws Exception {
+    try(var in=CsvLocalKeyTest.class.getResourceAsStream(path)){
+      return Objects.requireNonNull(in,path).readAllBytes();
+    }
+  }
+
+  static ObjectNode vector(int n) throws Exception {
+    return (ObjectNode)decode(bytes(DATA+VECTORS.get(n-1)));
+  }
+
+  static String digest(String path) throws Exception {
+    return "sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes(path)));
+  }
+
+  @Test void postgresFixtureUsesTheNativePublication() throws Exception {
+    for(int n:List.of(1,2))for(int revision:List.of(1,2)){
+      var runtime=new LotRuntimeTest();
+      runtime.contract=new LotContract(new FrozenContractValidator(JSON),true);
+      runtime.owner=mock(PublishedRuntimeConfiguration.class);
+      var csv=new CsvLotFixture(runtime,"part-0",n,revision);
+      LotCompatibility.verifyCandidate(csv.candidate,runtime.contract);
+      LotCompatibility.nativePins(csv.mapping,runtime.owner.lotPublication(csv.mapping));
+      runtime.lake=mock(LakeLifecycleService.class);
+      var raw=mock(LakeCatalogRepository.LakeObject.class);
+      when(raw.id()).thenAnswer(call->UUID.randomUUID());
+      when(runtime.lake.store(any(),anyString(),anyString(),anyString(),eq("RAW"),eq("application/json"),
+          eq("AUDIT"),eq("RESTRICTED"),any(),anyString())).thenReturn(raw);
+      csv.prepare(1,null);
+      LotContract.report(csv.mapping,csv.outcome);
+      var items=new ArrayList<LotGraph.Contribution>();
+      for(var delivery:csv.deliveries){
+        var p=delivery.get("payload");
+        LotContract.payload(csv.mapping,p);
+        items.add(new LotGraph.Contribution(UUID.randomUUID(),p,csv.rows.get(items.size())));
+      }
+      new LotGraph(csv.mapping,csv.outcome).build(items);
+    }
+  }
+
+  @Test void scopeAndOrderAreIndependentOfTransport() throws Exception {
+    var v=vector(1);
+    var r=v.get("revision1");
+    var b=r.get("mapping");
+    ObjectNode scope=b.get("scope").deepCopy();
+    ObjectNode group=b.at("/groups/0").deepCopy();
+    var first=v.at("/rawRows/0");
+    var tuple=CsvLocalKey.tuple(first,group);
+    String local=CsvLocalKey.digest(scope,group,tuple);
+    assertThat(CsvLocalKey.digest(scope.deepCopy().put("sourceId","csv-10000000-0000-4000-8000-000000000002"),group,tuple))
+        .isEqualTo("sha256:6e6045626e37a09a89c706b020210239f1337d28b30d547a4aba238db07e41de");
+    assertThat(CsvLocalKey.digest(scope.deepCopy().put("tenant","other"),group,tuple)).isNotEqualTo(local);
+    assertThat(CsvLocalKey.digest(scope,group.deepCopy().put("classIri","urn:other"),tuple)).isNotEqualTo(local);
+    var at=LotOccurrence.parse(r.at("/handoffs/1/payload"));
+    assertThat(at.key(at.row(r.at("/handoffs/0/lot"),b))).isNotEqualTo(str(r,"K"));
+    assertThat(local).isEqualTo(str(r,"L")).isNotEqualTo(str(r,"K"));
+    var index=new CsvLocalKey.Index();
+    index.add(scope,group,first,UUID.randomUUID());
+    index.add(scope,group.deepCopy().put("id","another"),first,UUID.randomUUID());
+    index.verify();
+    var next=new CsvLocalKey.Index();
+    next.add(scope,group,first,UUID.randomUUID());
+    next.verify();
+    var variant=JSON.createObjectNode().put("id_sede","\u0085 0  07\u00a0");
+    assertThat(CsvLocalKey.tuple(variant,group)).containsExactly("0  07");
+    assertThat(CsvLocalKey.tuple(variant.put("id_sede","\ufeff007"),group)).containsExactly("\ufeff007");
+  }
+
+  @Test void mixedKeyOnlyMaterializesTheSemanticComponent() throws Exception {
+    var v=vector(2);
+    var r=v.get("revision2");
+    var b=(ObjectNode)r.get("mapping");
+    ObjectNode zone=(ObjectNode)b.at("/include/0");
+    ((ObjectNode)zone.get("target")).put("role","IDENTITY").put("propertyIri",CsvColumnAccessTest.CODE);
+    b.put("bundleHash",unsigned(b,"bundleHash"));
+    new LotContract(new FrozenContractValidator(JSON),true).verifyStoredMapping(b);
+    var event=outcome(v,r);
+    var items=new ArrayList<LotGraph.Contribution>();
+    for(var h:r.get("handoffs")){
+      var raw=v.get("rawRows").get(items.size());
+      var p=h.get("payload");
+      ((ObjectNode)p.get("canonicalPayload")).set(CsvColumnAccessTest.CODE,raw.get("zona"));
+      items.add(new LotGraph.Contribution(UUID.randomUUID(),p,raw));
+    }
+    var graph=new LotGraph(b,event);
+    graph.prepareIdentities(items);
+    var doc=graph.build(items);
+    for(var obj:doc.get("objects"))assertThat(obj.get("properties").properties()).extracting(Map.Entry::getKey)
+        .containsExactlyInAnyOrder(CsvColumnAccessTest.CODE,CsvColumnAccessTest.TITLE);
+    assertThat(doc.get("stableKeys").size()).isZero();
+    ((ObjectNode)event.at("/measures/1/coverage")).put("matchedRows",0);
+    assertThatThrownBy(()->new LotGraph(b,event).build(items)).hasMessage("UDP_LOT_INVALID");
+  }
+
+  @Test void fourMemberSourceRequiresEnabledVerifiedMapping() throws Exception {
+    var r=vector(1).get("revision1");
+    var b=(ObjectNode)r.get("mapping");
+    var pub=r.get("configuration");
+    var runtime=resolver(pub,str(b.get("scope"),"tenant"));
+    runtime.lotContract=new LotContract(new FrozenContractValidator(JSON));
+    assertThatThrownBy(()->runtime.lotCandidate(b,pub)).isInstanceOf(FrozenContractValidator.ContractViolation.class);
+    runtime.lotContract=new LotContract(new FrozenContractValidator(JSON),true);
+    b.put("bundleHash",hash("changed"));
+    assertThatThrownBy(()->runtime.lotCandidate(b,pub)).hasMessage("UDP_LOT_INVALID");
+    var v3=vector(3).get("revision1");
+    var semantic=(ObjectNode)v3.get("mapping");
+    var original=(ObjectNode)v3.get("configuration");
+    ((ObjectNode)original.at("/extractionProfile/runtime/udp/resolution")).remove(List.of("canonicalKeyProperty","matchProperty"));
+    original.put("checksum",unsigned(original,"checksum"));
+    ((ObjectNode)semantic.get("scope")).put("bundleRef",str(original,"bundleId")+":1:"+str(original,"checksum"));
+    semantic.put("bundleHash",unsigned(semantic,"bundleHash"));
+    var resolver=resolver(original,str(semantic.get("scope"),"tenant"));
+    resolver.lotContract=runtime.lotContract;
+    assertThatThrownBy(()->resolver.lotCandidate(semantic,original)).hasMessage("UDP_RESOLUTION_PROFILE_UNSUPPORTED");
+  }
+
+  @Test void rechecksOwnerOnInstallBeforeResolvingTheLivePublication() throws Exception {
+    var r=vector(1).get("revision1");
+    var b=r.get("mapping");
+    var hashes=r.get("hashes");
+    String digest=str(hashes,"candidateHash"),evidence=str(hashes,"evidenceHash");
+    var id=UUID.randomUUID();
+    var receipts=JSON.createArrayNode();
+    for(String consumer:List.of("UDP","INGESTION_RUNTIME")){
+      var a=receipts.addObject().put("consumer",consumer).put("compatible",true)
+          .put("expiresAt",java.time.OffsetDateTime.now().plusMinutes(5).toString())
+          .put("attestationRef",consumer.equals("UDP")?id.toString():"ingestion:"+digest.substring(7));
+      for(String key:List.of("bundleHash","configurationHash","configRevision"))a.set(key,b.get(key));
+    }
+    Map<String,Object> request=Map.of("attempts",1,"mapping",b.toString(),"attestations",receipts.toString(),
+        "attestation_ref",id,"candidate_hash",digest,"expected_hash",digest,"bundle_hash",str(b,"bundleHash"),
+        "publication_hash",hash(r.get("configuration")),"binding","OWNER","evidence_hash",evidence);
+    var db=mock(org.springframework.jdbc.core.simple.JdbcClient.class);
+    var sql=mock(org.springframework.jdbc.core.simple.JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var result=mock(org.springframework.jdbc.core.simple.JdbcClient.ResultQuerySpec.class);
+    when(db.sql(anyString())).thenReturn(sql);
+    when(sql.query()).thenReturn(result);
+    when(result.listOfRows()).thenReturn(List.of(request));
+    var publications=mock(PublishedRuntimeConfiguration.class);
+    var gate=new LotCompatibility(null,new LotContract(new FrozenContractValidator(JSON),true),publications,db,null);
+    gate.ownerClient=mock(CsvOwnerClient.class);
+    when(gate.ownerClient.candidate(b.get("scope"),digest,evidence))
+        .thenThrow(PublicationAccessFailure.status(403,null,java.time.Instant.now()));
+    gate.installNext();
+    verify(gate.ownerClient).candidate(b.get("scope"),digest,evidence);
+    verifyNoInteractions(publications);
+    verify(sql).param("retry",false);
+  }
+
+  @Test void exactCopies() throws Exception {
+    assertThat(digest(DATA+"impronte.json")).isEqualTo("sha256:884668fabcd37720fe16bb45b29d7b1d3eeb86e0e92b35538a7b89911b27c9a2");
+    var manifest=decode(bytes(DATA+"impronte.json"));
+    assertThat(manifest.size()).isEqualTo(6);
+    for(var file:manifest.properties()){
+      String name=file.getKey();
+      assertThat(digest((name.contains(".schema.")?DIR:DATA)+name)).isEqualTo(file.getValue().asText());
+      if(name.startsWith("ouf.mapping"))assertThat(digest("/contracts/deferred/"+name)).isEqualTo(file.getValue().asText());
+    }
+  }
+
+  static ObjectNode candidate(JsonNode r){
+    var candidate=JSON.createObjectNode();
+    candidate.set("publication",r.get("configuration"));
+    for(String k:List.of("evidence","mapping","asset"))candidate.set(k,r.get(k));
+    return candidate;
+  }
+
+  // Keep the native resolver, including checksum and binding checks. Only the registry is offline.
+  static PublishedRuntimeConfiguration resolver(JsonNode pub,String tenant){
+    return new PublishedRuntimeConfiguration(JSON,"https://offline.invalid","unused",tenant,
+        new ReferenceBatchSettings(65536,100,100,1000000,1,1,1)){
+      @Override HttpResponse<byte[]> exchange(String path,byte[] body){
+        assertThat(path).endsWith("-batch");
+        var page=JSON.createObjectNode().put("contract","ouf.semantic.reference-batch.v1").put("registryVersion","test");
+        var results=page.putArray("results");
+        for(var pin:pub.get("semanticReferenceBindings")){
+          int i=results.size();
+          var result=results.addObject().put("index",i).put("outcome","RESOLVED");
+          result.setAll((ObjectNode)pin);
+          result.putObject("resolved").put("semantic_id",str(pin,"semanticId")).put("semantic_version",str(pin,"semanticVersion"))
+              .put("revision_id",str(pin,"revisionId")).put("publication_set_id",str(pin,"publicationSetId"))
+              .put("status","ACTIVE").put("artifact_type",i==0?"CLASS":"PROPERTY");
+        }
+        var response=mock(HttpResponse.class);
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(page.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return response;
+      }
+    };
+  }
+
+  @ParameterizedTest @CsvSource({"1,1","1,2","2,1","2,2","3,1","3,2"})
+  void common(int n,int rev) throws Exception {
+    var v=vector(n);
+    var r=v.get("revision"+rev);
+    var b=r.get("mapping");
+    var pub=r.get("configuration");
+    var candidate=candidate(r);
+    var hashes=r.get("hashes");
+    assertThat(hash(candidate)).isEqualTo(str(hashes,"candidateHash"));
+    assertThat(hash(r.get("reviewInput"))).isEqualTo(str(hashes,"configurationHash"));
+    assertThat(hash(r.get("evidence"))).isEqualTo(str(hashes,"evidenceHash"));
+    assertThat(unsigned(pub,"checksum")).isEqualTo(str(hashes,"checksum"));
+    assertThat(hash(r.get("firstRaw"))).isEqualTo(str(hashes,"rawHash"));
+    for(String k:List.of("planHash","basisHash","profileHash"))assertThat(b.at("/model/binding/"+k)).isEqualTo(hashes.get(k));
+    assertThat(b.at("/model/approval/rulesHash")).isEqualTo(hashes.get("rulesHash"));
+    assertThat(b.get("bundleHash")).isEqualTo(hashes.get("bundleHash"));
+    assertThat(r.at("/handoffs/0/item/payloadHash")).isEqualTo(hashes.get("payloadHash"));
+    assertThat(r.at("/handoffs/0/payload/contentHash")).isEqualTo(hashes.get("contentHash"));
+    assertThat(r.at("/handoffs/0/payload/changeRepresentation/canonicalContentHash")).isEqualTo(hashes.get("canonicalContentHash"));
+    var old=new LotContract(new FrozenContractValidator(JSON));
+    if(n==3)LotCompatibility.verifyCandidate(candidate,old);
+    else assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate,old))
+        .isInstanceOf(FrozenContractValidator.ContractViolation.class);
+    var contract=new LotContract(new FrozenContractValidator(JSON),true);
+    LotCompatibility.verifyCandidate(candidate,contract);
+    var runtime=resolver(pub,str(v,"tenant"));
+    runtime.lotContract=contract;
+    var profiles=runtime.lotCandidate(b,pub);
+    LotCompatibility.nativePins(b,profiles);
+    for(String type:List.of("ouf.mapping-bundle.v1","ouf.row-model.v2")){
+      var doc=decode(bytes(DIR+type+".csv-key-128.schema.json"));
+      new FrozenContractValidator(JSON).validateDocument(doc,type.contains("mapping")?b:r.get("model"));
+    }
+    graph(v,r,contract);
+    if(n==3)graph(v,r,old);
+    for(var h:r.get("handoffs")){
+      contract.envelope(h,true);
+      LotContract.payload(b,h.get("payload"));
+    }
+  }
+
+  @Test void missingBitemporalPropertiesIsExplicit() throws Exception {
+    var r=vector(3).get("revision1");
+    var pub=(ObjectNode)r.get("configuration");
+    ((ObjectNode)pub.at("/extractionProfile/runtime/udp/materialization")).remove("bitemporalProperties");
+    var b=(ObjectNode)r.get("mapping");
+    for(boolean enabled:List.of(false,true)){
+      var contract=new LotContract(new FrozenContractValidator(JSON),enabled);
+      assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate(r),contract))
+          .isInstanceOf(PublishedRuntimeConfiguration.MissingBitemporal.class).hasMessage("UDP_CSV_BITEMPORAL_PROPERTIES_REQUIRED");
+    }
+    pub.put("checksum",unsigned(pub,"checksum"));
+    ((ObjectNode)b.get("scope")).put("bundleRef",str(pub,"bundleId")+":1:"+str(pub,"checksum"));
+    b.put("bundleHash",unsigned(b,"bundleHash"));
+    var runtime=resolver(pub,str(b.get("scope"),"tenant"));
+    assertThatThrownBy(()->runtime.lotCandidate(b,pub)).hasMessage("UDP_CSV_BITEMPORAL_PROPERTIES_REQUIRED");
+  }
+
+  static ObjectNode outcome(JsonNode v,JsonNode r){
+    var rows=v.get("rawRows");
+    var event=JSON.createObjectNode().put("contract","ouf.lot-outcome.v1").put("status","COMPLETE")
+        .put("rows",rows.size()).put("represented",rows.size()).put("duplicateRows",0).put("handoffCount",rows.size());
+    event.set("lot",r.at("/handoffs/0/lot"));
+    event.set("handoffsHash",r.at("/hashes/handoffsHash"));
+    for(String key:List.of("excluded","blocks","anomalies","reviews","results"))event.putArray(key);
+    for(var leaf:r.at("/mapping/include")){
+      String field=str(leaf,"field");
+      var counts=new TreeMap<String,Integer>();
+      rows.forEach(row->counts.merge(hash(ValueWhitespace.trim(row.get(field).textValue())),1,Integer::sum));
+      var metric=event.withArray("measures").addObject().put("field",field).put("observations",rows.size())
+          .put("missing",0).put("distinct",counts.size());
+      counts.forEach((key,count)->metric.withArray("distribution").addObject().put("bucketHash",key).put("count",count.intValue()));
+      metric.putObject("coverage").put("matched",counts.size()).put("matchedRows",rows.size()).put("unmatched",0)
+          .put("unmatchedRows",0).put("ambiguous",0).put("ambiguousRows",0);
+    }
+    return event.put("outcomeHash",hash(event));
+  }
+
+  static void graph(JsonNode v,JsonNode r,LotContract contract){
+    var b=r.get("mapping");
+    var event=outcome(v,r);
+    contract.envelope(event,false);
+    LotContract.report(b,event);
+    var items=new ArrayList<LotGraph.Contribution>();
+    var manifest=new ArrayList<JsonNode>();
+    var labels=CsvColumnAccess.handoffLabels(r.at("/configuration/dataAccessPolicies"),b);
+    var group=b.at("/groups/0");
+    for(var h:r.get("handoffs")){
+      int i=items.size();
+      var raw=v.get("rawRows").get(i);
+      var p=h.get("payload");
+      var proof=LotOccurrence.verify(b,h.get("lot"),p,raw,null);
+      assertThat(hash(raw)).isEqualTo(r.at("/asset/rowHashes/"+i).textValue());
+      var tuple=CsvLocalKey.tuple(raw,group);
+      assertThat(JSON.<JsonNode>valueToTree(tuple)).isEqualTo(v.at("/expected/tuples/"+i));
+      assertThat(CsvLocalKey.digest(b.get("scope"),group,tuple)).isEqualTo(v.at("/expected/local/"+i).textValue());
+      if(i==0){
+        assertThat(proof.row()).isEqualTo(str(r,"rowRef"));
+        assertThat(proof.key()).isEqualTo(str(r,"K"));
+      }
+      assertThat(p.get("dataAccessLabels")).isEqualTo(labels);
+      assertThat(p.get("canonicalPayload")).isEqualTo(v.at("/expected/payload/"+i));
+      LotGraph.verifyProjection(b,h.get("lot"),p,raw,r.at("/model/source/projection/columns"));
+      items.add(new LotGraph.Contribution(UUID.randomUUID(),p,raw));
+      manifest.add(h.get("item"));
+    }
+    manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
+    assertThat(hash(manifest)).isEqualTo(str(event,"handoffsHash"));
+    var instance=new LotGraph(b,event);
+    instance.prepareIdentities(items);
+    var doc=instance.build(items);
+    assertThat(doc.get("objects").size()).isEqualTo(items.size());
+    assertThat(doc.get("stableKeys").size()).isZero();
+    var replay=new LotGraph(b,event).build(items.reversed());
+    for(String k:List.of("objects","bindings"))assertThat(doc.get(k)).isEqualTo(replay.get(k));
+    for(var c:items){
+      var object=doc.get("objects").get(c.urban().toString());
+      assertThat(object.get("properties")).isEqualTo(c.payload().get("canonicalPayload"));
+      assertThat(doc.toString()).doesNotContain(str(r,"L"));
+    }
+  }
+
+  private static void patch(JsonNode v,JsonNode operations){
+    for(var op:operations){
+      String path=str(op,"path");
+      int slash=path.lastIndexOf('/');
+      String name=path.substring(slash+1);
+      var parent=v.at(path.substring(0,slash));
+      if(!"add".equals(str(op,"op")))assertThat(v.at(path).isMissingNode()).as(path).isFalse();
+      if(parent instanceof ArrayNode array){
+        if(name.equals("-"))array.add(op.get("value"));
+        else if("remove".equals(str(op,"op")))array.remove(Integer.parseInt(name));
+        else array.set(Integer.parseInt(name),op.get("value"));
+      }else if("remove".equals(str(op,"op")))((ObjectNode)parent).remove(name);
+      else ((ObjectNode)parent).set(name,op.get("value"));
+    }
+  }
+
+  @TestFactory List<DynamicTest> mutations() throws Exception {
+    var tests=new ArrayList<DynamicTest>();
+    var validator=new FrozenContractValidator(JSON);
+    var contract=new LotContract(validator,true);
+    var schemas=new HashMap<String,JsonNode>();
+    for(String type:List.of("ouf.mapping-bundle.v1","ouf.row-model.v2")){
+      var doc=decode(bytes(DIR+type+".csv-key-128.schema.json"));
+      schemas.put(type,doc);
+    }
+    for(var m:decode(bytes(DATA+"mutazioni.json"))){
+      String stage=str(m,"stage"),id=str(m,"id"),code=str(m,"expectedCode");
+      if(!Set.of("row-schema","bundle-schema","plan","values","binding","proposal","publication","install","delivery").contains(stage)
+          && !id.equals("no-visible-root"))continue;
+      tests.add(DynamicTest.dynamicTest(id,()->{
+        var v=vector(Integer.parseInt(str(m,"vector").substring(1)));
+        patch(v,m.get("patch"));
+        var r=v.get(Set.of("publication","install","delivery").contains(stage)?"revision2":"revision1");
+        var b=r.get("mapping");
+        var model=r.get("model");
+        switch(stage){
+          case "row-schema","bundle-schema" -> {
+            var input=stage.equals("row-schema")?model:b;
+            assertThatThrownBy(()->validator.validateDocument(schemas.get(str(input,"contract")),input))
+                .isInstanceOf(FrozenContractValidator.ContractViolation.class);
+            if(stage.equals("row-schema"))
+              assertThatThrownBy(()->contract.verifyCsvModel(model)).hasMessage(code);
+            else assertThatThrownBy(()->contract.verifyStoredMapping(b))
+                .isInstanceOfAny(IllegalArgumentException.class,FrozenContractValidator.ContractViolation.class);
+          }
+          case "proposal" -> {
+            // UDP checks the frozen classification and exact projection, not the upstream proposal command.
+            if(id.equals("open-mcp"))assertThatThrownBy(()->LotCompatibility.projection(b,model)).hasMessage("UDP_LOT_INVALID");
+            else assertThatThrownBy(()->CsvColumnAccess.verifyPlan(b,model)).hasMessage("UDP_LOT_INVALID");
+          }
+          case "plan","binding" -> assertThatThrownBy(()->contract.verifyCsvModel(model)).hasMessage(code);
+          case "values" -> {
+            var keys=new CsvLocalKey.Index();
+            // The producer names the combined Semantic rule. UDP already reports duplicate matches separately.
+            assertThatThrownBy(()->{
+              for(var row:v.get("rawRows"))keys.add(b.get("scope"),LotGraph.group(b,row),row,UUID.randomUUID());
+              keys.verify();
+            }).hasMessage(id.equals("trim-duplicate")?"MULTIPLE_MATCHES":code);
+          }
+          case "publication" -> assertThatThrownBy(()->CsvLocalKey.publication(b,r.get("configuration"))).hasMessage(code);
+          case "install" -> assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate(r),contract))
+              .isInstanceOfAny(IllegalArgumentException.class,FrozenContractValidator.ContractViolation.class);
+          case "delivery" -> assertThatThrownBy(()->delivery(contract,r)).hasMessage(code);
+          case "read" -> invisible(v,r,m);
+          default -> throw new AssertionError(stage);
+        }
+      }));
+    }
+    assertThat(tests).hasSize(115);
+    return tests;
+  }
+
+  static void delivery(LotContract contract,JsonNode r){
+    var b=r.get("mapping");
+    var h=r.at("/handoffs/0");
+    var p=h.get("payload");
+    var raw=r.get("firstRaw");
+    check(CsvColumnAccess.rawAllowed(b,str(r,"rawAccessLabel")));
+    LotOccurrence.verify(b,h.get("lot"),p,raw,null);
+    LotGraph.verifyProjection(b,h.get("lot"),p,raw,r.at("/model/source/projection/columns"));
+    LotOccurrence.rowPin(b,hash(raw).equals(r.at("/asset/rowHashes/0").asText()));
+    LotContract.payload(b,p);
+    contract.envelope(h,true);
+  }
+
+  private static void invisible(JsonNode v,JsonNode r,JsonNode mutation){
+    var body=JSON.createObjectNode();
+    body.set("properties",r.at("/handoffs/0/payload/canonicalPayload"));
+    body.set("columnAccess",CsvColumnAccess.classification(r.get("mapping")));
+    body.putObject("datatypes").put(CsvColumnAccessTest.TITLE,str(r.at("/configuration/extractionProfile/runtime/udp/materialization/properties/0"),"datatype"));
+    var row=CsvColumnAccessTest.row(body);
+    row.put("_policy_source",str(v,"sourceId"));
+    var auth=new ServingAuthorizationContext("HUMAN","user",str(v,"tenant"),Set.of("urban.object.search","lineage.object.read"),
+        Set.of(mutation.at("/context/allowedDataLabels/0").textValue()),"d","r");
+    var service=new LotServing(CsvColumnAccessTest.database());
+    assertThat(service.project(row,"urban.object.search",auth)).isNull();
+    assertThatThrownBy(()->service.lineage(row,null,auth)).hasMessageContaining(str(mutation,"expectedCode"));
+  }
+}

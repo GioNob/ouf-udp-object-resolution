@@ -64,6 +64,7 @@ final class CsvColumnAccess {
     var dependents=new HashMap<String,List<String>>();
     for(var leaf:fields.values()){
       verifyLeaf(leaf);
+      if(CsvLocalKey.technical(leaf))continue;
       String target=iri(leaf),label=str(leaf,"dataAccessLabel");
       check(!labels.has(target));
       labels.put(target,label);
@@ -71,7 +72,7 @@ final class CsvColumnAccess {
       var deps=inputs.putArray(target);
       for(var name:leaf.path("dependsOn")){
         var input=fields.get(name.textValue());
-        check(input!=null && (RESTRICTED.equals(label) || "OPEN".equals(str(input,"dataAccessLabel"))));
+        check(input!=null && !CsvLocalKey.technical(input) && (RESTRICTED.equals(label) || "OPEN".equals(str(input,"dataAccessLabel"))));
         deps.add(iri(input));
         dependents.computeIfAbsent(iri(input),k->new ArrayList<>()).add(target);
       }
@@ -130,7 +131,14 @@ final class CsvColumnAccess {
     }
   }
 
-  static JsonNode handoffLabels(JsonNode policies){
+  static JsonNode handoffLabels(JsonNode policies,JsonNode mapping){
+    var result=handoffLabels(policies);
+    if(CsvLocalKey.present(mapping) && !index(result,"labelId").containsKey(RESTRICTED))
+      result.addObject().put("labelId",RESTRICTED);
+    return result;
+  }
+
+  static com.fasterxml.jackson.databind.node.ArrayNode handoffLabels(JsonNode policies){
     var result=JSON.createArrayNode();
     var seen=new HashSet<String>();
     for(var rule:policies){

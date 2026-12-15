@@ -10,13 +10,29 @@ import org.springframework.stereotype.Component;
 @Component
 public final class FrozenContractValidator {
   private final ObjectMapper json;
-  public FrozenContractValidator(ObjectMapper json){this.json=json;}
+  private final JsonNode document;
+  @org.springframework.beans.factory.annotation.Autowired
+  public FrozenContractValidator(ObjectMapper json){this(json,null);}
+  private FrozenContractValidator(ObjectMapper json,JsonNode document){
+    this.json=json;
+    this.document=document;
+  }
+  // Resolve only the pinned document's own pointers, lazily for recursive definitions.
+  void validateDocument(JsonNode doc,JsonNode value){
+    new FrozenContractValidator(json,doc).validateLocal(doc,value);
+  }
   public void validate(String resource,Object value){
     try(InputStream in=getClass().getResourceAsStream(resource)){
       if(in==null)throw new IOException("missing");validateNode(json.readTree(in),json.valueToTree(value),"$",Path.of(resource.substring(1)).getParent());
     }catch(IOException e){throw new ContractViolation("UDP_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
   }
   private void validateNode(JsonNode schema,JsonNode value,String path,Path base){
+    if(document!=null && schema.has("$ref")){
+      String pointer=schema.path("$ref").asText();
+      if(!pointer.startsWith("#/$defs/") || document.at(pointer.substring(1)).isMissingNode())fail(path);
+      validateNode(document.at(pointer.substring(1)),value,path,base);
+      return;
+    }
     if(schema.has("$ref")){String raw=schema.get("$ref").asText();Path ref=base.resolve(raw).normalize();try(InputStream in=getClass().getResourceAsStream("/"+ref.toString().replace('\\','/'))){if(in==null)throw new IOException();validateNode(json.readTree(in),value,path,ref.getParent());return;}catch(IOException e){throw new ContractViolation("UDP_CONTRACT_REF_UNAVAILABLE",List.of(path));}}
     if(schema.has("oneOf")){int valid=0;for(JsonNode option:schema.get("oneOf"))if(isValid(option,value,path,base))valid++;if(valid!=1)fail(path);return;}
     if(schema.has("type")&&!matchesType(schema.get("type"),value))fail(path);

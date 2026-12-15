@@ -407,13 +407,28 @@ class LotHeadPostgresTest {
   }
 
   private CsvLotFixture ownerCsv(boolean threeRows,Set<String> opened) throws Exception {
-    var client=configureOwner();
-    var csv=new CsvLotFixture(fixture,head.partitionKey,threeRows,opened);
+    return installOwner(new CsvLotFixture(fixture,head.partitionKey,threeRows,opened),configureOwner());
+  }
+
+  private CsvLotFixture installOwner(CsvLotFixture csv,CsvOwnerClient client) throws Exception {
     csv.checkAndGrant();
     var profile=fixture.owner.lotPublication(csv.mapping);
     when(fixture.owner.csvPublication(csv.mapping)).thenReturn(profile);
     csv.enqueue();
-    fixture.gate.installNext();
+    if(CsvLocalKey.present(csv.mapping)){
+      try(var pool=Executors.newFixedThreadPool(2)){
+        var start=new CountDownLatch(1);
+        Callable<Void> install=()->{start.await();fixture.gate.installNext();return null;};
+        var a=pool.submit(install);
+        var b=pool.submit(install);
+        start.countDown();
+        a.get(15,TimeUnit.SECONDS);
+        b.get(15,TimeUnit.SECONDS);
+      }
+      verify(fixture.owner,times(2)).ownerRead(eq("lot-candidates"),any());
+      assertThat(db.sql("select count(*) from ouf_udp.lot_installation where bundle_ref=:r")
+          .param("r",csv.ref).query(Integer.class).single()).isOne();
+    }else fixture.gate.installNext();
     csv.prepare(1,null);
     var lot=csv.outcome.get("lot");
     var pub=db.sql("select event_id from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
@@ -425,6 +440,139 @@ class LotHeadPostgresTest {
     fixture.intake.runs=new CsvRunAuthority(db,tx,head,client);
     fixture.worker.runs=fixture.intake.runs;
     return csv;
+  }
+
+  private CsvLotFixture localCsv(int vector,int revision) throws Exception {
+    fixture.contract=new LotContract(fixture.validator,true);
+    fixture.gate=new LotCompatibility(fixture.authorization,fixture.contract,fixture.owner,db,tx);
+    fixture.gate.head=head;
+    fixture.control=new LotControl(fixture.authorization,fixture.contract,db,tx);
+    fixture.control.udpReader="synthetic-u";
+    fixture.control.ingestionReader="synthetic-i";
+    fixture.intake=new LotIntake(db,tx,fixture.nativeIntake,fixture.contract);
+    fixture.intake.head=head;
+    fixture.worker=new LotPromotion(db,tx,fixture.contract,fixture.owner,fixture.nativeIntake,fixture.materializer);
+    fixture.worker.head=head;
+    return installOwner(new CsvLotFixture(fixture,head.partitionKey,vector,revision),configureOwner());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"1,1","1,2","2,1","2,2"})
+  void localKeyReplaysFromDurableRawAndFencesLateWorkers(int vector,int revision) throws Exception {
+    var csv=localCsv(vector,revision);
+    completeOwner(csv);
+    var first=csv.deliveries.getFirst();
+    var before=deliverOwner(csv,first);
+    restartOwner();
+    assertThat(deliverOwner(csv,first)).isEqualTo(new LotIntake.Ack(before.ref(),true));
+    var stale=fixture.worker.claim();
+    var prepared=fixture.worker.prepare(stale);
+    db.sql("update ouf_udp.lot_candidate set due=clock_timestamp() where id=:id")
+        .param("id",stale.scope().id()).update();
+    var restarted=new LotPromotion(db,tx,fixture.contract,fixture.owner,fixture.nativeIntake,fixture.materializer);
+    restarted.head=head;
+    restarted.runs=fixture.intake.runs;
+    var currentClaim=restarted.claim();
+    assertThat(currentClaim.fence()).isGreaterThan(stale.fence());
+    tx.executeWithoutResult(status->fixture.worker.publish(stale,prepared));
+    assertThat(current()).isZero();
+    var rebuilt=restarted.prepare(currentClaim);
+    assertThat(rebuilt.document().get("bindings")).isEqualTo(prepared.document().get("bindings"));
+    tx.executeWithoutResult(status->restarted.publish(currentClaim,rebuilt));
+    assertThat(db.sql("""
+        select count(*) from ouf_udp.lot_delivery d join ouf_udp.lot_visible_object o on d.urban_id=o.urban_object_id
+        where d.candidate_id=:id
+        """).param("id",stale.scope().id()).query(Integer.class).single()).isEqualTo(csv.rows.size());
+    var service=new LotServing(db);
+    var caps=Set.of("urban.object.search","urban.object.read","urban.object.history.read","lineage.object.read");
+    var reader=new ServingAuthorizationContext("HUMAN","reader",TENANT,caps,Set.of("OPEN"),"d","r");
+    var granted=new ServingAuthorizationContext("HUMAN","reader",TENANT,caps,Set.of("OPEN","RESTRICTED"),"d","r");
+    if(revision==1)assertThatThrownBy(()->service.csvReceipt(csv.search,reader)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    else assertThat(service.csvReceipt(csv.search,reader).count()).isEqualTo(csv.rows.size());
+    assertThat(service.csvReceipt(csv.search,granted).count()).isEqualTo(csv.rows.size());
+    var rows=service.search(str(csv.mapping.get("roots"),"record"),null,10,csv.ref,granted);
+    assertThat(rows).hasSize(csv.rows.size());
+    for(var row:rows){
+      for(var item:List.of(service.project(row,"urban.object.read",granted),
+          service.project(row,"urban.object.search",granted),service.history(row,Long.MAX_VALUE,null,10,granted).items().getFirst())){
+        for(String key:List.of("properties","propertyDatatypes"))
+          assertThat(((Map<?,?>)item.get(key)).keySet()).isEqualTo(Set.of(CsvColumnAccessTest.TITLE));
+      }
+      assertThat(service.lineage(row,null,granted)).extracting(x->x.get("propertyIri")).containsExactly(CsvColumnAccessTest.TITLE);
+    }
+    assertThat(csv.decide("ONBOARDING",2,true)).isEqualTo(200);
+    assertThatThrownBy(()->service.csvReceipt(csv.search,granted)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+  }
+
+  @Test void localKeyRecoveryKeepsTheSameDeliveriesAndOneHumanSession() throws Exception {
+    var csv=localCsv(2,2);
+    completeOwner(csv);
+    var client=mock(CsvOwnerClient.class);
+    when(client.run(any(),any(),any(),any())).thenThrow(PublicationAccessFailure.status(503,"7200",Instant.now()));
+    fixture.worker.runs=new CsvRunAuthority(db,tx,head,client);
+    fixture.worker.tick();
+    String id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
+    assertThat(db.sql("""
+        select state='READY' and attempts=1 and reason='PUBLICATION_UNAVAILABLE'
+           and due>clock_timestamp()+interval '119 minutes' from ouf_udp.lot_candidate where id=:id
+        """).param("id",id).query(Boolean.class).single()).isTrue();
+    assertThat(current()).isZero();
+    restartOwner();
+    fixture.worker.runs=fixture.intake.runs;
+    assertThat(fixture.worker.claim()).isNull();
+    db.sql("""
+        update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=null,deadline=clock_timestamp()-interval '1 second'
+        where id=:id
+        """).param("id",id).update();
+    assertThat(fixture.worker.claim()).isNull();
+    var recovery=new LotRecovery(db,tx,mock(HumanReviewBrowserGuard.class));
+    var human=new TrustedHumanContext("HUMAN","reviewer",TENANT,Set.of(MaterializationRecoveryService.CAPABILITY),
+        "synthetic:decision","synthetic:request");
+    var command=new LotRecovery.Renewal(UUID.randomUUID(),1,"Dependency restored",3,3600);
+    recovery.contract=new LotContract(fixture.validator);
+    assertThatThrownBy(()->recovery.apply(id,command,human,r->{})).isInstanceOf(FrozenContractValidator.ContractViolation.class);
+    recovery.contract=fixture.contract;
+    try(var pool=Executors.newFixedThreadPool(2)){
+      Callable<Boolean> renew=()->{
+        try{
+          recovery.apply(id,command,human,r->{});
+          return true;
+        }catch(ResponseStatusException conflict){
+          assertThat(conflict.getStatusCode().value()).isEqualTo(409);
+          return false;
+        }
+      };
+      var one=pool.submit(renew);
+      var two=pool.submit(renew);
+      assertThat(List.of(one.get(15,TimeUnit.SECONDS),two.get(15,TimeUnit.SECONDS))).containsExactlyInAnyOrder(true,false);
+    }
+    promoteWithTwoWorkers();
+    assertThat(db.sql("""
+        select session_no=2 and total_attempts=2 and state='PROMOTED'
+          and (select count(*) from ouf_udp.lot_renewal where candidate_id=:id)=1
+          and (select count(*) from ouf_udp.lot_delivery where candidate_id=:id)=3
+        from ouf_udp.lot_candidate where id=:id
+        """).param("id",id).query(Boolean.class).single()).isTrue();
+  }
+
+  @Test void technicalOrMissingCanonicalPropertyCannotReserveManifestSlot() throws Exception {
+    var csv=localCsv(1,2);
+    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    for(boolean extra:List.of(true,false)){
+      var altered=csv.deliveries.getFirst().deepCopy();
+      var payload=(ObjectNode)altered.get("payload");
+      var values=(ObjectNode)payload.get("canonicalPayload");
+      if(extra)values.set(CsvColumnAccessTest.CODE,csv.rows.get(0).get("id_sede"));
+      else values.remove(CsvColumnAccessTest.TITLE);
+      payload.put("contentHash",hash(values));
+      ((ObjectNode)payload.get("changeRepresentation")).put("canonicalContentHash",hash(values));
+      ((ObjectNode)altered.get("item")).put("payloadHash",hash(payload));
+      assertThatThrownBy(()->deliverOwner(csv,altered)).hasMessage("CSV_LOCAL_KEY_MATERIALIZED");
+    }
+    assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Integer.class).single()).isZero();
+    reconcile(csv.deliveries,d->deliverOwner(csv,d));
+    fixture.worker.tick();
+    assertThat(current()).isOne();
   }
 
   private LotIntake.Ack deliverOwner(CsvLotFixture csv,ObjectNode delivery){
@@ -441,7 +589,7 @@ class LotHeadPostgresTest {
 
   @Test void columnSwapAtCheckDoesNotReserveAnAttestation() throws Exception {
     configureOwner();
-    var csv=new CsvLotFixture(fixture,head.partitionKey,false,Set.of("titolo"));
+    var csv=new CsvLotFixture(fixture,head.partitionKey,false,Set.of("collaudo"));
     var bad=swapped(csv);
     csv.candidate.set("publication",JSON.valueToTree(bad.bundle()));
     when(fixture.owner.lotCandidate(csv.mapping,csv.candidate.get("publication"))).thenReturn(bad);
@@ -452,7 +600,7 @@ class LotHeadPostgresTest {
 
   @Test void columnSwapAtInstallCannotInstallEvenWithBothReceipts() throws Exception {
     configureOwner();
-    var csv=new CsvLotFixture(fixture,head.partitionKey,false,Set.of("titolo"));
+    var csv=new CsvLotFixture(fixture,head.partitionKey,false,Set.of("collaudo"));
     csv.checkAndGrant();
     when(fixture.authorization.ownerBound(any())).thenReturn(false);
     assertThatThrownBy(csv::enqueue).isInstanceOf(ResponseStatusException.class);
@@ -474,7 +622,7 @@ class LotHeadPostgresTest {
   }
 
   @Test void columnSwapAtPromotionCannotMovePointer() throws Exception {
-    var csv=ownerCsv(false,Set.of("titolo"));
+    var csv=ownerCsv(false,Set.of("collaudo"));
     completeOwner(csv);
     var claim=fixture.worker.claim();
     var bad=swapped(csv);

@@ -394,6 +394,11 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         .param("cap",ApiQuarantineService.APPROVE).param("digest",unsigned(b,"eventId")).update()==1);
   }
 
+  @ExceptionHandler(PublishedRuntimeConfiguration.MissingBitemporal.class)
+  ResponseEntity<?> missingBitemporal(PublishedRuntimeConfiguration.MissingBitemporal failure){
+    return ResponseEntity.unprocessableEntity().body(Map.of("code",failure.getMessage()));
+  }
+
   @ExceptionHandler({IllegalArgumentException.class,java.time.DateTimeException.class,FrozenContractValidator.ContractViolation.class})
   ResponseEntity<?> invalidEvent(){return ResponseEntity.unprocessableEntity().build();}
 }

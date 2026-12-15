@@ -132,7 +132,7 @@ final class LotPromotion {
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
     for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
     JsonNode policies=JSON.valueToTree(profiles.bundle().get("dataAccessPolicies"));
-    var handoffLabels=classified?CsvColumnAccess.handoffLabels(policies):null;
+    var handoffLabels=classified?CsvColumnAccess.handoffLabels(policies,b):null;
     var edgeLabels=new HashSet<String>();
     if(!classified)for(var node:b.get("nodes"))for(var hop:node.get("path")){
       String label=null;
@@ -176,9 +176,9 @@ final class LotPromotion {
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,b,p,record,fileHash);
         var at=LotOccurrence.parse(p);
-        check(at.group().equals(groups.path((int)at.ordinal()).textValue()));
+        LotOccurrence.rowPin(b,at.group().equals(groups.path((int)at.ordinal()).textValue()));
       }
-      check(proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
+      LotOccurrence.rowPin(b,proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
           && proof.root().equals(row.get("root_id")));
       items.add(new LotGraph.Contribution((UUID)row.get("urban_id"),p,proof.properties()));
     }
@@ -336,8 +336,8 @@ final class LotPromotion {
         """).param("h",visible).param("id",key.id()).param("p",key.partition()).param("seq",seq)
         .param("doc",serialized).update();
     int objectCount=db.sql("""
-        insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
-        select g.visible_hash,o.key::uuid,o.value->>'classIri',
+        insert into ouf_udp.lot_object(visible_hash,urban_object_id,revision_id,canonical_type,body)
+        select g.visible_hash,o.key::uuid,coalesce((o.value->>'revisionId')::uuid,gen_random_uuid()),o.value->>'classIri',
           o.value||jsonb_build_object('datatypes',g.document->'datatypes')||
             case when jsonb_exists(g.document,'columnAccess')
               then jsonb_build_object('columnAccess',g.document->'columnAccess') else '{}'::jsonb end

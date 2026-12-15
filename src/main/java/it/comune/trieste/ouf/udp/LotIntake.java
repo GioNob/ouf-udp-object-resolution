@@ -89,6 +89,10 @@ final class LotIntake {
       boolean columns=CsvColumnAccess.enabled(pin);
       if(columns && owner==null)throw LotHead.denied();
       check("CSV".equals(pin.at("/source/mode").asText())==(fileHash!=null));
+      if(CsvLocalKey.present(pin)){
+        var at=LotOccurrence.parse(p);
+        LotOccurrence.rowPin(pin,at.key(at.row(lot,pin)).equals(p.at("/sourceIdentity/sourceObjectId").textValue()));
+      }
       LotContract.payload(pin,p);
       check(db.sql("""
           select exists(select from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
@@ -113,6 +117,15 @@ final class LotIntake {
       evidence=LotOccurrence.verify(pin,lot,p,original,raw);
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,pin,p,original,fileHash);
+        if(CsvLocalKey.present(pin)){
+          var projection=read(db.sql("""
+              select (a.capabilities->'csvColumns')::text
+              from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
+              where i.bundle_ref=:r
+              """).param("r",key.ref()).query(String.class).single());
+          check(projection.isObject() && projection.size()==pin.path("include").size());
+          LotGraph.verifyProjection(pin,lot,p,original,projection);
+        }
         check(idempotencyKey.equals("handoff:"+evidence.key().substring(7)));
       }
     }
@@ -143,7 +156,7 @@ final class LotIntake {
         if(owner!=null)runs.verify(owner,lot,delivery?CsvOwnerClient.Operation.HANDOFF:CsvOwnerClient.Operation.OUTCOME);
         if(delivery){
           var at=LotOccurrence.parse(body.get("payload"));
-          check(db.sql("""
+          LotOccurrence.rowPin(bundle,db.sql("""
               select exists(select from ouf_udp.lot_attestation a join ouf_udp.lot_installation i using(attestation_ref)
                 where i.bundle_ref=:r and a.capabilities->'rowGroups'->> :n = :g)
               """).param("r",key.ref()).param("n",(int)at.ordinal()).param("g",at.group()).query(Boolean.class).single());

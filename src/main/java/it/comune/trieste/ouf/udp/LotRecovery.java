@@ -15,6 +15,7 @@ import org.springframework.web.server.ResponseStatusException;
 @RestController
 @ConditionalOnExpression("${ouf.udp.deferred-visibility.enabled:false} && ${ouf.udp.materialization-recovery.enabled:false}")
 final class LotRecovery {
+  @org.springframework.beans.factory.annotation.Autowired LotContract contract;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final HumanReviewBrowserGuard browser;
@@ -51,6 +52,7 @@ final class LotRecovery {
       String source=(String)row.get("source_id");
       var lot=LotContract.read((String)row.get("lot"));
       var bundle=LotContract.read((String)row.get("bundle"));
+      if(CsvLocalKey.present(bundle))contract.binding(bundle,lot);
       ApiQuarantineService.lockSource(db,actor.tenantId(),source);
       var labels=new HashSet<String>();
       for(var leaf:bundle.get("include"))labels.add(LotContract.str(leaf,"dataAccessLabel"));

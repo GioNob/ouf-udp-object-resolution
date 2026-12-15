@@ -36,6 +36,7 @@ final class LotGraph {
   private final Map<String,String> dependencies=new TreeMap<>();
   private final Set<String> missingLists=new HashSet<>();
   private final boolean csv;
+  private final CsvLocalKey.Index local;
   private final Map<String,JsonNode> csvReviews;
   private final Map<String,NativeReview> nativeReviews=new HashMap<>();
   private final Map<List<String>,Long> warnings=new HashMap<>();
@@ -79,6 +80,7 @@ final class LotGraph {
     this.csvColumns=csvColumns;
     this.base=base;
     csv="CSV".equals(bundle.at("/source/mode").asText());
+    local=CsvLocalKey.present(bundle)?new CsvLocalKey.Index():null;
     csvReviews=csv?index(event.path("reviews"),"field"):Map.of();
     this.bundle=bundle;
     this.event=event;
@@ -155,6 +157,7 @@ final class LotGraph {
       if(c.deleted() || !root.equals(c.type()))continue;
       var g=group(c.record());
       if(g.get("key").isEmpty())continue;
+      if(local!=null && technicalGroup(g))continue;
       var k=groupKey(g,parts(c.record(),g.get("key"),false,List.of()));
       recordTargets.computeIfAbsent(k,ignored->new HashSet<>()).add(c.urban());
     }
@@ -324,6 +327,19 @@ final class LotGraph {
     check(csvReviews.keySet().containsAll(nativeReviews.keySet()) && csvReviews.keySet().containsAll(reviewLineages.keySet()));
   }
 
+  private boolean technicalGroup(JsonNode group){
+    for(var key:group.path("key"))if(CsvLocalKey.technical(fields.get(key.asText())))return true;
+    return false;
+  }
+
+  // Reuse the exact promotion projection before reserving a delivery or returning its ACK.
+  static void verifyProjection(JsonNode mapping,JsonNode lot,JsonNode payload,JsonNode raw,JsonNode columns){
+    var event=JSON.createObjectNode();
+    event.set("lot",lot);
+    var graph=new LotGraph(mapping,event,JSON.createObjectNode(),columns);
+    graph.properties(new Contribution(null,payload,raw),"pending");
+  }
+
   private void properties(Contribution c,String id){
     var actual=c.payload().path("canonicalPayload");
     check(actual.isObject());
@@ -333,7 +349,16 @@ final class LotGraph {
     for(var leaf:fields.values()){
       var target=leaf.get("target");
       if(!c.type().equals(terminal(str(target,"node"))))continue;
-      String iri=str(target,"propertyIri"),field=str(leaf,"field"),reader=str(leaf,"reader");
+      String field=str(leaf,"field"),reader=str(leaf,"reader");
+      if(CsvLocalKey.technical(leaf)){
+        var original=raw(c.record(),field,List.of());
+        if(!LotValues.missing(original)){
+          observedCsv(c,leaf,original,original,true);
+          representedValues.merge(field,1L,Long::sum);
+        }
+        continue;
+      }
+      String iri=str(target,"propertyIri");
       check(allowed.add(iri));
       var value=actual.get(iri);
       var indices=c.position().indices();
@@ -387,7 +412,8 @@ final class LotGraph {
           computed=result.value();
           if(csv && result.formatError())warning(field,"FORMAT");
         }else computed=LotValues.scalar(reader,input);
-        check(Objects.equals(value,computed));
+        if(local!=null)CsvLocalKey.require(Objects.equals(value,computed),CsvLocalKey.MATERIALIZED);
+        else check(Objects.equals(value,computed));
         if(value!=null && value.has("decimal") && input.isTextual() && !leaf.has("constructor"))
           decimalLexemes.set(iri,input);
       }
@@ -398,7 +424,10 @@ final class LotGraph {
       expected.add(hash(List.of(id,iri,value)));
       accepted.set(iri,value);
     }
-    actual.fieldNames().forEachRemaining(k->check(allowed.contains(k)));
+    actual.fieldNames().forEachRemaining(k->{
+      if(local!=null)CsvLocalKey.require(allowed.contains(k),CsvLocalKey.MATERIALIZED);
+      else check(allowed.contains(k));
+    });
     var existing=objects.get(id);
     if(existing!=null){
       // A reference to a group is an alias of its typed root, never a second object.
@@ -461,9 +490,9 @@ final class LotGraph {
   }
 
   // A complete composite key is minimal iff dropping any one component creates a duplicate.
-  private static void verifyMinimalKey(Set<List<String>> tuples){
+  static boolean minimal(Set<List<String>> tuples){
     int width=tuples.iterator().next().size();
-    if(width==1)return;
+    if(width==1)return true;
     for(int i=0;i<width;i++){
       var seen=new HashSet<List<String>>();
       for(var tuple:tuples){
@@ -471,8 +500,9 @@ final class LotGraph {
         reduced.remove(i);
         if(!seen.add(reduced))break;
       }
-      check(seen.size()<tuples.size());
+      if(seen.size()>=tuples.size())return false;
     }
+    return true;
   }
 
   private void verifyDistribution(String field,JsonNode metric){
@@ -480,6 +510,25 @@ final class LotGraph {
     check(distribution.size()==metric.get("distribution").size());
     for(var bucket:metric.get("distribution"))
       check(distribution.getOrDefault(str(bucket,"bucketHash"),0L)==bucket.get("count").longValue());
+  }
+
+  // Resolve inputs in the proven occurrence, including suppressed properties.
+  // Never attach another row's references to a recordGroup alias.
+  private void bindInputs(Map<Slot,Contribution> row,Set<String> inputs){
+    var refs=JSON.createObjectNode();
+    for(var name:inputs){
+      var target=fields.get(name).get("target");
+      var source=row.get(new Slot(terminal(str(target,"node")),List.of()));
+      if(source==null)continue;
+      var object=(ObjectNode)objects.get(source.urban().toString());
+      if(!object.has("revisionId"))object.put("revisionId",UUID.randomUUID().toString());
+      refs.putObject(str(target,"propertyIri")).put("objectId",source.urban().toString())
+          .put("canonicalType",str(object,"classIri")).put("revisionId",str(object,"revisionId"));
+    }
+    for(var c:row.values()){
+      var object=(ObjectNode)objects.get(c.urban().toString());
+      if(c.handoff().equals(str(object,"handoffId")))object.set("inputRefs",refs);
+    }
   }
 
   ObjectNode build(List<Contribution> input){
@@ -519,6 +568,8 @@ final class LotGraph {
       if(contributors.put(new Slot(c.type(),at.indices()),c)!=null)throw new Unresolved("MULTIPLE_MATCHES");
       if(root.equals(c.type()) && !group.get("key").isEmpty()){
         var names=group.get("key");
+        if(local!=null)local.add(bundle.get("scope"),group,c.record(),c.urban());
+        if(local!=null && technicalGroup(group))continue;
         var k=groupKey(group,parts(c.record(),names,false,List.of()));
         if(csv){
           var tuples=csvKeys.computeIfAbsent(at.group(),ignored->new HashSet<>());
@@ -533,9 +584,13 @@ final class LotGraph {
         if(k!=null && !step.has("recordGroup"))keys.computeIfAbsent(k,ignored->new HashSet<>()).add(c.urban());
       }
     }
-    csvKeys.values().forEach(LotGraph::verifyMinimalKey);
+    csvKeys.values().forEach(tuples->check(minimal(tuples)));
+    if(local!=null)local.verify();
     long deleted=input.stream().filter(c->c.deleted() && root.equals(c.type())).count();
     check(rows.size()+deleted==event.get("represented").longValue());
+    var inputs=new HashSet<String>();
+    if(CsvColumnAccess.enabled(bundle))for(var leaf:fields.values())
+      for(var dep:leaf.path("dependsOn"))inputs.add(dep.textValue());
     for(var row:rows.values()){
       var record=row.get(new Slot(root,List.of()));
       if(record==null)throw new Unresolved("NO_MATCH");
@@ -566,6 +621,7 @@ final class LotGraph {
         }
       }
       check(visited.equals(row.keySet()));
+      if(!inputs.isEmpty())bindInputs(row,inputs);
     }
     for(var field:missingLists){
       boolean reviewed=false;

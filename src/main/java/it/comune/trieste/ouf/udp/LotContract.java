@@ -17,19 +17,28 @@ final class LotContract {
       .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
   private final FrozenContractValidator validator;
-  private final JsonNode bundle, outcome, handoff;
+  private final JsonNode bundle, outcome, handoff, localBundle, localLeaf;
 
   LotContract(FrozenContractValidator validator) throws IOException {
+    this(validator,false);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  LotContract(FrozenContractValidator validator,
+      @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-local-key-enabled:false}") boolean enabled)
+      throws IOException {
     this.validator=validator;
-    var doc=schema("lot-outcome");
+    localBundle=enabled?schema("mapping-bundle.v1.csv-key-128.schema.json"):null;
+    localLeaf=enabled?expand(localBundle,localBundle.at("/$defs/include")):null;
+    var doc=schema("lot-outcome.v1.schema.json");
     outcome=expand(doc,doc);
     handoff=expand(doc,doc.at("/$defs/lotHandoff"));
-    var mapping=schema("mapping-bundle");
+    var mapping=schema("mapping-bundle.v1.schema.json");
     bundle=expand(mapping,mapping);
   }
 
   private static JsonNode schema(String name) throws IOException {
-    try(var in=LotContract.class.getResourceAsStream("/contracts/deferred/ouf."+name+".v1.schema.json")){
+    try(var in=LotContract.class.getResourceAsStream("/contracts/deferred/ouf."+name)){
       return JSON.readTree(Objects.requireNonNull(in));
     }
   }
@@ -125,8 +134,40 @@ final class LotContract {
     LotOccurrence.parse(p);
   }
 
+  // Check before projection, which intentionally erases the alternatives of ordinary leaves.
+  void verifyCsvModel(JsonNode model){
+    check(localLeaf!=null);
+    for(var leaf:model.at("/plan/leaves")){
+      if(CsvLocalKey.technical(leaf)){
+        try{validator.validateLocal(localLeaf,leaf);}
+        catch(FrozenContractValidator.ContractViolation invalid){throw new IllegalArgumentException(CsvLocalKey.INVALID);}
+      }else if("INCLUDE".equals(leaf.path("action").textValue())){
+        CsvLocalKey.require(leaf.at("/target/propertyIri").isTextual(),CsvLocalKey.INVALID);
+      }
+      for(var alternative:leaf.path("alternatives"))
+        CsvLocalKey.require(!CsvLocalKey.technical(alternative),CsvLocalKey.INVALID);
+    }
+    CsvLocalKey.model(model);
+  }
+
+  void verifyStoredMapping(JsonNode b){
+    var pins=JSON.createObjectNode();
+    pins.set("scope",b.path("scope"));
+    pins.set("bundleHash",b.path("bundleHash"));
+    pins.set("revision",b.at("/model/revision"));
+    binding(b,pins);
+  }
+
   void binding(JsonNode b,JsonNode lot){
-    validator.validateLocal(bundle,b);
+    boolean local=localBundle!=null && CsvLocalKey.present(b);
+    if(local){
+      try{validator.validateDocument(localBundle,b);}
+      catch(FrozenContractValidator.ContractViolation invalid){throw new IllegalArgumentException(CsvLocalKey.INVALID);}
+      CsvLocalKey.require("ouf.row-model.v2".equals(b.at("/model/contract").textValue())
+          && "CSV".equals(b.at("/source/mode").textValue())
+          && "table:0".equals(b.at("/source/unitProfileRef/unitRef").textValue()),CsvLocalKey.INVALID);
+      CsvLocalKey.usage(b,b.get("include"));
+    }else validator.validateLocal(bundle,b);
     check(unsigned(b,"bundleHash").equals(str(b,"bundleHash")) && b.get("bundleHash").equals(lot.get("bundleHash"))
         && b.get("scope").equals(lot.get("scope")) && b.at("/model/revision").equals(lot.get("revision"))
         && b.at("/model/approval/basisHash").equals(b.at("/model/binding/basisHash")));
@@ -176,7 +217,7 @@ final class LotContract {
         var leaf=fields.get(k.asText());
         check(leaf!=null);
         if(!schema)check("record".equals(leaf.at("/target/node").asText())
-            && "IDENTITY".equals(leaf.at("/target/role").asText()));
+            && ("IDENTITY".equals(leaf.at("/target/role").asText()) || local && CsvLocalKey.technical(leaf)));
       }
       for(var condition:g.path("when"))check(fields.containsKey(str(condition,"field")));
     }

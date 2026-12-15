@@ -25,9 +25,12 @@ class CsvColumnAccessTest {
 
   static void swap(JsonNode publication){
     var policies=publication.get("dataAccessPolicies");
-    ((ObjectNode)policies.get(0)).put("label","OPEN");
-    ((ObjectNode)policies.get(1)).put("label","RESTRICTED");
-    assertThat(index(policies,"label").keySet()).containsExactlyInAnyOrder("OPEN","RESTRICTED");
+    var before=CsvColumnAccess.handoffLabels(policies);
+    assertThat(policies.size()).isEqualTo(3);
+    assertThat(policies.get(1).get("label")).isNotEqualTo(policies.get(2).get("label"));
+    ((ObjectNode)policies.get(1)).put("label","OPEN");
+    ((ObjectNode)policies.get(2)).put("label","RESTRICTED");
+    assertThat(CsvColumnAccess.handoffLabels(policies)).isEqualTo(before);
   }
 
   @Test void contract129IncludesOnlyApprovedProperties() throws Exception {
@@ -39,13 +42,18 @@ class CsvColumnAccessTest {
     }
   }
 
-  @Test void policySwapCannotPassTheSharedLivePublicationCheck(){
+  @Test void policySwapCannotPassTheSharedLivePublicationCheck() throws Exception {
+    csv=new CsvLotFixture(runtime,"partition",false,Set.of("collaudo"));
+    LotCompatibility.verifyCandidate(csv.candidate,runtime.contract);
     var profiles=runtime.owner.lotPublication(csv.mapping);
     LotCompatibility.nativePins(csv.mapping,profiles);
     var pub=csv.candidate.get("publication");
     swap(pub);
-    assertThatThrownBy(()->LotCompatibility.nativePins(csv.mapping,new PublishedRuntimeConfiguration.Profiles(
-        LotIntake.map(pub),null,profiles.materialization(),null))).hasMessage("UDP_LOT_INVALID");
+    var bad=new PublishedRuntimeConfiguration.Profiles(LotIntake.map(pub),null,profiles.materialization(),null);
+    LotCompatibility.installPins(csv.mapping,profiles,hash(profiles.bundle()));
+    Assertions.assertAll(
+        ()->assertThatThrownBy(()->LotCompatibility.installPins(csv.mapping,bad,hash(bad.bundle()))).hasMessage("UDP_LOT_INVALID"),
+        ()->assertThatThrownBy(()->LotCompatibility.nativePins(csv.mapping,bad)).hasMessage("UDP_LOT_INVALID"));
   }
 
   @Test void duplicateMissingOrAdditionalPolicyAndMaterializationAreInvalid(){
@@ -70,8 +78,22 @@ class CsvColumnAccessTest {
     }
   }
 
+  @Test void excludedCannotBeOpenedEvenWithAConsistentReason(){
+    var model=csv.candidate.at("/evidence/model");
+    var excluded=(ObjectNode)model.at("/plan/leaves/2");
+    assertThat(str(excluded,"action")).isEqualTo("EXCLUDE");
+    CsvLotFixture.classify(excluded,true);
+    assertThatThrownBy(()->CsvColumnAccess.verifyPlan(csv.mapping,model)).hasMessage("UDP_LOT_INVALID");
+  }
+
+  @Test void includedRequiresConsistentReason(){
+    var model=csv.candidate.at("/evidence/model");
+    ((ObjectNode)model.at("/plan/leaves/1")).put("accessReason","Riservata per difetto.");
+    assertThatThrownBy(()->CsvColumnAccess.verifyPlan(csv.mapping,model)).hasMessage("UDP_LOT_INVALID");
+  }
+
   @Test void excludedAndDerivedCannotBypassThePolicy(){
-    for(String label:List.of("ANONYMOUS","PERSONAL","SENSITIVE","OPEN")){
+    for(String label:List.of("ANONYMOUS","PERSONAL","SENSITIVE")){
       var model=csv.candidate.at("/evidence/model").deepCopy();
       ((ObjectNode)model.at("/plan/leaves/2")).put("dataAccessLabel",label);
       assertThatThrownBy(()->LotCompatibility.projection(csv.mapping,model)).hasMessage("UDP_LOT_INVALID");
@@ -80,13 +102,17 @@ class CsvColumnAccessTest {
     assertThatThrownBy(()->LotCompatibility.plan(csv.mapping)).hasMessage("UDP_LOT_INVALID");
   }
 
-  @Test void labelsAreOrderedAndRawIsRestrictedEvenWhenEverythingIsOpen() throws Exception {
+  private void prepare() throws Exception {
     runtime.lake=mock(LakeLifecycleService.class);
     var raw=mock(LakeCatalogRepository.LakeObject.class);
     when(raw.id()).thenAnswer(call->UUID.randomUUID());
     when(runtime.lake.store(any(),anyString(),anyString(),anyString(),eq("RAW"),eq("application/json"),
         eq("AUDIT"),eq("RESTRICTED"),any(),anyString())).thenReturn(raw);
     csv.prepare(1,null);
+  }
+
+  @Test void labelsAreOrderedAndRawIsRestrictedEvenWhenEverythingIsOpen() throws Exception {
+    prepare();
     var contributions=new ArrayList<LotGraph.Contribution>();
     for(int i=0;i<csv.rows.size();i++)contributions.add(new LotGraph.Contribution(UUID.randomUUID(),
         csv.deliveries.get(i).get("payload"),csv.rows.get(i)));
@@ -120,7 +146,7 @@ class CsvColumnAccessTest {
     assertThatThrownBy(()->LotCompatibility.plan(csv.mapping)).hasMessage("UDP_LOT_INVALID");
   }
 
-  private static JdbcClient database(){
+  static JdbcClient database(){
     var db=mock(JdbcClient.class);
     var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
     when(db.sql(anyString())).thenReturn(sql);
@@ -130,9 +156,80 @@ class CsvColumnAccessTest {
     return db;
   }
 
-  private static Map<String,Object> row(ObjectNode body){
+  static Map<String,Object> row(ObjectNode body){
     return new HashMap<>(Map.of("visible_hash","h","_policy_source","s","_policy_job","j","lot_body",body.toString(),
         "canonical_type","module","urban_object_id",UUID.randomUUID(),"current_revision_id",UUID.randomUUID(),"revision",1));
+  }
+
+  @Test void denyOnRootRevisionAlsoHidesChildJoin() throws Exception {
+    csv=new CsvLotFixture(runtime,"partition",false,Set.of());
+    prepare();
+    var title=(ObjectNode)csv.mapping.at("/include/1");
+    ((ObjectNode)title.get("target")).put("node","child");
+    title.withArray("dependsOn").add("sigla");
+    var join=title.putObject("constructor").put("constructorId","TEXT_JOIN_V1");
+    join.putObject("params").put("separator"," ");
+    for(String field:List.of("sigla","titolo"))
+      join.withArray("inputs").addObject().put("role","part").put("fieldName",field).put("reader","IDENTITY");
+    csv.mapping.withArray("nodes").addObject().put("id","child").put("parent","record").putArray("path")
+        .addObject().put("propertyIri","urn:child").put("direction","FORWARD").putArray("key");
+    csv.mapping.withArray("projections").addObject().put("typeCode","CHILD").put("node","child").put("step",1)
+        .put("classIri","urn:Child").put("resolutionStrategy","SOURCE");
+    var items=new ArrayList<LotGraph.Contribution>();
+    for(int i=0;i<csv.rows.size();i++){
+      var root=(ObjectNode)csv.deliveries.get(i).get("payload");
+      var child=root.deepCopy().put("lineageId","child"+i).put("handoffId","child"+i);
+      ((ObjectNode)child.get("sourceIdentity")).put("typeCode","CHILD");
+      ((ObjectNode)child.get("lotOccurrence")).put("node","child").put("step",1);
+      var values=(ObjectNode)root.get("canonicalPayload");
+      child.putObject("canonicalPayload").put(TITLE,str(values,CODE)+" "+values.remove(TITLE).asText());
+      items.add(new LotGraph.Contribution(UUID.randomUUID(),root,csv.rows.get(i)));
+      items.add(new LotGraph.Contribution(UUID.randomUUID(),child,csv.rows.get(i)));
+    }
+    var graph=new LotGraph(csv.mapping,csv.outcome.put("handoffCount",items.size())).build(items);
+    var rows=new ArrayList<Map<String,Object>>();
+    for(var item:items){
+      ObjectNode body=(ObjectNode)graph.get("objects").get(item.urban().toString());
+      body.putObject("datatypes").put(CODE,"string").put(TITLE,"string");
+      body.set("columnAccess",CsvColumnAccess.classification(csv.mapping));
+      var row=row(body);
+      row.put("urban_object_id",item.urban());
+      row.put("canonical_type",str(body,"classIri"));
+      if(item.type().equals(csv.type))row.put("current_revision_id",UUID.fromString(str(body,"revisionId")));
+      rows.add(row);
+    }
+    var root=rows.getFirst();
+    var child=rows.get(1);
+    var serving=new LotServing(database());
+    var now=Instant.parse("2026-01-01T10:00:00Z");
+    String cap="urban.object.read";
+    var human=PrincipalContext.ActorType.HUMAN;
+    var principal=new PrincipalContext("reader","tenant",human,null,"decision","issuer","audience",Set.of(cap));
+    var descriptor=new CapabilityDescriptor(cap,"QUERY",cap,Set.of(human));
+    var allow=new GrantConstraints("ALLOW",null,"object",null,Map.of(),Set.of("RESTRICTED"),Set.of(),null,Set.of(),null);
+    var deny=new GrantConstraints("DENY",null,"object",root.get("urban_object_id").toString(),
+        Map.of("canonicalType",root.get("canonical_type").toString(),"propertyIri",CODE,
+            "revisionRef",root.get("current_revision_id").toString()),Set.of("RESTRICTED"),Set.of(),null,Set.of(),null);
+    var grants=new ArrayList<Grant>();
+    for(var constraint:List.of(allow,deny)){
+      grants.add(new Grant("g"+grants.size(),cap,"tenant","reader",null,null,now.minusSeconds(1),now.plusSeconds(60),constraint));
+      var bundle=new PolicyBundle("test",1,now,List.of(descriptor),List.copyOf(grants));
+      var owner=mock(OwnerAuthorization.class);
+      when(owner.decide(eq(cap),any())).thenAnswer(call->AuthorizationPolicy.evaluate(bundle,principal,call.getArgument(1),cap,"QUERY",now));
+      var auth=new ServingAuthorizationContext("HUMAN","reader","tenant",Set.of(cap),Set.of(),"d","r",owner);
+      if(constraint==allow){
+        assertThat(serving.project(child,cap,auth).get("properties")).isEqualTo(Map.of(TITLE,"M01 Luce"));
+        var unproven=new HashMap<>(child);
+        var stored=(ObjectNode)read(child.get("lot_body").toString());
+        stored.remove("inputRefs");
+        unproven.put("lot_body",stored.toString());
+        assertThat(serving.project(unproven,cap,auth)).isNull();
+      }else{
+        assertThat(serving.project(root,cap,auth)).isNull();
+        assertThat(serving.project(rows.get(3),cap,auth)).isNotNull();
+        assertThat(serving.project(child,cap,auth)).isNull();
+      }
+    }
   }
 
   @Test void explicitGrantIsScopedToInputAndRevisionAndCannotOverrideDeny(){
@@ -144,6 +241,9 @@ class CsvColumnAccessTest {
     ((ObjectNode)csv.mapping.at("/include/0")).withArray("dependsOn").add("titolo");
     body.set("columnAccess",CsvColumnAccess.classification(csv.mapping));
     var row=row(body);
+    body.putObject("inputRefs").putObject(TITLE).put("objectId",row.get("urban_object_id").toString())
+        .put("canonicalType","module").put("revisionId",row.get("current_revision_id").toString());
+    row.put("lot_body",body.toString());
     var now=Instant.parse("2026-01-01T10:00:00Z");
     var principal=new PrincipalContext("reader","tenant",PrincipalContext.ActorType.HUMAN,
         null,"decision","issuer","audience",Set.of(cap));
