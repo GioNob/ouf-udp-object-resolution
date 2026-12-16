@@ -197,7 +197,8 @@ public class RuntimeIntakeAuthorization {
       boolean bound=ownerBound(request);
       String client=owner.principal().servicePrincipalId(),type="ingestion-intake";
       // The owners' CSV calls carry the closed rule published by Onboarding. Ingestion keeps its own grants.
-      if(bound && !ingestionWorkload.equals(client)){
+      boolean rule=bound && !ingestionWorkload.equals(client);
+      if(rule){
         if(source==null || source.isBlank())throw new SecurityException();
         requireExecutionRule(request,client,capability);
         type="source";
@@ -205,6 +206,8 @@ public class RuntimeIntakeAuthorization {
         scope.put("sourceState","APPROVED");
       }
       owner.require(capability,new ResourceContext(type,source,tenant,null,scope));
+      // Valid before and after: the approved member covers the instant of the decision too.
+      if(rule)requireExecutionRule(request,client,capability);
       if(bound)currentIdentity(request,owner);
       return tenant;
     }catch(SecurityException failure){throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");}
