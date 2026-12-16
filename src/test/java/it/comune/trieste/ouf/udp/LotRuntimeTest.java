@@ -797,9 +797,13 @@ class LotRuntimeTest {
     db.sql("update ouf_udp.lot_candidate set due=clock_timestamp(),deadline=deadline-interval '4 hours'").update();
     var newClaim=worker.claim();
     assertThat(newClaim.attempt()).isEqualTo(2);
-    db.sql("update ouf_udp.lot_candidate set deadline=clock_timestamp()-interval '1 second'").update();
     assertThat(worker.claim()).isNull();
-    assertThat(db.sql("select reason from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("EXHAUSTED");
+    db.sql("update ouf_udp.lot_candidate set due=clock_timestamp(),deadline=clock_timestamp()-interval '30 hours'").update();
+    var late=worker.claim();
+    assertThat(late.attempt()).isEqualTo(3);
+    reset(owner);
+    assertThatThrownBy(()->worker.prepare(newClaim)).isInstanceOf(RuntimeException.class);
+    assertThat(current()).isZero();
   }
 
   @Test void revokedBetweenPreparationAndCommit(){
@@ -824,7 +828,7 @@ class LotRuntimeTest {
     assertThat(current()).isZero();
   }
 
-  @Test void finiteBudgetAndSourceMismatch(){
+  @Test void attemptLimitOnlyReportsAndSourceMismatchIsDenied(){
     var other=event.deepCopy();
     ((ObjectNode)other.at("/lot/scope")).put("sourceId","unauthorized");
     other.put("outcomeHash",unsigned(other,"outcomeHash"));
@@ -834,7 +838,12 @@ class LotRuntimeTest {
     when(owner.lotPublication(BUNDLE)).thenThrow(PublicationAccessFailure.network());
     worker.tick();
     assertThat(accept(event,false).duplicate()).isTrue();
-    assertThat(db.sql("select reason from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("EXHAUSTED");
+    assertThat(db.sql("""
+        select c.state='READY' and c.reason='PUBLICATION_UNAVAILABLE' and c.retry_since is not null
+          and c.due between clock_timestamp()+interval '14 minutes' and clock_timestamp()+interval '18 minutes'
+          and i.reason=c.reason and i.resolved_at is null
+        from ouf_udp.lot_candidate c join ouf_udp.lot_issue i on i.candidate_id=c.id
+        """).query(Boolean.class).single()).isTrue();
     assertThat(current()).isZero();
   }
 
@@ -872,8 +881,8 @@ class LotRuntimeTest {
     stage();
     var stale=worker.claim();
     var prepared=worker.prepare(stale);
-    db.sql("update ouf_udp.lot_candidate set deadline=clock_timestamp()-interval '1 second'").update();
-    assertThat(worker.claim()).isNull();
+    // Only earlier versions write this state. The person may still act before the worker does.
+    db.sql("update ouf_udp.lot_candidate set state='HELD',reason='EXHAUSTED',fence=fence+1").update();
     var recovery=new LotRecovery(db,tx,mock(HumanReviewBrowserGuard.class));
     var human=new TrustedHumanContext("HUMAN","reviewer",TENANT,Set.of(MaterializationRecoveryService.CAPABILITY),
         "synthetic:decision","synthetic:request");
@@ -912,5 +921,286 @@ class LotRuntimeTest {
     assertThat(resumed.attempt()).isEqualTo(2);
     assertThat(resumed.fence()).isGreaterThan(first.fence());
     assertThat(worker.claim()).isNull();
+  }
+
+  // Simulated passage of time: only the schedule of the durable row moves.
+  private void due(){
+    db.sql("update ouf_udp.lot_candidate set due=clock_timestamp()-interval '1 second',retry_after=null where state='READY'").update();
+    db.sql("update ouf_udp.lot_install_job set due=clock_timestamp()-interval '1 second' where state='READY'").update();
+  }
+  private void restart(){
+    var head=worker.head;
+    worker=new LotPromotion(db,tx,contract,owner,nativeIntake,materializer);
+    worker.head=head;
+    gate=new LotCompatibility(authorization,contract,owner,db,tx);
+    gate.head=head;
+  }
+  private String state(String id){
+    return db.sql("select state||coalesce(' '||reason,'') from ouf_udp.lot_candidate where id=:id").param("id",id)
+        .query(String.class).single();
+  }
+  private String state(){return state(LotIntake.Scope.of(event.get("lot")).id());}
+  private long count(String table){return db.sql("select count(*) from ouf_udp."+table).query(Long.class).single();}
+  private void assertPromotedOnce(){
+    assertThat(state()).isEqualTo("PROMOTED");
+    assertThat(current()).isOne();
+    assertThat(count("lot_generation")).isOne();
+    assertThat(count("lot_final")).isEqualTo(messages.size());
+    worker.tick();
+    assertThat(count("lot_generation")).isOne();
+  }
+
+  // Every insert of the matching generation or profile fails inside PostgreSQL with this SQLSTATE.
+  private void fail(String table,String column,String value,String sqlState){
+    repair(table);
+    db.sql("""
+        create function ouf_udp.fixture_failure() returns trigger language plpgsql as $$
+        begin raise exception 'fixture' using errcode='%s'; end $$
+        """.formatted(sqlState)).update();
+    db.sql("create trigger fixture_failure before insert on ouf_udp.%s for each row when (new.%s='%s') execute function ouf_udp.fixture_failure()"
+        .formatted(table,column,value)).update();
+  }
+  private void repair(String table){
+    db.sql("drop trigger if exists fixture_failure on ouf_udp."+table).update();
+    db.sql("drop function if exists ouf_udp.fixture_failure()").update();
+  }
+
+  @Test void defectiveLotDoesNotStopAHealthyOne(){
+    stage();
+    String defective=LotIntake.Scope.of(event.get("lot")).id();
+    var other=event.deepCopy();
+    ((ObjectNode)other.get("lot")).put("partitionKey","healthy").put("lotId",UUID.randomUUID().toString())
+        .put("ingestionRunId",UUID.randomUUID().toString());
+    for(var delivery:deliveries(other))accept(delivery,true);
+    accept(other,false);
+    String healthy=LotIntake.Scope.of(other.get("lot")).id();
+    assertThat(state(healthy)).isEqualTo("READY");
+    fail("lot_generation","candidate_id",defective,"23514");
+    try{
+      for(int i=0;i<3;i++)worker.tick();
+      assertThat(state(healthy)).isEqualTo("PROMOTED");
+      assertThat(state(defective)).startsWith("HELD");
+      assertThat(count("lot_generation")).isOne();
+      int attempts=db.sql("select attempts from ouf_udp.lot_candidate where id=:id").param("id",defective).query(Integer.class).single();
+      restart();
+      worker.tick();
+      assertThat(db.sql("select attempts from ouf_udp.lot_candidate where id=:id").param("id",defective)
+          .query(Integer.class).single()).isEqualTo(attempts);
+    }finally{repair("lot_generation");}
+  }
+
+  static java.util.stream.Stream<RuntimeException> temporaryCauses(){
+    var now=java.time.Instant.now();
+    return java.util.stream.Stream.of(PublicationAccessFailure.status(401,null,now),PublicationAccessFailure.status(403,null,now),
+        PublicationAccessFailure.status(404,null,now),PublicationAccessFailure.status(500,null,now),
+        PublicationAccessFailure.credential(),PublicationAccessFailure.invalid(),PublicationAccessFailure.network(),
+        new ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE),LotHead.denied(),
+        new IllegalArgumentException("UDP_SEMANTIC_REGISTRY_VERSION_UNSTABLE"),
+        software.amazon.awssdk.core.exception.SdkClientException.create("fixture"),
+        new org.springframework.jdbc.BadSqlGrammarException("read","select",new java.sql.SQLException("fixture","42P01")),
+        new org.springframework.dao.PermissionDeniedDataAccessException("read",new java.sql.SQLException("fixture","42501")));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.MethodSource("temporaryCauses")
+  void promotionResumesAloneAfterATemporaryCause(RuntimeException cause){
+    stage();
+    var healthy=owner.lotPublication(BUNDLE);
+    doThrow(cause).when(owner).lotPublication(BUNDLE);
+    worker.tick();
+    assertThat(state()).startsWith("READY").doesNotContain("fixture");
+    assertThat(current()).isZero();
+    assertThat(count("lot_final")).isZero();
+    restart();
+    assertThat(worker.claim()).isNull();
+    due();
+    doReturn(healthy).when(owner).lotPublication(BUNDLE);
+    worker.tick();
+    assertPromotedOnce();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.MethodSource("temporaryCauses")
+  void installationResumesAloneAfterATemporaryCause(RuntimeException cause) throws Exception {
+    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+    var healthy=owner.lotPublication(BUNDLE);
+    doThrow(cause).when(owner).lotPublication(BUNDLE);
+    for(int i=0;i<130;i++){
+      gate.installNext();
+      due();
+    }
+    assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("READY");
+    assertThat(count("lot_installation")).isZero();
+    restart();
+    doReturn(healthy).when(owner).lotPublication(BUNDLE);
+    gate.installNext();
+    gate.installNext();
+    assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("INSTALLED");
+    assertThat(count("lot_installation")).isOne();
+  }
+
+  @Test void outageLongerThanADayDoesNotCloseTheLot(){
+    stage();
+    var healthy=owner.lotPublication(BUNDLE);
+    doThrow(PublicationAccessFailure.status(401,null,java.time.Instant.now())).when(owner).lotPublication(BUNDLE);
+    db.sql("update ouf_udp.lot_candidate set deadline=clock_timestamp()-interval '30 hours'").update();
+    for(int i=0;i<200;i++){
+      worker.tick();
+      due();
+      if(i%50==0)restart();
+    }
+    assertThat(state()).startsWith("READY");
+    assertThat(current()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_issue where resolved_at is null").query(Long.class).single()).isOne();
+    doReturn(healthy).when(owner).lotPublication(BUNDLE);
+    worker.tick();
+    assertPromotedOnce();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_issue where resolved_at is null").query(Long.class).single()).isZero();
+  }
+
+  @Test void deliveriesArrivingAfterADayStillPromote(){
+    accept(event,false);
+    db.sql("update ouf_udp.lot_candidate set deadline=clock_timestamp()-interval '1 hour'").update();
+    worker.tick();
+    worker.tick();
+    assertThat(state()).isEqualTo("WAITING DELIVERIES_OVERDUE");
+    assertThat(db.sql("select reason from ouf_udp.lot_issue").query(String.class).single()).isEqualTo("DELIVERIES_OVERDUE");
+    for(var message:messages)accept(message,true);
+    worker.tick();
+    assertPromotedOnce();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings={"EXHAUSTED",
+      "UDP_LOT_PROOF_FAILED","UDP_PUBLICATION_ACCESS_DENIED","UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",
+      "UDP_PUBLICATION_RESPONSE_INVALID","UDP_PUBLICATION_REFERENCE_NOT_FOUND","UDP_PUBLICATION_HTTP_PERMANENT"})
+  void rowsHeldByTheEarlierVersionResume(String reason){
+    stage();
+    var late=worker.claim();
+    var prepared=worker.prepare(late);
+    LotIntake.hold(db,late.scope().id(),reason);
+    db.sql("update ouf_udp.lot_candidate set attempts=128,deadline=clock_timestamp()-interval '3 days'").update();
+    assertThat(current()).isZero();
+    var next=worker.claim();
+    tx.executeWithoutResult(status->worker.publish(late,prepared));
+    assertThat(current()).isZero();
+    assertThat(next.fence()).isGreaterThan(late.fence());
+    due();
+    worker.tick();
+    assertPromotedOnce();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings={"CONFLICT","BLOCKED",
+      "CAPACITY","DRAINING","STALE_BASE","RETIRED_OR_REVOKED","REVOKED","MULTIPLE_MATCHES","UDP_LOT_INVALID","UDP_LOT_DATA_REJECTED"})
+  void definitiveReasonsStayClosed(String reason){
+    stage();
+    LotIntake.hold(db,LotIntake.Scope.of(event.get("lot")).id(),reason);
+    worker.tick();
+    worker.tick();
+    assertThat(state()).isEqualTo("HELD "+reason);
+    assertThat(current()).isZero();
+    verifyNoInteractions(owner);
+  }
+
+  @Test void ambiguousOldReasonIsVerifiedOnceWhenTheDataIsReallyInvalid(){
+    stage();
+    var changed=new PublishedRuntimeConfiguration.Profiles(Map.of("dataAccessPolicies",List.of()),null,
+        owner.lotPublication(BUNDLE).materialization(),null);
+    doReturn(changed).when(owner).lotPublication(BUNDLE);
+    LotIntake.hold(db,LotIntake.Scope.of(event.get("lot")).id(),"UDP_LOT_PROOF_FAILED");
+    for(int i=0;i<3;i++)worker.tick();
+    assertThat(state()).startsWith("HELD").isNotEqualTo("HELD UDP_LOT_PROOF_FAILED");
+    assertThat(db.sql("select attempts from ouf_udp.lot_candidate").query(Integer.class).single()).isOne();
+    assertThat(current()).isZero();
+  }
+
+  @Test void explicitRevocationClosesOpenAndHeldLotsForever(){
+    stage();
+    doThrow(PublicationAccessFailure.status(403,null,java.time.Instant.now())).when(owner).lotPublication(BUNDLE);
+    worker.tick();
+    authority("ONBOARDING",2,true);
+    worker.tick();
+    assertThat(state()).isEqualTo("HELD REVOKED");
+    assertThat(deliver("onboarding","decisions",grant("ONBOARDING",3,false,"")).getStatusCode().value()).isEqualTo(409);
+    for(String reason:List.of("EXHAUSTED","UDP_PUBLICATION_ACCESS_DENIED")){
+      db.sql("update ouf_udp.lot_candidate set reason=:r").param("r",reason).update();
+      restart();
+      worker.tick();
+      assertThat(state()).isEqualTo("HELD "+reason);
+    }
+    assertThat(current()).isZero();
+  }
+
+  @Test void missingPermissionHasNoEffectUntilItReturns(){
+    stage();
+    db.sql("alter table ouf_udp.lot_authority_event disable trigger lot_authority_immutable").update();
+    try{
+      db.sql("update ouf_udp.lot_authority_event set fresh_until=clock_timestamp()-interval '1 second' where producer='ONBOARDING'").update();
+    }finally{db.sql("alter table ouf_udp.lot_authority_event enable trigger lot_authority_immutable").update();}
+    db.sql("update ouf_udp.lot_candidate set deadline=clock_timestamp()-interval '1 hour'").update();
+    for(int i=0;i<3;i++)worker.tick();
+    assertThat(state()).isEqualTo("READY");
+    assertThat(current()).isZero();
+    verifyNoInteractions(owner);
+    authority("ONBOARDING",2,false);
+    worker.tick();
+    assertPromotedOnce();
+  }
+
+  @Test void humanDiscardIsNeverResumedOrPublished(){
+    stage();
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    LotIntake.hold(db,claim.scope().id(),"EXHAUSTED");
+    var p=messages.getFirst().get("payload");
+    var discard=occurrence(p,"TERMINAL_DISCARD","api-page:"+str(p,"ingestionRunId")+"/1/0");
+    org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",true);
+    try{
+      report(discard);
+      approve(discard);
+    }finally{org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",false);}
+    worker.tick();
+    assertThat(state()).isEqualTo("HELD EXHAUSTED");
+    // Even if the row had been reopened while the person was approving.
+    db.sql("update ouf_udp.lot_candidate set state='READY',fence=:f,due=clock_timestamp()+interval '5 minutes'")
+        .param("f",claim.fence()).update();
+    tx.executeWithoutResult(status->worker.publish(claim,prepared));
+    assertThat(state()).isEqualTo("HELD RETIRED_OR_REVOKED");
+    assertThat(current()).isZero();
+  }
+
+  @Test void lostCommitAnswerDoesNotPublishTwice(){
+    stage();
+    var lossy=new TransactionTemplate(Objects.requireNonNull(tx.getTransactionManager())){
+      @Override public <T> T execute(org.springframework.transaction.support.TransactionCallback<T> action){
+        super.execute(action);
+        throw new org.springframework.dao.DataAccessResourceFailureException("commit",new java.sql.SQLException("fixture","08006"));
+      }
+    };
+    worker=new LotPromotion(db,lossy,contract,owner,nativeIntake,materializer);
+    worker.tick();
+    assertPromotedOnce();
+  }
+
+  @Test void installationsHeldByTheEarlierVersionResumeOnlyWithinTheirProof() throws Exception {
+    for(String reason:List.of("INVALID","EXHAUSTED","UDP_PUBLICATION_ACCESS_DENIED")){
+      setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+      db.sql("update ouf_udp.lot_install_job set state='HELD',attempts=128,reason=:r").param("r",reason).update();
+      gate.installNext();
+      assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).as(reason).isEqualTo("INSTALLED");
+    }
+    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+    db.sql("alter table ouf_udp.lot_attestation disable trigger lot_attestation_immutable").update();
+    try{
+      db.sql("update ouf_udp.lot_attestation set expires_at=clock_timestamp()-interval '1 second'").update();
+    }finally{db.sql("alter table ouf_udp.lot_attestation enable trigger lot_attestation_immutable").update();}
+    gate.installNext();
+    gate.installNext();
+    assertThat(db.sql("select state||' '||reason from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("HELD EXHAUSTED");
+    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+    authority("AUTHORIZATION",2,true);
+    gate.installNext();
+    assertThat(db.sql("select state||' '||reason from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("HELD REVOKED");
+    db.sql("update ouf_udp.lot_install_job set reason='INVALID'").update();
+    gate.installNext();
+    assertThat(db.sql("select state||' '||reason from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("HELD INVALID");
+    assertThat(count("lot_installation")).isZero();
   }
 }

@@ -173,7 +173,9 @@ class CsvLocalKeyTest {
     gate.installNext();
     verify(gate.ownerClient).candidate(b.get("scope"),digest,evidence);
     verifyNoInteractions(publications);
-    verify(sql).param("retry",false);
+    // No installation without the owner. The request stays open in case the permission returns.
+    verify(sql).param("reason","UDP_PUBLICATION_ACCESS_DENIED");
+    verify(sql).param("retry",true);
   }
 
   @Test void exactCopies() throws Exception {

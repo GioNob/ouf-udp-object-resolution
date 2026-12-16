@@ -33,6 +33,31 @@ final class LotDatabaseFailure {
     return false;
   }
 
+  // The database answered about this data: wrong value, violated constraint, size limit or our own
+  // trigger. Configuration, permissions, schema and outages say nothing about it.
+  static boolean rejectedData(Throwable error) {
+    var pending = new java.util.ArrayDeque<Throwable>();
+    var seen = java.util.Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+    if (error != null) pending.add(error);
+    boolean noDiagnosis = true, unusable = false;
+    while (!pending.isEmpty() && seen.size() < MAX_CAUSES) {
+      var current = pending.remove();
+      if (!seen.add(current)) continue;
+      if (current instanceof SQLException sql) {
+        String state = sql.getSQLState();
+        if (state != null && state.length() == 5) {
+          noDiagnosis = false;
+          if (java.util.Set.of("21", "22", "23", "44", "54", "P0").contains(state.substring(0, 2))) return true;
+        }
+        if (sql.getNextException() != null) pending.add(sql.getNextException());
+      }
+      unusable |= current instanceof DataIntegrityViolationException || current instanceof IncorrectResultSizeDataAccessException
+          || current instanceof TypeMismatchDataAccessException || current instanceof InvalidDataAccessApiUsageException;
+      if (current.getCause() != null) pending.add(current.getCause());
+    }
+    return noDiagnosis && unusable;
+  }
+
   static boolean transientDatabase(Throwable error) {
     return inspect(error, new IdentityHashMap<>()) == Fact.OUTAGE;
   }

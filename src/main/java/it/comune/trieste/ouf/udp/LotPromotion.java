@@ -5,16 +5,20 @@ import static it.comune.trieste.ouf.udp.LotIntake.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.time.*;
 import java.util.*;
-import java.util.concurrent.ThreadLocalRandom;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 
 @Component
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotPromotion {
+  private static final Logger LOG=LoggerFactory.getLogger(LotPromotion.class);
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
   private final JdbcClient db;
@@ -23,7 +27,7 @@ final class LotPromotion {
   private final PublishedRuntimeConfiguration publications;
   private final HandoffIntakeService intake;
   private final CanonicalMaterializer types;
-  private final LotWorkerCycle worker=new LotWorkerCycle(LotPromotion.class);
+  final LotWorkerCycle worker=new LotWorkerCycle(LotPromotion.class);
 
   LotPromotion(JdbcClient db,TransactionTemplate tx,LotContract contract,PublishedRuntimeConfiguration publications,
                HandoffIntakeService intake,CanonicalMaterializer types){
@@ -50,29 +54,35 @@ final class LotPromotion {
     try{
       var prepared=prepare(claim);
       tx.executeWithoutResult(status->publish(claim,prepared));
-    }catch(PublicationAccessFailure failure){
-      if(failure.retryable())pause(claim,failure);
-      else stop(claim,failure.getMessage());
     }catch(LotGraph.Unresolved relation){
       if("NO_MATCH".equals(relation.getMessage())){
         db.sql("""
-            update ouf_udp.lot_candidate set state='WAITING',reason='NO_MATCH',due=clock_timestamp()
+            update ouf_udp.lot_candidate set state='WAITING',reason='NO_MATCH',due=clock_timestamp(),retry_since=null
             where id=:id and state='READY' and fence=:f and due>clock_timestamp()
             """).param("id",claim.scope().id()).param("f",claim.fence()).update();
       }else stop(claim,relation.getMessage());
     }catch(RuntimeException failure){
-      if(worker.retryClaim(failure))pause(claim,failure);
-      else stop(claim,"UDP_LOT_PROOF_FAILED");
+      var verdict=LotRetry.of(failure);
+      if(verdict.temporary())pause(claim,failure,verdict.reason());
+      else stop(claim,verdict.reason());
     }
   }
 
   Claim claim(){
     db.sql("""
-        update ouf_udp.lot_candidate c set state='HELD',fence=fence+1,
-          reason=case when p.revoked or not p.enabled then 'REVOKED' else 'EXHAUSTED' end
+        update ouf_udp.lot_candidate c set state='HELD',fence=fence+1,reason='REVOKED'
         from ouf_udp.lot_profile p where p.bundle_ref=c.bundle_ref and c.state in ('WAITING','READY')
-          and (c.deadline<=clock_timestamp() or (c.attempts>=c.attempt_limit and c.due<=clock_timestamp())
-               or not p.enabled or p.revoked)
+          and (not p.enabled or p.revoked)
+        """).update();
+    resume();
+    // Deliveries may still arrive after 24 hours. Report the wait once and keep the lot open.
+    db.sql("""
+        with late as (
+          update ouf_udp.lot_candidate set reason='DELIVERIES_OVERDUE',retry_since=coalesce(retry_since,deadline)
+          where state='WAITING' and reason is null and deadline<=clock_timestamp() returning id,reason
+        )
+        insert into ouf_udp.lot_issue(candidate_id,reason) select id,reason from late
+        on conflict(candidate_id) do update set reason=excluded.reason,resolved_at=null
         """).update();
     return db.sql("""
         with work as (
@@ -83,8 +93,7 @@ final class LotPromotion {
           left join ouf_udp.lot_availability v using(bundle_ref)
           join ouf_udp.lot_partition s on s.id=c.partition_id
           where (c.state='READY' or (c.state='WAITING' and c.reason='NO_MATCH' and v.generation>c.observed_generation))
-            and c.due<=clock_timestamp() and c.deadline>clock_timestamp()
-            and c.attempts<c.attempt_limit and p.enabled and not p.revoked
+            and c.due<=clock_timestamp() and p.enabled and not p.revoked
             and (c.lot->>'sequenceNo')::bigint<=s.seq+1
             and (:periodic or not exists(select from ouf_udp.lot_installation i
                 join ouf_udp.lot_attestation a using(attestation_ref)
@@ -101,6 +110,27 @@ final class LotPromotion {
           return new Claim(Scope.of(event.get("lot")),rs.getLong(1),rs.getInt(2),read(rs.getString(3)),event,rs.getBoolean(5));
         }).optional().orElse(null);
   }
+
+  // The new fence excludes a late worker of the previous session. Every check runs again from the
+  // start. A discard by a person, a conflict or a refused outcome stays closed.
+  private void resume(){
+    db.sql("""
+        update ouf_udp.lot_candidate c set fence=c.fence+1,attempts=0,reason=null,
+          state=case when c.accepted=(c.outcome->>'handoffCount')::int then 'READY' else 'WAITING' end,
+          due=greatest(clock_timestamp(),c.retry_after),
+          retry_since=coalesce(c.retry_since,(select opened_at from ouf_udp.lot_issue where candidate_id=c.id),clock_timestamp())
+        from ouf_udp.lot_profile p where p.bundle_ref=c.bundle_ref and p.enabled and not p.revoked
+          and c.state='HELD' and c.reason in (:reasons) and c.refused_hash is null
+          and not exists(select from ouf_udp.lot_conflict f where f.candidate_id=c.id)
+          and not """+DISCARDED.formatted("c.id")).param("reasons",LotRetry.RESUMABLE).update();
+  }
+
+  // A HUMAN approval counts even before its delivery as a conclusion.
+  private static final String DISCARDED="""
+      (exists(select from ouf_udp.lot_delivery x join ouf_udp.lot_human_approval u using(handoff_id)
+        join ouf_udp.governance_audit a on a.audit_id=u.decision_ref
+        where x.candidate_id=%s and a.action='TERMINAL_DISCARD' and a.outcome='APPROVED'))
+      """;
 
   Prepared prepare(Claim claim){
     var b=claim.bundle();
@@ -173,7 +203,7 @@ final class LotPromotion {
         if(runs.client.state(permission)!=CsvOwnerClient.State.CURRENT)permission=runs.promotion(event.get("lot"),permission);
         runs.client.checkCurrent(permission);
       }
-      var record=permission==null?intake.lotRaw(raw):S3LakeObjectStorageAdapter.ownerStorage(()->intake.lotRaw(raw));
+      var record=S3LakeObjectStorageAdapter.ownerStorage(()->intake.lotRaw(raw));
       var proof=LotOccurrence.verify(b,event.get("lot"),p,record,raw);
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,b,p,record,fileHash);
@@ -250,7 +280,7 @@ final class LotPromotion {
           from ouf_udp.lot_candidate c
           join ouf_udp.lot_partition s on s.id=c.partition_id join ouf_udp.lot_profile p using(bundle_ref)
         where c.id=:id and c.state='READY' and c.fence=:f and c.due>clock_timestamp()
-          and c.deadline>clock_timestamp() and p.enabled and not p.revoked
+          and p.enabled and not p.revoked
           and exists(select from ouf_udp.lot_authorized a where a.bundle_ref=c.bundle_ref)
           and p.bundle=cast(:b as jsonb) and c.outcome=cast(:e as jsonb)
         for update of c,s,p
@@ -266,7 +296,7 @@ final class LotPromotion {
       if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
       else{
         if(!head.enabled())return;
-        check(head.partitionKey.equals(str(event.get("lot"),"partitionKey")));
+        if(!head.partitionKey.equals(str(event.get("lot"),"partitionKey")))throw LotHead.denied();
         head.installed(key.tenant(),key.source(),key.ref(),null,null);
       }
       check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty()
@@ -296,7 +326,7 @@ final class LotPromotion {
             and d.payload->>'operation'='UPSERT')))
         or exists(select from ouf_udp.lot_delivery d join ouf_udp.lake_object l on l.lake_object_id=d.raw_id
             where d.candidate_id=:id and l.state not in ('VERIFIED','COMPACTED'))
-        """).param("p",key.partition()).param("seq",seq).param("id",key.id()).query(Boolean.class).single();
+        or """+DISCARDED.formatted(":id")).param("p",key.partition()).param("seq",seq).param("id",key.id()).query(Boolean.class).single();
     if(forbidden){hold(db,key.id(),"RETIRED_OR_REVOKED");return;}
     check(!db.sql("select exists(select from ouf_udp.api_source_block where tenant_id=:t and source_id=:s)")
         .param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
@@ -304,8 +334,9 @@ final class LotPromotion {
         select exists(select from ouf_udp.lot_current where partition_id=:p and visible_hash=:h)
         """).param("p",key.partition()).param("h",state.get("visible_hash")).query(Boolean.class).single()){
       // A deny caused by this very lot may be lifted only after rebuilding without the retired bindings.
-      check(db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
-          .param("p",key.partition()).param("n",seq).query(Boolean.class).single());
+      // Otherwise the base is not readable now, for example while its authority is being renewed.
+      if(!db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
+          .param("p",key.partition()).param("n",seq).query(Boolean.class).single())throw LotHead.denied();
     }
     if((periodic || csv) && state.get("visible_hash")!=null){
       String baseRef=db.sql("""
@@ -333,12 +364,13 @@ final class LotPromotion {
         check(document.path(field).isObject());
       check(document.path("edges").isArray() && document.path("inverse").isArray()
           && document.get("edges").size()==document.get("inverse").size());
-      if(!document.get("dependencies").isEmpty())check(db.sql("""
+      if(!document.get("dependencies").isEmpty() && !db.sql("""
           select not exists(select from jsonb_each_text(cast(:dependencies as jsonb)) d
             where not exists(select from ouf_udp.lot_current where visible_hash=d.value
               and tenant_id=:t and source_id=:s and jsonb_exists(document->'objects',d.key)))
           """).param("dependencies",document.get("dependencies").toString())
-          .param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
+          .param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single())
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_DEPENDENCY_CHANGED");
     }
     // Verify the exact serialization passed to PostgreSQL, including native decimal values.
     String serialized=prepared.document().toString();
@@ -382,13 +414,14 @@ final class LotPromotion {
     if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
     db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,denied=false where id=:p")
         .param("n",seq).param("h",visible).param("p",key.partition()).update();
-    check(db.sql("""
-        update ouf_udp.lot_candidate c set state='PROMOTED',reason=null where id=:id and fence=:f
+    // An authority that ends during this transaction rolls it back, without judging the lot.
+    if(db.sql("""
+        update ouf_udp.lot_candidate c set state='PROMOTED',reason=null,retry_since=null where id=:id and fence=:f
           and exists(select from ouf_udp.lot_authorized a where a.bundle_ref=c.bundle_ref)
-          and due>clock_timestamp() and deadline>clock_timestamp()
-        """).param("id",key.id()).param("f",claim.fence()).update()==1);
-    check(db.sql("select exists(select from ouf_udp.lot_current where visible_hash=:h)")
-        .param("h",visible).query(Boolean.class).single());
+          and due>clock_timestamp()
+        """).param("id",key.id()).param("f",claim.fence()).update()!=1
+        || !db.sql("select exists(select from ouf_udp.lot_current where visible_hash=:h)")
+            .param("h",visible).query(Boolean.class).single())throw LotHead.denied();
     db.sql("""
         insert into ouf_udp.lot_availability(bundle_ref,generation) values(:r,1)
         on conflict(bundle_ref) do update set generation=ouf_udp.lot_availability.generation+1
@@ -432,24 +465,24 @@ final class LotPromotion {
         .param("outcome",result.name()).param("urban",item.deleted()?null:item.urban().toString(),java.sql.Types.VARCHAR).update();
   }
 
-  static OffsetDateTime nextAttempt(int attempt,RuntimeException failure){
-    long base=new long[]{5,15,60,300,900}[Math.min(4,attempt-1)];
-    var after=Instant.now().plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
-    if(failure instanceof PublicationAccessFailure remote && remote.retryNotBefore()!=null
-        && after.isBefore(remote.retryNotBefore()))after=remote.retryNotBefore();
-    return after.atOffset(ZoneOffset.UTC);
-  }
-  private void pause(Claim claim,RuntimeException failure){
-    db.sql("""
-        update ouf_udp.lot_candidate set due=:due,retry_after=:due,
-          state=case when attempts>=attempt_limit or :due>=deadline then 'HELD' else 'READY' end,
-          reason=case when attempts>=attempt_limit or :due>=deadline then 'EXHAUSTED' else 'PUBLICATION_UNAVAILABLE' end
-        where id=:id and state='READY' and fence=:f and due>clock_timestamp()
-        """).param("due",nextAttempt(claim.attempt(),failure)).param("id",claim.scope().id()).param("f",claim.fence()).update();
+  // Past 24 hours or the old attempt limit the lot keeps retrying, with a durable open issue.
+  private void pause(Claim claim,RuntimeException failure,String reason){
+    int overdue=db.sql("""
+        with paused as (
+          update ouf_udp.lot_candidate set due=:due,retry_after=:due,reason=:reason,
+            retry_since=coalesce(retry_since,clock_timestamp())
+          where id=:id and state='READY' and fence=:f and due>clock_timestamp()
+          returning id,reason,attempts>=attempt_limit or deadline<=clock_timestamp() as overdue
+        )
+        insert into ouf_udp.lot_issue(candidate_id,reason) select id,reason from paused where overdue
+        on conflict(candidate_id) do update set reason=excluded.reason,resolved_at=null
+        """).param("due",LotRetry.next(claim.attempt(),failure)).param("reason",reason)
+        .param("id",claim.scope().id()).param("f",claim.fence()).update();
+    if(overdue==1)LOG.warn("UDP_LOT_RETRY_OVERDUE candidate={} reason={} attempt={}",claim.scope().id(),reason,claim.attempt());
   }
   private void stop(Claim claim,String reason){
     db.sql("""
-        update ouf_udp.lot_candidate set state='HELD',reason=:r where id=:id and state='READY'
+        update ouf_udp.lot_candidate set state='HELD',reason=:r,retry_since=null where id=:id and state='READY'
           and fence=:f and due>clock_timestamp()
         """).param("r",reason).param("id",claim.scope().id()).param("f",claim.fence()).update();
   }

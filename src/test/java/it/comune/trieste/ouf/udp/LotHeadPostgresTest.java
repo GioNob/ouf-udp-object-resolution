@@ -525,10 +525,9 @@ class LotHeadPostgresTest {
     fixture.worker.runs=fixture.intake.runs;
     assertThat(fixture.worker.claim()).isNull();
     db.sql("""
-        update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=null,deadline=clock_timestamp()-interval '1 second'
+        update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=null,state='HELD',reason='EXHAUSTED',fence=fence+1
         where id=:id
         """).param("id",id).update();
-    assertThat(fixture.worker.claim()).isNull();
     var recovery=new LotRecovery(db,tx,mock(HumanReviewBrowserGuard.class));
     var human=new TrustedHumanContext("HUMAN","reviewer",TENANT,Set.of(MaterializationRecoveryService.CAPABILITY),
         "synthetic:decision","synthetic:request");
@@ -728,7 +727,7 @@ class LotHeadPostgresTest {
     fixture.gate.installNext();
     verify(fixture.owner).csvPublication(csv.mapping);
     assertThat(db.sql("""
-        select state='HELD' and reason='INVALID' from ouf_udp.lot_install_job
+        select state='HELD' and reason='UDP_LOT_INVALID' from ouf_udp.lot_install_job
         join ouf_udp.lot_attestation using(attestation_ref) where bundle_ref=:r
         """).param("r",csv.ref).query(Boolean.class).single()).isTrue();
     assertThat(db.sql("select count(*) from ouf_udp.lot_installation where bundle_ref=:r")
@@ -1030,6 +1029,69 @@ class LotHeadPostgresTest {
     tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared));
     assertThat(current()).isZero();
     assertThatThrownBy(()->new LotServing(db).csvReceipt(csv.search,human())).isInstanceOf(ResponseStatusException.class);
+  }
+
+  @Test void ownerDenialIsRespectedAndTheLotResumesWhenThePermissionReturns() throws Exception {
+    var csv=ownerCsv();
+    completeOwner(csv);
+    var pub=db.sql("select event_id from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
+        .param("r",csv.ref).query(UUID.class).single();
+    for(int status:new int[]{401,403}){
+      doThrow(PublicationAccessFailure.status(status,null,Instant.now())).when(fixture.owner).ownerRead(eq("lot-runs"),any());
+      fixture.worker.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(fixture.owner));
+      fixture.worker.tick();
+      assertThat(db.sql("select state||' '||reason from ouf_udp.lot_candidate").query(String.class).single())
+          .isEqualTo("READY UDP_PUBLICATION_ACCESS_DENIED");
+      assertThat(current()).isZero();
+      db.sql("update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=null").update();
+    }
+    doAnswer(call->JSON.writeValueAsBytes(call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1")
+        .put("mode","CSV").put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+25000)
+        .put("publicationId",pub.toString()).put("lotId",str(csv.outcome.get("lot"),"lotId")).put("grantHash",hash("grant"))
+        .put("bundleRef",csv.ref))).when(fixture.owner).ownerRead(eq("lot-runs"),any());
+    fixture.worker.tick();
+    assertThat(new LotServing(db).csvReceipt(csv.search,human()).state()).isEqualTo("VISIBLE");
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
+  @Test void expiredCompatibilityProofStillPreventsPromotion() throws Exception {
+    var csv=ownerCsv();
+    completeOwner(csv);
+    db.sql("alter table ouf_udp.lot_attestation disable trigger lot_attestation_immutable").update();
+    try{
+      db.sql("update ouf_udp.lot_attestation set expires_at=clock_timestamp() where bundle_ref=:r").param("r",csv.ref).update();
+    }finally{db.sql("alter table ouf_udp.lot_attestation enable trigger lot_attestation_immutable").update();}
+    fixture.worker.tick();
+    assertThat(db.sql("select state||' '||reason from ouf_udp.lot_candidate").query(String.class).single())
+        .isEqualTo("READY UDP_LOT_AUTHORIZATION_UNAVAILABLE");
+    assertThat(current()).isZero();
+  }
+
+  @Test void defectiveInstallationDoesNotStopAHealthyOne() throws Exception {
+    configureOwner();
+    var practices=List.of(new CsvLotFixture(fixture,head.partitionKey),new CsvLotFixture(fixture,head.partitionKey));
+    for(var csv:practices){
+      csv.checkAndGrant();
+      var profile=fixture.owner.lotPublication(csv.mapping);
+      when(fixture.owner.csvPublication(csv.mapping)).thenReturn(profile);
+      csv.enqueue();
+    }
+    String state="select j.state from ouf_udp.lot_install_job j join ouf_udp.lot_attestation using(attestation_ref) where bundle_ref=:r";
+    String defective=practices.getFirst().ref;
+    db.sql("""
+        create function ouf_udp.fixture_failure() returns trigger language plpgsql as $$
+        begin raise exception 'fixture' using errcode='23514'; end $$
+        """).update();
+    db.sql("create trigger fixture_failure before insert on ouf_udp.lot_profile for each row when (new.bundle_ref='"+defective
+        +"') execute function ouf_udp.fixture_failure()").update();
+    try{
+      for(int i=0;i<3;i++)fixture.gate.installNext();
+      assertThat(db.sql(state).param("r",practices.getLast().ref).query(String.class).single()).isEqualTo("INSTALLED");
+      assertThat(db.sql(state).param("r",defective).query(String.class).single()).isEqualTo("HELD");
+    }finally{
+      db.sql("drop trigger fixture_failure on ouf_udp.lot_profile").update();
+      db.sql("drop function ouf_udp.fixture_failure()").update();
+    }
   }
 
   private static ServingAuthorizationContext human(){

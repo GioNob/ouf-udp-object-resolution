@@ -378,9 +378,9 @@ public class PublishedRuntimeConfiguration {
       throw PublicationAccessFailure.invalid();
     }
     if(csv || Boolean.TRUE.equals(lotTransport.get())){
-      var certs=response.sslSession().orElseThrow(()->csv?PublicationAccessFailure.invalid():invalid()).getLocalCertificates();
-      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw csv?PublicationAccessFailure.invalid():invalid();
-      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw csv?PublicationAccessFailure.invalid():invalid();}
+      var certs=response.sslSession().orElseThrow(PublicationAccessFailure::invalid).getLocalCertificates();
+      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw PublicationAccessFailure.invalid();
+      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw PublicationAccessFailure.invalid();}
     }
     var now=java.time.Instant.now();
     String retryAfter=response.headers().firstValue("Retry-After").orElse(null);

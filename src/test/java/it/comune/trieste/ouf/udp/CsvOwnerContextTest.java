@@ -67,7 +67,7 @@ class CsvOwnerContextTest {
     var response=handler.failure(failure);
     assertThat(response.getStatusCode().value()).isEqualTo(503);
     assertThat(Long.parseLong(response.getHeaders().getFirst("Retry-After"))).isGreaterThanOrEqualTo(7199);
-    assertThat(LotPromotion.nextAttempt(1,failure).toInstant()).isAfterOrEqualTo(failure.retryNotBefore());
+    assertThat(LotRetry.next(1,failure).toInstant()).isAfterOrEqualTo(failure.retryNotBefore());
     for(int status:new int[]{401,403,404,409,422,501}){
       assertThat(handler.failure(PublicationAccessFailure.status(status,null,Instant.now()))
           .getStatusCode().value()).isEqualTo(403);
