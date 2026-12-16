@@ -321,6 +321,15 @@ final class LotPromotion {
         """).param("id",key.id()).param("f",claim.fence()).param("b",claim.bundle().toString())
         .param("e",event.toString()).query().listOfRows();
     if(locked.isEmpty())return;
+    // resume() may have waited for this row and decided on an older snapshot. Every denial is read
+    // again here, after the source lock held by all those who write one, hence on committed data.
+    if(db.sql("""
+        select exists(select from ouf_udp.lot_conflict where candidate_id=:id)
+          or exists(select from ouf_udp.lot_candidate where id=:id and refused_hash is not null)
+        """).param("id",key.id()).query(Boolean.class).single()){
+      hold(db,key.id(),"CONFLICT");
+      return;
+    }
     if(claim.owner())runs.client.protectCommit(prepared.proof(),()->{});
     var state=locked.getFirst();
     boolean periodic=LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref());

@@ -1216,6 +1216,64 @@ class LotRuntimeTest {
     assertThat(current()).isZero();
   }
 
+  // Another connection records the denial and still holds the row when the worker reopens it.
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.CsvSource({
+      "CONFLICT,HELD CONFLICT","DISCARD,HELD RETIRED_OR_REVOKED","RETIREMENT,HELD RETIRED_OR_REVOKED",
+      "WITHDRAWAL,HELD REVOKED","REVOCATION,HELD REVOKED","SOURCE_BLOCK,READY"})
+  void denialRecordedWhileTheRowIsReopenedPreventsPublication(String denial,String expected) throws Exception {
+    stage();
+    String id=LotIntake.Scope.of(event.get("lot")).id();
+    LotIntake.hold(db,id,"EXHAUSTED");
+    long fence=db.sql("select fence from ouf_udp.lot_candidate").query(Long.class).single();
+    var discard=occurrence(messages.getFirst().get("payload"),"TERMINAL_DISCARD",
+        "api-page:"+messages.getFirst().at("/payload/ingestionRunId").asText()+"/1/0");
+    if("DISCARD".equals(denial)){
+      org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",true);
+      report(discard);
+    }
+    try(var pool=java.util.concurrent.Executors.newSingleThreadExecutor()){
+      var cycle=tx.execute(status->{
+        db.sql("select 1 from ouf_udp.lot_candidate where id=:id for update").param("id",id).query().singleRow();
+        int pid=db.sql("select pg_backend_pid()").query(Integer.class).single();
+        switch(denial){
+          case "CONFLICT" -> {
+            var changed=event.deepCopy().put("handoffCount",messages.size()+1);
+            changed.put("outcomeHash",unsigned(changed,"outcomeHash"));
+            assertThat(accept(changed,false)).isNull();
+          }
+          case "DISCARD" -> approve(discard);
+          case "RETIREMENT" -> db.sql("""
+              insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,handoff_id)
+              select c.partition_id,'other','other',(c.lot->>'sequenceNo')::bigint+1,
+                (select min(handoff_id) from ouf_udp.lot_delivery where candidate_id=c.id) from ouf_udp.lot_candidate c
+              """).update();
+          case "WITHDRAWAL" -> send("onboarding","withdrawals",ownerEvent().put("sequence",1)
+              .put("version",UUID.randomUUID().toString()).put("effectiveAt",OffsetDateTime.now().toString()));
+          case "REVOCATION" -> send("onboarding","decisions",grant("ONBOARDING",2,true,""));
+          case "SOURCE_BLOCK" -> {
+            db.sql("set local session_replication_role=replica").update(); // The evidence row is not needed here.
+            db.sql("insert into ouf_udp.api_source_block values(:t,:s,:h)").param("t",TENANT)
+              .param("s",SOURCE).param("h",str(messages.getFirst().get("item"),"handoffId")).update();
+          }
+        }
+        var running=pool.submit(worker::tick);
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(20)).until(()->db.sql(
+            "select exists(select from pg_stat_activity where :pid=any(pg_blocking_pids(pid)))")
+            .param("pid",pid).query(Boolean.class).single());
+        return running;
+      });
+      cycle.get(30,java.util.concurrent.TimeUnit.SECONDS);
+      for(int i=0;i<2;i++)worker.tick();
+      assertThat(db.sql("select fence from ouf_udp.lot_candidate").query(Long.class).single()).isGreaterThan(fence);
+      assertThat(count("lot_generation")).isZero();
+      assertThat(current()).isZero();
+      assertThat(state()).isEqualTo(expected);
+    }finally{
+      org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",false);
+      db.sql("truncate ouf_udp.api_source_block").update();
+    }
+  }
+
   @Test void lostCommitAnswerDoesNotPublishTwice(){
     stage();
     var lossy=new TransactionTemplate(Objects.requireNonNull(tx.getTransactionManager())){
