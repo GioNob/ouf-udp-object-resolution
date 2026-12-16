@@ -166,9 +166,9 @@ class LotHeadPostgresTest {
     for(boolean draining:List.of(true,false)){
       fixture.intake.draining=draining;
       assertThatThrownBy(()->fixture.intake.accept(upsert,true,str(upsert.get("item"),"handoffId")))
-          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT UDP_LOT_DRAINING"));
       assertThatThrownBy(()->fixture.intake.accept(next,false,null))
-          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT UDP_LOT_DRAINING"));
       assertThat(fixture.worker.claim()).isNull();
     }
     assertThat(db.sql("""
@@ -216,10 +216,21 @@ class LotHeadPostgresTest {
       var message=noRows?second:fixture.deliveries(second).getFirst();
       String key=noRows?null:str(message.get("item"),"handoffId");
       assertThatThrownBy(()->fixture.intake.accept(message,!noRows,key))
-          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT UDP_LOT_RUN_REUSED"));
       assertThat(db.sql("select count(*) from ouf_udp.lot_candidate").query(Long.class).single()).isOne();
     }
     assertThat(current()).isOne();
+  }
+
+  @Test void sequenceConflictTellsAWaitFromAStaleLot(){
+    var first=promoteEmpty();
+    db.sql("update ouf_udp.lot_partition set seq=4").update();
+    for(int sequence:new int[]{3,6}){
+      var other=outcome(sequence,visible(first));
+      assertThatThrownBy(()->fixture.intake.accept(other,false,null)).isInstanceOfSatisfying(ResponseStatusException.class,
+          e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT "
+              +(sequence==3?"UDP_LOT_STALE_BASE":"UDP_LOT_PREDECESSOR_PENDING")));
+    }
   }
 
   private void stageWithRelations(ObjectNode closing){
@@ -905,7 +916,7 @@ class LotHeadPostgresTest {
       assertThat(lakeApi.store(winner,rawRequest(winner)).getBody()).isEqualTo(reference);
       var drift=rawBody(csv,winner==a?"a":"b","different");
       assertThatThrownBy(()->lakeApi.store(drift,rawRequest(drift))).isInstanceOfSatisfying(
-          ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+          ResponseStatusException.class,e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT UDP_RAW_KEY_CONFLICT"));
       assertThat(db.sql("select count(*) from ouf_udp.lake_object where content_hash in (:a,:b)")
           .param("a",a.contentHash()).param("b",b.contentHash()).query(Long.class).single()).isOne();
     }

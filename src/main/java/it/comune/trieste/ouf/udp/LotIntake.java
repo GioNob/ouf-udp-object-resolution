@@ -228,7 +228,7 @@ final class LotIntake {
           }
           if(csv)return null;
           if(previous.isPresent())return conflict(key,body);
-          throw new ResponseStatusException(HttpStatus.CONFLICT);
+          throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_CONFLICT");
         }
         if(closing!=null && (Integer)previous.orElseThrow().get("accepted")>=closing.get("handoffCount").longValue()
             && "UPSERT".equals(body.at("/payload/operation").asText()))return csv?null:conflict(key,body);
@@ -260,7 +260,7 @@ final class LotIntake {
       boolean retirement=delivery && "TOMBSTONE".equals(body.at("/payload/operation").asText());
       boolean positive=delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"));
       if(positive && previous.isPresent() && "DRAINING".equals(previous.get().get("reason")))
-        throw new ResponseStatusException(HttpStatus.CONFLICT);
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_DRAINING");
       if(periodic && !retirement && (previous.isEmpty() || positive)){
         if(head==null || !head.partitionKey.equals(str(lot,"partitionKey")))throw LotHead.denied();
         head.installed(key.tenant(),key.source(),key.ref(),null,null);
@@ -289,7 +289,7 @@ final class LotIntake {
               select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
                 where p.tenant_id=:t and p.source_id=:s and c.lot->>'ingestionRunId'=:run)
               """).param("t",key.tenant()).param("s",key.source()).param("run",run).query(Boolean.class).single())
-            throw new ResponseStatusException(HttpStatus.CONFLICT);
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_RUN_REUSED");
           var current=db.sql("select seq,visible_hash,denied from ouf_udp.lot_partition where id=:p for update")
               .param("p",key.partition()).query().listOfRows();
           if(current.isEmpty() && periodic && head.hasHistory(lot.get("scope")))throw LotHead.denied();
@@ -302,9 +302,12 @@ final class LotIntake {
             if(previousSequence<=0 || csv && (previousHash==null || Boolean.TRUE.equals(pointer.get("denied"))))
               throw LotHead.denied();
           }
+          // The predecessor can still be promoted. Anything else never fits this sequence again.
+          if(lot.path("sequenceNo").asLong()>previousSequence+1)
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_PREDECESSOR_PENDING");
           if(lot.path("sequenceNo").asLong()!=previousSequence+1
               || csv && !Objects.equals(previousHash,lot.path("baseVisibleHash").textValue()))
-            throw new ResponseStatusException(HttpStatus.CONFLICT);
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_STALE_BASE");
         }
         if(!delivery || "UPSERT".equals(body.at("/payload/operation").asText())){
           boolean full=db.sql("""
@@ -359,7 +362,7 @@ final class LotIntake {
         if(count==expected){
           if(!matchesManifest(key,event,false)){
             if(csv && delivery)
-              throw new ResponseStatusException(HttpStatus.CONFLICT);
+              throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_MANIFEST_MISMATCH");
             return refused(key,body);
           }
           if(csv && delivery)clearManifest(key);
