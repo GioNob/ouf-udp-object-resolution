@@ -142,6 +142,14 @@ riaprono. L'installazione resta possibile solo entro le 24 ore della prova di
 compatibilità, poi EXHAUSTED. Anche la promozione CSV richiede quella prova.
 Un errore del database sul ciclo rallenta il worker fino a 60 secondi e non lo
 spegne. Un errore causato da un lotto ferma solo quel lotto.
+Anche la riapertura dei lotti HELD procede una riga alla volta.
+
+Un lotto promosso resta leggibile solo finché sono fresche le decisioni di
+ONBOARDING e AUTHORIZATION, al massimo 24 ore ciascuna. Senza riconferma il
+lotto è nascosto, non cancellato. Torna visibile da solo quando arrivano
+entrambe le decisioni con la sequenza successiva, senza una nuova promozione.
+UDP non produce né prolunga queste decisioni.
+
 Una mancata corrispondenza a manifesto chiuso rimane invisibile e
 si rivaluta quando avanza la generazione del bundle. La verifica del contatore
 sotto lock copre anche un arrivo concorrente durante la preparazione.

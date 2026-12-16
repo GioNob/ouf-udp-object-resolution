@@ -27,7 +27,9 @@ final class LotPromotion {
   private final PublishedRuntimeConfiguration publications;
   private final HandoffIntakeService intake;
   private final CanonicalMaterializer types;
+  private static final long RESUME_PAUSE=java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
   final LotWorkerCycle worker=new LotWorkerCycle(LotPromotion.class);
+  private volatile Long resumeFailedAt;
 
   LotPromotion(JdbcClient db,TransactionTemplate tx,LotContract contract,PublishedRuntimeConfiguration publications,
                HandoffIntakeService intake,CanonicalMaterializer types){
@@ -113,16 +115,42 @@ final class LotPromotion {
 
   // The new fence excludes a late worker of the previous session. Every check runs again from the
   // start. A discard by a person, a conflict or a refused outcome stays closed.
+  // Each row has its own statement: one that cannot resume never stops the others or the cycle.
   private void resume(){
-    db.sql("""
-        update ouf_udp.lot_candidate c set fence=c.fence+1,attempts=0,reason=null,
-          state=case when c.accepted=(c.outcome->>'handoffCount')::int then 'READY' else 'WAITING' end,
-          due=greatest(clock_timestamp(),c.retry_after),
-          retry_since=coalesce(c.retry_since,(select opened_at from ouf_udp.lot_issue where candidate_id=c.id),clock_timestamp())
-        from ouf_udp.lot_profile p where p.bundle_ref=c.bundle_ref and p.enabled and not p.revoked
-          and c.state='HELD' and c.reason in (:reasons) and c.refused_hash is null
-          and not exists(select from ouf_udp.lot_conflict f where f.candidate_id=c.id)
-          and not """+DISCARDED.formatted("c.id")).param("reasons",LotRetry.RESUMABLE).update();
+    if(resumeFailedAt!=null && worker.nanos.getAsLong()-resumeFailedAt<RESUME_PAUSE)return;
+    resumeFailedAt=null;
+    List<String> held;
+    try{
+      held=db.sql("select c.id"+HELD).param("reasons",LotRetry.RESUMABLE).query(String.class).list();
+    }catch(RuntimeException failure){
+      postponeResume(failure);
+      return;
+    }
+    for(String id:held){
+      try{
+        db.sql("""
+            update ouf_udp.lot_candidate r set fence=r.fence+1,attempts=0,reason=null,
+              state=case when r.accepted=(r.outcome->>'handoffCount')::bigint then 'READY' else 'WAITING' end,
+              due=greatest(clock_timestamp(),r.retry_after),
+              retry_since=coalesce(r.retry_since,(select opened_at from ouf_udp.lot_issue where candidate_id=r.id),clock_timestamp())
+            where r.id=:id and r.state='HELD' and exists(select"""+HELD+" and c.id=r.id)")
+            .param("id",id).param("reasons",LotRetry.RESUMABLE).update();
+      }catch(RuntimeException failure){
+        if(!LotDatabaseFailure.rejectedData(failure)){
+          postponeResume(failure);
+          continue;
+        }
+        try{
+          db.sql("update ouf_udp.lot_candidate set reason='UDP_LOT_DATA_REJECTED' where id=:id and state='HELD'")
+              .param("id",id).update();
+        }catch(RuntimeException later){postponeResume(later);}
+      }
+    }
+  }
+
+  private void postponeResume(RuntimeException failure){
+    if(resumeFailedAt==null)LOG.warn("UDP_LOT_RESUME_RETRY failure={}",failure.getClass().getSimpleName());
+    resumeFailedAt=worker.nanos.getAsLong();
   }
 
   // A HUMAN approval counts even before its delivery as a conclusion.
@@ -131,6 +159,12 @@ final class LotPromotion {
         join ouf_udp.governance_audit a on a.audit_id=u.decision_ref
         where x.candidate_id=%s and a.action='TERMINAL_DISCARD' and a.outcome='APPROVED'))
       """;
+
+  private static final String HELD=" "+"""
+      from ouf_udp.lot_candidate c join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref and p.enabled and not p.revoked
+      where c.state='HELD' and c.reason in (:reasons) and c.refused_hash is null
+        and not exists(select from ouf_udp.lot_conflict f where f.candidate_id=c.id)
+        and not\s"""+DISCARDED.formatted("c.id");
 
   Prepared prepare(Claim claim){
     var b=claim.bundle();

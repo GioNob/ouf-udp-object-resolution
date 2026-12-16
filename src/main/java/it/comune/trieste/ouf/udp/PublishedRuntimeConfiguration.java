@@ -274,8 +274,11 @@ public class PublishedRuntimeConfiguration {
     String source=LotContract.str(scope,"sourceId");
     var historical=verifiedPublication(ref,type,read(configuration(
         "/api/onboarding/v1/runtime/publications/resolve?bundleRef="+escape(ref),csv)));
-    var mapping=LotContract.decode(configuration(
-        "/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+escape(ref),csv).body());
+    var answer=configuration("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+escape(ref),csv).body();
+    JsonNode mapping;
+    // An unreadable answer says nothing about the mapping. A readable but different one is definitive.
+    try{mapping=LotContract.decode(answer);}
+    catch(IllegalArgumentException unreadable){throw PublicationAccessFailure.invalid();}
     if(!pinned.equals(mapping) || !scope.get("bundleVersion").asText().equals(text(historical,"bundleVersion")))
       throw invalid();
     var activeEnvelope=read(configuration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active",csv));

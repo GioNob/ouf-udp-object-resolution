@@ -1054,6 +1054,31 @@ class LotHeadPostgresTest {
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
   }
 
+  // Both owners must confirm the permission every day. Nothing in this module can extend it.
+  @Test void promotedRowsAreHiddenWithoutDailyConfirmationAndReturnWithIt() throws Exception {
+    var csv=ownerCsv();
+    completeOwner(csv);
+    fixture.worker.tick();
+    var serving=new LotServing(db);
+    var before=serving.csvReceipt(csv.search,human());
+    assertThat(before.count()).isEqualTo(csv.rows.size());
+    db.sql("alter table ouf_udp.lot_authority_event disable trigger lot_authority_immutable").update();
+    try{
+      db.sql("""
+          update ouf_udp.lot_authority_event set effective_at=effective_at-interval '25 hours',
+            fresh_until=fresh_until-interval '25 hours'
+          """).update();
+    }finally{db.sql("alter table ouf_udp.lot_authority_event enable trigger lot_authority_immutable").update();}
+    for(int i=0;i<3;i++)fixture.worker.tick();
+    assertThatThrownBy(()->serving.csvReceipt(csv.search,human())).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("PROMOTED");
+    assertThat(csv.decide("AUTHORIZATION",2,false)).isEqualTo(200);
+    assertThatThrownBy(()->serving.csvReceipt(csv.search,human())).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    assertThat(csv.decide("ONBOARDING",2,false)).isEqualTo(200);
+    assertThat(serving.csvReceipt(csv.search,human())).isEqualTo(before);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
   @Test void expiredCompatibilityProofStillPreventsPromotion() throws Exception {
     var csv=ownerCsv();
     completeOwner(csv);

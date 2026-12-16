@@ -989,6 +989,56 @@ class LotRuntimeTest {
     }finally{repair("lot_generation");}
   }
 
+  @Test void heldRowThatCannotResumeStopsNeitherTheOthersNorNewLots() throws Exception {
+    stage();
+    var stuck=LotIntake.Scope.of(event.get("lot")).id();
+    var ids=new ArrayList<String>();
+    for(String name:List.of("held","fresh")){
+      var other=event.deepCopy();
+      ((ObjectNode)other.get("lot")).put("partitionKey",name).put("lotId",UUID.randomUUID().toString())
+          .put("ingestionRunId",UUID.randomUUID().toString());
+      for(var delivery:deliveries(other))accept(delivery,true);
+      accept(other,false);
+      ids.add(LotIntake.Scope.of(other.get("lot")).id());
+    }
+    db.sql("update ouf_udp.lot_candidate set state='HELD',reason='EXHAUSTED' where id in (:ids)")
+        .param("ids",List.of(stuck,ids.getFirst())).update();
+    for(String sqlState:List.of("XX000","23514")){
+      db.sql("""
+          create function ouf_udp.fixture_failure() returns trigger language plpgsql as $$
+          begin raise exception 'fixture' using errcode='%s'; end $$
+          """.formatted(sqlState)).update();
+      db.sql("""
+          create trigger fixture_failure before update on ouf_udp.lot_candidate for each row
+            when (old.id='%s' and old.state='HELD' and new.state<>'HELD') execute function ouf_udp.fixture_failure()
+          """.formatted(stuck)).update();
+      try{
+        restart();
+        for(int i=0;i<3;i++)worker.tick();
+        for(String id:ids)assertThat(state(id)).isEqualTo("PROMOTED");
+        assertThat(state(stuck)).startsWith("HELD");
+      }finally{repair("lot_candidate");}
+    }
+    assertThat(db.sql("select reason from ouf_udp.lot_candidate where id=:id").param("id",stuck).query(String.class).single())
+        .isEqualTo("UDP_LOT_DATA_REJECTED");
+  }
+
+  @Test void countsBeyondIntegerDoNotStopTheCycle() throws Exception {
+    var large=outcome("esito-bloccato");
+    ((ObjectNode)large.get("lot")).put("partitionKey","large").put("lotId",UUID.randomUUID().toString())
+        .put("ingestionRunId",UUID.randomUUID().toString());
+    large.put("handoffCount",3000000000L);
+    large.put("outcomeHash",unsigned(large,"outcomeHash"));
+    accept(deliveries(large.deepCopy()).getFirst(),true);
+    // The outcome arrives after an earlier version has closed the wait.
+    db.sql("update ouf_udp.lot_candidate set state='HELD',reason='EXHAUSTED',fence=fence+1").update();
+    accept(large,false);
+    stage();
+    for(int i=0;i<3;i++)worker.tick();
+    assertThat(state()).isEqualTo("PROMOTED");
+    assertThat(state(LotIntake.Scope.of(large.get("lot")).id())).isEqualTo("WAITING");
+  }
+
   static java.util.stream.Stream<RuntimeException> temporaryCauses(){
     var now=java.time.Instant.now();
     return java.util.stream.Stream.of(PublicationAccessFailure.status(401,null,now),PublicationAccessFailure.status(403,null,now),

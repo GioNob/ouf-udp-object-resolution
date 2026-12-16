@@ -280,6 +280,27 @@ class CsvLocalKeyTest {
     assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate,contract)).hasMessage(CsvLocalKey.INVALID);
   }
 
+  @ParameterizedTest @CsvSource({"<html>busy</html>,true","'{\"contract\":',true","'',true","{},false"})
+  void onlyAReadableDifferentMappingIsDefinitive(String answer,boolean temporary) throws Exception {
+    var v=vector(3);
+    var pub=v.at("/revision1/configuration");
+    var envelope=JSON.createObjectNode().put("tenantId",str(v,"tenant")).put("sourceId",str(v,"sourceId"))
+        .put("checksum",str(pub,"checksum"));
+    envelope.set("bundle",pub);
+    var gateway=new PublishedRuntimeConfiguration(JSON,"https://offline.invalid","unused",str(v,"tenant"),
+        new ReferenceBatchSettings(65536,100,100,1000000,1,1,1)){
+      @Override HttpResponse<byte[]> exchange(String path,byte[] body){
+        var response=mock(HttpResponse.class);
+        when(response.body()).thenReturn((path.contains("/mapping-bundles/")?answer:envelope.toString())
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return response;
+      }
+    };
+    var failure=catchThrowableOfType(RuntimeException.class,()->gateway.lotPublication(v.at("/revision1/mapping")));
+    assertThat(failure).hasMessage(temporary?"UDP_PUBLICATION_RESPONSE_INVALID":"UDP_PINNED_PROFILE_INVALID");
+    assertThat(LotRetry.of(failure).temporary()).isEqualTo(temporary);
+  }
+
   // Keep the native resolver, including checksum and binding checks. Only the registry is offline.
   static PublishedRuntimeConfiguration resolver(JsonNode pub,String tenant){
     return new PublishedRuntimeConfiguration(JSON,"https://offline.invalid","unused",tenant,
