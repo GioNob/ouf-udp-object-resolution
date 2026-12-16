@@ -119,6 +119,54 @@ class CsvOwnerBoundaryTest {
     verifyNoInteractions(lake);
   }
 
+  // The exact grants compiled by Onboarding's CsvExecutionRule. No unconstrained stand-in.
+  static AuthorizationPolicy.Grant executionGrant(String tenant,String role,String client,String capability){
+    var now=Instant.now();
+    String id="csv-execution-v2:"+UUID.nameUUIDFromBytes(tenant.getBytes(java.nio.charset.StandardCharsets.UTF_8))+":"+role+":"+capability;
+    return new AuthorizationPolicy.Grant(id,capability,tenant,null,client,null,now.minusSeconds(30),now.plusSeconds(60),
+        new AuthorizationPolicy.GrantConstraints("ALLOW",null,"source",null,
+            Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null));
+  }
+
+  static void policy(MockHttpServletRequest request,String capability,AuthorizationPolicy.Grant... grants) throws Exception {
+    var runtime=new LocalAuthorization(java.time.Clock.systemUTC(),java.time.Duration.ofHours(1));
+    TestAuthorization.install(runtime,new AuthorizationPolicy.PolicyBundle("synthetic",1,Instant.now(),
+        List.of(new AuthorizationPolicy.CapabilityDescriptor(capability,"EXECUTE",capability,
+            Set.of(PrincipalContext.ActorType.SERVICE))),List.of(grants)));
+    request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
+    request.removeAttribute(OwnerAuthorization.class.getName());
+  }
+
+  @Test void publishedExecutionRuleCoversEveryOwnerCallAndNothingElse() throws Exception {
+    auth.onboardingWorkload="onboarding-client";
+    auth.authorizationWorkload="authorization-client";
+    for(String cap:List.of("ouf.udp.mapping.check","ouf.udp.onboarding.decisions.write","ouf.udp.onboarding.withdrawals.write",
+        "ouf.udp.lot.onboarding.install","ouf.udp.lot.onboarding.installed.read","ouf.udp.lot.onboarding.head.read",
+        "ouf.udp.authorization.decisions.write","ouf.udp.lot.authorization.installed.read","ouf.udp.lot.authorization.head.read")){
+      String role=cap.contains(".authorization.")?"authorization":"onboarding",client=role+"-client";
+      var exact=executionGrant("tenant-a",role,client,cap);
+      assertThat(executionCall(cap,client,"OWNER",exact).get()).as(cap).isEqualTo("tenant-a");
+      var other=executionGrant("tenant-a","ingestion",client,cap);
+      var open=new AuthorizationPolicy.Grant("generic",cap,"tenant-a",null,client,null,exact.validFrom(),exact.validUntil(),null);
+      for(var wrong:List.of(other,open))
+        assertThatThrownBy(()->executionCall(cap,client,"OWNER",wrong).get()).as(cap+" "+wrong.grantId())
+            .isInstanceOf(ResponseStatusException.class);
+      // The rule never opens the historical path of an API source.
+      assertThatThrownBy(()->executionCall(cap,client,null,exact).get()).as(cap).isInstanceOf(ResponseStatusException.class);
+    }
+  }
+
+  private java.util.function.Supplier<String> executionCall(String cap,String client,String binding,
+      AuthorizationPolicy.Grant grant) throws Exception {
+    var request=ownerRequest();
+    if(binding==null)request.removeHeader("X-OUF-Source-Binding");
+    request.setUserPrincipal(new TrustedPrincipal(new PrincipalContext(client,"tenant-a",PrincipalContext.ActorType.SERVICE,
+        client,"synthetic",auth.issuer,auth.audience,Set.of(cap))));
+    policy(request,cap,grant);
+    bearer(request,Instant.now().plusSeconds(120));
+    return ()->auth.require(request,cap,"roads",null);
+  }
+
   @Test void withoutBindingTheHistoricalRawPathRemainsAvailable(){
     var stop=new IllegalStateException("entered legacy store");
     when(lake.store(any(),eq("tenant-a"),eq("roads"),eq("record"),eq("RAW"),any(),any(),any(),any(),eq(raw.runId())))

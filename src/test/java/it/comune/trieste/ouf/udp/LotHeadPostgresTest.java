@@ -1065,6 +1065,8 @@ class LotHeadPostgresTest {
       for(String reader:List.of("ONBOARDING","AUTHORIZATION","INGESTION")){
         var r=request(reader,scope(reader,"head"),csv.query);
         r.addHeader("X-OUF-Source-Binding","OWNER");
+        if(!reader.equals("INGESTION"))CsvOwnerBoundaryTest.policy(r,scope(reader,"head"),
+            CsvOwnerBoundaryTest.executionGrant(TENANT,reader.toLowerCase(Locale.ROOT),client(reader),scope(reader,"head")));
         r.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{gateway});
         var jwt=org.springframework.security.oauth2.jwt.Jwt.withTokenValue("fixture").header("alg","RS256")
             .expiresAt(Instant.now().plusSeconds(60)).build();
