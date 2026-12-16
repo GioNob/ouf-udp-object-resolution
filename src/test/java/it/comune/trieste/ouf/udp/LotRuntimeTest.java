@@ -84,7 +84,7 @@ class LotRuntimeTest {
   }
 
   void setupPending(LotHead head) throws Exception {
-    db.sql("truncate ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
+    db.sql("truncate ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_late,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
     contract=new LotContract(validator);
     intake=new LotIntake(db,tx,nativeIntake,contract);
     intake.head=head;
@@ -330,6 +330,75 @@ class LotRuntimeTest {
     var ttl=grant("AUTHORIZATION",2,false,"synthetic-u").put("freshUntil",OffsetDateTime.now().plusHours(25).toString());
     assertThat(deliver("authorization","decisions",ttl).getStatusCode().value()).isEqualTo(409);
     assertThat(db.sql("select count(*) from ouf_udp.lot_authority_fault").query(Long.class).single()).isOne();
+  }
+
+  private ObjectNode timed(String producer,long sequence,int fromSeconds,int untilSeconds){
+    var now=OffsetDateTime.now();
+    return grant(producer,sequence,false,"synthetic-u").put("effectiveAt",now.plusSeconds(fromSeconds).toString())
+        .put("freshUntil",now.plusSeconds(untilSeconds).toString());
+  }
+  private void refused(String producer,ObjectNode event){
+    var channel=producer.toLowerCase(Locale.ROOT);
+    var answer=deliver(channel,"decisions",event);
+    assertThat(answer.getStatusCode().value()).isEqualTo(409);
+    assertThat(answer.getBody()).isEqualTo(Map.of("code","UDP_AUTHORITY_NOT_CURRENT"));
+    assertThat(str(lookup(channel,"decisions",event),"status")).isEqualTo("ABSENT");
+    assertThat(faults()).isZero();
+  }
+  private long faults(){
+    return db.sql("select count(*) from ouf_udp.lot_authority_fault").query(Long.class).single();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"ONBOARDING,-35,-5","AUTHORIZATION,-35,-5","ONBOARDING,20,50","AUTHORIZATION,20,50"})
+  void lateDecisionHidesAtOnceAndItsNumberStaysFree(String producer,int from,int until){
+    stage();
+    worker.tick();
+    assertThat(current()).isOne();
+    var late=timed(producer,2,from,until);
+    refused(producer,late);
+    assertThat(current()).isZero();
+    refused(producer,late);
+    authority(producer.equals("ONBOARDING")?"AUTHORIZATION":"ONBOARDING",2,false);
+    assertThat(current()).as("only the same producer can show the data again").isZero();
+    authority(producer,2,false);
+    assertThat(current()).isOne();
+    // The delayed original arrives after its replacement.
+    refused(producer,late);
+    assertThat(current()).isOne();
+    authority(producer,3,false);
+    assertThat(current()).isOne();
+  }
+
+  @Test void lateDecisionOfAnotherReaderOrWithAnIncoherenceIsTreatedAsSuch(){
+    stage();
+    worker.tick();
+    refused("AUTHORIZATION",timed("AUTHORIZATION",2,-35,-5).put("scope",
+        str(grant("AUTHORIZATION",2,false,"synthetic-i"),"scope")));
+    assertThat(current()).isOne();
+    var other=timed("AUTHORIZATION",2,-35,-5).put("version",UUID.randomUUID().toString());
+    assertThat(deliver("authorization","decisions",other).getBody()).isNull();
+    assertThat(faults()).isOne();
+    authority("AUTHORIZATION",2,false);
+    authority("ONBOARDING",2,false);
+    assertThat(current()).as("a true incoherence is permanent").isZero();
+  }
+
+  @Test void faultOfThePreviousVersionEndsWithNewDecisionsOfBothProducers(){
+    stage();
+    worker.tick();
+    db.sql("insert into ouf_udp.lot_authority_fault(tenant_id,source_id,bundle_ref) values(:t,:s,:r)")
+        .param("t",TENANT).param("s",SOURCE).param("r",str(BUNDLE.get("scope"),"bundleRef")).update();
+    assertThat(current()).isZero();
+    authority("AUTHORIZATION",2,false);
+    assertThat(current()).isZero();
+    authority("ONBOARDING",2,false);
+    assertThat(current()).isOne();
+    var reused=grant("ONBOARDING",2,false,"");
+    assertThat(deliver("onboarding","decisions",reused).getStatusCode().value()).isEqualTo(409);
+    authority("AUTHORIZATION",3,false);
+    authority("ONBOARDING",3,false);
+    assertThat(current()).as("a conflict on top of it is permanent").isZero();
   }
 
   @Test void bothFlywayLocationsValidateAgainOnPopulatedDatabase(){
