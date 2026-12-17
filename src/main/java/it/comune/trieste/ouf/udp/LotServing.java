@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.udp;
 
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import it.comune.trieste.ouf.authorization.*;
 import java.sql.Types;
 import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -17,6 +18,20 @@ final class LotServing {
   private final JdbcClient db;
   LotServing(JdbcClient db){this.db=db;}
 
+  @org.springframework.beans.factory.annotation.Autowired(required=false) LocalAuthorization policy;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.mapping-reader:}") String reader="";
+
+  // Without the rule Onboarding can no longer tell UDP to hide the data: the policy read here decides.
+  // An unreadable policy changes nothing, because it already refuses every request of a person.
+  private boolean csvRule(String tenant){
+    if(policy==null)return true;
+    AuthorizationPolicy.PolicyBundle active;
+    try{active=policy.currentSnapshot().bundle();}
+    catch(SecurityException unreadable){return true;}
+    return RuntimeIntakeAuthorization.csvRule(active,tenant,"udp",reader,"ouf.onboarding.configuration.read",
+        "published-configuration");
+  }
+
   private static JsonNode stored(String body){
     try{return JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(body);}
     catch(java.io.IOException malformed){throw invalid();}
@@ -26,8 +41,14 @@ final class LotServing {
       select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
         'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
         body::text as lot_body,visible_hash,recorded_at,bundle_ref
-      from ouf_udp.lot_visible_object where tenant_id=:tenant
+      from ouf_udp.lot_visible_object v where tenant_id=:tenant
+        and (:csvRule or not exists(select from ouf_udp.lot_attestation a where a.tenant_id=v.tenant_id
+          and a.source_id=v.source_id and a.bundle_ref=v.bundle_ref and a.capabilities->>'sourceBinding'='OWNER'))
       """;
+
+  private JdbcClient.StatementSpec rows(String filter,ServingAuthorizationContext auth){
+    return db.sql(SELECT+filter).param("tenant",auth.tenantId()).param("csvRule",csvRule(auth.tenantId()));
+  }
 
   record CsvReceipt(String publicationRef,String lotId,long sequenceNo,String visibleHash,int count,String state){}
   private record Generation(String lotId,long sequence,String visibleHash,int represented){}
@@ -75,10 +96,10 @@ final class LotServing {
     // Count only readable roots, even when a graph contains additional derived objects.
     int bound=Math.min(csvMaxRows,10000);
     if(pinned.represented()<=0 || pinned.represented()>bound)throw invisible();
-    var rows=db.sql(SELECT+"""
+    var rows=rows("""
          and visible_hash=:hash and body->>'typeCode'=:type
          order by urban_object_id limit :bound
-        """).param("tenant",auth.tenantId()).param("hash",pinned.visibleHash())
+        """,auth).param("hash",pinned.visibleHash())
         .param("type",str(selector,"canonicalType")).param("bound",bound+1).query().listOfRows();
     if(rows.size()!=pinned.represented())throw invisible();
     int count=0;
@@ -110,17 +131,17 @@ final class LotServing {
 
   Optional<Map<String,Object>> current(UUID id,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return Optional.empty();
-    return db.sql(SELECT+" and urban_object_id=:id").param("tenant",auth.tenantId()).param("id",id)
+    return rows(" and urban_object_id=:id",auth).param("id",id)
         .query().listOfRows().stream().findFirst();
   }
 
   List<Map<String,Object>> search(String type,UUID after,int limit,String publication,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return List.of();
-    return db.sql(SELECT+"""
+    return rows("""
          and canonical_type=:type and (cast(:publication as text) is null or bundle_ref=:publication)
          and (cast(:after as uuid) is null or urban_object_id>:after)
          order by urban_object_id limit :limit
-        """).param("tenant",auth.tenantId()).param("type",type).param("publication",publication,Types.VARCHAR)
+        """,auth).param("type",type).param("publication",publication,Types.VARCHAR)
         .param("after",after,Types.OTHER).param("limit",limit).query().listOfRows();
   }
 
@@ -132,8 +153,11 @@ final class LotServing {
 
   private boolean live(Map<String,Object> row,ServingAuthorizationContext auth){
     return "HUMAN".equals(auth.principalType()) && db.sql("""
-        select exists(select from ouf_udp.lot_current where tenant_id=:t and visible_hash=:h)
-        """).param("t",auth.tenantId()).param("h",row.get("visible_hash")).query(Boolean.class).single();
+        select exists(select from ouf_udp.lot_current g where tenant_id=:t and visible_hash=:h
+          and (:csvRule or not exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_attestation a using(bundle_ref)
+            where c.id=g.candidate_id and a.tenant_id=g.tenant_id and a.source_id=g.source_id
+              and a.capabilities->>'sourceBinding'='OWNER')))
+        """).param("t",auth.tenantId()).param("csvRule",csvRule(auth.tenantId())).param("h",row.get("visible_hash")).query(Boolean.class).single();
   }
 
   // Inputs can be suppressed by materialization (e.g. a local vocabulary).

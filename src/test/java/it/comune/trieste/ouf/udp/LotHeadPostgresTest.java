@@ -1090,6 +1090,58 @@ class LotHeadPostgresTest {
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
   }
 
+  private static AuthorizationPolicy.Grant csvRule(String tenant){
+    String read="ouf.onboarding.configuration.read";
+    var now=Instant.now();
+    return new AuthorizationPolicy.Grant("csv-execution-v2:"
+        +UUID.nameUUIDFromBytes(tenant.getBytes(StandardCharsets.UTF_8))+":udp:"+read,read,tenant,null,"synthetic-u",null,
+        now.minusSeconds(60),now.plusSeconds(600),new AuthorizationPolicy.GrantConstraints(
+            "ALLOW",null,"published-configuration",null,Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null));
+  }
+  private static LocalAuthorization.PolicySnapshot policy(
+      AuthorizationPolicy.Grant... grants){
+    return new LocalAuthorization.PolicySnapshot(
+        new AuthorizationPolicy.PolicyBundle("policy",1,Instant.now(),List.of(new AuthorizationPolicy.CapabilityDescriptor(
+            "ouf.onboarding.configuration.read","READ","read",Set.of(PrincipalContext.ActorType.SERVICE))),List.of(grants)),
+        "0".repeat(64),Instant.now());
+  }
+
+  @Test void withoutTheCsvRuleTheRowsAreHiddenAtOnceAndReturnWithIt() throws Exception {
+    var csv=ownerCsv();
+    completeOwner(csv);
+    var serving=new LotServing(db);
+    serving.reader="synthetic-u";
+    serving.policy=mock(LocalAuthorization.class);
+    java.util.function.Consumer<LocalAuthorization.PolicySnapshot> active=p->doReturn(p).when(serving.policy).currentSnapshot();
+    active.accept(policy());
+    // Loading goes on: only what people read depends on the rule.
+    fixture.worker.tick();
+    assertThat(current()).isOne();
+    String type=str(csv.mapping.at("/groups/0"),"classIri");
+    active.accept(policy(csvRule(TENANT)));
+    var receipt=serving.csvReceipt(csv.search,human());
+    var rows=serving.search(type,null,10,csv.ref,human());
+    assertThat(receipt.count()).isEqualTo(csv.rows.size()).isEqualTo(rows.size());
+    var row=rows.getFirst();
+    var id=(UUID)row.get("urban_object_id");
+    assertThat(serving.project(row,"urban.object.search",human())).isNotNull();
+    var expired=csvRule(TENANT);
+    expired=new AuthorizationPolicy.Grant(expired.grantId(),expired.capabilityId(),TENANT,
+        null,"synthetic-u",null,Instant.now().minusSeconds(60),Instant.now().minusSeconds(1),expired.constraints());
+    for(var removed:List.of(policy(),policy(csvRule("other")),policy(expired))){
+      active.accept(removed);
+      assertThatThrownBy(()->serving.csvReceipt(csv.search,human())).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+      assertThat(serving.search(type,null,10,csv.ref,human())).isEmpty();
+      assertThat(serving.current(id,human())).isEmpty();
+      assertThat(serving.project(row,"urban.object.search",human())).as("already being read").isNull();
+    }
+    active.accept(policy(csvRule(TENANT)));
+    assertThat(serving.csvReceipt(csv.search,human())).isEqualTo(receipt);
+    assertThat(serving.current(id,human())).isPresent();
+    doThrow(new SecurityException("STALE_POLICY_BUNDLE")).when(serving.policy).currentSnapshot();
+    assertThat(serving.csvReceipt(csv.search,human())).as("as today: the request itself is refused earlier").isEqualTo(receipt);
+  }
+
   @Test void expiredCompatibilityProofStillPreventsPromotion() throws Exception {
     var csv=ownerCsv();
     completeOwner(csv);
@@ -1511,6 +1563,9 @@ class LotHeadPostgresTest {
       assertThat(status(readHead(reader,other))).isEqualTo(403);
     }
     var serving=new LotServing(db);
+    // These rows are not governed by the rule of the owners.
+    serving.policy=mock(LocalAuthorization.class);
+    when(serving.policy.currentSnapshot()).thenReturn(policy());
     first.prepare(1,null);
     var one=first.deliveries.getFirst();
     assertThat(first.accept(one).pending()).isTrue();
