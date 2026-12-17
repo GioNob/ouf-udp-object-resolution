@@ -86,17 +86,28 @@ final class LotIntake {
       var p=body.get("payload");
       var pin=profile(key);
       contract.binding(pin,lot);
+      boolean columns=CsvColumnAccess.enabled(pin);
+      if(columns && owner==null)throw LotHead.denied();
       check("CSV".equals(pin.at("/source/mode").asText())==(fileHash!=null));
+      boolean technical=CsvLocalKey.present(pin);
+      if(technical){
+        contract.envelope(body,true);
+        var at=LotOccurrence.parse(p);
+        LotOccurrence.rowPin(pin,at.key(at.row(lot,pin)).equals(p.at("/sourceIdentity/sourceObjectId").textValue()));
+      }
       LotContract.payload(pin,p);
+      var projection=technical?technicalPins(key,lot,p):null;
       check(db.sql("""
           select exists(select from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
-            where i.bundle_ref=:r and a.capabilities->>'adapterProfileRef'=:adapter)
+            where i.bundle_ref=:r and a.capabilities->>'adapterProfileRef'=:adapter
+              and (not :columns or a.capabilities->'columnLabels'=cast(:labels as jsonb)))
           """).param("r",key.ref()).param("adapter",str(p.get("contractRefs"),"adapterProfileRef"))
+          .param("columns",columns).param("labels",p.path("dataAccessLabels").toString())
           .query(Boolean.class).single());
       var payload=map(p);
       if(p.has("apiObservation"))nativeIntake.validateApiEnvelope(payload);
       var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
-      check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()) && raw.size()<=67108864L);
+      check(CsvColumnAccess.rawAllowed(pin,raw.accessLabel()) && raw.size()<=67108864L);
       stored=raw;
       var location=nativeIntake.compactedSegment(raw);
       packed=location;
@@ -109,6 +120,10 @@ final class LotIntake {
       evidence=LotOccurrence.verify(pin,lot,p,original,raw);
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,pin,p,original,fileHash);
+        if(projection!=null){
+          check(projection.isObject() && projection.size()==pin.path("include").size());
+          LotGraph.verifyProjection(pin,lot,p,original,projection);
+        }
         check(idempotencyKey.equals("handoff:"+evidence.key().substring(7)));
       }
     }
@@ -135,11 +150,15 @@ final class LotIntake {
       if(csv){
         if(!delivery)check(List.of(str(body,"outcomeHash")).equals(outcomeHeaders));
         if(owner==null && CsvRunAuthority.ownerProfile(db,key.tenant(),key.source(),key.ref()))throw LotHead.denied();
+        if(!delivery && CsvLocalKey.present(bundle)){
+          contract.envelope(body,false);
+          technicalPins(key,lot,null);
+        }
         head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
         if(owner!=null)runs.verify(owner,lot,delivery?CsvOwnerClient.Operation.HANDOFF:CsvOwnerClient.Operation.OUTCOME);
         if(delivery){
           var at=LotOccurrence.parse(body.get("payload"));
-          check(db.sql("""
+          LotOccurrence.rowPin(bundle,db.sql("""
               select exists(select from ouf_udp.lot_attestation a join ouf_udp.lot_installation i using(attestation_ref)
                 where i.bundle_ref=:r and a.capabilities->'rowGroups'->> :n = :g)
               """).param("r",key.ref()).param("n",(int)at.ordinal()).param("g",at.group()).query(Boolean.class).single());
@@ -311,7 +330,7 @@ final class LotIntake {
         if(p.has("apiObservation"))nativeIntake.validateApiEnvelope(payload);
         else if(p.has(RowPropertyProvenance.KEY))check(!RowPropertyProvenance.read(payload).isEmpty());
         var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
-        check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
+        check(CsvColumnAccess.rawAllowed(bundle,raw.accessLabel()));
         check(raw.id().equals(verifiedRaw.id()));
         nativeIntake.retainEvidenceRaw(verifiedRaw,segment);
         db.sql("""
@@ -391,6 +410,23 @@ final class LotIntake {
 
   private void clearManifest(Scope key){
     db.sql("delete from ouf_udp.lot_csv_manifest where candidate_id=:id").param("id",key.id()).update();
+  }
+
+  // Only the installed CHECK can supply these values. Older attestations fail closed.
+  private JsonNode technicalPins(Scope key,JsonNode lot,JsonNode payload){
+    var pins=db.sql("""
+        select a.capabilities->>'csvPartitionKey' as partition_key,
+               (a.capabilities->'mappingRefs')::text as mapping_refs,
+               (a.capabilities->'csvColumns')::text as columns
+        from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
+        where i.bundle_ref=:r
+        """).param("r",key.ref()).query().singleRow();
+    check(str(lot,"partitionKey").equals(pins.get("partition_key")) && pins.get("mapping_refs")!=null);
+    var refs=read((String)pins.get("mapping_refs"));
+    check(refs.isArray());
+    if(payload==null)return null;
+    check(refs.equals(payload.at("/contractRefs/mappingRefs")) && pins.get("columns")!=null);
+    return read((String)pins.get("columns"));
   }
 
   private JsonNode profile(Scope key){

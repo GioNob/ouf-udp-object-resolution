@@ -12,7 +12,7 @@ final class PublishedValueTypes {
   private final Map<String,String> conceptVocabularies = new HashMap<>();
   private final Map<String,String> valueMaps = new HashMap<>();
   private final Map<String,String> uniquePins = new HashMap<>();
-  private static final Map<String,String> READER_TYPES = readerTypes();
+  static final Map<String,String> READER_TYPES = readerTypes();
 
   private static Map<String,String> readerTypes() {
     try (var input = PublishedValueTypes.class.getResourceAsStream("/contracts/ouf-value-types-v1.json")) {

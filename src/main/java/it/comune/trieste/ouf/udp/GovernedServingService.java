@@ -24,7 +24,10 @@ public class GovernedServingService {
       var row=lots.current(id,auth);
       if(row.isPresent()){
         var item=lots.project(row.get(),"urban.object.read",auth);
-        if(item==null)throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RESOURCE_NOT_AUTHORIZED");
+        if(item==null){
+          if(LotServing.classified(row.get()))throw LotServing.invisible();
+          throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RESOURCE_NOT_AUTHORIZED");
+        }
         return item;
       }
     }

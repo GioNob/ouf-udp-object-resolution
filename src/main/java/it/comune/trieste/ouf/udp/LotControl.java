@@ -87,6 +87,8 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     if(auth.ownerBound(request) && "decision".equals(kind))throw forbidden();
     var bytes=boundedBody(request,lookup?4096:"install".equals(kind)?2097152:65536);
     var body=decode(bytes);
+    if(!lookup && "install".equals(kind) && CsvColumnAccess.enabled(body.at("/candidate/mapping"))
+        && !auth.ownerBound(request))throw forbidden();
     String source=str(body,"sourceId"),tenant=str(body,"tenant"),event=uuid(body,"eventId");
     check(request.getQueryString()==null && Collections.list(request.getHeaders("Idempotency-Key")).equals(List.of(event)));
     if(lookup)exact(body,"eventId","bodyHash","tenant","sourceId");
@@ -390,6 +392,11 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         .param("t",e.tenant()).param("s",e.source()).param("h",str(b,"handoffId")).param("run",run)
         .param("r",e.ref()).param("decision",UUID.fromString(uuid(b,"decisionRef")))
         .param("cap",ApiQuarantineService.APPROVE).param("digest",unsigned(b,"eventId")).update()==1);
+  }
+
+  @ExceptionHandler(PublishedRuntimeConfiguration.MissingBitemporal.class)
+  ResponseEntity<?> missingBitemporal(PublishedRuntimeConfiguration.MissingBitemporal failure){
+    return ResponseEntity.unprocessableEntity().body(Map.of("code",failure.getMessage()));
   }
 
   @ExceptionHandler({IllegalArgumentException.class,java.time.DateTimeException.class,FrozenContractValidator.ContractViolation.class})

@@ -10,14 +10,30 @@ import org.springframework.stereotype.Component;
 @Component
 public final class FrozenContractValidator {
   private final ObjectMapper json;
-  public FrozenContractValidator(ObjectMapper json){this.json=json;}
+  private final JsonNode document;
+  @org.springframework.beans.factory.annotation.Autowired
+  public FrozenContractValidator(ObjectMapper json){this(json,null);}
+  private FrozenContractValidator(ObjectMapper json,JsonNode document){
+    this.json=json;
+    this.document=document;
+  }
+  // Resolve only the pinned document's own pointers, lazily for recursive definitions.
+  void validateDocument(JsonNode doc,JsonNode value){
+    new FrozenContractValidator(json,doc).validateLocal(doc,value);
+  }
   public void validate(String resource,Object value){
     try(InputStream in=getClass().getResourceAsStream(resource)){
       if(in==null)throw new IOException("missing");validateNode(json.readTree(in),json.valueToTree(value),"$",Path.of(resource.substring(1)).getParent());
     }catch(IOException e){throw new ContractViolation("UDP_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
   }
   private void validateNode(JsonNode schema,JsonNode value,String path,Path base){
-    if(schema.has("$ref")){String raw=schema.get("$ref").asText();Path ref=base.resolve(raw).normalize();try(InputStream in=getClass().getResourceAsStream("/"+ref.toString().replace('\\','/'))){if(in==null)throw new IOException();validateNode(json.readTree(in),value,path,ref.getParent());return;}catch(IOException e){throw new ContractViolation("UDP_CONTRACT_REF_UNAVAILABLE",List.of(path));}}
+    if(document!=null && schema.has("$ref")){
+      String pointer=schema.path("$ref").asText();
+      if(!pointer.startsWith("#/$defs/") || document.at(pointer.substring(1)).isMissingNode())fail(path);
+      validateNode(document.at(pointer.substring(1)),value,path,base);
+      if(schema.size()==1)return;
+    }
+    else if(schema.has("$ref")){String raw=schema.get("$ref").asText();Path ref=base.resolve(raw).normalize();try(InputStream in=getClass().getResourceAsStream("/"+ref.toString().replace('\\','/'))){if(in==null)throw new IOException();validateNode(json.readTree(in),value,path,ref.getParent());return;}catch(IOException e){throw new ContractViolation("UDP_CONTRACT_REF_UNAVAILABLE",List.of(path));}}
     if(schema.has("oneOf")){int valid=0;for(JsonNode option:schema.get("oneOf"))if(isValid(option,value,path,base))valid++;if(valid!=1)fail(path);return;}
     if(schema.has("type")&&!matchesType(schema.get("type"),value))fail(path);
     if(schema.has("not")&&isValid(schema.get("not"),value,path,base))fail(path);
@@ -43,11 +59,32 @@ public final class FrozenContractValidator {
   void validateLocal(JsonNode expandedSchema,JsonNode value){
     validateNode(expandedSchema,value,"$",Path.of(""));
   }
-  private void validateObject(JsonNode schema,JsonNode value,String path,Path base){JsonNode props=schema.get("properties");if(schema.has("required"))for(JsonNode r:schema.get("required"))if(!value.has(r.asText()))fail(path+"."+r.asText());if(props!=null){Iterator<String> names=props.fieldNames();while(names.hasNext()){String n=names.next();if(value.has(n))validateNode(props.get(n),value.get(n),path+"."+n,base);}if(schema.path("additionalProperties").isBoolean()&&!schema.path("additionalProperties").asBoolean()){Iterator<String> actual=value.fieldNames();while(actual.hasNext()){String n=actual.next();if(!props.has(n))fail(path+"."+n);}}}}
+  private void validateObject(JsonNode schema,JsonNode value,String path,Path base){
+    var props=schema.path("properties");
+    for(var r:schema.path("required"))if(!value.has(r.asText()))fail(path+"."+r.asText());
+    for(var field:props.properties())if(value.has(field.getKey()))
+      validateNode(field.getValue(),value.get(field.getKey()),path+"."+field.getKey(),base);
+    var extra=schema.path("additionalProperties");
+    boolean closed=props.isObject() && extra.isBoolean() && !extra.booleanValue();
+    if(!closed && (document==null || !schema.has("propertyNames") && !extra.isObject()))return;
+    for(var field:value.properties()){
+      String name=field.getKey();
+      if(document!=null && schema.has("propertyNames"))
+        validateNode(schema.get("propertyNames"),json.getNodeFactory().textNode(name),path,base);
+      if(props.has(name))continue;
+      if(closed)fail(path+"."+name);
+      if(document!=null && extra.isObject())validateNode(extra,field.getValue(),path+"."+name,base);
+    }
+  }
   private void validateArray(JsonNode schema,JsonNode value,String path,Path base){
     if(schema.has("minItems")&&value.size()<schema.get("minItems").intValue())fail(path);
     if(base.toString().isEmpty() && schema.has("maxItems") && value.size()>schema.get("maxItems").intValue())fail(path);
     if(schema.path("uniqueItems").asBoolean()){Set<JsonNode> seen=new HashSet<>();for(JsonNode item:value)if(!seen.add(item))fail(path);}
+    if(document!=null && schema.has("contains")){
+      boolean found=false;
+      for(var item:value)if(isValid(schema.get("contains"),item,path,base)){found=true;break;}
+      if(!found)fail(path);
+    }
     if(schema.has("items"))for(int i=0;i<value.size();i++)validateNode(schema.get("items"),value.get(i),path+"["+i+"]",base);
   }
   private boolean isValid(JsonNode schema,JsonNode value,String path,Path base){try{validateNode(schema,value,path,base);return true;}catch(ContractViolation e){return false;}}

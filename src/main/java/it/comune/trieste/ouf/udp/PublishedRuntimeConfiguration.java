@@ -20,6 +20,7 @@ import org.springframework.stereotype.Component;
 @org.springframework.boot.context.properties.EnableConfigurationProperties(ReferenceBatchSettings.class)
 public class PublishedRuntimeConfiguration {
   @Value("${ouf.udp.execution.csv-token-directory:}") String csvTokens="";
+  @org.springframework.beans.factory.annotation.Autowired(required=false) LotContract lotContract;
   private final ReferenceBatchSettings limits;
   private final GatewayReadPacing pacing = new GatewayReadPacing();
   private final ObjectMapper json;private final URI gateway;private final Path token;private final String tenant;private final HttpClient http;
@@ -90,6 +91,12 @@ public class PublishedRuntimeConfiguration {
     Object rawBindings=bundle.get("semanticReferenceBindings");
     var semantic=object(bundle,"semanticMapping");var source=object(semantic,"sourceType");
     var profile=object(object(object(bundle,"extractionProfile"),"runtime"),"udp");
+    boolean local=mappingBundle!=null && CsvLocalKey.present(mappingBundle);
+    if(local){
+      if(lotContract==null)throw new IllegalArgumentException("UDP_RESOLUTION_PROFILE_UNSUPPORTED");
+      lotContract.verifyStoredMapping(mappingBundle);
+      CsvLocalKey.publication(mappingBundle,json.valueToTree(bundle));
+    }
     var resolutionDefinition=object(profile,"resolution");
     boolean governed=resolutionDefinition.containsKey("governedIdentity");
     if(governed&&!Set.of("strategyId","strategyVersion","policyRef","governedIdentity")
@@ -99,6 +106,8 @@ public class PublishedRuntimeConfiguration {
     UdpPorts.ResolutionProfile resolution=governed?null:json.convertValue(resolutionDefinition,UdpPorts.ResolutionProfile.class);
     var compositions=compositions(semantic);
     var rawMaterialization=object(profile,"materialization");
+    if(mappingBundle!=null && "CSV".equals(mappingBundle.at("/source/mode").textValue()))
+      csvMaterialization(json.valueToTree(rawMaterialization));
     if(!(rawMaterialization.get("properties") instanceof List<?> rawProperties))throw invalid();
     boolean structured=rawProperties.stream().map(PublishedValueTypes::object).map(p->text(p,"datatype"))
         .anyMatch(d->CanonicalValueType.absolute(d)&&!CanonicalValueType.BASE.containsKey(d));
@@ -109,7 +118,7 @@ public class PublishedRuntimeConfiguration {
         ? verifyBindings(bundle,structured || mappingBundle!=null) : new PublishedValueTypes();
     if(mappingBundle!=null)types.verifyLotMaps(mappingBundle);
     var materialization=materialization(json,rawMaterialization,compositions,types);
-    if(!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
+    if(!local&&!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
         resolution.canonicalKeyProperty(),resolution.matchProperty()).anyMatch(v->v==null||v.isBlank()))
       throw new IllegalArgumentException("UDP_RESOLUTION_PROFILE_UNSUPPORTED");
     if(materialization.properties().isEmpty())throw invalid();
@@ -192,6 +201,17 @@ public class PublishedRuntimeConfiguration {
     }
     return result;
   }
+  static final class MissingBitemporal extends IllegalArgumentException {
+    MissingBitemporal(){super("UDP_CSV_BITEMPORAL_PROPERTIES_REQUIRED");}
+  }
+
+  static void csvMaterialization(JsonNode materialization){
+    var temporal=materialization.path("bitemporalProperties");
+    if(!temporal.isArray() || !temporal.isEmpty())throw new MissingBitemporal();
+    for(var rule:materialization.path("properties"))
+      if(!CanonicalValueType.absolute(LotContract.str(rule,"datatype")))throw invalid();
+  }
+
   static UdpPorts.MaterializationProfile materialization(ObjectMapper json,Map<String,Object> raw,
       Map<String,Map<String,Object>> compositions,PublishedValueTypes types){
     if(!(raw.get("properties") instanceof List<?> properties))throw invalid();
@@ -245,6 +265,7 @@ public class PublishedRuntimeConfiguration {
     return secureLot(()->readLot(pinned,true));
   }
   Profiles lotPublication(JsonNode pinned){
+    if(CsvLocalKey.present(pinned))throw invalid();
     return secureLot(()->readLot(pinned,false));
   }
   private Profiles readLot(JsonNode pinned,boolean csv){

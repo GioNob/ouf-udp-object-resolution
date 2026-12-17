@@ -170,14 +170,45 @@ public class RuntimeIntakeAuthorization {
       throw denied();
   }
 
+  // Same member and same pinned snapshot that Ingestion verifies (MappingServiceIdentity).
+  // An unrelated generic ALLOW cannot stand in for the rule approved by the person.
+  private void requireExecutionRule(HttpServletRequest request,String client,String capability){
+    String role=client.equals(onboardingWorkload)?"onboarding":client.equals(authorizationWorkload)?"authorization":null;
+    if(role==null || onboardingWorkload.equals(authorizationWorkload))throw new SecurityException();
+    String id="csv-execution-v2:"+UUID.nameUUIDFromBytes(tenant.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        +":"+role+":"+capability;
+    var rule=ServletAuthorization.resolve(request).snapshot().bundle().grants().stream()
+        .filter(g->id.equals(g.grantId())).findFirst().orElseThrow(SecurityException::new);
+    var now=java.time.Instant.now();
+    if(!tenant.equals(rule.tenantId()) || !client.equals(rule.servicePrincipalId())
+        || !capability.equals(rule.capabilityId()) || rule.subjectId()!=null || rule.organizationId()!=null
+        || now.isBefore(rule.validFrom()) || !now.isBefore(rule.validUntil())
+        || !new AuthorizationPolicy.GrantConstraints("ALLOW",null,"source",null,
+            Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null).equals(rule.constraints()))
+      throw new SecurityException();
+  }
+
   public String require(HttpServletRequest request,String capability,String source,String run){
     try{
       var owner=OwnerAuthorization.bind(request);
       if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE)throw new SecurityException();
       ownerIdentity(request,capability,owner.principal());
       var scope=new LinkedHashMap<String,String>();scope.put("module","UDP");if(source!=null)scope.put("sourceRef",source);if(run!=null)scope.put("jobRef",run);
-      owner.require(capability,new ResourceContext("ingestion-intake",source,tenant,null,scope));
-      if(ownerBound(request))currentIdentity(request,owner);
+      boolean bound=ownerBound(request);
+      String client=owner.principal().servicePrincipalId(),type="ingestion-intake";
+      // The owners' CSV calls carry the closed rule published by Onboarding. Ingestion keeps its own grants.
+      boolean rule=bound && !ingestionWorkload.equals(client);
+      if(rule){
+        if(source==null || source.isBlank())throw new SecurityException();
+        requireExecutionRule(request,client,capability);
+        type="source";
+        scope.put("sourceMode","CSV");
+        scope.put("sourceState","APPROVED");
+      }
+      owner.require(capability,new ResourceContext(type,source,tenant,null,scope));
+      // Valid before and after: the approved member covers the instant of the decision too.
+      if(rule)requireExecutionRule(request,client,capability);
+      if(bound)currentIdentity(request,owner);
       return tenant;
     }catch(SecurityException failure){throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");}
   }

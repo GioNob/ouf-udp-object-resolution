@@ -19,6 +19,9 @@ import org.springframework.web.server.ResponseStatusException;
 final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   static final String PATH="/api/internal/v1/udp/mapping-compatibility";
   static final String CHECK="ouf.udp.mapping.check";
+  private static final String LIST_IDENTIFIER="http://purl.org/dc/terms/identifier";
+  // Only the frozen v2 bundle-liste may use the old fixture namespace.
+  private static final String FROZEN_LIST_BUNDLE="sha256:177c52856a4919131a091022343d421f0064e1cfc67d9340a56361ae08d8fef3";
   static final List<String> CONTRACTS=List.of("ouf.row-model.v2","ouf.mapping-bundle.v1","ouf.lot-outcome.v1");
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
@@ -41,8 +44,11 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
 
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}")
   int csvMaxRows=10000;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-partition-key:part-0}")
+  String csvPartitionKey="part-0";
 
   static void plan(JsonNode b){
+    if(CsvColumnAccess.enabled(b))CsvColumnAccess.classification(b);
     boolean csv="CSV".equals(str(b.get("source"),"mode"));
     var nodes=index(b.get("nodes"),"id");
     var fields=index(b.get("include"),"field");
@@ -71,6 +77,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       }
     }
     for(var leaf:fields.values()){
+      if(CsvLocalKey.technical(leaf))continue;
       String field=str(leaf,"field"),node=str(leaf.get("target"),"node"),iri=str(leaf.get("target"),"propertyIri");
       var n=nodes.get(node);
       String portion=n==null?"":n.path("portion").asText();
@@ -94,7 +101,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           && "FORWARD".equals(leaf.at("/target/direction").asText()) && "FIT".equals(str(leaf,"verdict"))
           && !leaf.has("constructor") && !leaf.has("transformations") && !leaf.has("valueMapRef"));
       if("LIST".equals(leaf.at("/nativeList/kind").asText())){
-        check(leaf.path("dependsOn").isEmpty() && "urn:ns:dcterms:identifier".equals(iri));
+        check(leaf.path("dependsOn").isEmpty() && (LIST_IDENTIFIER.equals(iri)
+            || "urn:ns:dcterms:identifier".equals(iri) && FROZEN_LIST_BUNDLE.equals(unsigned(b,"bundleHash"))));
       }else{
         String producer=str(leaf.get("nativeList"),"listField");
         check(fields.containsKey(producer) && "LIST".equals(fields.get(producer).at("/nativeList/kind").asText()));
@@ -139,6 +147,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
     for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
     for(var leaf:b.get("include")){
+      if(CsvLocalKey.technical(leaf))continue;
       String iri=str(leaf.get("target"),"propertyIri");
       var rule=rules.get(iri);
       check(rule!=null && rule.canonicalType()!=null && rule.reconciliation()==null
@@ -150,6 +159,12 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         var codes=index(index(b.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef")).at("/definition/entries"),"code");
         for(var code:leaf.at("/codelist/sentinels"))check(codes.containsKey(code.asText()));
       }
+    }
+    if(CsvColumnAccess.enabled(b)){
+      if(CsvLocalKey.present(b))CsvLocalKey.publication(b,nativeBundle);
+      else CsvColumnAccess.verifyPublication(b,nativeBundle);
+      check(rules.size()==nativeBundle.at("/extractionProfile/runtime/udp/materialization/properties").size());
+      return;
     }
     for(var n:b.get("nodes"))for(var hop:n.get("path")){
       int matched=0;
@@ -216,6 +231,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     pins.set("revision",model.get("revision"));
     pins.set("bundleHash",proof.get("bundleHash"));
     contract.binding(b,pins);
+    if("CSV".equals(b.at("/source/mode").asText()))contract.verifyCsvModel(model);
+    if(CsvLocalKey.present(b))CsvLocalKey.model(model);
     for(String key:List.of("onboardingVersionId","configRevision","configurationHash","generation","authorityPolicyRef","changeRepresentationProfile"))
       check(b.get(key).equals(proof.get(key)));
     check(JSON.valueToTree(CONTRACTS).equals(proof.get("contracts"))
@@ -241,7 +258,15 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     decisions(b,proof);
     check(model.at("/plan/leaves").isArray());
     projection(b,model);
-    if("CSV".equals(b.at("/source/mode").asText()))LotOccurrence.verifyAsset(candidate,candidate.get("asset"));
+    if(CsvLocalKey.present(b)){
+      CsvLocalKey.publication(b,candidate.get("publication"));
+      CsvLocalKey.require(candidate.at("/asset/fileHash").equals(candidate.at("/publication/extractionProfile/runtime/contentHash")),
+          CsvLocalKey.PINS);
+    }else if(CsvColumnAccess.enabled(b))CsvColumnAccess.verifyPublication(b,candidate.get("publication"));
+    if("CSV".equals(b.at("/source/mode").asText())){
+      PublishedRuntimeConfiguration.csvMaterialization(candidate.at("/publication/extractionProfile/runtime/udp/materialization"));
+      LotOccurrence.verifyAsset(candidate,candidate.get("asset"));
+    }
     var leaves=index(model.at("/plan/leaves"),"field");
     var evidence=index(model.get("evidence"),"id");
     for(var leaf:b.get("include"))if(leaf.at("/nativeList/scope").isTextual()){
@@ -260,6 +285,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
 
   static void projection(JsonNode b,JsonNode model){
     var plan=model.path("plan");
+    CsvColumnAccess.verifyPlan(b,model);
     for(String name:List.of("groups","roots","valueMaps"))check(plan.path(name).equals(b.get(name)));
     var included=JSON.createArrayNode();
     var nodes=index(plan.path("nodes"),"id");
@@ -317,9 +343,10 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       for(var leaf:b.get("include"))check(model.at("/source/projection/columns").has(str(leaf,"field")));
     }
     boolean owner=auth.ownerBound(request);
-    if(owner && !csv)throw LotHead.denied();
+    if((owner && !csv) || (!owner && CsvColumnAccess.enabled(b)))throw LotHead.denied();
     String digest=candidateHash(candidate);
-    long validUntil=owner?ownerClient.candidate(scope,digest,hash(candidate.get("evidence"))):0;
+    String evidenceHash=owner?hash(candidate.get("evidence")):null;
+    long validUntil=owner?ownerClient.candidate(scope,digest,evidenceHash):0;
     var profiles=publications.lotCandidate(b,candidate.get("publication"));
     check(hash(profiles.bundle()).equals(hash(candidate.get("publication"))));
     nativePins(b,profiles);
@@ -345,6 +372,16 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       }
     }
     if(owner)caps.put("sourceBinding","OWNER");
+    if(CsvLocalKey.present(b)){
+      var refs=candidate.at("/publication/extractionProfile/runtime/execution/mappingRefs");
+      check(refs.isArray() && !csvPartitionKey.isBlank());
+      var seen=new HashSet<String>();
+      for(var refId:refs)check(refId.isTextual() && !refId.textValue().isBlank() && seen.add(refId.textValue()));
+      caps.put("evidenceHash",evidenceHash).put("csvPartitionKey",csvPartitionKey);
+      caps.set("mappingRefs",refs);
+    }
+    if(CsvColumnAccess.enabled(b))
+      caps.set("columnLabels",CsvColumnAccess.handoffLabels(candidate.at("/publication/dataAccessPolicies"),b));
     if(head!=null)head.recordProfile(caps,b,candidate.get("publication"));
     var row=tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
@@ -463,7 +500,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     var work=db.sql("""
         with pending as (
           select j.attestation_ref,r.mapping,r.attestations,r.candidate_hash,a.publication_hash,a.bundle_hash,
-                 a.candidate_hash as expected_hash,a.capabilities->>'sourceBinding' as binding
+                 a.candidate_hash as expected_hash,a.capabilities->>'sourceBinding' as binding,
+                 a.capabilities->>'evidenceHash' as evidence_hash
           from ouf_udp.lot_install_job j join ouf_udp.lot_install_request r using(attestation_ref)
           join ouf_udp.lot_attestation a using(attestation_ref)
           where j.state='READY' and j.due<=clock_timestamp() and j.attempts<128 and a.expires_at>clock_timestamp()
@@ -472,7 +510,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         update ouf_udp.lot_install_job j set attempts=attempts+1,due=clock_timestamp()+interval '5 minutes'
         from pending p where p.attestation_ref=j.attestation_ref
         returning j.attestation_ref,j.attempts,p.mapping::text,p.attestations::text,p.candidate_hash,
-          p.publication_hash,p.bundle_hash,p.expected_hash,p.binding
+          p.publication_hash,p.bundle_hash,p.expected_hash,p.binding,p.evidence_hash
         """).query().listOfRows();
     if(work.isEmpty())return;
     var row=work.getFirst();
@@ -512,16 +550,33 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     return pair;
   }
 
+  static void installPins(JsonNode b,PublishedRuntimeConfiguration.Profiles live,String publicationHash){
+    nativePins(b,live);
+    check(publicationHash.equals(hash(live.bundle())));
+  }
+
   private void install(JsonNode b,JsonNode attestations,Map<String,Object> request,int attempt){
     var scope=b.get("scope");
     var pair=receipts(b,attestations,OffsetDateTime.now());
     check(request.get("attestation_ref").toString().equals(str(pair.get("UDP"),"attestationRef")));
     check(("ingestion:"+request.get("candidate_hash").toString().substring(7))
         .equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
-    var live="OWNER".equals(request.get("binding"))?publications.csvPublication(b):publications.lotPublication(b);
-    nativePins(b,live);
-    check(request.get("publication_hash").equals(hash(live.bundle())));
+    boolean owner="OWNER".equals(request.get("binding"));
+    check(owner || !CsvColumnAccess.enabled(b));
+    boolean local=CsvLocalKey.present(b);
+    if(local){
+      contract.verifyStoredMapping(b);
+      check(owner && request.get("evidence_hash") instanceof String digest && digest.matches("sha256:[0-9a-f]{64}"));
+    }
+    // The CHECK lease may have expired while INSTALL was queued. Reuse its exact immutable pins.
+    long until=local?ownerClient.candidate(scope,(String)request.get("candidate_hash"),(String)request.get("evidence_hash")):0;
+    var live=owner?publications.csvPublication(b):publications.lotPublication(b);
+    installPins(b,live,(String)request.get("publication_hash"));
     tx.executeWithoutResult(status->{
+      if(local){
+        ownerClient.checkExpiry(until);
+        RuntimeIntakeAuthorization.beforeCommit(()->ownerClient.checkExpiry(until));
+      }
       String ref=str(scope,"bundleRef"),tenant=str(scope,"tenant"),source=str(scope,"sourceId");
       ApiQuarantineService.lockSource(db,tenant,source);
       db.sql("""
@@ -547,6 +602,11 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
             and attempts=:attempt and due>clock_timestamp() and state='READY'
           """).param("u",udp).param("attempt",attempt).update()==1);
     });
+  }
+
+  @ExceptionHandler(PublishedRuntimeConfiguration.MissingBitemporal.class)
+  ResponseEntity<?> missingBitemporal(PublishedRuntimeConfiguration.MissingBitemporal failure){
+    return ResponseEntity.unprocessableEntity().body(Map.of("code",failure.getMessage()));
   }
 
   @ExceptionHandler({IllegalArgumentException.class,FrozenContractValidator.ContractViolation.class})

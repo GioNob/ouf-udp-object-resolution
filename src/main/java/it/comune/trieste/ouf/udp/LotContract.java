@@ -17,19 +17,28 @@ final class LotContract {
       .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
   private final FrozenContractValidator validator;
-  private final JsonNode bundle, outcome, handoff;
+  private final JsonNode bundle, outcome, handoff, localBundle, localModel;
 
   LotContract(FrozenContractValidator validator) throws IOException {
+    this(validator,false);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  LotContract(FrozenContractValidator validator,
+      @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-local-key-enabled:false}") boolean enabled)
+      throws IOException {
     this.validator=validator;
-    var doc=schema("lot-outcome");
+    localBundle=enabled?schema("mapping-bundle.v1.csv-key-128.schema.json"):null;
+    localModel=enabled?schema("row-model.v2.csv-key-128.schema.json"):null;
+    var doc=schema("lot-outcome.v1.schema.json");
     outcome=expand(doc,doc);
     handoff=expand(doc,doc.at("/$defs/lotHandoff"));
-    var mapping=schema("mapping-bundle");
+    var mapping=schema("mapping-bundle.v1.schema.json");
     bundle=expand(mapping,mapping);
   }
 
   private static JsonNode schema(String name) throws IOException {
-    try(var in=LotContract.class.getResourceAsStream("/contracts/deferred/ouf."+name+".v1.schema.json")){
+    try(var in=LotContract.class.getResourceAsStream("/contracts/deferred/ouf."+name)){
       return JSON.readTree(Objects.requireNonNull(in));
     }
   }
@@ -99,12 +108,21 @@ final class LotContract {
     return map;
   }
 
+  void handoffShape(JsonNode body){
+    validator.validateLocal(handoff,body);
+  }
+
+  void storedItem(JsonNode item){
+    validator.validateLocal(handoff.at("/properties/item"),item);
+  }
+
   void envelope(JsonNode body,boolean delivery){
-    validator.validateLocal(delivery?handoff:outcome,body);
     if(!delivery){
+      validator.validateLocal(outcome,body);
       check(unsigned(body,"outcomeHash").equals(str(body,"outcomeHash")));
       return;
     }
+    handoffShape(body);
     var item=body.get("item");
     var p=body.get("payload");
     validator.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",p);
@@ -125,8 +143,31 @@ final class LotContract {
     LotOccurrence.parse(p);
   }
 
+  // Validate the approval before projection, including leaves and alternatives absent from the mapping.
+  void verifyCsvModel(JsonNode model){
+    if(localModel==null)return;
+    try{validator.validateDocument(localModel,model);}
+    catch(FrozenContractValidator.ContractViolation invalid){throw new IllegalArgumentException(CsvLocalKey.INVALID);}
+  }
+
+  void verifyStoredMapping(JsonNode b){
+    var pins=JSON.createObjectNode();
+    pins.set("scope",b.path("scope"));
+    pins.set("bundleHash",b.path("bundleHash"));
+    pins.set("revision",b.at("/model/revision"));
+    binding(b,pins);
+  }
+
   void binding(JsonNode b,JsonNode lot){
-    validator.validateLocal(bundle,b);
+    boolean local=localBundle!=null && CsvLocalKey.present(b);
+    if(local){
+      try{validator.validateDocument(localBundle,b);}
+      catch(FrozenContractValidator.ContractViolation invalid){throw new IllegalArgumentException(CsvLocalKey.INVALID);}
+      CsvLocalKey.require("ouf.row-model.v2".equals(b.at("/model/contract").textValue())
+          && "CSV".equals(b.at("/source/mode").textValue())
+          && "table:0".equals(b.at("/source/unitProfileRef/unitRef").textValue()),CsvLocalKey.INVALID);
+      CsvLocalKey.usage(b,b.get("include"));
+    }else validator.validateLocal(bundle,b);
     check(unsigned(b,"bundleHash").equals(str(b,"bundleHash")) && b.get("bundleHash").equals(lot.get("bundleHash"))
         && b.get("scope").equals(lot.get("scope")) && b.at("/model/revision").equals(lot.get("revision"))
         && b.at("/model/approval/basisHash").equals(b.at("/model/binding/basisHash")));
@@ -147,8 +188,9 @@ final class LotContract {
       }
     }
     var used=new HashSet<>(Set.of("record"));
+    boolean columns=CsvColumnAccess.enabled(b);
     for(var leaf:fields.values()){
-      check(Set.of("OPEN","ANONYMOUS").contains(str(leaf,"dataAccessLabel"))
+      check((columns || Set.of("OPEN","ANONYMOUS").contains(str(leaf,"dataAccessLabel")))
           && "INCLUDE".equals(str(leaf,"action")) && leaf.path("alternatives").isEmpty());
       str(leaf,"accessReason");
       for(var dep:leaf.path("dependsOn"))check(fields.containsKey(dep.asText()));
@@ -175,7 +217,7 @@ final class LotContract {
         var leaf=fields.get(k.asText());
         check(leaf!=null);
         if(!schema)check("record".equals(leaf.at("/target/node").asText())
-            && "IDENTITY".equals(leaf.at("/target/role").asText()));
+            && ("IDENTITY".equals(leaf.at("/target/role").asText()) || local && CsvLocalKey.technical(leaf)));
       }
       for(var condition:g.path("when"))check(fields.containsKey(str(condition,"field")));
     }
@@ -224,6 +266,22 @@ final class LotContract {
   }
 
   static void payload(JsonNode b,JsonNode p){
+    if(CsvLocalKey.present(b)){
+      // §4.8 narrows the generic handoff. Occurrence and canonical properties are closed by parse and the graph.
+      LotCompatibility.exact(p,"handoffId","lineageId","ingestionRunId","ingestionId","operation","rawObjectRef",
+          "acquiredAt","publicationRef","lotOccurrence","sourceIdentity","contractRefs","dataAccessLabels",
+          "changeRepresentation","canonicalPayload","contentHash");
+      LotCompatibility.exact(p.get("sourceIdentity"),"sourceId","typeCode","sourceObjectId");
+      LotCompatibility.exact(p.get("contractRefs"),"adapterProfileRef","authorityPolicyRef","bundleRef",
+          "mappingRefs","semanticPublicationSetRef","sourceSchemaRef");
+      LotCompatibility.exact(p.get("changeRepresentation"),"mode","canonicalContentHash");
+      for(var label:p.get("dataAccessLabels"))LotCompatibility.exact(label,"labelId");
+      // Keep only the producer's UTC instant and the canonical lake locator, including on replay.
+      String acquired=str(p,"acquiredAt"),raw=str(p,"rawObjectRef");
+      try{check(java.time.Instant.parse(acquired).toString().equals(acquired));}
+      catch(java.time.format.DateTimeParseException invalidTime){throw invalid();}
+      check(raw.startsWith("lake://") && ("lake://"+UUID.fromString(raw.substring(7))).equals(raw));
+    }
     var at=LotOccurrence.parse(p);
     var projection=index(b.get("projections"),"typeCode").get(str(p.get("sourceIdentity"),"typeCode"));
     check(projection!=null && at.node().equals(str(projection,"node")) && at.step()==projection.path("step").asInt());
@@ -239,8 +297,12 @@ final class LotContract {
         && index(b.get("projections"),"typeCode").containsKey(str(p.get("sourceIdentity"),"typeCode")));
     var labels=new HashSet<String>();
     for(var label:p.path("dataAccessLabels"))check(labels.add(str(label,"labelId")));
-    for(var leaf:b.get("include"))check(labels.contains(str(leaf,"dataAccessLabel")));
-    check(Set.of("OPEN","ANONYMOUS").containsAll(labels));
+    var expected=new HashSet<String>();
+    for(var leaf:b.get("include"))expected.add(str(leaf,"dataAccessLabel"));
+    if(CsvColumnAccess.enabled(b)){
+      if(!b.path("nodes").isEmpty())expected.add(CsvColumnAccess.RESTRICTED);
+      check(expected.equals(labels));
+    }else check(labels.containsAll(expected) && Set.of("OPEN","ANONYMOUS").containsAll(labels));
   }
 
   static void report(JsonNode b,JsonNode x){

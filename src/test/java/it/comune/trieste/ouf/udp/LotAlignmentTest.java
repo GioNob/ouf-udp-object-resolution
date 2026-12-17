@@ -166,6 +166,91 @@ class LotAlignmentTest {
     items.removeLast();
     assertThatThrownBy(()->new LotGraph(b,event(4)).build(items)).hasMessage("NO_MATCH");
   }
+  // record -> indirizzo -> comune, and record -> nota. No node has a key.
+  private static ObjectNode linkedCsv(){
+    var b=vector("esempi/bundle-attesa");
+    ((ObjectNode)b.get("source")).put("mode","CSV");
+    ((ObjectNode)b.at("/groups/0")).putArray("key").add("sigla");
+    ObjectNode sample=b.at("/include/0").deepCopy();
+    var include=b.putArray("include").add(sample.put("field","sigla"));
+    var nodes=b.putArray("nodes");
+    var projections=b.putArray("projections");
+    projections.addObject().put("typeCode","MOD").put("node","record").put("step",0).put("resolutionStrategy","SOURCE");
+    for(var names:List.of(List.of("via","indirizzo","record"),List.of("citta","comune","indirizzo"),List.of("testo","nota","record"))){
+      String node=names.get(1);
+      ObjectNode leaf=sample.deepCopy().put("field",names.getFirst());
+      ((ObjectNode)leaf.get("target")).put("node",node).put("role","PROPERTY").put("propertyIri","urn:"+names.getFirst());
+      include.add(leaf);
+      nodes.addObject().put("id",node).put("parent",names.getLast()).put("portion","").putArray("path").addObject()
+          .put("propertyIri","urn:to:"+node).put("direction","FORWARD").put("classIri","urn:"+node)
+          .put("optionalKey",false).putArray("key");
+      projections.addObject().put("typeCode",node).put("node",node).put("step",1).put("classIri","urn:"+node)
+          .put("resolutionStrategy","OCCURRENCE");
+    }
+    return b;
+  }
+  // Each row: sigla, via, citta, testo, and the linked nodes that Ingestion sent.
+  private static JsonNode linked(ObjectNode b,List<List<String>> rows,List<List<String>> sent){
+    var items=new ArrayList<LotGraph.Contribution>();
+    for(int i=0;i<rows.size();i++){
+      var raw=JSON.createObjectNode();
+      for(int f=0;f<4;f++)raw.put(List.of("sigla","via","citta","testo").get(f),rows.get(i).get(f));
+      var present=new ArrayList<>(List.of("record"));
+      present.addAll(sent.get(i));
+      for(String node:present){
+        var values=JSON.createObjectNode();
+        for(var leaf:b.get("include"))if(node.equals(str(leaf.get("target"),"node")) && !LotValues.missing(raw.get(str(leaf,"field"))))
+          values.set(str(leaf.get("target"),"propertyIri"),raw.get(str(leaf,"field")));
+        var item=item(raw,"record".equals(node)?"MOD":node,node,"record".equals(node)?0:1,null,values);
+        ((ObjectNode)item.payload().get("lotOccurrence")).put("ordinal",i);
+        items.add(item);
+      }
+    }
+    return new LotGraph(b,event(items.size()).put("rows",rows.size()).put("represented",rows.size())).build(items.reversed());
+  }
+  private static void size(JsonNode graph,int objects,int edges){
+    assertThat(graph.get("objects").size()).isEqualTo(objects);
+    assertThat(graph.get("edges").size()).isEqualTo(edges);
+  }
+
+  @Test void emptyLinkedNodeWithoutKeyIsAbsentOnlyForItsRow(){
+    var b=linkedCsv();
+    var all=List.of("indirizzo","comune","nota");
+    size(linked(b,List.of(List.of("A","Roma","TS","x"),Arrays.asList("B"," ",null,"")),List.of(all,List.of())),5,3);
+    size(linked(b,List.of(Arrays.asList("A",null,null,null),List.of("B","","\u00a0 ","")),List.of(List.of(),List.of())),2,0);
+    // Two nodes of the record, only one is empty.
+    size(linked(b,List.of(Arrays.asList("A","Roma","TS",null)),List.of(List.of("indirizzo","comune"))),3,2);
+    size(linked(b,List.of(Arrays.asList("A",null,null,"x")),List.of(List.of("nota"))),2,1);
+    // An empty intermediate node is sent when the node below it has content.
+    size(linked(b,List.of(Arrays.asList("A",null,"TS",null)),List.of(List.of("indirizzo","comune"))),3,2);
+  }
+
+  @Test void missingLinkedNodeWithContentIsStillRefused(){
+    var b=linkedCsv();
+    var full=List.of(List.of("A","Roma","TS","x"));
+    var below=List.of(Arrays.asList("A",null,"TS",null));
+    for(var sent:List.of(List.of("indirizzo","comune"),List.of("indirizzo","nota"),List.of("comune","nota"),List.<String>of()))
+      assertThatThrownBy(()->linked(b,full,List.of(sent))).as(sent.toString()).hasMessage("NO_MATCH");
+    for(var sent:List.of(List.of("indirizzo"),List.of("comune"),List.<String>of()))
+      assertThatThrownBy(()->linked(b,below,List.of(sent))).as(sent.toString()).hasMessage("NO_MATCH");
+  }
+
+  @Test void linkedNodeWithKeyKeepsItsRules(){
+    var b=linkedCsv();
+    var hop=(ObjectNode)b.at("/nodes/2/path/0");
+    hop.putArray("key").add("testo");
+    ((ObjectNode)b.at("/projections/3")).put("resolutionStrategy","CANONICAL_KEY");
+    var without=List.of("indirizzo","comune");
+    var empty=List.of(Arrays.asList("A","Roma","TS",null));
+    var filled=List.of(Arrays.asList("A","Roma","TS","x"));
+    assertThatThrownBy(()->linked(b,empty,List.of(without))).hasMessage("UDP_LOT_INVALID");
+    assertThatThrownBy(()->linked(b,filled,List.of(without))).hasMessage("NO_MATCH");
+    size(linked(b,filled,List.of(List.of("indirizzo","comune","nota"))),4,3);
+    hop.put("optionalKey",true);
+    size(linked(b,empty,List.of(without)),3,2);
+    assertThatThrownBy(()->linked(b,filled,List.of(without))).hasMessage("NO_MATCH");
+  }
+
   @Test void localSchemeIsTechnicalAndConceptPreservesLeadingZero(){
     var b=vector("esempi/bundle-liste");
     var row=read("{\"sigla\":\"M\",\"lista\":\" L \",\"voce\":\" 01 \"}");

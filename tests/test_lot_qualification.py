@@ -9,7 +9,7 @@ from pathlib import Path
 import unittest
 import zlib
 
-from test_deferred_vectors import ROOT, digest, read
+from test_deferred_vectors import CSV_130, ROOT, csv_pins, digest, read
 
 CORPUS = ROOT / "src/test/resources/giro25"
 EXCHANGE = Path(os.environ.get("OUF_LOT_VECTORS", ROOT / "src/test/resources/exchange"))
@@ -36,12 +36,21 @@ def originals():
     pins = read(v2 / "impronte.json")
     if len(pins) != 51 or digest(pins) != "sha256:13c3b274aab5f3727469dbe9578f198acd016015dd087cef9f27566b1bd30f04":
         raise ValueError("V2_INVENTORY")
+    supplemental = {}
+    for name, pin in csv_pins().items():
+        path = (v2 if name.endswith(".schema.json") else CSV_130) / name
+        supplemental[path.relative_to(v2).as_posix()] = pin
     for version in ("v2", "v1"):
         base = CORPUS / version
         actual = {f.relative_to(base).as_posix(): digest(read(f))
                   for f in base.rglob("*.json") if f.name != "impronte.json"}
-        if version == "v2" and actual != pins:
-            raise ValueError("V2_HASHES")
+        if version == "v2":
+            for key, pin in supplemental.items():
+                if "sha256:" + hashlib.sha256((v2 / key).read_bytes()).hexdigest() != pin:
+                    raise ValueError("CSV_130_HASH_" + key)
+                actual.pop(key)
+            if actual != pins:
+                raise ValueError("V2_HASHES")
         if version == "v1" and digest(actual) != "sha256:aa25e69d1131f8b0c1ac767263ed6643cc597ee701ffc5eed575ea59a38bec40":
             raise ValueError("V1_HASHES")
 

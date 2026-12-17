@@ -106,13 +106,16 @@ final class LotPromotion {
     var b=claim.bundle();
     var event=claim.event();
     contract.binding(b,event.get("lot"));
+    boolean classified=CsvColumnAccess.enabled(b);
+    check(!classified || claim.owner());
     contract.envelope(event,false);
     report(b,event);
     check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty());
     var permission=claim.owner()?runs.promotion(event.get("lot"),null):null;
     String fileHash=null;
     JsonNode groups=null,columns=JSON.createObjectNode();
-    if("CSV".equals(b.at("/source/mode").asText())){
+    boolean csv="CSV".equals(b.at("/source/mode").asText());
+    if(csv){
       var pins=db.sql("""
           select a.capabilities::text from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
           join ouf_udp.lot_attestation a using(attestation_ref)
@@ -130,8 +133,9 @@ final class LotPromotion {
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
     for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
     JsonNode policies=JSON.valueToTree(profiles.bundle().get("dataAccessPolicies"));
+    var handoffLabels=classified?CsvColumnAccess.handoffLabels(policies,b):null;
     var edgeLabels=new HashSet<String>();
-    for(var node:b.get("nodes"))for(var hop:node.get("path")){
+    if(!classified)for(var node:b.get("nodes"))for(var hop:node.get("path")){
       String label=null;
       for(var policy:policies){
         if(!"RELATIONSHIP".equals(policy.path("scope").asText())
@@ -151,16 +155,18 @@ final class LotPromotion {
     for(var row:rows){
       var item=read((String)row.get("item"));
       var p=read((String)row.get("payload"));
+      if(CsvLocalKey.present(b))contract.storedItem(item);
       check(hash(p).equals(str(item,"payloadHash")));
       manifest.add(item);
       LotContract.payload(b,p);
-      check(index(p.get("dataAccessLabels"),"labelId").keySet().containsAll(edgeLabels));
+      if(classified)check(handoffLabels.equals(p.get("dataAccessLabels")));
+      else check(index(p.get("dataAccessLabels"),"labelId").keySet().containsAll(edgeLabels));
       PublishedRuntimeConfiguration.verifyExecutionRefs(profiles.bundle(),map(p.get("contractRefs")));
       var payload=map(p);
       RowPropertyProvenance.verify(payload,profiles.bundle());
       var source=map(p.get("sourceIdentity"));
       var raw=intake.sourceRaw(payload,source);
-      check(raw.id().equals(row.get("raw_id")) && Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
+      check(raw.id().equals(row.get("raw_id")) && CsvColumnAccess.rawAllowed(b,raw.accessLabel()));
       rawBytes=Math.addExact(rawBytes,raw.size());
       check(rawBytes<=67108864L);
       if(permission!=null){
@@ -172,9 +178,9 @@ final class LotPromotion {
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,b,p,record,fileHash);
         var at=LotOccurrence.parse(p);
-        check(at.group().equals(groups.path((int)at.ordinal()).textValue()));
+        LotOccurrence.rowPin(b,at.group().equals(groups.path((int)at.ordinal()).textValue()));
       }
-      check(proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
+      LotOccurrence.rowPin(b,proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
           && proof.root().equals(row.get("root_id")));
       items.add(new LotGraph.Contribution((UUID)row.get("urban_id"),p,proof.properties()));
     }
@@ -197,6 +203,7 @@ final class LotPromotion {
     for(var row:external)graph.available((String)row.get("key"),UUID.fromString((String)row.get("urban")),(String)row.get("visible_hash"));
     graph.prepareIdentities(items);
     var document=graph.build(items);
+    if(classified)document.set("columnAccess",CsvColumnAccess.classification(b));
     for(var object:document.get("objects")){
       var entries=object.get("properties").fields();
       while(entries.hasNext()){
@@ -206,16 +213,31 @@ final class LotPromotion {
         // Local SKOS is proved by the LIST/CONCEPT pair. Exact Points have already
         // passed the geographic range and CRS proof. The v1 converter uses binary64.
         if(!e.getValue().has("localConcept") && !e.getValue().has("geoJson"))
-          types.validate(rule,JSON.convertValue(e.getValue(),Object.class));
+          validateProperty(csv,rule,e.getValue());
       }
     }
     var datatypes=document.putObject("datatypes");
     rules.forEach((iri,rule)->datatypes.put(iri,rule.datatype()));
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
     var refreshed=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
+    if(classified)LotCompatibility.nativePins(b,refreshed);
     check(refreshed.bundle().equals(profiles.bundle()));
     var proof=claim.owner()?runs.promotion(event.get("lot"),permission):null;
     return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()),proof);
+  }
+
+  void validateProperty(boolean csv,UdpPorts.PropertyRule rule,JsonNode value){
+    // LotGraph already matched the cell against its pinned reader. A four-digit local
+    // year can cross either calendar boundary by at most one day in UTC.
+    String text=value.textValue();
+    if(csv && text!=null && (text.startsWith("-0001-12-31T") || text.startsWith("+10000-01-01T"))
+        && "datetime".equals(rule.canonicalType().type())){
+      try{
+        if(!Instant.parse(text).toString().equals(text))throw CanonicalValueType.dataError();
+        return;
+      }catch(DateTimeException invalid){throw CanonicalValueType.dataError();}
+    }
+    types.validate(rule,JSON.convertValue(value,Object.class));
   }
 
   void publish(Claim claim,Prepared prepared){
@@ -256,9 +278,11 @@ final class LotPromotion {
         join ouf_udp.lot_delivery d on d.raw_id=l.lake_object_id
         where d.candidate_id=:id and l.state in ('VERIFIED','COMPACTED')
           and l.tenant_id=:tenant and l.source_id=:source and l.tier='RAW'
+          and (not :classified or l.access_label='RESTRICTED')
           and l.type_code=d.item->>'typeCode'
         order by l.lake_object_id for share of l
-        """).param("id",key.id()).param("tenant",key.tenant()).param("source",key.source()).query(UUID.class).list();
+        """).param("id",key.id()).param("tenant",key.tenant()).param("source",key.source())
+        .param("classified",CsvColumnAccess.enabled(claim.bundle())).query(UUID.class).list();
     check(authorized.size()==prepared.items().size());
     long seq=event.at("/lot/sequenceNo").longValue();
     if(seq!=(Long)state.get("seq")+1 || !Objects.equals(state.get("visible_hash"),event.at("/lot/baseVisibleHash").textValue())){
@@ -328,9 +352,11 @@ final class LotPromotion {
         """).param("h",visible).param("id",key.id()).param("p",key.partition()).param("seq",seq)
         .param("doc",serialized).update();
     int objectCount=db.sql("""
-        insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
-        select g.visible_hash,o.key::uuid,o.value->>'classIri',
-          o.value||jsonb_build_object('datatypes',g.document->'datatypes')
+        insert into ouf_udp.lot_object(visible_hash,urban_object_id,revision_id,canonical_type,body)
+        select g.visible_hash,o.key::uuid,coalesce((o.value->>'revisionId')::uuid,gen_random_uuid()),o.value->>'classIri',
+          o.value||jsonb_build_object('datatypes',g.document->'datatypes')||
+            case when jsonb_exists(g.document,'columnAccess')
+              then jsonb_build_object('columnAccess',g.document->'columnAccess') else '{}'::jsonb end
         from ouf_udp.lot_generation g cross join lateral jsonb_each(g.document->'objects') o
         where g.visible_hash=:h
         """).param("h",visible).update();
