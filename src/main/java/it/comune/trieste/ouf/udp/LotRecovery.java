@@ -81,7 +81,7 @@ final class LotRecovery {
           )
           update ouf_udp.lot_candidate c set session_no=a.session_no,fence=fence+1,
             attempts=0,attempt_limit=a.attempt_limit,deadline=a.deadline,due=greatest(clock_timestamp(),retry_after),
-            state=case when accepted=(outcome->>'handoffCount')::int then 'READY' else 'WAITING' end,reason=null
+            state=case when accepted=(outcome->>'handoffCount')::bigint then 'READY' else 'WAITING' end,reason=null
           from audit a where c.id=a.candidate_id
           """).param("id",id).param("session",command.expectedSession()).param("seconds",command.maxSeconds())
           .param("op",command.operationId()).param("actor",actor.subject()).param("decision",actor.authorizationDecisionRef())

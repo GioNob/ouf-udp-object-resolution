@@ -140,7 +140,7 @@ public class HandoffIntakeService {
         .param("run",report.ingestionRunId()).param("sha",report.itemSha256()).query(String.class)
         .optional().orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
     if(report.envelope()!=null && !LotContract.hash(report.envelope()).equals(LotContract.hash(LotContract.read(payload))))
-      throw new ResponseStatusException(HttpStatus.CONFLICT);
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_HANDOFF_EVIDENCE_CONFLICT");
     db.sql("""
         insert into ouf_udp.lot_page_evidence(handoff_id,occurrence_ref,item_sha256)
         values(:h,:o,:sha) on conflict do nothing

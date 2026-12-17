@@ -37,52 +37,86 @@ class LotDatabaseRecoveryTest {
   enum Worker {
     LotPromotion, LotCompatibility;
 
-    Runnable start(DataSource source){
+    Runnable start(DataSource source,java.util.concurrent.atomic.AtomicLong nanos){
       var jdbc=JdbcClient.create(source);
       return switch(this){
-        case LotPromotion -> new LotPromotion(jdbc,null,null,null,null,null)::tick;
-        case LotCompatibility -> new LotCompatibility(null,null,null,jdbc,null)::installNext;
+        case LotPromotion -> {
+          var worker=new LotPromotion(jdbc,null,null,null,null,null);
+          worker.worker.nanos=nanos::get;
+          yield worker::tick;
+        }
+        case LotCompatibility -> {
+          var worker=new LotCompatibility(null,null,null,jdbc,null);
+          worker.worker.nanos=nanos::get;
+          yield worker::installNext;
+        }
       };
     }
   }
 
-  @ParameterizedTest @EnumSource @ExtendWith(OutputCaptureExtension.class)
-  void permanentAcquisitionStopsUntilRestart(Worker worker,CapturedOutput output) throws Exception {
-    var source=mock(DataSource.class);
-    when(source.getConnection()).thenThrow(new PSQLException("Invalid sslmode value: fixture-only",
-        PSQLState.CONNECTION_UNABLE_TO_CONNECT));
-    var cycle=worker.start(source);
-    var first=catchThrowable(cycle::run);
-    var second=catchThrowable(cycle::run);
-    verify(source).getConnection();
-    assertThat(first).isNull();
-    assertThat(second).isNull();
-    assertThat(output.getAll()).containsOnlyOnce("UDP_LOT_DATABASE_BLOCKED").contains(worker.name())
-        .doesNotContain("fixture-only");
-    var restarted=worker.start(source);
-    restarted.run();
-    restarted.run();
-    verify(source,times(2)).getConnection();
+  private static void seconds(java.util.concurrent.atomic.AtomicLong nanos,long seconds){
+    nanos.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(seconds));
   }
 
-  @ParameterizedTest @EnumSource
-  void temporaryAcquisitionAllowsNextCycle(Worker worker) throws Exception {
+  static java.util.stream.Stream<Arguments> acquisitionFailures(){
+    return Arrays.stream(Worker.values()).flatMap(worker->java.util.stream.Stream.of(
+        new SQLTransientConnectionException(),
+        new PSQLException("Invalid sslmode value: fixture-only",PSQLState.CONNECTION_UNABLE_TO_CONNECT),
+        new java.sql.SQLException("fixture-only","28P01")).map(failure->Arguments.of(worker,failure)));
+  }
+
+  @ParameterizedTest @MethodSource("acquisitionFailures") @ExtendWith(OutputCaptureExtension.class)
+  void acquisitionRetriesForeverWithGrowingWait(Worker worker,java.sql.SQLException failure,CapturedOutput output) throws Exception {
     var source=mock(DataSource.class);
-    when(source.getConnection()).thenThrow(new SQLTransientConnectionException());
-    var cycle=worker.start(source);
+    when(source.getConnection()).thenThrow(failure);
+    var nanos=new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE-5); // nanoTime may overflow
+    var cycle=worker.start(source,nanos);
     cycle.run();
     cycle.run();
-    verify(source,times(2)).getConnection();
+    verify(source).getConnection();
+    // 1, 2, 4, 8, 16, 32 and then 60 seconds, plus at most 20 percent.
+    int calls=1;
+    for(long wait:List.of(1L,2L,4L,8L,16L,32L,60L,60L)){
+      seconds(nanos,wait-1);
+      cycle.run();
+      verify(source,times(calls)).getConnection();
+      seconds(nanos,1+wait/5+1);
+      cycle.run();
+      verify(source,times(++calls)).getConnection();
+    }
+    for(int i=0;i<2000;i++){ // more than one day
+      seconds(nanos,73);
+      cycle.run();
+    }
+    verify(source,times(calls+2000)).getConnection();
+    assertThat(output.getAll()).contains("UDP_LOT_WORKER_RETRY",worker.name()).doesNotContain("fixture-only");
+    assertThat(output.getAll().lines().filter(line->line.contains("UDP_LOT_WORKER_RETRY")).count()).isLessThan(40);
+  }
+
+  @Test void oneSuccessfulCycleResetsTheWait(){
+    var nanos=new java.util.concurrent.atomic.AtomicLong();
+    var cycle=new LotWorkerCycle(LotPromotion.class);
+    cycle.nanos=nanos::get;
+    var runs=new java.util.concurrent.atomic.AtomicInteger();
+    Runnable failing=()->{runs.incrementAndGet();throw outage();};
+    for(int i=0;i<5;i++){cycle.run(failing);seconds(nanos,80);}
+    cycle.run(runs::incrementAndGet);
+    cycle.run(runs::incrementAndGet);
+    assertThat(runs).hasValue(7);
+    cycle.run(failing);
+    seconds(nanos,2);
+    cycle.run(runs::incrementAndGet);
+    assertThat(runs).hasValue(9);
   }
 
   static java.util.stream.Stream<Arguments> outcomeFailures(){
     return java.util.stream.Stream.of(
-        Arguments.of(outage(),2),
-        Arguments.of(new TransactionTimedOutException("timeout",new java.sql.SQLException("denied","42501")),1));
+        Arguments.of(outage()),
+        Arguments.of(new TransactionTimedOutException("timeout",new java.sql.SQLException("denied","42501"))));
   }
 
   @ParameterizedTest @MethodSource("outcomeFailures")
-  void promotionClassifiesFailedHold(RuntimeException failure,int cycles){
+  void promotionSurvivesAFailedHold(RuntimeException failure){
     when(db.sql(anyString())).thenReturn(sql);
     when(sql.update()).thenThrow(failure);
     var worker=spy(new LotPromotion(db,null,null,null,null,null));
@@ -90,43 +124,50 @@ class LotDatabaseRecoveryTest {
     var claim=new LotPromotion.Claim(scope,7,2,null,null,true);
     doReturn(claim).doReturn(null).when(worker).claim();
     doThrow(new IllegalArgumentException()).when(worker).prepare(claim);
+    var nanos=new java.util.concurrent.atomic.AtomicLong();
+    worker.worker.nanos=nanos::get;
     worker.tick();
+    seconds(nanos,2);
     worker.tick();
     verify(db).sql(contains("state='HELD',reason=:r"));
     verify(sql).update();
-    verify(worker,times(cycles)).claim();
+    verify(worker,times(2)).claim();
   }
 
   @ParameterizedTest @MethodSource("outcomeFailures")
-  void installationClassifiesFailedOutcome(RuntimeException failure,int cycles){
+  void installationSurvivesAFailedOutcome(RuntimeException failure){
     when(db.sql(anyString())).thenReturn(sql);
     var results=mock(JdbcClient.ResultQuerySpec.class);
     when(sql.query()).thenReturn(results);
     Map<String,Object> invalid=Map.of("attempts",1,"attestation_ref",UUID.randomUUID(),
         "mapping","{}","expected_hash","expected","candidate_hash","changed");
     when(results.listOfRows()).thenReturn(List.of(invalid)).thenReturn(List.of());
-    when(sql.update()).thenReturn(0).thenThrow(failure).thenReturn(0);
+    when(sql.update()).thenReturn(0,0).thenThrow(failure).thenReturn(0);
     var worker=new LotCompatibility(null,null,null,db,null);
+    var nanos=new java.util.concurrent.atomic.AtomicLong();
+    worker.worker.nanos=nanos::get;
     worker.installNext();
+    seconds(nanos,2);
     worker.installNext();
     verify(sql).param("retry",false);
-    verify(sql,times(cycles+1)).update();
-    verify(results,times(cycles)).listOfRows();
+    verify(sql,times(5)).update();
+    verify(results,times(2)).listOfRows();
   }
 
+  // proven outage (HTTP 503 to callers), temporary for our own workers
   static java.util.stream.Stream<Arguments> failures(){
     return java.util.stream.Stream.of(
-        Arguments.of(outage(),true),
-        Arguments.of(new TransactionTimedOutException("timeout"),true),
-        Arguments.of(new IllegalStateException(new TransactionTimedOutException("timeout")),true),
+        Arguments.of(outage(),true,true),
+        Arguments.of(new TransactionTimedOutException("timeout"),true,true),
+        Arguments.of(new IllegalStateException(new TransactionTimedOutException("timeout")),true,true),
         Arguments.of(new org.springframework.dao.DataAccessResourceFailureException("read",
-            new PSQLException("read",PSQLState.CONNECTION_FAILURE,new java.io.EOFException())),true),
-        Arguments.of(new CannotCreateTransactionException("tx",new SQLTransientConnectionException("unknown","08001")),false),
-        Arguments.of(new CannotCreateTransactionException("tx",new PSQLException("configuration",PSQLState.CONNECTION_FAILURE)),false),
-        Arguments.of(new TransactionTimedOutException("timeout",new java.sql.SQLException("integrity","23505")),false),
-        Arguments.of(new CannotCreateTransactionException("tx",new SecurityException("configuration")),false),
-        Arguments.of(new CannotCreateTransactionException("tx",new IllegalArgumentException("configuration")),false),
-        Arguments.of(new RuntimeException(new java.sql.SQLException("auth","28P01")),false));
+            new PSQLException("read",PSQLState.CONNECTION_FAILURE,new java.io.EOFException())),true,true),
+        Arguments.of(new CannotCreateTransactionException("tx",new SQLTransientConnectionException("unknown","08001")),false,true),
+        Arguments.of(new CannotCreateTransactionException("tx",new PSQLException("configuration",PSQLState.CONNECTION_FAILURE)),false,true),
+        Arguments.of(new TransactionTimedOutException("timeout",new java.sql.SQLException("integrity","23505")),false,false),
+        Arguments.of(new CannotCreateTransactionException("tx",new SecurityException("configuration")),false,true),
+        Arguments.of(new CannotCreateTransactionException("tx",new IllegalArgumentException("configuration")),false,true),
+        Arguments.of(new RuntimeException(new java.sql.SQLException("auth","28P01")),false,true));
   }
 
   private void verifySecondAttempt(OffsetDateTime start){
@@ -136,7 +177,7 @@ class LotDatabaseRecoveryTest {
   }
 
   @ParameterizedTest @MethodSource("failures")
-  void promotionOnlyPausesOnProvenOutage(RuntimeException failure,boolean retry){
+  void promotionOnlyStopsOnRejectedData(RuntimeException failure,boolean outage,boolean retry){
     when(db.sql(anyString())).thenReturn(sql);
     var worker=spy(new LotPromotion(db,null,null,null,null,null));
     var scope=new LotIntake.Scope("tenant","source","partition","candidate","bundle");
@@ -150,18 +191,18 @@ class LotDatabaseRecoveryTest {
       verifySecondAttempt(start);
     }else{
       verify(db).sql(contains("state='HELD',reason=:r"));
-      verify(sql).param("r","UDP_LOT_PROOF_FAILED");
+      verify(sql).param("r","UDP_LOT_DATA_REJECTED");
       verify(sql,never()).param(eq("due"),any());
     }
     verify(sql).param("id","candidate");
     verify(sql).param("f",7L);
     verify(sql).update();
     worker.tick();
-    verify(worker,times(retry?2:1)).claim();
+    verify(worker,times(2)).claim();
   }
 
   @ParameterizedTest @MethodSource("failures")
-  void installOnlyPausesOnProvenOutage(RuntimeException failure,boolean retry) throws Exception {
+  void installOnlyStopsOnRejectedData(RuntimeException failure,boolean outage,boolean retry) throws Exception {
     var runtime=new LotRuntimeTest();
     runtime.owner=mock(PublishedRuntimeConfiguration.class);
     var csv=new CsvLotFixture(runtime,"partition");
@@ -197,9 +238,9 @@ class LotDatabaseRecoveryTest {
     verify(sql).param("ref",ref);
     verify(sql).param("attempt",2);
     if(retry)verifySecondAttempt(start);
-    verify(sql,times(2)).update();
+    verify(sql,times(3)).update();
     gate.installNext();
-    verify(results,times(retry?2:1)).listOfRows();
+    verify(results,times(2)).listOfRows();
   }
 
   @Test void headReturnsUnavailableWithDelayOnWrappedConnectionFailure() throws Exception {
@@ -219,7 +260,7 @@ class LotDatabaseRecoveryTest {
   }
 
   @ParameterizedTest @MethodSource("failures")
-  void springSelectsDatabaseHandlerAcrossOwnerRoutes(RuntimeException failure,boolean retry) throws Exception {
+  void springSelectsDatabaseHandlerAcrossOwnerRoutes(RuntimeException failure,boolean retry,boolean ignored) throws Exception {
     var auth=mock(RuntimeIntakeAuthorization.class);
     doThrow(failure).when(auth).admitMapping(any());
     doThrow(failure).when(auth).admitOwner(any(),anyString(),anyString());

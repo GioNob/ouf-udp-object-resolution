@@ -121,10 +121,35 @@ restituisce 503 con Retry-After. Le letture non consumano tentativi del job.
 ## Ripresa e limiti
 
 Il tentativo di verifica è prenotato in DB prima delle letture. Lease di cinque
-minuti, massimo 128 tentativi entro 24 ore dalla prima consegna, backoff
-5/15/60/300/900 secondi più jitter fino al 20% e rispetto di Retry-After.
-Solo un errore esplicitamente transitorio del client di pubblicazione
-autorizza il retry. Le consegne ancora assenti lasciano il lotto in WAITING.
+minuti, backoff 5/15/60/300/900 secondi più jitter fino al 20% e rispetto di
+Retry-After. Nessun limite di tempo o di tentativi chiude il lotto (D-155).
+Dopo 24 ore o 128 tentativi si apre un incidente in `lot_issue` e i tentativi
+proseguono ogni 15 minuti. Le consegne ancora assenti lasciano il lotto in
+WAITING, con motivo DELIVERIES_OVERDUE dopo 24 ore.
+
+`LotRetry` è l'unica classificazione per promozioni e installazioni:
+
+| Da | Evento | A |
+|---|---|---|
+| READY | 401, 403, token, TLS, rete, 5xx, storage, database, permesso non dimostrato | READY con motivo e prossimo tentativo |
+| READY | Dato o impronta non validi, vincolo violato, ambiguità | HELD, definitivo |
+| READY, WAITING | Revoca o ritiro espliciti | HELD REVOKED, definitivo |
+| HELD di una versione precedente, causa non definitiva | Ciclo del worker | READY o WAITING, nuovo fence e tutte le verifiche da capo |
+| READY | Tutte le verifiche superate | PROMOTED o INSTALLED |
+
+Un conflitto, un esito rifiutato o uno scarto deciso da una persona non si
+riaprono. L'installazione resta possibile solo entro le 24 ore della prova di
+compatibilità, poi EXHAUSTED. Anche la promozione CSV richiede quella prova.
+Un errore del database sul ciclo rallenta il worker fino a 60 secondi e non lo
+spegne. Un errore causato da un lotto ferma solo quel lotto.
+Anche la riapertura dei lotti HELD procede una riga alla volta.
+
+Un lotto promosso resta leggibile solo finché sono fresche le decisioni di
+ONBOARDING e AUTHORIZATION, al massimo 24 ore ciascuna. Senza riconferma il
+lotto è nascosto, non cancellato. Torna visibile da solo quando arrivano
+entrambe le decisioni con la sequenza successiva, senza una nuova promozione.
+UDP non produce né prolunga queste decisioni.
+
 Una mancata corrispondenza a manifesto chiuso rimane invisibile e
 si rivaluta quando avanza la generazione del bundle. La verifica del contatore
 sotto lock copre anche un arrivo concorrente durante la preparazione.
@@ -140,13 +165,14 @@ La diagnostica può raggruppare per stato e motivo senza leggere i payload.
 
 ```sql
 select state, reason, count(*) as lots, sum(accepted) as deliveries,
-       sum(bytes) as stored_bytes, min(deadline) as earliest_deadline
+       sum(bytes) as stored_bytes, min(retry_since) as since, min(due) as next_attempt
 from ouf_udp.lot_candidate
 group by state, reason
 order by state, reason;
 ```
 
-Il riarmo richiede anche `ouf.udp.materialization-recovery.enabled`.
+Il riarmo umano serve solo a lotti EXHAUSTED di versioni precedenti, che i worker
+riprendono comunque da soli. Richiede anche `ouf.udp.materialization-recovery.enabled`.
 Il POST `/api/udp/v1/governance/materialization/lots/{id}/retry` richiede
 HUMAN, `udp.materialization.retry`, CSRF della sessione THS e
 `operationId,expectedSession,reason,maxAttempts,maxSeconds`. Solo EXHAUSTED,

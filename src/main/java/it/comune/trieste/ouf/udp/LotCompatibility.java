@@ -31,7 +31,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   private final PublishedRuntimeConfiguration publications;
   private final JdbcClient db;
   private final TransactionTemplate tx;
-  private final LotWorkerCycle worker=new LotWorkerCycle(LotCompatibility.class);
+  final LotWorkerCycle worker=new LotWorkerCycle(LotCompatibility.class);
 
   LotCompatibility(RuntimeIntakeAuthorization auth,LotContract contract,PublishedRuntimeConfiguration publications,
                    JdbcClient db,TransactionTemplate tx){
@@ -493,10 +493,19 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
 
   private void installPending(){
     db.sql("""
-        update ouf_udp.lot_install_job j set state='HELD',reason='EXHAUSTED'
+        update ouf_udp.lot_install_job j set state='HELD',retry_since=null,
+          reason=case when a.expires_at<=clock_timestamp() then 'EXHAUSTED' else 'REVOKED' end
         from ouf_udp.lot_attestation a where a.attestation_ref=j.attestation_ref and j.state='READY'
-          and (a.expires_at<=clock_timestamp() or (j.attempts>=128 and j.due<=clock_timestamp()))
-        """).update();
+          and (a.expires_at<=clock_timestamp() or """+LotRetry.REVOKED.formatted("a")+")").update();
+    // Same immutable request, verified again from the start. Only within the 24 hour compatibility proof.
+    // The attempt number is also the fence of this job and never goes back.
+    db.sql("""
+        update ouf_udp.lot_install_job j set state='READY',reason=null,due=greatest(j.due,clock_timestamp()),
+          retry_since=clock_timestamp()
+        from ouf_udp.lot_attestation a where a.attestation_ref=j.attestation_ref and j.state='HELD'
+          and j.reason in (:reasons) and a.expires_at>clock_timestamp()
+          and not exists(select from ouf_udp.lot_installation i where i.attestation_ref=a.attestation_ref)
+          and not """+LotRetry.REVOKED.formatted("a")).param("reasons",LotRetry.RESUMABLE).update();
     var work=db.sql("""
         with pending as (
           select j.attestation_ref,r.mapping,r.attestations,r.candidate_hash,a.publication_hash,a.bundle_hash,
@@ -504,7 +513,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
                  a.capabilities->>'evidenceHash' as evidence_hash
           from ouf_udp.lot_install_job j join ouf_udp.lot_install_request r using(attestation_ref)
           join ouf_udp.lot_attestation a using(attestation_ref)
-          where j.state='READY' and j.due<=clock_timestamp() and j.attempts<128 and a.expires_at>clock_timestamp()
+          where j.state='READY' and j.due<=clock_timestamp() and a.expires_at>clock_timestamp()
           order by j.due,j.attestation_ref limit 1 for update of j skip locked
         )
         update ouf_udp.lot_install_job j set attempts=attempts+1,due=clock_timestamp()+interval '5 minutes'
@@ -521,17 +530,16 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           && unsigned(mapping,"bundleHash").equals(row.get("bundle_hash")));
       install(mapping,read((String)row.get("attestations")),row,attempt);
     }catch(RuntimeException failure){
-      boolean retry=failure instanceof PublicationAccessFailure remote
-          ?remote.retryable():worker.retryClaim(failure);
-      var due=retry?LotPromotion.nextAttempt(attempt,failure):OffsetDateTime.now();
+      var verdict=LotRetry.of(failure);
+      boolean retry=verdict.temporary();
+      var due=retry?LotRetry.next(attempt,failure):OffsetDateTime.now();
       db.sql("""
-          update ouf_udp.lot_install_job j set due=:due,
-            state=case when :retry and attempts<128 and :due<a.expires_at then 'READY' else 'HELD' end,
-            reason=case when not :retry then 'INVALID' when attempts>=128 or :due>=a.expires_at
-              then 'EXHAUSTED' else 'PUBLICATION_UNAVAILABLE' end
-          from ouf_udp.lot_attestation a where a.attestation_ref=j.attestation_ref and j.attestation_ref=:ref
-            and j.attempts=:attempt and j.state='READY' and j.due>clock_timestamp()
-          """).param("due",due).param("retry",retry).param("ref",row.get("attestation_ref")).param("attempt",attempt).update();
+          update ouf_udp.lot_install_job j set due=:due,reason=:reason,
+            state=case when :retry then 'READY' else 'HELD' end,
+            retry_since=case when :retry then coalesce(retry_since,clock_timestamp()) end
+          where j.attestation_ref=:ref and j.attempts=:attempt and j.state='READY' and j.due>clock_timestamp()
+          """).param("due",due).param("reason",verdict.reason()).param("retry",retry)
+          .param("ref",row.get("attestation_ref")).param("attempt",attempt).update();
     }
   }
 
@@ -593,12 +601,15 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
             and :expiry>clock_timestamp() on conflict do nothing
           """).param("i",ingestion).param("u",udp).param("r",ref).param("h",request.get("candidate_hash"))
           .param("expiry",OffsetDateTime.parse(str(pair.get("INGESTION_RUNTIME"),"expiresAt"))).update();
+      // A missing permission is not a defect of this mapping. Roll back and check again later.
+      if(!db.sql("select exists(select from ouf_udp.lot_authorized where bundle_ref=:r)")
+          .param("r",ref).query(Boolean.class).single())throw LotHead.denied();
       check(db.sql("""
           select exists(select from ouf_udp.lot_authorized a join ouf_udp.lot_installation i using(bundle_ref)
              where a.bundle_ref=:r and i.attestation_ref=:u and i.ingestion_attestation=:i and a.bundle=cast(:b as jsonb))
           """).param("r",ref).param("i",ingestion).param("u",udp).param("b",b.toString()).query(Boolean.class).single());
       check(db.sql("""
-          update ouf_udp.lot_install_job set state='INSTALLED',reason=null where attestation_ref=:u
+          update ouf_udp.lot_install_job set state='INSTALLED',reason=null,retry_since=null where attestation_ref=:u
             and attempts=:attempt and due>clock_timestamp() and state='READY'
           """).param("u",udp).param("attempt",attempt).update()==1);
     });

@@ -155,8 +155,6 @@ final class LotHead {
                 and p.outcome_contract='ouf.lot-outcome.v1' and i.attestation_ref=a.attestation_ref
                 and i.ingestion_attestation='ingestion:'||substring(a.candidate_hash from 8)))
             or (j.state='READY' and (cast(:id as uuid) is not null or :csvHead)
-              and (j.reason is null or j.reason='PUBLICATION_UNAVAILABLE')
-              and (j.attempts<128 or (j.attempts=128 and j.due>clock_timestamp()))
               and exists(select from ouf_udp.lot_control_ready ok where ok.attestation_ref=a.attestation_ref)
               and exists(select from ouf_udp.lot_control c where c.kind='install'
                 and c.tenant_id=:t and c.source_id=:s and c.bundle_ref=:r)

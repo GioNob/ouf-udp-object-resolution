@@ -166,9 +166,9 @@ class LotHeadPostgresTest {
     for(boolean draining:List.of(true,false)){
       fixture.intake.draining=draining;
       assertThatThrownBy(()->fixture.intake.accept(upsert,true,str(upsert.get("item"),"handoffId")))
-          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT UDP_LOT_DRAINING"));
       assertThatThrownBy(()->fixture.intake.accept(next,false,null))
-          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT UDP_LOT_DRAINING"));
       assertThat(fixture.worker.claim()).isNull();
     }
     assertThat(db.sql("""
@@ -216,10 +216,21 @@ class LotHeadPostgresTest {
       var message=noRows?second:fixture.deliveries(second).getFirst();
       String key=noRows?null:str(message.get("item"),"handoffId");
       assertThatThrownBy(()->fixture.intake.accept(message,!noRows,key))
-          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT UDP_LOT_RUN_REUSED"));
       assertThat(db.sql("select count(*) from ouf_udp.lot_candidate").query(Long.class).single()).isOne();
     }
     assertThat(current()).isOne();
+  }
+
+  @Test void sequenceConflictTellsAWaitFromAStaleLot(){
+    var first=promoteEmpty();
+    db.sql("update ouf_udp.lot_partition set seq=4").update();
+    for(int sequence:new int[]{3,6}){
+      var other=outcome(sequence,visible(first));
+      assertThatThrownBy(()->fixture.intake.accept(other,false,null)).isInstanceOfSatisfying(ResponseStatusException.class,
+          e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT "
+              +(sequence==3?"UDP_LOT_STALE_BASE":"UDP_LOT_PREDECESSOR_PENDING")));
+    }
   }
 
   private void stageWithRelations(ObjectNode closing){
@@ -525,10 +536,9 @@ class LotHeadPostgresTest {
     fixture.worker.runs=fixture.intake.runs;
     assertThat(fixture.worker.claim()).isNull();
     db.sql("""
-        update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=null,deadline=clock_timestamp()-interval '1 second'
+        update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=null,state='HELD',reason='EXHAUSTED',fence=fence+1
         where id=:id
         """).param("id",id).update();
-    assertThat(fixture.worker.claim()).isNull();
     var recovery=new LotRecovery(db,tx,mock(HumanReviewBrowserGuard.class));
     var human=new TrustedHumanContext("HUMAN","reviewer",TENANT,Set.of(MaterializationRecoveryService.CAPABILITY),
         "synthetic:decision","synthetic:request");
@@ -728,7 +738,7 @@ class LotHeadPostgresTest {
     fixture.gate.installNext();
     verify(fixture.owner).csvPublication(csv.mapping);
     assertThat(db.sql("""
-        select state='HELD' and reason='INVALID' from ouf_udp.lot_install_job
+        select state='HELD' and reason='UDP_LOT_INVALID' from ouf_udp.lot_install_job
         join ouf_udp.lot_attestation using(attestation_ref) where bundle_ref=:r
         """).param("r",csv.ref).query(Boolean.class).single()).isTrue();
     assertThat(db.sql("select count(*) from ouf_udp.lot_installation where bundle_ref=:r")
@@ -906,7 +916,7 @@ class LotHeadPostgresTest {
       assertThat(lakeApi.store(winner,rawRequest(winner)).getBody()).isEqualTo(reference);
       var drift=rawBody(csv,winner==a?"a":"b","different");
       assertThatThrownBy(()->lakeApi.store(drift,rawRequest(drift))).isInstanceOfSatisfying(
-          ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+          ResponseStatusException.class,e->assertThat(e.getStatusCode()+" "+e.getReason()).isEqualTo("409 CONFLICT UDP_RAW_KEY_CONFLICT"));
       assertThat(db.sql("select count(*) from ouf_udp.lake_object where content_hash in (:a,:b)")
           .param("a",a.contentHash()).param("b",b.contentHash()).query(Long.class).single()).isOne();
     }
@@ -1030,6 +1040,146 @@ class LotHeadPostgresTest {
     tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared));
     assertThat(current()).isZero();
     assertThatThrownBy(()->new LotServing(db).csvReceipt(csv.search,human())).isInstanceOf(ResponseStatusException.class);
+  }
+
+  @Test void ownerDenialIsRespectedAndTheLotResumesWhenThePermissionReturns() throws Exception {
+    var csv=ownerCsv();
+    completeOwner(csv);
+    var pub=db.sql("select event_id from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
+        .param("r",csv.ref).query(UUID.class).single();
+    for(int status:new int[]{401,403}){
+      doThrow(PublicationAccessFailure.status(status,null,Instant.now())).when(fixture.owner).ownerRead(eq("lot-runs"),any());
+      fixture.worker.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(fixture.owner));
+      fixture.worker.tick();
+      assertThat(db.sql("select state||' '||reason from ouf_udp.lot_candidate").query(String.class).single())
+          .isEqualTo("READY UDP_PUBLICATION_ACCESS_DENIED");
+      assertThat(current()).isZero();
+      db.sql("update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=null").update();
+    }
+    doAnswer(call->JSON.writeValueAsBytes(call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1")
+        .put("mode","CSV").put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+25000)
+        .put("publicationId",pub.toString()).put("lotId",str(csv.outcome.get("lot"),"lotId")).put("grantHash",hash("grant"))
+        .put("bundleRef",csv.ref))).when(fixture.owner).ownerRead(eq("lot-runs"),any());
+    fixture.worker.tick();
+    assertThat(new LotServing(db).csvReceipt(csv.search,human()).state()).isEqualTo("VISIBLE");
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
+  // Both owners must confirm the permission every day. Nothing in this module can extend it.
+  @Test void promotedRowsAreHiddenWithoutDailyConfirmationAndReturnWithIt() throws Exception {
+    var csv=ownerCsv();
+    completeOwner(csv);
+    fixture.worker.tick();
+    var serving=new LotServing(db);
+    var before=serving.csvReceipt(csv.search,human());
+    assertThat(before.count()).isEqualTo(csv.rows.size());
+    db.sql("alter table ouf_udp.lot_authority_event disable trigger lot_authority_immutable").update();
+    try{
+      db.sql("""
+          update ouf_udp.lot_authority_event set effective_at=effective_at-interval '25 hours',
+            fresh_until=fresh_until-interval '25 hours'
+          """).update();
+    }finally{db.sql("alter table ouf_udp.lot_authority_event enable trigger lot_authority_immutable").update();}
+    for(int i=0;i<3;i++)fixture.worker.tick();
+    assertThatThrownBy(()->serving.csvReceipt(csv.search,human())).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("PROMOTED");
+    assertThat(csv.decide("AUTHORIZATION",2,false)).isEqualTo(200);
+    assertThatThrownBy(()->serving.csvReceipt(csv.search,human())).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    assertThat(csv.decide("ONBOARDING",2,false)).isEqualTo(200);
+    assertThat(serving.csvReceipt(csv.search,human())).isEqualTo(before);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
+  private static AuthorizationPolicy.Grant csvRule(String tenant){
+    String read="ouf.onboarding.configuration.read";
+    var now=Instant.now();
+    return new AuthorizationPolicy.Grant("csv-execution-v2:"
+        +UUID.nameUUIDFromBytes(tenant.getBytes(StandardCharsets.UTF_8))+":udp:"+read,read,tenant,null,"synthetic-u",null,
+        now.minusSeconds(60),now.plusSeconds(600),new AuthorizationPolicy.GrantConstraints(
+            "ALLOW",null,"published-configuration",null,Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null));
+  }
+  private static LocalAuthorization.PolicySnapshot policy(
+      AuthorizationPolicy.Grant... grants){
+    return new LocalAuthorization.PolicySnapshot(
+        new AuthorizationPolicy.PolicyBundle("policy",1,Instant.now(),List.of(new AuthorizationPolicy.CapabilityDescriptor(
+            "ouf.onboarding.configuration.read","READ","read",Set.of(PrincipalContext.ActorType.SERVICE))),List.of(grants)),
+        "0".repeat(64),Instant.now());
+  }
+
+  @Test void withoutTheCsvRuleTheRowsAreHiddenAtOnceAndReturnWithIt() throws Exception {
+    var csv=ownerCsv();
+    completeOwner(csv);
+    var serving=new LotServing(db);
+    serving.reader="synthetic-u";
+    serving.policy=mock(LocalAuthorization.class);
+    java.util.function.Consumer<LocalAuthorization.PolicySnapshot> active=p->doReturn(p).when(serving.policy).currentSnapshot();
+    active.accept(policy());
+    // Loading goes on: only what people read depends on the rule.
+    fixture.worker.tick();
+    assertThat(current()).isOne();
+    String type=str(csv.mapping.at("/groups/0"),"classIri");
+    active.accept(policy(csvRule(TENANT)));
+    var receipt=serving.csvReceipt(csv.search,human());
+    var rows=serving.search(type,null,10,csv.ref,human());
+    assertThat(receipt.count()).isEqualTo(csv.rows.size()).isEqualTo(rows.size());
+    var row=rows.getFirst();
+    var id=(UUID)row.get("urban_object_id");
+    assertThat(serving.project(row,"urban.object.search",human())).isNotNull();
+    var expired=csvRule(TENANT);
+    expired=new AuthorizationPolicy.Grant(expired.grantId(),expired.capabilityId(),TENANT,
+        null,"synthetic-u",null,Instant.now().minusSeconds(60),Instant.now().minusSeconds(1),expired.constraints());
+    for(var removed:List.of(policy(),policy(csvRule("other")),policy(expired))){
+      active.accept(removed);
+      assertThatThrownBy(()->serving.csvReceipt(csv.search,human())).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+      assertThat(serving.search(type,null,10,csv.ref,human())).isEmpty();
+      assertThat(serving.current(id,human())).isEmpty();
+      assertThat(serving.project(row,"urban.object.search",human())).as("already being read").isNull();
+    }
+    active.accept(policy(csvRule(TENANT)));
+    assertThat(serving.csvReceipt(csv.search,human())).isEqualTo(receipt);
+    assertThat(serving.current(id,human())).isPresent();
+    doThrow(new SecurityException("STALE_POLICY_BUNDLE")).when(serving.policy).currentSnapshot();
+    assertThat(serving.csvReceipt(csv.search,human())).as("as today: the request itself is refused earlier").isEqualTo(receipt);
+  }
+
+  @Test void expiredCompatibilityProofStillPreventsPromotion() throws Exception {
+    var csv=ownerCsv();
+    completeOwner(csv);
+    db.sql("alter table ouf_udp.lot_attestation disable trigger lot_attestation_immutable").update();
+    try{
+      db.sql("update ouf_udp.lot_attestation set expires_at=clock_timestamp() where bundle_ref=:r").param("r",csv.ref).update();
+    }finally{db.sql("alter table ouf_udp.lot_attestation enable trigger lot_attestation_immutable").update();}
+    fixture.worker.tick();
+    assertThat(db.sql("select state||' '||reason from ouf_udp.lot_candidate").query(String.class).single())
+        .isEqualTo("READY UDP_LOT_AUTHORIZATION_UNAVAILABLE");
+    assertThat(current()).isZero();
+  }
+
+  @Test void defectiveInstallationDoesNotStopAHealthyOne() throws Exception {
+    configureOwner();
+    var practices=List.of(new CsvLotFixture(fixture,head.partitionKey),new CsvLotFixture(fixture,head.partitionKey));
+    for(var csv:practices){
+      csv.checkAndGrant();
+      var profile=fixture.owner.lotPublication(csv.mapping);
+      when(fixture.owner.csvPublication(csv.mapping)).thenReturn(profile);
+      csv.enqueue();
+    }
+    String state="select j.state from ouf_udp.lot_install_job j join ouf_udp.lot_attestation using(attestation_ref) where bundle_ref=:r";
+    String defective=practices.getFirst().ref;
+    db.sql("""
+        create function ouf_udp.fixture_failure() returns trigger language plpgsql as $$
+        begin raise exception 'fixture' using errcode='23514'; end $$
+        """).update();
+    db.sql("create trigger fixture_failure before insert on ouf_udp.lot_profile for each row when (new.bundle_ref='"+defective
+        +"') execute function ouf_udp.fixture_failure()").update();
+    try{
+      for(int i=0;i<3;i++)fixture.gate.installNext();
+      assertThat(db.sql(state).param("r",practices.getLast().ref).query(String.class).single()).isEqualTo("INSTALLED");
+      assertThat(db.sql(state).param("r",defective).query(String.class).single()).isEqualTo("HELD");
+    }finally{
+      db.sql("drop trigger fixture_failure on ouf_udp.lot_profile").update();
+      db.sql("drop function ouf_udp.fixture_failure()").update();
+    }
   }
 
   private static ServingAuthorizationContext human(){
@@ -1413,6 +1563,9 @@ class LotHeadPostgresTest {
       assertThat(status(readHead(reader,other))).isEqualTo(403);
     }
     var serving=new LotServing(db);
+    // These rows are not governed by the rule of the owners.
+    serving.policy=mock(LocalAuthorization.class);
+    when(serving.policy.currentSnapshot()).thenReturn(policy());
     first.prepare(1,null);
     var one=first.deliveries.getFirst();
     assertThat(first.accept(one).pending()).isTrue();

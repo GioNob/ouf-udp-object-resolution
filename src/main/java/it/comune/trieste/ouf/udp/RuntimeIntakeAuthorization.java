@@ -175,17 +175,22 @@ public class RuntimeIntakeAuthorization {
   private void requireExecutionRule(HttpServletRequest request,String client,String capability){
     String role=client.equals(onboardingWorkload)?"onboarding":client.equals(authorizationWorkload)?"authorization":null;
     if(role==null || onboardingWorkload.equals(authorizationWorkload))throw new SecurityException();
+    if(!csvRule(ServletAuthorization.resolve(request).snapshot().bundle(),tenant,role,client,capability,"source"))
+      throw new SecurityException();
+  }
+
+  /** The member of the closed CSV rule of this tenant, present and valid now. */
+  static boolean csvRule(AuthorizationPolicy.PolicyBundle policy,String tenant,String role,String client,
+                         String capability,String resourceType){
     String id="csv-execution-v2:"+UUID.nameUUIDFromBytes(tenant.getBytes(java.nio.charset.StandardCharsets.UTF_8))
         +":"+role+":"+capability;
-    var rule=ServletAuthorization.resolve(request).snapshot().bundle().grants().stream()
-        .filter(g->id.equals(g.grantId())).findFirst().orElseThrow(SecurityException::new);
     var now=java.time.Instant.now();
-    if(!tenant.equals(rule.tenantId()) || !client.equals(rule.servicePrincipalId())
-        || !capability.equals(rule.capabilityId()) || rule.subjectId()!=null || rule.organizationId()!=null
-        || now.isBefore(rule.validFrom()) || !now.isBefore(rule.validUntil())
-        || !new AuthorizationPolicy.GrantConstraints("ALLOW",null,"source",null,
-            Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null).equals(rule.constraints()))
-      throw new SecurityException();
+    var constraints=new AuthorizationPolicy.GrantConstraints("ALLOW",null,resourceType,null,
+        Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null);
+    return policy.grants().stream().anyMatch(rule->id.equals(rule.grantId())
+        && tenant.equals(rule.tenantId()) && client.equals(rule.servicePrincipalId())
+        && capability.equals(rule.capabilityId()) && rule.subjectId()==null && rule.organizationId()==null
+        && !now.isBefore(rule.validFrom()) && now.isBefore(rule.validUntil()) && constraints.equals(rule.constraints()));
   }
 
   public String require(HttpServletRequest request,String capability,String source,String run){

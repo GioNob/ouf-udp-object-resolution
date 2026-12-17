@@ -105,6 +105,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         lookup?null:str(body,"bundleRef"),digest,body);
     var ack=tx.execute(status->apply(incoming,lookup,request,cap,bytes));
     if(ack==null)return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).build();
+    if(ack==NOT_CURRENT)return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(ack);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ack);
   }
 
@@ -128,6 +129,9 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
       return value.longValue();
     }
   }
+
+  // Refused and not recorded: the owner can use the same sequence number again.
+  private static final Map<String,Object> NOT_CURRENT=Map.of("code","UDP_AUTHORITY_NOT_CURRENT");
 
   private Map<String,Object> apply(Event e,boolean lookup,HttpServletRequest request,String cap,byte[] bytes){
     db.sql("select pg_advisory_xact_lock(hashtextextended(:k,0))")
@@ -231,17 +235,30 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
             """).param("t",e.tenant()).param("s",e.source()).param("r",e.ref()).param("p",e.producer())
             .param("applies",applies).query(Boolean.class).single())return null;
         var now=OffsetDateTime.now();
-        if(!denied && (!expiry.isAfter(effective) || expiry.isAfter(effective.plusHours(24))
-            || effective.isAfter(now) || !expiry.isAfter(now)))return applies?fault(e,false):null;
+        if(!denied && (!expiry.isAfter(effective) || expiry.isAfter(effective.plusHours(24))))
+          return applies?fault(e,false):null;
+        boolean late=!denied && (effective.isAfter(now) || !expiry.isAfter(now));
         if(db.sql("""
             select exists(select from ouf_udp.lot_v62 where producer=:p and tenant_id=:t and source_id=:s
-              and bundle_ref=:bundle and applies=:applies and (scope<>:scope or authority_seq=:n or version_id<>:uuid
+              and bundle_ref=:bundle and applies=:applies and (scope<>:scope or (authority_seq=:n and not :late) or version_id<>:uuid
                 or (authority_seq<:n and (authority_version>=:v or withdrawal_head>:head))
                 or (authority_seq>:n and (authority_version<=:v or withdrawal_head<:head))))
             """).param("p",e.producer()).param("t",e.tenant()).param("s",e.source()).param("scope",str(b,"scope"))
-            .param("bundle",e.ref()).param("applies",applies)
+            .param("late",late).param("bundle",e.ref()).param("applies",applies)
             .param("uuid",version).param("n",number).param("v",revision).param("head",head).query(Boolean.class).single())
           return applies?fault(e,false):null;
+        if(late){
+          // Expired: the authority has ended. Before its time: the previous decision lasts until its own expiry.
+          // Not when the owner has already replaced it: the newer decision stands.
+          if(applies && !expiry.isAfter(now))db.sql("""
+              insert into ouf_udp.lot_authority_late(producer,tenant_id,source_id,bundle_ref)
+              select :p,:t,:s,:r where not exists(select from ouf_udp.lot_authority_event where producer=:p
+                and tenant_id=:t and source_id=:s and bundle_ref=:r and seq>=:n)
+              on conflict(tenant_id,source_id,bundle_ref,producer) do update set seen_at=clock_timestamp()
+              """).param("p",e.producer()).param("t",e.tenant()).param("s",e.source()).param("r",e.ref())
+              .param("n",number).update();
+          return NOT_CURRENT;
+        }
         if(applies){
           int inserted=db.sql("""
               insert into ouf_udp.lot_authority_event(producer,event_id,tenant_id,source_id,bundle_ref,version,seq,
@@ -313,7 +330,10 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   private Map<String,Object> fault(Event e,boolean sourceWide,String bundle){
     if(sourceWide)db.sql("insert into ouf_udp.lot_stream_fault(tenant_id,source_id) values(:t,:s) on conflict do nothing")
         .param("t",e.tenant()).param("s",e.source()).update();
-    else db.sql("insert into ouf_udp.lot_authority_fault(tenant_id,source_id,bundle_ref) values(:t,:s,:r) on conflict do nothing")
+    else db.sql("""
+        insert into ouf_udp.lot_authority_fault(tenant_id,source_id,bundle_ref,cause) values(:t,:s,:r,'CONFLICT')
+        on conflict(tenant_id,source_id,bundle_ref) do update set cause='CONFLICT'
+        """)
         .param("t",e.tenant()).param("s",e.source()).param("r",bundle).update();
     return null; // commit the denial before returning 409
   }
