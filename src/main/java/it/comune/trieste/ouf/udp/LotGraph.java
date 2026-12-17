@@ -447,6 +447,20 @@ final class LotGraph {
     counts.merge(c.type(),1L,Long::sum);
   }
 
+  // As LotCells.project in Ingestion: the cells of the node and of every node below it, in this occurrence.
+  private boolean content(JsonNode row,String node,List<Integer> indices){
+    for(var leaf:fields.values()){
+      if(CsvLocalKey.technical(leaf))continue;
+      String owner=str(leaf.get("target"),"node"),at=owner;
+      while(!at.equals(node) && nodes.containsKey(at))at=str(nodes.get(at),"parent");
+      if(!at.equals(node))continue;
+      for(var position:LotOccurrence.positions(row,nodes.get(owner).path("portion").asText()))
+        if(position.size()>=indices.size() && position.subList(0,indices.size()).equals(indices)
+            && !LotValues.missing(raw(row,str(leaf,"field"),position)))return true;
+    }
+    return false;
+  }
+
   private void link(Contribution parent,Contribution child,JsonNode p,JsonNode step,List<Integer> indices){
     if(parent==null)throw new Unresolved("NO_MATCH");
     var k=key(p,step,parent.record(),indices);
@@ -617,6 +631,8 @@ final class LotGraph {
           var child=row.get(slot);
           if(child!=null)visited.add(slot);
           if(hop.has("recordGroup") && child==null && parts(record.record(),hop.get("key"),true,indices).isEmpty())continue;
+          // Ingestion sends nothing for a node without a key when all the cells below it are empty.
+          if(child==null && hop.get("key").isEmpty() && !content(record.record(),node,indices))continue;
           link(row.get(new Slot(parent,indices.subList(0,prefix))),child,p,hop,indices);
         }
       }
