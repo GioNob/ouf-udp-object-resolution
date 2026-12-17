@@ -248,8 +248,9 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
             .param("uuid",version).param("n",number).param("v",revision).param("head",head).query(Boolean.class).single())
           return applies?fault(e,false):null;
         if(late){
+          // Expired: the authority has ended. Before its time: the previous decision lasts until its own expiry.
           // Not when the owner has already replaced it: the newer decision stands.
-          if(applies)db.sql("""
+          if(applies && !expiry.isAfter(now))db.sql("""
               insert into ouf_udp.lot_authority_late(producer,tenant_id,source_id,bundle_ref)
               select :p,:t,:s,:r where not exists(select from ouf_udp.lot_authority_event where producer=:p
                 and tenant_id=:t and source_id=:s and bundle_ref=:r and seq>=:n)

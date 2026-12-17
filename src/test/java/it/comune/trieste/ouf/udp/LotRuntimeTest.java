@@ -351,12 +351,19 @@ class LotRuntimeTest {
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({"ONBOARDING,-35,-5","AUTHORIZATION,-35,-5","ONBOARDING,20,50","AUTHORIZATION,20,50"})
-  void lateDecisionHidesAtOnceAndItsNumberStaysFree(String producer,int from,int until){
+  void expiredDecisionHidesAtOnceAndAnEarlyOneOnlyWaits(String producer,int from,int until){
     stage();
     worker.tick();
     assertThat(current()).isOne();
     var late=timed(producer,2,from,until);
     refused(producer,late);
+    if(from>0){
+      assertThat(current()).as("the previous decision is still valid").isOne();
+      refused(producer,late);
+      authority(producer,2,false);
+      assertThat(current()).isOne();
+      return;
+    }
     assertThat(current()).isZero();
     refused(producer,late);
     authority(producer.equals("ONBOARDING")?"AUTHORIZATION":"ONBOARDING",2,false);
@@ -387,17 +394,23 @@ class LotRuntimeTest {
   @Test void faultOfThePreviousVersionEndsWithNewDecisionsOfBothProducers(){
     stage();
     worker.tick();
-    db.sql("insert into ouf_udp.lot_authority_fault(tenant_id,source_id,bundle_ref) values(:t,:s,:r)")
-        .param("t",TENANT).param("s",SOURCE).param("r",str(BUNDLE.get("scope"),"bundleRef")).update();
-    assertThat(current()).isZero();
-    authority("AUTHORIZATION",2,false);
-    assertThat(current()).isZero();
-    authority("ONBOARDING",2,false);
-    assertThat(current()).isOne();
-    var reused=grant("ONBOARDING",2,false,"");
+    // The statement of the previous version, also after a rollback on this schema.
+    Runnable previous=()->db.sql("""
+        insert into ouf_udp.lot_authority_fault(tenant_id,source_id,bundle_ref) values(:t,:s,:r) on conflict do nothing
+        """).param("t",TENANT).param("s",SOURCE).param("r",str(BUNDLE.get("scope"),"bundleRef")).update();
+    for(int sequence:new int[]{2,3}){
+      previous.run();
+      assertThat(current()).as("fault before "+sequence).isZero();
+      authority("AUTHORIZATION",sequence,false);
+      assertThat(current()).isZero();
+      authority("ONBOARDING",sequence,false);
+      assertThat(current()).isOne();
+    }
+    var reused=grant("ONBOARDING",3,false,"");
     assertThat(deliver("onboarding","decisions",reused).getStatusCode().value()).isEqualTo(409);
-    authority("AUTHORIZATION",3,false);
-    authority("ONBOARDING",3,false);
+    previous.run();
+    authority("AUTHORIZATION",4,false);
+    authority("ONBOARDING",4,false);
     assertThat(current()).as("a conflict on top of it is permanent").isZero();
   }
 

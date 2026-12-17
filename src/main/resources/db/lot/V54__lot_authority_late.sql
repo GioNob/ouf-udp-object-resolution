@@ -1,5 +1,5 @@
 -- Additive: the previous version keeps working on this schema.
--- A coherent permission that arrives expired, or before its time, only hides the data. The next accepted
+-- A coherent permission that arrives expired only hides the data. The next accepted
 -- decision of the same producer shows them again. Its sequence number stays free.
 create table ouf_udp.lot_authority_late (
   producer text not null check(producer in ('ONBOARDING','AUTHORIZATION')),
@@ -10,6 +10,17 @@ create table ouf_udp.lot_authority_late (
 -- The previous version recorded the same fault for a late decision and for an incoherent one, without the cause.
 -- NULL: cause unknown, it ends when both producers have delivered a newer coherent decision.
 alter table ouf_udp.lot_authority_fault add column cause text check(cause='CONFLICT');
+
+-- The previous version writes no cause and ignores a row already there. If that row has ended, the new
+-- fault must hide the data again.
+create function ouf_udp.renew_lot_authority_fault() returns trigger language plpgsql as $$
+begin
+  update ouf_udp.lot_authority_fault f set first_seen=clock_timestamp()
+    where f.tenant_id=new.tenant_id and f.source_id=new.source_id and f.bundle_ref=new.bundle_ref and f.cause is null;
+  return new;
+end $$;
+create trigger lot_authority_fault_renew before insert on ouf_udp.lot_authority_fault
+  for each row when (new.cause is null) execute function ouf_udp.renew_lot_authority_fault();
 
 create or replace function ouf_udp.fence_lot_authority() returns trigger language plpgsql as $$
 begin
