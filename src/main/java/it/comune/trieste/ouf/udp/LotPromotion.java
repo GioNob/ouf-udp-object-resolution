@@ -34,7 +34,16 @@ final class LotPromotion {
   }
 
   record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event){}
-  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash){}
+  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,PublicationChecks publication){}
+  record PublicationChecks(Map<String,Object> bundle,Set<String> edgeLabels){
+    Map<String,Object> verify(JsonNode p){
+      check(index(p.get("dataAccessLabels"),"labelId").keySet().containsAll(edgeLabels));
+      PublishedRuntimeConfiguration.verifyExecutionRefs(bundle,map(p.get("contractRefs")));
+      var payload=map(p);
+      RowPropertyProvenance.verify(payload,bundle);
+      return payload;
+    }
+  }
 
   @Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}",
              initialDelayString="${ouf.udp.execution.initial-delay-ms:1000}")
@@ -121,6 +130,7 @@ final class LotPromotion {
       check(label!=null && Set.of("OPEN","ANONYMOUS").contains(label));
       edgeLabels.add(label);
     }
+    var publication=new PublicationChecks(profiles.bundle(),Set.copyOf(edgeLabels));
     var items=new ArrayList<LotGraph.Contribution>();
     var manifest=new ArrayList<JsonNode>();
     var rows=db.sql("""
@@ -133,10 +143,7 @@ final class LotPromotion {
       check(hash(p).equals(str(item,"payloadHash")));
       manifest.add(item);
       LotContract.payload(b,p);
-      check(index(p.get("dataAccessLabels"),"labelId").keySet().containsAll(edgeLabels));
-      PublishedRuntimeConfiguration.verifyExecutionRefs(profiles.bundle(),map(p.get("contractRefs")));
-      var payload=map(p);
-      RowPropertyProvenance.verify(payload,profiles.bundle());
+      var payload=publication.verify(p);
       var source=map(p.get("sourceIdentity"));
       var raw=intake.sourceRaw(payload,source);
       check(raw.id().equals(row.get("raw_id")) && Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
@@ -184,7 +191,7 @@ final class LotPromotion {
     rules.forEach((iri,rule)->datatypes.put(iri,rule.datatype()));
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
     check(publications.lotPublication(b).bundle().equals(profiles.bundle()));
-    return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()));
+    return new Prepared(document,items,HistoricalContractCatalog.hash(document.toString()),publication);
   }
 
   void publish(Claim claim,Prepared prepared){
