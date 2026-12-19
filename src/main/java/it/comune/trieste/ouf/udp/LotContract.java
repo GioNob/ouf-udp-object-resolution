@@ -18,6 +18,17 @@ final class LotContract {
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
   private final FrozenContractValidator validator;
   private final JsonNode bundle, outcome, handoff, localBundle, localModel;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistIndexCache codes;
+
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
+  void publication(JsonNode b){
+    if(!CodelistValueVerifier.present(b))return;
+    check(codes!=null && codes.enabled && pending!=null);
+    pending.protect(b.get("scope"));
+  }
+  Map<String,CodelistValueVerifier> readers(JsonNode b){
+    return codes==null?Map.of():codes.readers(b);
+  }
 
   LotContract(FrozenContractValidator validator) throws IOException {
     this(validator,false);
@@ -109,7 +120,12 @@ final class LotContract {
   }
 
   void handoffShape(JsonNode body){
-    validator.validateLocal(handoff,body);
+    if(body.path("payload").has("codeResolutions")){
+      var doc=CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1");
+      var profile=JSON.createObjectNode().put("$ref","#/$defs/lotHandoff");
+      profile.set("$defs",doc.get("$defs"));
+      validator.validateDocument(profile,body);
+    }else validator.validateLocal(handoff,body);
   }
 
   void storedItem(JsonNode item){
@@ -118,14 +134,16 @@ final class LotContract {
 
   void envelope(JsonNode body,boolean delivery){
     if(!delivery){
-      validator.validateLocal(outcome,body);
+      if(body.has("pendingSummary"))
+        validator.validateDocument(CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1"),body);
+      else validator.validateLocal(outcome,body);
       check(unsigned(body,"outcomeHash").equals(str(body,"outcomeHash")));
       return;
     }
     handoffShape(body);
     var item=body.get("item");
     var p=body.get("payload");
-    validator.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",p);
+    validatePayload(validator,p);
     var lot=body.get("lot");
     var scope=lot.get("scope");
     var identity=p.get("sourceIdentity");
@@ -159,15 +177,20 @@ final class LotContract {
   }
 
   void binding(JsonNode b,JsonNode lot){
+    boolean controlled=CodelistValueVerifier.present(b);
+    if(controlled){
+      check(codes!=null && (!CsvLocalKey.present(b) || localBundle!=null));
+      validator.validateDocument(CodelistValueVerifier.schema("mapping-bundle.v1.codelist-v1"),b);
+    }
     boolean local=localBundle!=null && CsvLocalKey.present(b);
     if(local){
-      try{validator.validateDocument(localBundle,b);}
+      try{if(!controlled)validator.validateDocument(localBundle,b);}
       catch(FrozenContractValidator.ContractViolation invalid){throw new IllegalArgumentException(CsvLocalKey.INVALID);}
       CsvLocalKey.require("ouf.row-model.v2".equals(b.at("/model/contract").textValue())
           && "CSV".equals(b.at("/source/mode").textValue())
           && "table:0".equals(b.at("/source/unitProfileRef/unitRef").textValue()),CsvLocalKey.INVALID);
       CsvLocalKey.usage(b,b.get("include"));
-    }else validator.validateLocal(bundle,b);
+    }else if(!controlled)validator.validateLocal(bundle,b);
     check(unsigned(b,"bundleHash").equals(str(b,"bundleHash")) && b.get("bundleHash").equals(lot.get("bundleHash"))
         && b.get("scope").equals(lot.get("scope")) && b.at("/model/revision").equals(lot.get("revision"))
         && b.at("/model/approval/basisHash").equals(b.at("/model/binding/basisHash")));
@@ -180,6 +203,15 @@ final class LotContract {
       var definition=m.get("definition");
       check(hash(definition).substring(7).equals(str(m,"definitionSha256"))
           && definition.get("targetVocabulary").equals(m.get("targetVocabulary")));
+      if("INDEX_REF".equals(definition.path("kind").asText())){
+        boolean usedIndex=false;
+        for(var leaf:fields.values())if(m.get("valueMapRef").equals(leaf.get("valueMapRef"))){
+          check(CodelistValueVerifier.controlled(leaf));
+          usedIndex=true;
+        }
+        check(usedIndex);
+        continue;
+      }
       String previous="";
       for(var entry:definition.get("entries")){
         String code=str(entry,"code");
@@ -197,6 +229,10 @@ final class LotContract {
       used.add(str(leaf.get("target"),"node"));
       if("VALUE_MAP_V2".equals(str(leaf,"reader"))){
         var m=maps.get(str(leaf,"valueMapRef"));
+        if(CodelistValueVerifier.controlled(leaf)){
+          codes.load(b,leaf,m);
+          continue;
+        }
         var c=leaf.path("codelist");
         check(c.path("propertyIri").equals(leaf.at("/target/propertyIri"))
             && c.path("unmatched").asLong(-1)==0 && c.path("ambiguous").asLong(-1)==0
@@ -265,10 +301,36 @@ final class LotContract {
     check(schema?required.isEmpty():b.get("obligations").isEmpty());
   }
 
+  static JsonNode legacyShape(JsonNode p){
+    if(!p.has("codeResolutions"))return p;
+    ObjectNode copy=p.deepCopy();
+    copy.remove("codeResolutions");
+    return copy;
+  }
+  static void validatePayload(FrozenContractValidator validator,JsonNode p){
+    validator.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",legacyShape(p));
+    if(!p.has("codeResolutions"))return;
+    var proofs=p.path("codeResolutions");
+    check(proofs.isObject() && !proofs.isEmpty() && p.path("canonicalPayload").isObject()
+        && "UPSERT".equals(str(p,"operation")));
+    for(var entry:proofs.properties()){
+      var value=CodelistPendingService.single(entry.getValue());
+      CodelistValueVerifier.validate("value",value);
+      check(entry.getKey().equals(str(value,"propertyIri")));
+    }
+    check(contentHash(p).equals(str(p,"contentHash"))
+        && p.get("contentHash").equals(p.at("/changeRepresentation/canonicalContentHash")));
+  }
+  static String contentHash(JsonNode p){
+    return hash(p.has("codeResolutions")?Map.of("canonicalPayload",p.get("canonicalPayload"),
+        "codeResolutions",p.get("codeResolutions")):p.get("canonicalPayload"));
+  }
+
   static void payload(JsonNode b,JsonNode p){
+    check(!p.has("codeResolutions") || CodelistValueVerifier.present(b));
     if(CsvLocalKey.present(b)){
       // §4.8 narrows the generic handoff. Occurrence and canonical properties are closed by parse and the graph.
-      LotCompatibility.exact(p,"handoffId","lineageId","ingestionRunId","ingestionId","operation","rawObjectRef",
+      LotCompatibility.exact(legacyShape(p),"handoffId","lineageId","ingestionRunId","ingestionId","operation","rawObjectRef",
           "acquiredAt","publicationRef","lotOccurrence","sourceIdentity","contractRefs","dataAccessLabels",
           "changeRepresentation","canonicalPayload","contentHash");
       LotCompatibility.exact(p.get("sourceIdentity"),"sourceId","typeCode","sourceObjectId");
@@ -308,6 +370,7 @@ final class LotContract {
   static void report(JsonNode b,JsonNode x){
     boolean complete="COMPLETE".equals(str(x,"status"));
     boolean csv="CSV".equals(b.at("/source/mode").asText());
+    check(x.has("pendingSummary")==CodelistValueVerifier.present(b));
     if(csv && complete){
       // PASS has no deferred rules. Only approved EXCLUDE groups can account for absent roots.
       check(b.path("obligations").isEmpty() && x.path("results").isEmpty());
@@ -352,7 +415,8 @@ final class LotContract {
     }
     for(var f:fields.keySet()){
       long unresolved=anomalies.getOrDefault(List.of(f,"UNRESOLVED_CODE"),0L);
-      check(unresolved==0 || reviews.contains(f));
+      if(CodelistValueVerifier.controlled(fields.get(f)))check(!reviews.contains(f));
+      else check(unresolved==0 || reviews.contains(f));
       var m=measures.get(f);
       if(m==null)continue;
       var c=m.get("coverage");
@@ -367,11 +431,14 @@ final class LotContract {
         last=digest;
       }
       long unmatched=c.get("unmatched").longValue(),rows=c.get("unmatchedRows").longValue();
-      check(left==0 && distinct==m.get("distribution").size() && c.get("matched").longValue()+unmatched==distinct
+      boolean redacted=CodelistValueVerifier.controlled(fields.get(f)) && m.get("distribution").isEmpty();
+      check((redacted?distinct<=observations:left==0 && distinct==m.get("distribution").size())
+          && c.get("matched").longValue()+unmatched==distinct
           && c.get("matchedRows").longValue()+rows==observations && c.get("ambiguous").longValue()<=unmatched
           && c.get("ambiguousRows").longValue()<=rows && unmatched<=rows
           && c.get("matched").longValue()<=c.get("matchedRows").longValue());
-      if("VALUE_MAP_V2".equals(str(fields.get(f),"reader")))check(unresolved==rows);
+      if("VALUE_MAP_V2".equals(str(fields.get(f),"reader")))
+        check(unresolved==rows || unresolved==0 && CodelistValueVerifier.controlled(fields.get(f)));
     }
   }
 }

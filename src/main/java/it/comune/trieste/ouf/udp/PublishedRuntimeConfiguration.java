@@ -116,7 +116,13 @@ public class PublishedRuntimeConfiguration {
         && bindings.stream().anyMatch(b->b instanceof Map<?,?> pin && PublishedValueTypes.hasEmbeddedDefinition(pin));
     var types = mappingBundle!=null || refs!=null || structured || embeddedDefinitions
         ? verifyBindings(bundle,structured || mappingBundle!=null) : new PublishedValueTypes();
-    if(mappingBundle!=null)types.verifyLotMaps(mappingBundle);
+    if(mappingBundle!=null){
+      if(CodelistValueVerifier.present(mappingBundle)){
+        if(lotContract==null)throw invalid();
+        lotContract.verifyStoredMapping(mappingBundle);
+      }
+      types.verifyLotMaps(mappingBundle);
+    }
     var materialization=materialization(json,rawMaterialization,compositions,types);
     if(!local&&!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
         resolution.canonicalKeyProperty(),resolution.matchProperty()).anyMatch(v->v==null||v.isBlank()))
@@ -242,7 +248,7 @@ public class PublishedRuntimeConfiguration {
     }
   }
   private final ThreadLocal<Boolean> lotTransport=new ThreadLocal<>();
-  private Profiles secureLot(java.util.function.Supplier<Profiles> read){
+  private <T> T secureLot(java.util.function.Supplier<T> read){
     if(!"https".equals(gateway.getScheme()))throw invalid();
     lotTransport.set(true);
     try{return read.get();}finally{lotTransport.remove();}
@@ -333,6 +339,15 @@ public class PublishedRuntimeConfiguration {
         return value;
       }
     }catch(java.io.IOException | InvalidPathException failure){throw PublicationAccessFailure.credential();}
+  }
+
+  JsonNode recheck(String path,JsonNode request){
+    LotContract.check(path.matches("/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*"));
+    return secureLot(()->{
+      var response=exchange(path,request.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      LotContract.check(response.statusCode()==200);
+      return LotContract.decode(response.body());
+    });
   }
 
   HttpResponse<byte[]> exchange(String path,byte[] body){

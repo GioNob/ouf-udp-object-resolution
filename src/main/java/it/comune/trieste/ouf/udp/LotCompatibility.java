@@ -155,7 +155,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           && rule.authorityOrder().contains(str(b.get("scope"),"sourceId")));
       LotValues.type(leaf,rule,profiles.spatial());
       if(leaf.has("transformations"))check("PROPERTY".equals(leaf.at("/target/role").asText()));
-      if(leaf.has("codelist")){
+      if(leaf.has("codelist") && !CodelistValueVerifier.controlled(leaf)){
         var codes=index(index(b.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef")).at("/definition/entries"),"code");
         for(var code:leaf.at("/codelist/sentinels"))check(codes.containsKey(code.asText()));
       }
@@ -210,6 +210,17 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     String receipt="ths:row-model:"+uuid(ths,"decisionId");
     check("THS".equals(str(ths,"channel")) && receipt.equals(str(ths,"receiptRef"))
         && receipt.equals(str(proof,"receiptRef")) && receipt.equals(b.at("/model/approval/receiptRef").textValue()));
+    for(var leaf:b.path("include"))if(CodelistValueVerifier.controlled(leaf))
+      check(ths.get("decisionId").equals(leaf.at("/codelist/approval/decisionId")));
+  }
+
+  private static final List<String> CODELIST=List.of("ouf.codelist.v1");
+
+  static JsonNode negotiated(JsonNode document,boolean controlled){
+    if(!controlled)return document;
+    ObjectNode core=document.deepCopy();
+    check(JSON.valueToTree(CODELIST).equals(core.remove("extensions")));
+    return core;
   }
 
   static void verifyCandidate(JsonNode candidate,LotContract contract){
@@ -219,7 +230,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     var b=candidate.get("mapping");
     var proof=candidate.get("evidence");
     // RowPublication.check adds attestations only after both preflights.
-    exact(proof,"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
+    exact(negotiated(proof,CodelistValueVerifier.present(b)),"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
         "generation","authorityPolicyRef","changeRepresentationProfile","sourceSchemaRef","model","manifest",
         "receiptRef","thsApproval","nativeDecision");
     var model=proof.get("model");
@@ -230,8 +241,13 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     pins.set("scope",proof.get("scope"));
     pins.set("revision",model.get("revision"));
     pins.set("bundleHash",proof.get("bundleHash"));
+    contract.publication(b);
     contract.binding(b,pins);
-    if("CSV".equals(b.at("/source/mode").asText()))contract.verifyCsvModel(model);
+    if(CodelistValueVerifier.present(b)){
+      new FrozenContractValidator(JSON).validateDocument(CodelistValueVerifier.schema("row-model.v2.codelist-v1"),model);
+      for(var leaf:model.at("/plan/leaves"))if(CodelistValueVerifier.controlled(leaf))
+        contract.codes.evidence(leaf.get("codelist"));
+    }else if("CSV".equals(b.at("/source/mode").asText()))contract.verifyCsvModel(model);
     if(CsvLocalKey.present(b))CsvLocalKey.model(model);
     for(String key:List.of("onboardingVersionId","configRevision","configurationHash","generation","authorityPolicyRef","changeRepresentationProfile"))
       check(b.get(key).equals(proof.get(key)));
@@ -294,6 +310,12 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       if("EXCLUDE".equals(str(leaf,"action")))continue;
       check("INCLUDE".equals(str(leaf,"action")));
       ObjectNode projected=leaf.deepCopy();
+      if(CodelistValueVerifier.controlled(leaf)){
+        ObjectNode c=(ObjectNode)projected.get("codelist");
+        check(c.remove("evidenceRef")!=null);
+        var published=index(b.get("include"),"field").get(str(leaf,"field"));
+        c.set("approval",published.at("/codelist/approval"));
+      }
       projected.putArray("alternatives");
       included.add(projected);
       String node=str(leaf.get("target"),"node");
@@ -354,6 +376,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     ObjectNode caps=JSON.valueToTree(Map.of("contracts",CONTRACTS,"readers",new TreeSet<>(LotValues.READERS),
         "onboardingVersionId",str(b,"onboardingVersionId"),
         "adapterProfileRef",str(candidate.at("/publication/extractionProfile/runtime/execution"),"adapterProfileRef")));
+    if(CodelistValueVerifier.present(b))caps.putArray("extensions").add("ouf.codelist.v1");
     if(csv){
       var observed=candidate.at("/evidence/model/source/observed");
       caps.put("fileHash",str(observed,"fileHash")).put("rowCount",observed.get("rowCount").intValue())
@@ -413,6 +436,11 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           """).param("t",tenant).param("s",source).param("r",ref).param("h",digest).param("owner",owner).query().listOfRows()
           .stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
     });
+    if(CodelistValueVerifier.present(b)){
+      var extended=new LinkedHashMap<String,Object>(row);
+      extended.put("extensions",CODELIST);
+      return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(extended);
+    }
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(row);
   }
 
@@ -429,13 +457,14 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       String source=str(query,"sourceId");
       String tenant=auth.require(request,cap,source,null);
       if(!tenant.equals(str(query,"tenant")))throw LotHead.denied();
-      exact(query,"tenant","sourceId","bundleRef","candidateHash","attestationRef");
+      exact(negotiated(query,query.has("extensions")),"tenant","sourceId","bundleRef","candidateHash","attestationRef");
       String ref=str(query,"bundleRef"),digest=str(query,"candidateHash");
       check(digest.matches("sha256:[0-9a-f]{64}"));
       UUID id=UUID.fromString(uuid(query,"attestationRef"));
       return tx.execute(status->{
         ApiQuarantineService.lockSource(db,tenant,source);
         if(auth.ownerBound(request))CsvRunAuthority.requireOwner(db,tenant,source,ref);
+        verifyGrantProfile(query,id,tenant,source,ref);
         if(LotHead.isPeriodic(db,tenant,source,ref)){
           auth.admitPeriodic(request,producer,cap);
           head.installed(tenant,source,ref,id,digest);
@@ -453,7 +482,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     var input=LotControl.boundedBody(request,4096);
     check(request.getQueryString()==null);
     var query=decode(input);
-    exact(query,"tenant","sourceId","bundleRef","candidateHash","attestationRef");
+    exact(negotiated(query,query.has("extensions")),"tenant","sourceId","bundleRef","candidateHash","attestationRef");
     String source=str(query,"sourceId"),ref=str(query,"bundleRef"),digest=str(query,"candidateHash");
     check(digest.matches("sha256:[0-9a-f]{64}"));
     UUID id=UUID.fromString(uuid(query,"attestationRef"));
@@ -462,6 +491,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
       if(auth.ownerBound(request))CsvRunAuthority.requireOwner(db,tenant,source,ref);
+      verifyGrantProfile(query,id,tenant,source,ref);
       if(LotHead.isPeriodic(db,tenant,source,ref))return ResponseEntity.status(HttpStatus.FORBIDDEN).cacheControl(CacheControl.noStore()).build();
       if(LotHead.isCsv(db,tenant,source,ref))return LotHeadApi.response(()->{
         check(request.getHeader("Idempotency-Key")==null);
@@ -472,6 +502,14 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       ObjectNode proof=query.deepCopy();
       return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(proof.put("state","INSTALLED"));
     });
+  }
+
+  private void verifyGrantProfile(JsonNode query,UUID id,String tenant,String source,String ref){
+    boolean required=db.sql("""
+        select exists(select from ouf_udp.lot_attestation where attestation_ref=:id and tenant_id=:t
+          and source_id=:s and bundle_ref=:r and jsonb_exists(capabilities,'extensions'))
+        """).param("id",id).param("t",tenant).param("s",source).param("r",ref).query(Boolean.class).single();
+    check(required==query.has("extensions"));
   }
 
   private void requireNative(String tenant,String source,String ref,UUID id,String digest){
@@ -548,7 +586,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     var pair=index(attestations,"consumer");
     check(pair.keySet().equals(Set.of("INGESTION_RUNTIME","UDP")));
     for(var a:pair.values()){
-      exact(a,"consumer","attestationRef","configurationHash","configRevision","bundleHash","compatible","expiresAt");
+      exact(negotiated(a,CodelistValueVerifier.present(b)),"consumer","attestationRef","configurationHash","configRevision","bundleHash","compatible","expiresAt");
       check(a.get("compatible").isBoolean() && a.get("compatible").asBoolean());
       for(String k:List.of("configurationHash","configRevision","bundleHash"))check(b.get(k).equals(a.get(k)));
       check(OffsetDateTime.parse(str(a,"expiresAt")).isAfter(now));
@@ -572,6 +610,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     boolean owner="OWNER".equals(request.get("binding"));
     check(owner || !CsvColumnAccess.enabled(b));
     boolean local=CsvLocalKey.present(b);
+    contract.publication(b);
     if(local){
       contract.verifyStoredMapping(b);
       check(owner && request.get("evidence_hash") instanceof String digest && digest.matches("sha256:[0-9a-f]{64}"));

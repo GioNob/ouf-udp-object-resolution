@@ -17,6 +17,8 @@ server:
   port: ${PORT:8080}
   shutdown: graceful
 spring.lifecycle.timeout-per-shutdown-phase: ${OUF_UDP_SHUTDOWN_TIMEOUT:45s}
+ouf.udp.codelist-v1-enabled: ${OUF_UDP_CODELIST_V1_ENABLED:false}
+ouf.udp.codelist-recovery-enabled: ${OUF_UDP_CODELIST_RECOVERY_ENABLED:false}
 ouf.udp.iam:
   enabled: ${OUF_UDP_IAM_ENABLED:false}
   issuer: ${OUF_UDP_IAM_ISSUER:}

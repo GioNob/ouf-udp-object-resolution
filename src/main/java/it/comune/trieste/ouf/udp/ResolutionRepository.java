@@ -21,7 +21,9 @@ public class ResolutionRepository {
     this.contracts=contracts;
   }
   void validateStoredApiHandoff(Claim claim){
-    contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",claim.payload());
+    if(claim.payload().containsKey("codeResolutions"))
+      LotContract.validatePayload(contracts,LotContract.JSON.valueToTree(claim.payload()));
+    else contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",claim.payload());
     RowPropertyProvenance.validateApiHandoff(claim.payload());
     ApiObservation.parse(claim.payload());
   }

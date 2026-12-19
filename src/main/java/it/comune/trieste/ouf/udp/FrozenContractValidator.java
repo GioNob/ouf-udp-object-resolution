@@ -34,7 +34,7 @@ public final class FrozenContractValidator {
       if(schema.size()==1)return;
     }
     else if(schema.has("$ref")){String raw=schema.get("$ref").asText();Path ref=base.resolve(raw).normalize();try(InputStream in=getClass().getResourceAsStream("/"+ref.toString().replace('\\','/'))){if(in==null)throw new IOException();validateNode(json.readTree(in),value,path,ref.getParent());return;}catch(IOException e){throw new ContractViolation("UDP_CONTRACT_REF_UNAVAILABLE",List.of(path));}}
-    if(schema.has("oneOf")){int valid=0;for(JsonNode option:schema.get("oneOf"))if(isValid(option,value,path,base))valid++;if(valid!=1)fail(path);return;}
+    if(schema.has("oneOf")){int valid=0;for(JsonNode option:schema.get("oneOf"))if(isValid(option,value,path,base))valid++;if(valid!=1)fail(path);if(document==null)return;}
     if(schema.has("type")&&!matchesType(schema.get("type"),value))fail(path);
     if(schema.has("not")&&isValid(schema.get("not"),value,path,base))fail(path);
     if(value.isNumber()&&schema.has("maximum")&&value.decimalValue().compareTo(schema.get("maximum").decimalValue())>0)fail(path);
@@ -51,6 +51,8 @@ public final class FrozenContractValidator {
     if(value.isTextual()&&"date-time".equals(schema.path("format").asText()))try{OffsetDateTime.parse(value.textValue());}catch(Exception e){fail(path);}
     if(value.isTextual()&&"date".equals(schema.path("format").asText()))try{java.time.LocalDate.parse(value.textValue());}catch(java.time.format.DateTimeParseException e){fail(path);}
     if(value.isObject()&&schema.has("minProperties")&&value.size()<schema.get("minProperties").intValue())fail(path);
+    for(var dep:schema.path("dependentRequired").properties())if(value.has(dep.getKey()))
+      for(var key:dep.getValue())if(!value.has(key.asText()))fail(path);
     if(value.isObject())validateObject(schema,value,path,base);if(value.isArray())validateArray(schema,value,path,base);
     if(schema.has("allOf"))for(JsonNode item:schema.get("allOf"))validateNode(item,value,path,base);
     if(schema.has("if")&&isValid(schema.get("if"),value,path,base)&&schema.has("then"))validateNode(schema.get("then"),value,path,base);
@@ -71,7 +73,14 @@ public final class FrozenContractValidator {
       String name=field.getKey();
       if(document!=null && schema.has("propertyNames"))
         validateNode(schema.get("propertyNames"),json.getNodeFactory().textNode(name),path,base);
-      if(props.has(name))continue;
+      boolean matched=props.has(name);
+      if(document!=null)for(var pattern:schema.path("patternProperties").properties()){
+        if(java.util.regex.Pattern.compile(pattern.getKey()).matcher(name).find()){
+          validateNode(pattern.getValue(),field.getValue(),path,base);
+          matched=true;
+        }
+      }
+      if(matched)continue;
       if(closed)fail(path+"."+name);
       if(document!=null && extra.isObject())validateNode(extra,field.getValue(),path+"."+name,base);
     }

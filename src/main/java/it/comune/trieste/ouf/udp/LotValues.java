@@ -40,6 +40,8 @@ final class LotValues {
       check(g.sourceField().equals(rule.propertyIri()) && g.accessLabel().equals(rule.accessLabel())
           && "EPSG:4326".equals(g.expectedSourceCrs()) && g.canonicalSrid()==4326
           && (g.crsPolicy()==null || "XY".equals(g.crsPolicy().sourceAxisOrder())));
+    }else if(CodelistValueVerifier.controlled(leaf)){
+      check("concept".equals(type) && "VALUE_MAP_V2".equals(str(leaf,"reader")));
     }else if(leaf.has("nativeList")){
       check("LIST".equals(leaf.at("/nativeList/kind").asText())?"string".equals(type):"concept".equals(type));
     }else{

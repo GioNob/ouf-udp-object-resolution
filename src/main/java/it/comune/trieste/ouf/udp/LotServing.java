@@ -41,7 +41,7 @@ final class LotServing {
       select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
         'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
         body::text as lot_body,visible_hash,recorded_at,bundle_ref
-      from ouf_udp.lot_visible_object v where tenant_id=:tenant
+      from ouf_udp.codelist_visible_object v where tenant_id=:tenant
         and (:csvRule or not exists(select from ouf_udp.lot_attestation a where a.tenant_id=v.tenant_id
           and a.source_id=v.source_id and a.bundle_ref=v.bundle_ref and a.capabilities->>'sourceBinding'='OWNER'))
       """;
@@ -245,6 +245,16 @@ final class LotServing {
     if(!capability.equals("urban.object.search"))out.put("revisionId",revision);
     out.put("properties",properties);
     out.put("propertyDatatypes",datatypes);
+    if("urban.object.read".equals(capability) && body.has("conceptStatus")){
+      var states=new LinkedHashMap<String,String>();
+      for(var entry:body.get("conceptStatus").properties()){
+        String iri=entry.getKey();
+        if(columns?readable(row,body,auth,capability,iri):
+            permits(row,auth,capability,"object",id,Map.of("propertyIri",iri,"revisionRef",revision.toString())))
+          states.put(iri,properties.containsKey(iri)?"resolved":"unresolved");
+      }
+      if(!states.isEmpty())out.put("conceptStatus",states);
+    }
     if(columns)return !properties.isEmpty() && live(row,auth)?out:null;
     return permits(row,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString()))?out:null;
   }

@@ -77,8 +77,11 @@ final class LotRetry {
   }
 
   static OffsetDateTime next(int attempt,RuntimeException failure){
+    return next(attempt,failure,Instant.now());
+  }
+  static OffsetDateTime next(int attempt,RuntimeException failure,Instant now){
     long base=DELAYS[Math.clamp(attempt-1L,0,DELAYS.length-1)];
-    var after=Instant.now().plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
+    var after=now.plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
     if(failure instanceof PublicationAccessFailure remote && remote.retryNotBefore()!=null
         && after.isBefore(remote.retryNotBefore()))after=remote.retryNotBefore();
     return after.atOffset(ZoneOffset.UTC);

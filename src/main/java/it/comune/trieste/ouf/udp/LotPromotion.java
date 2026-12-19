@@ -21,6 +21,7 @@ final class LotPromotion {
   private static final Logger LOG=LoggerFactory.getLogger(LotPromotion.class);
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
+  @org.springframework.beans.factory.annotation.Autowired CodelistPendingRepository pending;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final LotContract contract;
@@ -210,6 +211,7 @@ final class LotPromotion {
       check(label!=null && Set.of("OPEN","ANONYMOUS").contains(label));
       edgeLabels.add(label);
     }
+    var readers=contract.readers(b);
     var items=new ArrayList<LotGraph.Contribution>();
     var manifest=new ArrayList<JsonNode>();
     var rows=db.sql("""
@@ -239,6 +241,10 @@ final class LotPromotion {
       }
       var record=S3LakeObjectStorageAdapter.ownerStorage(()->intake.lotRaw(raw));
       var proof=LotOccurrence.verify(b,event.get("lot"),p,record,raw);
+      if(!readers.isEmpty()){
+        LotContract.validatePayload(new FrozenContractValidator(JSON),p);
+        CodelistPendingService.verify(b,p,proof.properties(),readers);
+      }
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,b,p,record,fileHash);
         var at=LotOccurrence.parse(p);
@@ -451,6 +457,8 @@ final class LotPromotion {
           (jsonb_exists(d.document->'objects',e->>0) or jsonb_exists(d.document->'objects',e->>2))
         """).param("h",visible).param("t",key.tenant()).param("s",key.source()).update();
     check(objectCount==prepared.document().get("objects").size() && edgeCount==prepared.document().get("edges").size());
+    if(CodelistValueVerifier.present(claim.bundle()))check(pending!=null);
+    if(pending!=null)pending.promote(claim.bundle(),key.partition(),visible,prepared.items());
     for(var item:prepared.items())if(item.payload().has("apiObservation"))finish(key,item);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);

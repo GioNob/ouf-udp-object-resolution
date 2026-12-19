@@ -202,6 +202,28 @@ public class CanonicalMaterializer {
         .param("g",input).param("srid",Integer.parseInt(crs.substring(5))).query(String.class).optional().orElse("");
     if(!"OK".equals(status))throw CanonicalValueType.dataError();
   }
+  // A recheck supplies one new contribution, never another observation or cursor advance.
+  @Transactional
+  public Result recoverConcept(String handoff,UUID object,Map<String,Object> original,
+      UdpPorts.MaterializationProfile profile,String property,String concept,JsonNode target){
+    var rule=profile.properties().stream().filter(r->property.equals(r.propertyIri())).findFirst().orElseThrow();
+    if(rule.reconciliation()!=null || !property.equals(rule.sourceField()))throw LotContract.invalid();
+    validate(rule,concept);
+    var scoped=new UdpPorts.MaterializationProfile(profile.policyRef(),List.of(rule),
+        profile.bitemporalProperties().contains(property)?Set.of(property):Set.of(),profile.checkpointInterval());
+    var source=HandoffIntakeService.object(original,"sourceIdentity");
+    var refs=new HashMap<>(HandoffIntakeService.object(original,"contractRefs"));
+    refs.put("bundleRef",target.at("/scope/bundleRef").asText());
+    refs.put("semanticPublicationSetRef",target.at("/model/catalog/publicationSetId").asText());
+    var derived=new HashMap<>(original);
+    derived.put("contractRefs",refs);
+    derived.put("canonicalPayload",Map.of(property,concept));
+    derived.put("changeRepresentation",Map.of("mode","FULL_SNAPSHOT"));
+    contribute(handoff,object,derived,scoped,Map.of(property,concept),HandoffIntakeService.text(source,"sourceId"),
+        parse(source.get("observedAt")),Map.of());
+    return materialize(handoff,object,derived,scoped,true);
+  }
+
   private void contribute(String handoff,UUID object,Map<String,Object> envelope,UdpPorts.MaterializationProfile profile,
       Map<String,Object> payload,String source,OffsetDateTime observed,Map<String,Object> editorialEvidence){
     for(var rule:profile.properties()){

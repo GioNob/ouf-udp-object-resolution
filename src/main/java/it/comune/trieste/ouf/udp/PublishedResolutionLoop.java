@@ -13,6 +13,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class PublishedResolutionLoop {
   private static final Logger LOG=LoggerFactory.getLogger(PublishedResolutionLoop.class);
   private final ResolutionRepository jobs;private final PublishedRuntimeConfiguration configuration;private final MaterializationReferenceGate gate;private final ObjectResolutionService resolution;private final CanonicalMaterializer materializer;private final SpatialMaterializer spatial;private final JdbcClient db;private final TransactionTemplate tx;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistDelta codelists;
   private final RelationshipReconciliation relationships;
   private final GovernedIdentityResolutionService governed;
   private final GovernedIdentityIndexBackfill identityIndex;
@@ -38,6 +39,14 @@ public class PublishedResolutionLoop {
       var profiles=api?configuration.resolveForSource(bundle,claim.typeCode(),
           HandoffIntakeService.text(HandoffIntakeService.object(claim.payload(),"sourceIdentity"),"sourceId"))
           :configuration.resolve(bundle,claim.typeCode());
+      if(claim.payload().containsKey("codeResolutions") && (!api || codelists==null)){
+        jobs.quarantine(claim,"UDP_CODELIST_PROFILE_REQUIRED");return;
+      }
+      CodelistDelta.Verified controlled;
+      try{controlled=api && codelists!=null?codelists.verify(tenant,claim.payload(),profiles.materialization()):null;}
+      catch(FrozenContractValidator.ContractViolation | IllegalArgumentException | java.time.DateTimeException invalid){
+        jobs.quarantine(claim,"UDP_CODELIST_INVALID");return;
+      }
       var editorialEvidence=RowPropertyProvenance.verify(claim.payload(),profiles.bundle());
       var publishedAt=api?PublishedRuntimeConfiguration.publicationActivatedAt(profiles.bundle()):null;
       gate.profilesReady(claim);
@@ -57,6 +66,7 @@ public class PublishedResolutionLoop {
               spatial.refreshWithdrawn(state.binding(),claim.handoffId(),profiles.materialization());
               if(relationships!=null)relationships.accept(claim.handoffId(),state.binding(),claim.payload(),null);
               materializer.materialize(claim.handoffId(),state.binding(),claim.payload(),profiles.materialization());
+              if(controlled!=null)controlled.save(state.binding());
               state.changeBinding(false);
               if(coverage!=null)identityIndex.refreshBindingChange(profiles.identity(),state.binding(),coverage);
             }
@@ -127,6 +137,7 @@ public class PublishedResolutionLoop {
             spatial.refreshWithdrawn(target,claim.handoffId(),profiles.materialization());
           }
           materializer.materialize(claim.handoffId(),target,claim.payload(),profiles.materialization(),editorialEvidence,publishedAt);
+          if(controlled!=null)controlled.save(target);
           if(identity!=null){
             // A pre-upgrade suspended NEW_OBJECT can itself have invalidated coverage.
             // Re-certify from current revisions before committing this resumed job.
@@ -149,6 +160,12 @@ public class PublishedResolutionLoop {
     }catch(PublicationAccessFailure failure){gate.transportFailure(claim,failure);
     }catch(RowPropertyProvenance.Failure failure){jobs.quarantine(claim,failure.getMessage());
     }catch(RuntimeException failure){
+      if(claim.payload().containsKey("codeResolutions")){
+        var verdict=LotRetry.of(failure);
+        if(verdict.temporary())gate.transportFailure(claim,PublicationAccessFailure.network());
+        else jobs.quarantine(claim,verdict.reason());
+        return;
+      }
       String code=Objects.toString(failure.getMessage(),"UDP_RESOLUTION_FAILED");
       if(Set.of("UDP_API_BINDING_DRIFT","UDP_SOURCE_EPOCH_CHANGED","UDP_SPATIAL_AUTHORITY_CONFLICT","UDP_API_PUBLICATION_SOURCE_MISMATCH").contains(code))
         jobs.quarantine(claim,code);

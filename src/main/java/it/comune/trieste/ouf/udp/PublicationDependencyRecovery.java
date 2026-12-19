@@ -22,7 +22,7 @@ public class PublicationDependencyRecovery {
     var row=lock(claim);
     if(row.get("dependency_started_at")==null)return true;
     var now=time(row,"observed_at");int attempts=((Number)row.get("dependency_attempts")).intValue();
-    if(attempts>=maximumAttempts||!now.isBefore(time(row,"dependency_started_at").plusMillis(maximumMillis))){
+    if(!controlled(claim) && (attempts>=maximumAttempts||!now.isBefore(time(row,"dependency_started_at").plusMillis(maximumMillis)))){
       stop(claim,"UDP_PUBLICATION_RETRY_EXHAUSTED",attempts);return false;
     }
     db.sql("update ouf_udp.materialization_job set dependency_attempts=dependency_attempts+1,dependency_cumulative_attempts=dependency_cumulative_attempts+1 where job_id=:j")
@@ -40,7 +40,7 @@ public class PublicationDependencyRecovery {
         .param("started",started.atOffset(ZoneOffset.UTC)).param("j",claim.jobId()).update();
     }else started=time(row,"dependency_started_at");
     var deadline=started.plusMillis(maximumMillis);
-    if(failure.retryNotBefore()!=null && !failure.retryNotBefore().isBefore(deadline)){
+    if(!controlled(claim) && failure.retryNotBefore()!=null && !failure.retryNotBefore().isBefore(deadline)){
       stop(claim,"UDP_PUBLICATION_RETRY_EXHAUSTED",attempts);return;
     }
     var due=now.plusMillis(delayMillis(attempts,ThreadLocalRandom.current().nextDouble(.8,1.2)));
@@ -50,7 +50,15 @@ public class PublicationDependencyRecovery {
       due=failure.retryNotBefore().plusMillis(ThreadLocalRandom.current().nextLong(spread+1));
     }
     if(attempts>=maximumAttempts||!due.isBefore(deadline)){
-      stop(claim,"UDP_PUBLICATION_RETRY_EXHAUSTED",attempts);return;
+      if(!controlled(claim)){stop(claim,"UDP_PUBLICATION_RETRY_EXHAUSTED",attempts);return;}
+      due=LotRetry.next(5,failure,now).toInstant();
+      db.sql("""
+          insert into ouf_udp.codelist_incident(incident_key) values(:key)
+          on conflict(incident_key) do update set status='OPEN'
+          """).param("key",incident(claim)).update();
+      db.sql("""
+          insert into ouf_udp.codelist_incident_job(incident_key,job_id) values(:key,:j) on conflict do nothing
+          """).param("key",incident(claim)).param("j",claim.jobId()).update();
     }
     db.sql("update ouf_udp.materialization_job set state='PAUSED',state_version=state_version+1,claimed_by=null,lease_until=null,next_integrity_check_at=:due,safe_failure_code='UDP_PUBLICATION_UNAVAILABLE',updated_at=transaction_timestamp() where job_id=:j")
       .param("due",OffsetDateTime.ofInstant(due,ZoneOffset.UTC)).param("j",claim.jobId()).update();
@@ -58,14 +66,29 @@ public class PublicationDependencyRecovery {
   }
   @Transactional public boolean recovered(ResolutionRepository.Claim claim){
     var row=lock(claim);if(row.get("dependency_started_at")==null)return true;
-    if(!time(row,"observed_at").isBefore(time(row,"dependency_started_at").plusMillis(maximumMillis))){
+    if(!controlled(claim) && !time(row,"observed_at").isBefore(time(row,"dependency_started_at").plusMillis(maximumMillis))){
       stop(claim,"UDP_PUBLICATION_RETRY_EXHAUSTED",((Number)row.get("dependency_attempts")).intValue());
       return false;
+    }
+    if(controlled(claim)){
+      db.sql("delete from ouf_udp.codelist_incident_job where job_id=:j").param("j",claim.jobId()).update();
+      db.sql("""
+          update ouf_udp.codelist_incident set status='RESOLVED' where incident_key=:key
+          and not exists(select from ouf_udp.codelist_incident_job where incident_key=:key)
+          """).param("key",incident(claim)).update();
     }
     event(claim,"PUBLICATION_DEPENDENCY_RECOVERED",((Number)row.get("dependency_attempts")).intValue());
     db.sql("update ouf_udp.materialization_job set dependency_episode_id=null,dependency_started_at=null,dependency_attempts=0 where job_id=:j")
       .param("j",claim.jobId()).update();
     return true;
+  }
+  private static boolean controlled(ResolutionRepository.Claim claim){
+    return claim.payload()!=null && claim.payload().containsKey("codeResolutions");
+  }
+  private static String incident(ResolutionRepository.Claim claim){
+    return LotContract.hash(List.of("CODELIST_PUBLICATION",Objects.toString(claim.payload().get("tenantId"),""),
+        HandoffIntakeService.object(claim.payload(),"sourceIdentity").get("sourceId"),
+        HandoffIntakeService.object(claim.payload(),"contractRefs").get("bundleRef")));
   }
   private Map<String,Object> lock(ResolutionRepository.Claim claim){
     var rows=db.sql("select *,transaction_timestamp() observed_at from ouf_udp.materialization_job where job_id=:j and handoff_id=:h and state in ('RUNNING','ROW_RUNNING') and claimed_by=:w and state_version=:v and coalesce(api_provenance_dispatch_at,api_delta_dispatch_at,lease_until)>clock_timestamp() for update")
