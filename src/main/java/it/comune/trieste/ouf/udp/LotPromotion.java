@@ -21,7 +21,7 @@ final class LotPromotion {
   private static final Logger LOG=LoggerFactory.getLogger(LotPromotion.class);
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
-  @org.springframework.beans.factory.annotation.Autowired CodelistPendingRepository pending;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final LotContract contract;

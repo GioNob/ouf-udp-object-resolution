@@ -81,6 +81,8 @@ final class LotIntake {
     // Recheck the original bytes and position even on replay, outside the write transaction.
     var pin=profile(key);
     contract.binding(pin,lot);
+    if(!delivery && "CSV".equals(pin.at("/source/mode").asText()))
+      check(List.of(str(body,"outcomeHash")).equals(outcomeHeaders));
     LotOccurrence.Proof evidence=null;
     LakeCatalogRepository.LakeObject stored=null;
     LakeCatalogRepository.Segment packed=null;
@@ -150,7 +152,6 @@ final class LotIntake {
       var closing=previous.map(row->(String)row.get("outcome")).map(LotContract::read).orElse(null);
       if(delivery)check(csv==(fileHash!=null));
       if(csv){
-        if(!delivery)check(List.of(str(body,"outcomeHash")).equals(outcomeHeaders));
         if(owner==null && CsvRunAuthority.ownerProfile(db,key.tenant(),key.source(),key.ref()))throw LotHead.denied();
         if(!delivery && CsvLocalKey.present(bundle)){
           contract.envelope(body,false);

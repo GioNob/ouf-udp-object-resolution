@@ -8,16 +8,11 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.annotation.Transactional;
 
-@SpringBootTest(classes={UdpApplication.class,LotRuntimeTest.Config.class})
 @EnabledIfEnvironmentVariable(named="OUF_UDP_DB_URL",matches=".+")
-class CodelistPostgresTest {
-  @DynamicPropertySource static void properties(DynamicPropertyRegistry registry){LotRuntimeTest.properties(registry);}
+class CodelistPostgresTest extends LotPostgresContext {
   @Autowired JdbcClient db;
 
   @Test @Transactional void replayGroupsFiveThousandButDoesNotExposeUnpromotedData()throws Exception{
