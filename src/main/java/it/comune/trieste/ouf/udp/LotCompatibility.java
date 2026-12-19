@@ -610,7 +610,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     boolean owner="OWNER".equals(request.get("binding"));
     check(owner || !CsvColumnAccess.enabled(b));
     boolean local=CsvLocalKey.present(b);
-    contract.publication(b);
+    if(CodelistValueVerifier.present(b))contract.publication(b);
     if(local){
       contract.verifyStoredMapping(b);
       check(owner && request.get("evidence_hash") instanceof String digest && digest.matches("sha256:[0-9a-f]{64}"));
