@@ -131,10 +131,17 @@ class CodelistValueVerifierTest {
         JsonNode copy=v.deepCopy();
         String path=str(reject,"path");
         int split=path.lastIndexOf('/');
-        ObjectNode parent=(ObjectNode)copy.at(path.substring(0,split));
+        JsonNode container=copy.at(path.substring(0,split));
         String key=path.substring(split+1);
-        if(reject.path("remove").asBoolean())parent.remove(key);
-        else parent.set(key,reject.get("set"));
+        if(container instanceof com.fasterxml.jackson.databind.node.ArrayNode array){
+          int at=Integer.parseInt(key);
+          if(reject.path("remove").asBoolean())array.remove(at);
+          else array.set(at,reject.get("set"));
+        }else{
+          ObjectNode parent=(ObjectNode)container;
+          if(reject.path("remove").asBoolean())parent.remove(key);
+          else parent.set(key,reject.get("set"));
+        }
         assertThrows(RuntimeException.class,()->verify(copy),id+path);
       }
     }
