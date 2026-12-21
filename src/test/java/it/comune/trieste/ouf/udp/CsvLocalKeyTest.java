@@ -163,6 +163,9 @@ class CsvLocalKeyTest {
     var sql=mock(org.springframework.jdbc.core.simple.JdbcClient.StatementSpec.class,RETURNS_SELF);
     var result=mock(org.springframework.jdbc.core.simple.JdbcClient.ResultQuerySpec.class);
     when(db.sql(anyString())).thenReturn(sql);
+    JdbcClient.MappedQuerySpec<String> held=mock();
+    when(sql.query(String.class)).thenReturn(held);
+    when(held.list()).thenReturn(List.of());
     when(sql.query()).thenReturn(result);
     when(result.listOfRows()).thenReturn(List.of(request));
     var publications=mock(PublishedRuntimeConfiguration.class);
