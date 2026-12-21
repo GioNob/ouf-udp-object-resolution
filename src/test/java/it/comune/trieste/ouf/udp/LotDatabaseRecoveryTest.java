@@ -134,15 +134,23 @@ class LotDatabaseRecoveryTest {
     verify(worker,times(2)).claim();
   }
 
-  @ParameterizedTest @MethodSource("outcomeFailures")
-  void installationSurvivesAFailedOutcome(RuntimeException failure){
+  private JdbcClient.ResultQuerySpec installationQueries(){
     when(db.sql(anyString())).thenReturn(sql);
+    JdbcClient.MappedQuerySpec<String> held=mock();
+    when(sql.query(String.class)).thenReturn(held);
+    when(held.list()).thenReturn(List.of());
     var results=mock(JdbcClient.ResultQuerySpec.class);
     when(sql.query()).thenReturn(results);
+    return results;
+  }
+
+  @ParameterizedTest @MethodSource("outcomeFailures")
+  void installationSurvivesAFailedOutcome(RuntimeException failure){
+    var results=installationQueries();
     Map<String,Object> invalid=Map.of("attempts",1,"attestation_ref",UUID.randomUUID(),
         "mapping","{}","expected_hash","expected","candidate_hash","changed");
     when(results.listOfRows()).thenReturn(List.of(invalid)).thenReturn(List.of());
-    when(sql.update()).thenReturn(0,0).thenThrow(failure).thenReturn(0);
+    when(sql.update()).thenReturn(0).thenThrow(failure).thenReturn(0);
     var worker=new LotCompatibility(null,null,null,db,null);
     var nanos=new java.util.concurrent.atomic.AtomicLong();
     worker.worker.nanos=nanos::get;
@@ -150,7 +158,7 @@ class LotDatabaseRecoveryTest {
     seconds(nanos,2);
     worker.installNext();
     verify(sql).param("retry",false);
-    verify(sql,times(5)).update();
+    verify(sql,times(3)).update();
     verify(results,times(2)).listOfRows();
   }
 
@@ -216,9 +224,7 @@ class LotDatabaseRecoveryTest {
     Map<String,Object> row=Map.of("attempts",2,"attestation_ref",ref,"mapping",mapping.toString(),
         "attestations",JSON.createArrayNode().add(udp).add(ingestion).toString(),"candidate_hash",digest,
         "expected_hash",digest,"bundle_hash",str(mapping,"bundleHash"),"publication_hash",hash(csv.candidate.get("publication")));
-    when(db.sql(anyString())).thenReturn(sql);
-    var results=mock(JdbcClient.ResultQuerySpec.class);
-    when(sql.query()).thenReturn(results);
+    var results=installationQueries();
     when(results.listOfRows()).thenReturn(List.of(row)).thenReturn(List.of());
     TransactionTemplate tx;
     var source=mock(DataSource.class);
@@ -238,7 +244,8 @@ class LotDatabaseRecoveryTest {
     verify(sql).param("ref",ref);
     verify(sql).param("attempt",2);
     if(retry)verifySecondAttempt(start);
-    verify(sql,times(3)).update();
+    else verify(sql).param("reason","UDP_LOT_DATA_REJECTED");
+    verify(sql,times(2)).update();
     gate.installNext();
     verify(results,times(2)).listOfRows();
   }
