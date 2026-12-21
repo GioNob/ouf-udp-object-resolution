@@ -37,9 +37,10 @@ build() (
     "${labels[@]}" -t "udp-return:$sha"
 )
 
-# V44 needs the synthetic migration catalog above. Only pre-D-130 matrix
-# fixtures may still build from Git when neither binary source exists.
-if [[ "$PREDECESSOR_SCHEMA" == 44 ]]; then
+# Keep PRs and branch builds offline for predecessor selection.
+# V44 always needs the synthetic migration catalog above.
+if [[ "$PREDECESSOR_SCHEMA" == 44 || ( ${GITHUB_EVENT_NAME:-} != workflow_dispatch &&
+      ( ${GITHUB_EVENT_NAME:-} != push || ${GITHUB_REF:-} != refs/heads/main ) ) ]]; then
   build "$PREDECESSOR"
 elif python3 scripts/ci/predecessor.py restore "$PREDECESSOR"; then
   echo "Verified predecessor ZIP for $PREDECESSOR"
