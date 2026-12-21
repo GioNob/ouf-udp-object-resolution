@@ -84,6 +84,10 @@ class LotRuntimeTest {
   }
 
   void setupPending(LotHead head) throws Exception {
+    setupPending(head,false);
+  }
+
+  private void setupPending(LotHead head,boolean renewCheck) throws Exception {
     db.sql("truncate ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_late,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
     contract=new LotContract(validator);
     intake=new LotIntake(db,tx,nativeIntake,contract);
@@ -125,6 +129,18 @@ class LotRuntimeTest {
     gate=new LotCompatibility(authorization,contract,owner,db,tx);
     gate.head=head;
     var response=gate.checkMapping(JSON.writeValueAsBytes(candidate),new org.springframework.mock.web.MockHttpServletRequest());
+    if(renewCheck){
+      JsonNode first=JSON.valueToTree(response.getBody());
+      ageAttestation();
+      response=gate.checkMapping(JSON.writeValueAsBytes(candidate),new org.springframework.mock.web.MockHttpServletRequest());
+      JsonNode renewed=JSON.valueToTree(response.getBody());
+      assertThat(renewed.get("attestationRef")).isEqualTo(first.get("attestationRef"));
+      assertThat(OffsetDateTime.parse(str(renewed,"expiresAt")).isAfter(OffsetDateTime.now())).isTrue();
+      assertThat(gate.checkMapping(JSON.writeValueAsBytes(candidate),new org.springframework.mock.web.MockHttpServletRequest())
+          .getBody()).isEqualTo(response.getBody());
+      assertThat(count("lot_check_generation")).isOne();
+      assertThat(db.sql("select expires_at<clock_timestamp() from ouf_udp.lot_attestation").query(Boolean.class).single()).isTrue();
+    }
     assertThat(response.getStatusCode().value()).isEqualTo(200);
     assertThat(db.sql("select count(*) from ouf_udp.lot_profile").query(Long.class).single()).isZero();
     var udp=JSON.createObjectNode();
@@ -1488,12 +1504,16 @@ class LotRuntimeTest {
     assertPromotedOnce();
   }
 
-  private void expiredInstallation() throws Exception {
-    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+  private void ageAttestation(){
     db.sql("alter table ouf_udp.lot_attestation disable trigger lot_attestation_immutable").update();
     try{
       db.sql("update ouf_udp.lot_attestation set expires_at=expires_at-interval '30 hours'").update();
     }finally{db.sql("alter table ouf_udp.lot_attestation enable trigger lot_attestation_immutable").update();}
+  }
+
+  private void expiredInstallation() throws Exception {
+    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+    ageAttestation();
     db.sql("""
         update ouf_udp.lot_install_job set state='HELD',reason='EXHAUSTED',attempts=128,
           retry_since=clock_timestamp()-interval '30 hours'
@@ -1501,15 +1521,84 @@ class LotRuntimeTest {
   }
 
   private void recheck(String state){
+    recheck(state,null);
+  }
+
+  private void recheck(String state,String consent){
     doAnswer(call->{
       JsonNode request=call.getArgument(1);
-      var answer=JSON.createObjectNode().put("state",state).put("proofRef",UUID.randomUUID().toString())
-          .put("validUntil",System.currentTimeMillis()+25000).putNull("consentUntil");
-      if("EXPIRED".equals(state))answer.put("state","APPROVED").put("consentUntil",System.currentTimeMillis()-1);
-      if("STALE".equals(state))answer.put("state","APPROVED").put("validUntil",System.currentTimeMillis()-1);
-      answer.set("request",request);
+      var expected=JSON.createObjectNode().put("contract","ouf.lot-recheck.v1")
+          .put("effect",count("lot_installation")==0?"INSTALL":"PROMOTE:"+str(event,"outcomeHash"))
+          .put("attestationRef",str(installedQuery,"attestationRef")).put("candidateHash",str(installedQuery,"candidateHash"))
+          .put("publicationHash",hash(vector("onboarding").get("publication")));
+      for(String key:List.of("scope","onboardingVersionId","configurationHash","configRevision","bundleHash"))
+        expected.set(key,BUNDLE.get(key));
+      assertThat(request).isEqualTo(expected);
+      var answer=JSON.createObjectNode().put("state","APPROVED").put("proofRef",UUID.randomUUID().toString())
+          .put("validUntil",System.currentTimeMillis()+25000).put("consentExpiresAt",consent);
+      answer.set("request",expected);
+      switch(state){
+        case "APPROVED" -> {}
+        case "EXPIRED" -> answer.put("consentExpiresAt",java.time.Instant.now().minusSeconds(1).toString());
+        case "STALE" -> answer.put("validUntil",System.currentTimeMillis()-1);
+        case "LONG" -> answer.put("validUntil",System.currentTimeMillis()+60000);
+        case "MISSING" -> answer.remove("consentExpiresAt");
+        case "NUMERIC" -> answer.put("consentExpiresAt",System.currentTimeMillis()+60000);
+        case "EXTRA" -> answer.put("unexpected",true);
+        case "MISMATCH" -> expected.put("effect","OTHER");
+        default -> answer.put("state",state);
+      }
       return JSON.writeValueAsBytes(answer);
     }).when(owner).ownerRead(eq("lot-candidates"),any());
+  }
+
+  @Test void renewedCheckKeepsOneIdentityAndOneProofPerEffect() throws Exception {
+    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)),true);
+    long limit=System.currentTimeMillis()+600000;
+    recheck("APPROVED",java.time.Instant.ofEpochMilli(limit).toString());
+    gate.installNext();
+    restart();
+    gate.installNext();
+    assertThat(count("lot_installation")).isOne();
+    clearInvocations(owner);
+    stage();
+    recheck("STALE");
+    worker.tick();
+    assertThat(count("lot_generation")).isZero();
+    assertThat(count("lot_recheck")).isOne();
+    restart();
+    due();
+    recheck("APPROVED");
+    worker.tick();
+    assertPromotedOnce();
+    assertThat(db.sql("select effect from ouf_udp.lot_recheck where consent_until=:limit")
+        .param("limit",limit).query(String.class).list()).containsExactlyInAnyOrder("INSTALL","PROMOTE:"+str(event,"outcomeHash"));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"MISSING","NUMERIC","EXTRA","MISMATCH","LONG"})
+  void incompleteRecheckCannotInstall(String scenario) throws Exception {
+    expiredInstallation();
+    recheck(scenario);
+    gate.installNext();
+    assertThat(count("lot_installation")).isZero();
+    assertThat(count("lot_recheck")).isZero();
+  }
+
+  @Test void promotionVetoAfterRenewedInstallIsPermanent() throws Exception {
+    expiredInstallation();
+    recheck("APPROVED");
+    gate.installNext();
+    clearInvocations(owner);
+    stage();
+    recheck("VETO");
+    worker.tick();
+    restart();
+    recheck("APPROVED");
+    worker.tick();
+    assertThat(state()).isEqualTo("HELD UDP_LOT_VETO");
+    assertThat(count("lot_generation")).isZero();
+    assertThat(count("lot_recheck")).isOne();
   }
 
   @Test void expiredInstallationRequiresFreshEffectProofAfterThirtyHours() throws Exception {

@@ -424,16 +424,32 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           """).param("t",tenant).param("s",source).param("r",ref).param("h",digest)
           .param("pub",publicationHash).param("b",str(b,"bundleHash")).param("c",str(b,"configurationHash")).param("v",b.get("configRevision").longValue())
           .param("caps",caps.toString()).update();
+      // Serialized by the source lock. A lost CHECK response reuses the live generation.
+      db.sql("""
+          insert into ouf_udp.lot_check_generation(attestation_ref,expires_at)
+          select a.attestation_ref,clock_timestamp()+interval '24 hours'
+          from ouf_udp.lot_attestation a
+          where tenant_id=:t and source_id=:s and bundle_ref=:r and candidate_hash=:h
+            and expires_at<=clock_timestamp() and capabilities=cast(:caps as jsonb)
+            and not exists(select from ouf_udp.lot_check_generation g
+              where g.attestation_ref=a.attestation_ref and g.expires_at>clock_timestamp())
+          """).param("t",tenant).param("s",source).param("r",ref).param("h",digest)
+          .param("caps",caps.toString()).update();
       return db.sql("""
           select 'UDP' as consumer,attestation_ref as "attestationRef",configuration_hash as "configurationHash",
             config_revision as "configRevision",bundle_hash as "bundleHash",true as compatible,
-            to_char(expires_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "expiresAt"
-          from ouf_udp.lot_attestation where tenant_id=:t and source_id=:s and bundle_ref=:r and candidate_hash=:h
+            to_char(lease.until_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "expiresAt"
+          from ouf_udp.lot_attestation a cross join lateral (
+            select coalesce(max(g.expires_at),a.expires_at) as until_at
+            from ouf_udp.lot_check_generation g where g.attestation_ref=a.attestation_ref
+          ) lease where tenant_id=:t and source_id=:s and bundle_ref=:r and candidate_hash=:h
+            and publication_hash=:pub and bundle_hash=:b and capabilities=cast(:caps as jsonb)
             and coalesce(capabilities->>'sourceBinding'='OWNER',false)=:owner
-            and expires_at>clock_timestamp() and not exists(select from ouf_udp.lot_profile where bundle_ref=:r and revoked)
+            and lease.until_at>clock_timestamp() and not exists(select from ouf_udp.lot_profile where bundle_ref=:r and revoked)
             and not exists(select from ouf_udp.lot_control where tenant_id=:t and source_id=:s and bundle_ref=:r and kind='withdrawal')
             and not exists(select from ouf_udp.lot_authority_event where tenant_id=:t and source_id=:s and bundle_ref=:r and denied)
-          """).param("t",tenant).param("s",source).param("r",ref).param("h",digest).param("owner",owner).query().listOfRows()
+          """).param("t",tenant).param("s",source).param("r",ref).param("h",digest).param("owner",owner)
+          .param("pub",publicationHash).param("b",str(b,"bundleHash")).param("caps",caps.toString()).query().listOfRows()
           .stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
     });
     if(CodelistValueVerifier.present(b)){
@@ -640,6 +656,10 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           values(:r,:t,:s,cast(:b as jsonb),true,'ouf.lot-outcome.v1') on conflict do nothing
           """).param("r",ref).param("t",tenant).param("s",source).param("b",b.toString()).update();
       if(renewal!=null)renewal.recordEffect(db);
+      else RuntimeIntakeAuthorization.beforeCommit(()->{
+        if(pair.values().stream().anyMatch(a->!OffsetDateTime.parse(str(a,"expiresAt")).isAfter(OffsetDateTime.now())))
+          throw PublicationAccessFailure.network();
+      });
       var udp=UUID.fromString(str(pair.get("UDP"),"attestationRef"));
       var ingestion=str(pair.get("INGESTION_RUNTIME"),"attestationRef");
       check(udp.equals(request.get("attestation_ref")) && !udp.toString().equals(ingestion));

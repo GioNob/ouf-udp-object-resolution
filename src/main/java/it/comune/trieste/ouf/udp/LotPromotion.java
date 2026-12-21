@@ -174,6 +174,17 @@ final class LotPromotion {
         and not (%s or %s)
         and not\s""".formatted(LotRetry.REVOKED.formatted("p"),LotRetry.CONFLICT.formatted("p"))+DISCARDED.formatted("c.id");
 
+  private boolean requiresRecheck(String id){
+    return db.sql("""
+        select exists(select from ouf_udp.lot_candidate c
+          join ouf_udp.lot_installation i using(bundle_ref)
+          join ouf_udp.lot_attestation a on a.attestation_ref=i.attestation_ref
+          where c.id=:id and (c.retry_since<=clock_timestamp()-interval '24 hours'
+            or a.expires_at<=clock_timestamp()
+            or exists(select from ouf_udp.lot_consent_limit l where l.attestation_ref=i.attestation_ref)))
+        """).param("id",id).query(Boolean.class).single();
+  }
+
   Prepared prepare(Claim claim){
     var b=claim.bundle();
     var event=claim.event();
@@ -202,13 +213,8 @@ final class LotPromotion {
     }
     var profiles=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     LotCompatibility.nativePins(b,profiles);
-    boolean expired=db.sql("""
-        select exists(select from ouf_udp.lot_candidate c where c.id=:id
-          and c.retry_since is not null and (c.retry_since<=clock_timestamp()-interval '24 hours'
-            or exists(select from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
-              where i.bundle_ref=c.bundle_ref and a.expires_at<=clock_timestamp())))
-        """).param("id",claim.scope().id()).query(Boolean.class).single();
-    var renewal=expired?LotRecheck.resolve(db,publications,b,"PROMOTE:"+str(event,"outcomeHash"),hash(profiles.bundle())):null;
+    var renewal=requiresRecheck(claim.scope().id())
+        ?LotRecheck.resolve(db,publications,b,"PROMOTE:"+str(event,"outcomeHash"),hash(profiles.bundle())):null;
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
     for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
     JsonNode policies=JSON.valueToTree(profiles.bundle().get("dataAccessPolicies"));
@@ -441,6 +447,9 @@ final class LotPromotion {
     if(csv && CsvRunAuthority.ownerProfile(db,key.tenant(),key.source(),key.ref())!=claim.owner())throw LotHead.denied();
     if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
     if(prepared.renewal()!=null)prepared.renewal().recordEffect(db);
+    else RuntimeIntakeAuthorization.beforeCommit(()->{
+      if(requiresRecheck(key.id()))throw PublicationAccessFailure.network();
+    });
     String visible=hash(List.of("visible",str(event,"outcomeHash")));
     db.sql("""
         insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)

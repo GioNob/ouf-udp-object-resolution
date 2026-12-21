@@ -369,7 +369,9 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         insert into ouf_udp.lot_install_request(attestation_ref,candidate_hash,mapping,attestations)
         select attestation_ref,candidate_hash,cast(:b as jsonb),cast(:a as jsonb)
         from ouf_udp.lot_attestation where attestation_ref=:id and candidate_hash=:hash
-          and publication_hash=:pub and expires_at=:until and expires_at>clock_timestamp() on conflict do nothing
+          and publication_hash=:pub and :until>clock_timestamp()
+          and (expires_at=:until or exists(select from ouf_udp.lot_check_generation g
+            where g.attestation_ref=:id and g.expires_at=:until)) on conflict do nothing
         """).param("b",b.toString()).param("a",attestations.toString()).param("id",id)
         .param("hash",digest).param("pub",hash(candidate.get("publication"))).param("until",OffsetDateTime.parse(str(udp,"expiresAt"))).update()==1);
     if("CSV".equals(b.at("/source/mode").asText())){

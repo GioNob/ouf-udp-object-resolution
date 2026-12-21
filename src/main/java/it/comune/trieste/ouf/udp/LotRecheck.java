@@ -32,18 +32,34 @@ record LotRecheck(UUID ref,String effect,UUID proof,OffsetDateTime until,Long co
     String state=answer.path("state").asText();
     if(Set.of("VETO","REVOKED","SUPERSEDED","CONTENT_CHANGED","CONSENT_EXPIRED","CONFLICT").contains(state))
       throw new IllegalArgumentException("UDP_LOT_"+state);
-    var expiry=answer.path("consentUntil");
-    if(!"APPROVED".equals(state) || !(expiry.isNull() || expiry.isIntegralNumber() && expiry.canConvertToLong())
+    var expiry=answer.path("consentExpiresAt");
+    if(!"APPROVED".equals(state) || answer.size()!=5 || !(expiry.isNull() || expiry.isTextual())
         || !answer.path("validUntil").isIntegralNumber() || !answer.path("validUntil").canConvertToLong())
       throw PublicationAccessFailure.invalid();
     long end=answer.get("validUntil").longValue();
     if(end>System.currentTimeMillis()+30000)throw PublicationAccessFailure.invalid();
     UUID proof;
-    try{proof=UUID.fromString(answer.path("proofRef").asText());}
-    catch(IllegalArgumentException invalid){throw PublicationAccessFailure.invalid();}
-    if(proof.equals(ref))throw PublicationAccessFailure.invalid();
+    Long limit=null;
+    try{
+      proof=UUID.fromString(answer.path("proofRef").asText());
+      if(!expiry.isNull()){
+        var date=OffsetDateTime.parse(expiry.textValue());
+        if(!ZoneOffset.UTC.equals(date.getOffset()))throw PublicationAccessFailure.invalid();
+        limit=date.toInstant().toEpochMilli();
+      }
+    }catch(IllegalArgumentException | DateTimeException | ArithmeticException invalid){
+      throw PublicationAccessFailure.invalid();
+    }
+    if(proof.equals(ref) || !proof.toString().equalsIgnoreCase(answer.path("proofRef").asText()))
+      throw PublicationAccessFailure.invalid();
+    // Outside the effect transaction. PostgreSQL least ignores NULL (no own deadline).
+    var saved=db.sql("""
+        insert into ouf_udp.lot_consent_limit as l(attestation_ref,consent_until) values(:r,:c)
+        on conflict(attestation_ref) do update set consent_until=least(l.consent_until,excluded.consent_until)
+        returning consent_until
+        """).param("r",ref).param("c",limit,java.sql.Types.BIGINT).query().singleRow();
     var result=new LotRecheck(ref,effect,proof,Instant.ofEpochMilli(end).atOffset(ZoneOffset.UTC),
-        expiry.isNull()?null:expiry.longValue());
+        (Long)saved.get("consent_until"));
     result.verify();
     return result;
   }
@@ -55,7 +71,15 @@ record LotRecheck(UUID ref,String effect,UUID proof,OffsetDateTime until,Long co
 
   void recordEffect(JdbcClient db){
     verify();
-    RuntimeIntakeAuthorization.beforeCommit(this::verify);
+    var current=db.sql("""
+        select consent_until from ouf_udp.lot_consent_limit where attestation_ref=:r for update
+        """).param("r",ref).query().singleRow();
+    if(!Objects.equals(consent,current.get("consent_until")))throw PublicationAccessFailure.network();
+    RuntimeIntakeAuthorization.beforeCommit(()->{
+      if(!db.sql("select exists(select from ouf_udp.lot_control_ready where attestation_ref=:r)")
+          .param("r",ref).query(Boolean.class).single())throw LotHead.denied();
+      verify();
+    });
     db.sql("""
         insert into ouf_udp.lot_recheck(attestation_ref,effect,proof_ref,valid_until,consent_until)
         values(:r,:e,:p,:u,:c)
