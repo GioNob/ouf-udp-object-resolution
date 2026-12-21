@@ -235,6 +235,21 @@ class LotAlignmentTest {
       assertThatThrownBy(()->linked(b,below,List.of(sent))).as(sent.toString()).hasMessage("NO_MATCH");
   }
 
+  @Test void canonicalOccurrencesShareOneObjectOnlyWhenAllPropertiesAgree(){
+    var b=linkedCsv();
+    ((ObjectNode)b.at("/nodes/0/path/0")).putArray("key").add("via");
+    ((ObjectNode)b.at("/projections/1")).put("resolutionStrategy","CANONICAL_KEY");
+    ((ObjectNode)b.at("/include/2/target")).put("node","indirizzo");
+    var sent=List.of(List.of("indirizzo"),List.of("indirizzo"));
+    var first=List.of("A","P1","alfa","");
+    var graph=linked(b,List.of(first,List.of("B","P1","alfa","")),sent);
+    size(graph,3,2);
+    assertThat(graph.get("bindings").size()).isEqualTo(4);
+    assertThat(graph.at("/edges/0/2")).isEqualTo(graph.at("/edges/1/2"));
+    assertThatThrownBy(()->linked(b,List.of(first,List.of("B","P1","beta","")),sent))
+        .isInstanceOf(LotGraph.Unresolved.class).hasMessage("MULTIPLE_MATCHES");
+  }
+
   @Test void linkedNodeWithKeyKeepsItsRules(){
     var b=linkedCsv();
     var hop=(ObjectNode)b.at("/nodes/2/path/0");
