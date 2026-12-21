@@ -35,11 +35,30 @@ build() (
   fi
   bash scripts/ci/build-module-image.sh "$context" \
     "${labels[@]}" -t "udp-return:$sha"
+)
+
+# V44 needs the synthetic migration catalog above. Only pre-D-130 matrix
+# fixtures may still build from Git when neither binary source exists.
+if [[ "$PREDECESSOR_SCHEMA" == 44 ]]; then
+  build "$PREDECESSOR"
+elif python3 scripts/ci/predecessor.py restore "$PREDECESSOR"; then
+  echo "Verified predecessor ZIP for $PREDECESSOR"
+else
+  status=$?
+  [[ $status == 10 ]] || exit "$status"
+  case "$PREDECESSOR" in
+    256a0ef3e108cf95210d123eb2db248887e4e18f|482eff9c6e2b228b449e275794c369bdff95c735|d3fc066eb18f4c0ee86d7b67e0c9bdf1dfc6ba09)
+      echo "Legacy source fixture only: $PREDECESSOR" | tee "$evidence/source-fixture.txt"
+      build "$PREDECESSOR" ;;
+    *) echo "Missing exact predecessor $PREDECESSOR" >&2; exit 1 ;;
+  esac
+fi
+unset GH_TOKEN
+build "$candidate"
+for sha in "$PREDECESSOR" "$candidate"; do
   test "$(docker image inspect "udp-return:$sha" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$sha"
   docker image inspect "udp-return:$sha" --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' >> "$evidence/images.txt"
-)
-build "$PREDECESSOR"
-build "$candidate"
+done
 minio_image=$(bash scripts/ci/build-pinned-minio-image.sh)
 
 export FIXTURE_DIR
