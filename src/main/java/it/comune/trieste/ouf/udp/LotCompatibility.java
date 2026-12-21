@@ -530,33 +530,37 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   }
 
   private void installPending(){
+    // HELD legacy -> READY -> fresh verification -> INSTALLED. Vetoes take precedence over expiry.
+    String revoked=LotRetry.REVOKED.formatted("a")+" or exists(select from ouf_udp.lot_profile p where p.bundle_ref=a.bundle_ref and (p.revoked or not p.enabled))";
+    String conflict=LotRetry.CONFLICT.formatted("a");
     db.sql("""
         update ouf_udp.lot_install_job j set state='HELD',retry_since=null,
-          reason=case when a.expires_at<=clock_timestamp() then 'EXHAUSTED' else 'REVOKED' end
-        from ouf_udp.lot_attestation a where a.attestation_ref=j.attestation_ref and j.state='READY'
-          and (a.expires_at<=clock_timestamp() or """+LotRetry.REVOKED.formatted("a")+")").update();
-    // Same immutable request, verified again from the start. Only within the 24 hour compatibility proof.
-    // The attempt number is also the fence of this job and never goes back.
+          reason=case when (%s) then 'REVOKED' else 'CONFLICT' end
+        from ouf_udp.lot_attestation a where a.attestation_ref=j.attestation_ref
+          and (j.state='READY' or (j.state='HELD' and j.reason='EXHAUSTED'))
+          and (%s or %s) returning j.reason
+        """.formatted(revoked,revoked,conflict)).query(String.class).list().forEach(LotRetry::warn);
     db.sql("""
         update ouf_udp.lot_install_job j set state='READY',reason=null,due=greatest(j.due,clock_timestamp()),
-          retry_since=clock_timestamp()
+          retry_since=coalesce(j.retry_since,clock_timestamp())
         from ouf_udp.lot_attestation a where a.attestation_ref=j.attestation_ref and j.state='HELD'
-          and j.reason in (:reasons) and a.expires_at>clock_timestamp()
+          and j.reason in (:reasons)
           and not exists(select from ouf_udp.lot_installation i where i.attestation_ref=a.attestation_ref)
-          and not """+LotRetry.REVOKED.formatted("a")).param("reasons",LotRetry.RESUMABLE).update();
+          and not (%s or %s)
+        """.formatted(revoked,conflict)).param("reasons",LotRetry.RESUMABLE).update();
     var work=db.sql("""
         with pending as (
-          select j.attestation_ref,r.mapping,r.attestations,r.candidate_hash,a.publication_hash,a.bundle_hash,
+          select j.attestation_ref,a.expires_at<=clock_timestamp() as expired,r.mapping,r.attestations,r.candidate_hash,a.publication_hash,a.bundle_hash,
                  a.candidate_hash as expected_hash,a.capabilities->>'sourceBinding' as binding,
                  a.capabilities->>'evidenceHash' as evidence_hash
           from ouf_udp.lot_install_job j join ouf_udp.lot_install_request r using(attestation_ref)
           join ouf_udp.lot_attestation a using(attestation_ref)
-          where j.state='READY' and j.due<=clock_timestamp() and a.expires_at>clock_timestamp()
+          where j.state='READY' and j.due<=clock_timestamp()
           order by j.due,j.attestation_ref limit 1 for update of j skip locked
         )
         update ouf_udp.lot_install_job j set attempts=attempts+1,due=clock_timestamp()+interval '5 minutes'
         from pending p where p.attestation_ref=j.attestation_ref
-        returning j.attestation_ref,j.attempts,p.mapping::text,p.attestations::text,p.candidate_hash,
+        returning j.attestation_ref,j.attempts,p.expired,p.mapping::text,p.attestations::text,p.candidate_hash,
           p.publication_hash,p.bundle_hash,p.expected_hash,p.binding,p.evidence_hash
         """).query().listOfRows();
     if(work.isEmpty())return;
@@ -571,13 +575,14 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       var verdict=LotRetry.of(failure);
       boolean retry=verdict.temporary();
       var due=retry?LotRetry.next(attempt,failure):OffsetDateTime.now();
-      db.sql("""
+      int changed=db.sql("""
           update ouf_udp.lot_install_job j set due=:due,reason=:reason,
             state=case when :retry then 'READY' else 'HELD' end,
             retry_since=case when :retry then coalesce(retry_since,clock_timestamp()) end
           where j.attestation_ref=:ref and j.attempts=:attempt and j.state='READY' and j.due>clock_timestamp()
           """).param("due",due).param("reason",verdict.reason()).param("retry",retry)
           .param("ref",row.get("attestation_ref")).param("attempt",attempt).update();
+      if(changed==1 && !retry)LotRetry.warn(verdict.reason());
     }
   }
 
@@ -589,7 +594,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       exact(negotiated(a,CodelistValueVerifier.present(b)),"consumer","attestationRef","configurationHash","configRevision","bundleHash","compatible","expiresAt");
       check(a.get("compatible").isBoolean() && a.get("compatible").asBoolean());
       for(String k:List.of("configurationHash","configRevision","bundleHash"))check(b.get(k).equals(a.get(k)));
-      check(OffsetDateTime.parse(str(a,"expiresAt")).isAfter(now));
+      if(now!=null)check(OffsetDateTime.parse(str(a,"expiresAt")).isAfter(now));
     }
     uuid(pair.get("UDP"),"attestationRef");
     check(str(pair.get("INGESTION_RUNTIME"),"attestationRef").matches("ingestion:[a-f0-9]{64}"));
@@ -603,7 +608,10 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
 
   private void install(JsonNode b,JsonNode attestations,Map<String,Object> request,int attempt){
     var scope=b.get("scope");
-    var pair=receipts(b,attestations,OffsetDateTime.now());
+    // Historical receipts identify the immutable owner request only.
+    var pair=receipts(b,attestations,null);
+    boolean expired=Boolean.TRUE.equals(request.get("expired")) || pair.values().stream()
+        .anyMatch(a->!OffsetDateTime.parse(str(a,"expiresAt")).isAfter(OffsetDateTime.now()));
     check(request.get("attestation_ref").toString().equals(str(pair.get("UDP"),"attestationRef")));
     check(("ingestion:"+request.get("candidate_hash").toString().substring(7))
         .equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
@@ -619,6 +627,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     long until=local?ownerClient.candidate(scope,(String)request.get("candidate_hash"),(String)request.get("evidence_hash")):0;
     var live=owner?publications.csvPublication(b):publications.lotPublication(b);
     installPins(b,live,(String)request.get("publication_hash"));
+    var renewal=expired?LotRecheck.resolve(db,publications,b,"INSTALL",hash(live.bundle())):null;
     tx.executeWithoutResult(status->{
       if(local){
         ownerClient.checkExpiry(until);
@@ -630,16 +639,17 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,enabled,outcome_contract)
           values(:r,:t,:s,cast(:b as jsonb),true,'ouf.lot-outcome.v1') on conflict do nothing
           """).param("r",ref).param("t",tenant).param("s",source).param("b",b.toString()).update();
+      if(renewal!=null)renewal.recordEffect(db);
       var udp=UUID.fromString(str(pair.get("UDP"),"attestationRef"));
       var ingestion=str(pair.get("INGESTION_RUNTIME"),"attestationRef");
       check(udp.equals(request.get("attestation_ref")) && !udp.toString().equals(ingestion));
       db.sql("""
           insert into ouf_udp.lot_installation(bundle_ref,attestation_ref,ingestion_attestation)
           select bundle_ref,attestation_ref,:i from ouf_udp.lot_attestation
-          where bundle_ref=:r and attestation_ref=:u and candidate_hash=:h and expires_at>clock_timestamp()
+          where bundle_ref=:r and attestation_ref=:u and candidate_hash=:h and (:renewed or expires_at>clock_timestamp())
             and :expiry>clock_timestamp() on conflict do nothing
           """).param("i",ingestion).param("u",udp).param("r",ref).param("h",request.get("candidate_hash"))
-          .param("expiry",OffsetDateTime.parse(str(pair.get("INGESTION_RUNTIME"),"expiresAt"))).update();
+          .param("renewed",renewal!=null).param("expiry",renewal!=null?renewal.until():OffsetDateTime.parse(str(pair.get("INGESTION_RUNTIME"),"expiresAt"))).update();
       // A missing permission is not a defect of this mapping. Roll back and check again later.
       if(!db.sql("select exists(select from ouf_udp.lot_authorized where bundle_ref=:r)")
           .param("r",ref).query(Boolean.class).single())throw LotHead.denied();

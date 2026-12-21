@@ -544,7 +544,7 @@ class LotRuntimeTest {
     ((ObjectNode)doc.at("/suspendedEdges/0")).putArray("requires").addArray().add(from).add(iri);
     tx.executeWithoutResult(status->{
       status.setRollbackOnly();
-      worker.publish(claim,new LotPromotion.Prepared(doc,plan.items(),HistoricalContractCatalog.hash(doc.toString()),plan.proof()));
+      worker.publish(claim,new LotPromotion.Prepared(doc,plan.items(),HistoricalContractCatalog.hash(doc.toString()),plan.proof(),plan.renewal()));
       // Synthetic installed rule, scoped to this rolled-back fixture.
       var bundle=BUNDLE.deepCopy().put("generation",request.at("/target/generation").asText());
       var leaf=bundle.withArray("include").addObject().put("field",str(request,"field")).put("dataAccessLabel","OPEN");
@@ -1488,21 +1488,86 @@ class LotRuntimeTest {
     assertPromotedOnce();
   }
 
-  @Test void installationsHeldByTheEarlierVersionResumeOnlyWithinTheirProof() throws Exception {
+  private void expiredInstallation() throws Exception {
+    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+    db.sql("alter table ouf_udp.lot_attestation disable trigger lot_attestation_immutable").update();
+    try{
+      db.sql("update ouf_udp.lot_attestation set expires_at=expires_at-interval '30 hours'").update();
+    }finally{db.sql("alter table ouf_udp.lot_attestation enable trigger lot_attestation_immutable").update();}
+    db.sql("""
+        update ouf_udp.lot_install_job set state='HELD',reason='EXHAUSTED',attempts=128,
+          retry_since=clock_timestamp()-interval '30 hours'
+        """).update();
+  }
+
+  private void recheck(String state){
+    doAnswer(call->{
+      JsonNode request=call.getArgument(1);
+      var answer=JSON.createObjectNode().put("state",state).put("proofRef",UUID.randomUUID().toString())
+          .put("validUntil",System.currentTimeMillis()+25000).putNull("consentUntil");
+      if("EXPIRED".equals(state))answer.put("state","APPROVED").put("consentUntil",System.currentTimeMillis()-1);
+      if("STALE".equals(state))answer.put("state","APPROVED").put("validUntil",System.currentTimeMillis()-1);
+      answer.set("request",request);
+      return JSON.writeValueAsBytes(answer);
+    }).when(owner).ownerRead(eq("lot-candidates"),any());
+  }
+
+  @Test void expiredInstallationRequiresFreshEffectProofAfterThirtyHours() throws Exception {
+    expiredInstallation();
+    recheck("STALE");
+    gate.installNext();
+    assertThat(count("lot_installation")).isZero();
+    assertThat(count("lot_recheck")).isZero();
+    restart();
+    recheck("APPROVED");
+    due();
+    gate.installNext();
+    gate.installNext();
+    assertThat(count("lot_installation")).isOne();
+    assertThat(count("lot_authorized")).isOne();
+    assertThat(db.sql("select effect from ouf_udp.lot_recheck").query(String.class).single()).isEqualTo("INSTALL");
+    assertThat(db.sql("select expires_at<installed_at from ouf_udp.lot_attestation join ouf_udp.lot_installation using(attestation_ref)")
+        .query(Boolean.class).single()).isTrue();
+  }
+
+  @Test void promotionRechecksOnlyThePendingEffectAfterThirtyHours() throws Exception {
+    stage();
+    var healthy=owner.lotPublication(BUNDLE);
+    doThrow(PublicationAccessFailure.network()).when(owner).lotPublication(BUNDLE);
+    worker.tick();
+    db.sql("update ouf_udp.lot_candidate set state='HELD',reason='EXHAUSTED',retry_since=clock_timestamp()-interval '30 hours',retry_after=null").update();
+    restart();
+    doReturn(healthy).when(owner).lotPublication(BUNDLE);
+    recheck("APPROVED");
+    worker.tick();
+    assertPromotedOnce();
+    assertThat(count("lot_installation")).isOne();
+    assertThat(db.sql("select effect from ouf_udp.lot_recheck").query(String.class).single()).isEqualTo("PROMOTE:"+str(event,"outcomeHash"));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"EXPIRED,CONSENT_EXPIRED","VETO,VETO","REVOKED,REVOKED",
+      "CONTENT_CHANGED,CONTENT_CHANGED","CONFLICT,CONFLICT","SUPERSEDED,SUPERSEDED"})
+  void permanentRecheckDenialSurvivesRestart(String state,String reason) throws Exception {
+    expiredInstallation();
+    recheck(state);
+    gate.installNext();
+    restart();
+    recheck("APPROVED");
+    gate.installNext();
+    assertThat(db.sql("select state||' '||reason from ouf_udp.lot_install_job").query(String.class).single())
+        .isEqualTo("HELD UDP_LOT_"+reason);
+    assertThat(count("lot_installation")).isZero();
+    assertThat(count("lot_recheck")).isZero();
+  }
+
+  @Test void installationsHeldByTheEarlierVersionResumeUnlessRevoked() throws Exception {
     for(String reason:List.of("INVALID","EXHAUSTED","UDP_PUBLICATION_ACCESS_DENIED")){
       setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
       db.sql("update ouf_udp.lot_install_job set state='HELD',attempts=128,reason=:r").param("r",reason).update();
       gate.installNext();
       assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).as(reason).isEqualTo("INSTALLED");
     }
-    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
-    db.sql("alter table ouf_udp.lot_attestation disable trigger lot_attestation_immutable").update();
-    try{
-      db.sql("update ouf_udp.lot_attestation set expires_at=clock_timestamp()-interval '1 second'").update();
-    }finally{db.sql("alter table ouf_udp.lot_attestation enable trigger lot_attestation_immutable").update();}
-    gate.installNext();
-    gate.installNext();
-    assertThat(db.sql("select state||' '||reason from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("HELD EXHAUSTED");
     setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
     authority("AUTHORIZATION",2,true);
     gate.installNext();
