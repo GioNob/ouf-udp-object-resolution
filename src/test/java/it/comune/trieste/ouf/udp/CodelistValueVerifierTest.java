@@ -113,8 +113,13 @@ class CodelistValueVerifierTest {
           && Objects.equals(result.date(),proof.path("referenceDate").textValue()));
     }
     if(v.has("handoff")){
+      var schema=JSON.createObjectNode().put("$ref","#/$defs/lotHandoff");
+      schema.set("$defs",CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1").get("$defs"));
+      new FrozenContractValidator(JSON).validateDocument(schema,v.get("handoff"));
       String digest=contentHash(v.at("/handoff/payload"));
-      check(digest.equals(v.at("/handoff/contentHash").asText()) && digest.equals(v.at("/handoff/canonicalContentHash").asText()));
+      check(digest.equals(v.at("/contentHashes/contentHash").asText())
+          && digest.equals(v.at("/contentHashes/canonicalContentHash").asText())
+          && hash(v.at("/handoff/payload")).equals(v.at("/handoff/item/payloadHash").asText()));
     }
     if(v.has("outcome"))new FrozenContractValidator(JSON).validateDocument(
         CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1"),v.get("outcome"));
