@@ -111,7 +111,10 @@ final class CodelistRecoveryOutbox {
         from ouf_udp.codelist_target t where not exists(
           select from ouf_udp.codelist_recovery_operation r
           left join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
-          where r.occurrence_id=t.occurrence_id and (r.target_ref=t.target_ref
+          where r.occurrence_id=t.occurrence_id and not (r.state='STALE_TARGET'
+            and r.expected_version=t.version and b.operation_id is not null and b.response is null
+            and b.request#>>'{target,ruleHash}'=t.target_leaf#>>'{codelist,ruleHash}')
+            and (r.target_ref=t.target_ref
             or b.request#>>'{target,ruleHash}'=t.target_leaf#>>'{codelist,ruleHash}'
             or r.state in ('READY','RUNNING','PROBE')))
         order by t.opened_at,t.occurrence_id limit 16
@@ -130,6 +133,24 @@ final class CodelistRecoveryOutbox {
         continue;
       }
       UUID id=UUID.fromString(str(request,"operationId"));
+      var resumed=db.sql("""
+          update ouf_udp.codelist_recovery_operation r
+          set target_ref=:target,state='READY',fence=fence+1
+          where r.effect_key=:key and r.state='STALE_TARGET' and r.expected_version=:version
+            and exists(select from ouf_udp.codelist_target t where t.occurrence_id=r.occurrence_id
+              and t.version=r.expected_version and t.target_ref=:target)
+            and not exists(select from ouf_udp.codelist_recovery_effect e where e.effect_key=r.effect_key)
+          returning r.id
+          """).param("target",row.get("target_ref")).param("version",row.get("version"))
+          .param("key",str(request,"idempotencyKey")).query(UUID.class).optional();
+      if(resumed.isPresent()){
+        ((ObjectNode)request).put("operationId",resumed.get().toString());
+        check(db.sql("""
+            update ouf_udp.codelist_recovery_outbox set request=cast(:q as jsonb)
+            where operation_id=:id and response is null
+            """).param("id",resumed.get()).param("q",request.toString()).update()==1);
+        continue;
+      }
       String dependency=hash(List.of("RECHECK",row.get("tenant_id"),row.get("source_id"),row.get("target_ref")));
       int created=db.sql("""
           insert into ouf_udp.codelist_recovery_operation(id,occurrence_id,expected_version,target_ref,effect_key,incident_key)

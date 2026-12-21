@@ -70,6 +70,7 @@ final class LotGraph {
   private final Map<String,Map<String,Long>> observations=new HashMap<>();
   private final Map<String,Long> representedValues=new HashMap<>();
   private final Set<List<String>> edges=new LinkedHashSet<>();
+  private final List<Object> suspendedEdges=new ArrayList<>();
   private final Set<List<String>> inverse=new LinkedHashSet<>();
   private final Set<String> triples=new TreeSet<>();
   private final Set<String> expected=new TreeSet<>();
@@ -488,7 +489,8 @@ final class LotGraph {
     return false;
   }
 
-  private void link(Contribution parent,Contribution child,JsonNode p,JsonNode step,List<Integer> indices){
+  private void link(Contribution parent,Contribution child,JsonNode p,JsonNode step,List<Integer> indices,
+                    List<List<String>> requires){
     if(parent==null)throw new Unresolved("NO_MATCH");
     var k=key(p,step,parent.record(),indices);
     UUID target=child==null?null:child.urban();
@@ -515,6 +517,10 @@ final class LotGraph {
     String from=forward?a:b,to=forward?b:a;
     check(!from.equals(to) && objects.containsKey(a) && (objects.containsKey(b) || dependencies.containsKey(b)));
     var edge=List.of(from,iri,to);
+    if(!requires.isEmpty()){
+      suspendedEdges.add(Map.of("edge",edge,"requires",requires));
+      return;
+    }
     expected.add(hash(edge));
     check(edges.add(edge) && inverse.add(List.of(to,iri,from)));
   }
@@ -661,16 +667,23 @@ final class LotGraph {
           if(hop.has("recordGroup") && child==null && parts(record.record(),hop.get("key"),true,indices).isEmpty())continue;
           // Ingestion sends nothing for a node without a key when all the cells below it are empty.
           if(child==null && hop.get("key").isEmpty() && !content(record.record(),node,indices))continue;
-          boolean suspended=false;
+          var requires=new ArrayList<List<String>>();
           for(var keyField:hop.path("key")){
             var leaf=fields.get(keyField.asText());
             if(!CodelistValueVerifier.controlled(leaf))continue;
             String iri=str(leaf.get("target"),"propertyIri");
             var source=row.get(new Slot(terminal(str(leaf.get("target"),"node")),indices));
             if(source!=null && "unresolved".equals(objects.get(source.urban().toString())
-                .path("conceptStatus").path(iri).asText()))suspended=true;
+                .path("conceptStatus").path(iri).asText()))requires.add(List.of(source.urban().toString(),iri));
           }
-          if(!suspended)link(row.get(new Slot(parent,indices.subList(0,prefix))),child,p,hop,indices);
+          try{
+            link(row.get(new Slot(parent,indices.subList(0,prefix))),child,p,hop,indices,requires);
+          }catch(Unresolved missingEndpoint){
+            if(requires.isEmpty())throw missingEndpoint;
+            // Keep the remaining lot publishable, but never close a dependency
+            // whose endpoint could not be uniquely pinned in this generation.
+            suspendedEdges.add(Map.of("requires",requires));
+          }
         }
       }
       check(visited.equals(row.keySet()));
@@ -731,6 +744,7 @@ final class LotGraph {
     ObjectNode result=JSON.valueToTree(Map.of("objects",objects,"bindings",bindings,"typeIndex",types,"edges",edges,
         "inverse",inverse,"geometries",geometries,"aggregates",counts,"proofs",proofs,"nativeLists",localLists,"stableKeys",stableKeys));
     result.set("dependencies",JSON.valueToTree(dependencies));
+    if(!suspendedEdges.isEmpty())result.set("suspendedEdges",JSON.valueToTree(suspendedEdges));
     // H covers exact wire decimals. The native point uses decimal JSON numbers only after verification.
     for(var object:result.get("objects")){
       var props=(ObjectNode)object.get("properties");

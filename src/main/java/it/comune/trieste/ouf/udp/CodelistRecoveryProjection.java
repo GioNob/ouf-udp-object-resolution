@@ -18,6 +18,23 @@ final class CodelistRecoveryProjection {
             and not jsonb_exists(v.body->'properties',:iri)
           """).param("h",row.get("visible_hash")).param("u",row.get("urban_id")).param("k",key)
           .param("iri",row.get("iri")).param("concept",concept).param("handoff",row.get("handoff_id")).update()==1);
+      // Check the same directed triple used by both serving directions before
+      // closing the last dependency. A lost endpoint rolls back the effect too.
+      if(!db.sql("""
+          select not exists(
+            select from ouf_udp.lot_current g
+            cross join lateral jsonb_to_recordset(g.document->'suspendedEdges') x(edge jsonb,requires jsonb)
+            where g.visible_hash=:h and x.requires @> jsonb_build_array(
+              jsonb_build_array(cast(:u as text),cast(:iri as text)))
+              and (x.edge is null or (
+                not exists(select from jsonb_array_elements(x.requires) req
+                  where not exists(select from ouf_udp.codelist_authorized_projection p
+                    where p.visible_hash=g.visible_hash and p.urban_object_id=(req->>0)::uuid and p.iri=req->>1))
+                and not exists(select from ouf_udp.codelist_visible_edge e
+                  where e.visible_hash=g.visible_hash and e.source_object_id=(x.edge->>0)::uuid
+                    and e.relation_iri=x.edge->>1 and e.target_object_id=(x.edge->>2)::uuid))))
+          """).param("h",row.get("visible_hash")).param("u",row.get("urban_id")).param("iri",row.get("iri"))
+          .query(Boolean.class).single())throw PublicationAccessFailure.network();
     }else{
       var original=db.sql("""
           select h.payload_json::text payload,p.profile::text profile from ouf_udp.handoff_intake h
