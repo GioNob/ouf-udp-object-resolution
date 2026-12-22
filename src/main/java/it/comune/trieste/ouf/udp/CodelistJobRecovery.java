@@ -152,6 +152,7 @@ final class CodelistJobRecovery {
     private void probe(Cause cause){
       stage=cause;
       switch(cause.operation()){
+        case "READ_CREDENTIAL" -> owner.probeCredential(cause);
         case "READ_ARTIFACT" -> delta.probeArtifact(cause.dependency());
         case "READ_RAW" -> delta.probeRaw(claim.payload(),cause,this::confirmProbe);
         case "RESOLVE_PUBLICATION" -> {

@@ -341,6 +341,28 @@ public class PublishedRuntimeConfiguration {
     }catch(java.io.IOException | InvalidPathException failure){throw PublicationAccessFailure.credential();}
   }
 
+  private CodelistRetry.Cause credentialCause(){
+    return new CodelistRetry.Cause(LotContract.hash(List.of(gateway.toString(),tenant,token.toString())),"READ_CREDENTIAL");
+  }
+
+  private String gatewayCredential(){
+    if(token.toString().isBlank())throw PublicationAccessFailure.credential();
+    String value;
+    try{value=Files.readString(token).strip();}
+    catch(java.nio.charset.CharacterCodingException malformed){throw PublicationAccessFailure.credential();}
+    catch(java.io.IOException | SecurityException unavailable){
+      throw PublicationAccessFailure.credentialUnavailable(credentialCause());
+    }
+    if(value.isEmpty())throw PublicationAccessFailure.credentialUnavailable(credentialCause());
+    if(value.length()>16384 || !value.matches("[!-~]+"))throw PublicationAccessFailure.credential();
+    return value;
+  }
+
+  void probeCredential(CodelistRetry.Cause cause){
+    LotContract.check(credentialCause().equals(cause));
+    gatewayCredential();
+  }
+
   void probePublication(String ref,String type,String source){
     var envelope=publication(ref);
     if(!source.equals(envelope.get("sourceId")))throw invalid();
@@ -371,11 +393,7 @@ public class PublishedRuntimeConfiguration {
         : publication ? GatewayReadPacing.Route.PUBLICATION : legacy ? GatewayReadPacing.Route.LEGACY : GatewayReadPacing.Route.BATCH;
     pacing.before(route,legacy ? limits.fallbackIntervalMs() : limits.gatewayIntervalMs());
 
-    String credential;
-    try{credential=csv?csvCredential(csvScope):Files.readString(token).strip();}
-    catch(java.io.IOException failure){throw PublicationAccessFailure.credential();}
-    if(credential.isEmpty()||credential.length()>16384||credential.chars().anyMatch(Character::isWhitespace))
-      throw PublicationAccessFailure.credential();
+    String credential=csv?csvCredential(csvScope):gatewayCredential();
     var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(4))
         .header("Authorization","Bearer "+credential);
     var request=body==null ? builder.GET().build() : builder.header("Content-Type","application/json")

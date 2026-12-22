@@ -105,6 +105,7 @@ final class CodelistRecoveryOutbox {
     if(!Boolean.TRUE.equals(tx.execute(status->current(work) && store.dispatchProbe(work.ticket))))return;
     try(var window=GatewayReadPacing.recovery(store::now,()->confirmProbe(work))){
       switch(cause.operation()){
+        case "READ_CREDENTIAL" -> owner.probeCredential(cause);
         case "READ_ARTIFACT" -> contract.codes.probe(cause.dependency());
         case "RECHECK" -> {
           check(recheck().equals(cause));

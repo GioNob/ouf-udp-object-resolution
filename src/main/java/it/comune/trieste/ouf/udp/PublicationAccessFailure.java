@@ -17,6 +17,7 @@ final class PublicationAccessFailure extends IllegalStateException {
     super(code);this.retryable=retryable;this.retryNotBefore=retryNotBefore;this.failedRead=read;
   }
   PublicationAccessFailure at(CodelistRetry.Cause read){
+    if(failedRead!=null)return this;
     var tagged=new PublicationAccessFailure(getMessage(),retryable,retryNotBefore,read);
     tagged.serverFloor=serverFloor;
     return tagged;
@@ -26,6 +27,9 @@ final class PublicationAccessFailure extends IllegalStateException {
   static PublicationAccessFailure network(){return new PublicationAccessFailure("UDP_PUBLICATION_UNAVAILABLE",true,null);}
   static PublicationAccessFailure invalid(){return new PublicationAccessFailure("UDP_PUBLICATION_RESPONSE_INVALID",false,null);}
   static PublicationAccessFailure credential(){return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",false,null);}
+  static PublicationAccessFailure credentialUnavailable(CodelistRetry.Cause read){
+    return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",true,null,read);
+  }
   static PublicationAccessFailure status(int status,String retryAfter,Instant now){
     return status(status,retryAfter,now,null);
   }
