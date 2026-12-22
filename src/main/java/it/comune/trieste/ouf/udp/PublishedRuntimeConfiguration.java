@@ -116,7 +116,13 @@ public class PublishedRuntimeConfiguration {
         && bindings.stream().anyMatch(b->b instanceof Map<?,?> pin && PublishedValueTypes.hasEmbeddedDefinition(pin));
     var types = mappingBundle!=null || refs!=null || structured || embeddedDefinitions
         ? verifyBindings(bundle,structured || mappingBundle!=null) : new PublishedValueTypes();
-    if(mappingBundle!=null)types.verifyLotMaps(mappingBundle);
+    if(mappingBundle!=null){
+      if(CodelistValueVerifier.present(mappingBundle)){
+        if(lotContract==null)throw invalid();
+        lotContract.verifyStoredMapping(mappingBundle);
+      }
+      types.verifyLotMaps(mappingBundle);
+    }
     var materialization=materialization(json,rawMaterialization,compositions,types);
     if(!local&&!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
         resolution.canonicalKeyProperty(),resolution.matchProperty()).anyMatch(v->v==null||v.isBlank()))
@@ -242,7 +248,7 @@ public class PublishedRuntimeConfiguration {
     }
   }
   private final ThreadLocal<Boolean> lotTransport=new ThreadLocal<>();
-  private Profiles secureLot(java.util.function.Supplier<Profiles> read){
+  private <T> T secureLot(java.util.function.Supplier<T> read){
     if(!"https".equals(gateway.getScheme()))throw invalid();
     lotTransport.set(true);
     try{return read.get();}finally{lotTransport.remove();}
@@ -335,6 +341,46 @@ public class PublishedRuntimeConfiguration {
     }catch(java.io.IOException | InvalidPathException failure){throw PublicationAccessFailure.credential();}
   }
 
+  private CodelistRetry.Cause credentialCause(){
+    return new CodelistRetry.Cause(LotContract.hash(List.of(gateway.toString(),tenant,token.toString())),"READ_CREDENTIAL");
+  }
+
+  private String gatewayCredential(){
+    if(token.toString().isBlank())throw PublicationAccessFailure.credential();
+    String value;
+    try{value=Files.readString(token).strip();}
+    catch(java.nio.charset.CharacterCodingException malformed){throw PublicationAccessFailure.credential();}
+    catch(java.io.IOException | SecurityException unavailable){
+      throw PublicationAccessFailure.credentialUnavailable(credentialCause());
+    }
+    if(value.isEmpty())throw PublicationAccessFailure.credentialUnavailable(credentialCause());
+    if(value.length()>16384 || !value.matches("[!-~]+"))throw PublicationAccessFailure.credential();
+    return value;
+  }
+
+  void probeCredential(CodelistRetry.Cause cause){
+    LotContract.check(credentialCause().equals(cause));
+    gatewayCredential();
+  }
+
+  void probePublication(String ref,String type,String source){
+    var envelope=publication(ref);
+    if(!source.equals(envelope.get("sourceId")))throw invalid();
+    verifiedPublication(ref,type,envelope);
+  }
+  void probeReference(CodelistRetry.Cause cause){SemanticReferenceBatch.probe(this,cause);}
+
+  String routeId(String path){return LotContract.hash(List.of(gateway.toString(),path));}
+
+  JsonNode recheck(String path,JsonNode request){
+    LotContract.check(path.matches("/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*"));
+    return secureLot(()->{
+      var response=exchange(path,request.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      LotContract.check(response.statusCode()==200);
+      return LotContract.decode(response.body());
+    });
+  }
+
   HttpResponse<byte[]> exchange(String path,byte[] body){
     return exchange(path,body,null);
   }
@@ -347,15 +393,12 @@ public class PublishedRuntimeConfiguration {
         : publication ? GatewayReadPacing.Route.PUBLICATION : legacy ? GatewayReadPacing.Route.LEGACY : GatewayReadPacing.Route.BATCH;
     pacing.before(route,legacy ? limits.fallbackIntervalMs() : limits.gatewayIntervalMs());
 
-    String credential;
-    try{credential=csv?csvCredential(csvScope):Files.readString(token).strip();}
-    catch(java.io.IOException failure){throw PublicationAccessFailure.credential();}
-    if(credential.isEmpty()||credential.length()>16384||credential.chars().anyMatch(Character::isWhitespace))
-      throw PublicationAccessFailure.credential();
+    String credential=csv?csvCredential(csvScope):gatewayCredential();
     var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(4))
         .header("Authorization","Bearer "+credential);
     var request=body==null ? builder.GET().build() : builder.header("Content-Type","application/json")
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
+    GatewayReadPacing.beforeSend();
     var pending=http.sendAsync(request,info->csv || info.statusCode()==200
         ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
@@ -385,7 +428,7 @@ public class PublishedRuntimeConfiguration {
       if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw PublicationAccessFailure.invalid();
       try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw PublicationAccessFailure.invalid();}
     }
-    var now=java.time.Instant.now();
+    var now=GatewayReadPacing.now();
     String retryAfter=response.headers().firstValue("Retry-After").orElse(null);
     boolean throttled=response.statusCode()==429 || response.statusCode()==503;
     var admission=throttled ? pacing.deferral(route,response.headers(),retryAfter,now)
@@ -394,7 +437,9 @@ public class PublishedRuntimeConfiguration {
       throw PublicationAccessFailure.status(response.statusCode(),retryAfter,now,admission);
     if (response.statusCode()!=200 && !(body!=null && Set.of(404,405,413).contains(response.statusCode()))
         && !(legacy && Set.of(404,410).contains(response.statusCode()))) {
-      throw PublicationAccessFailure.status(response.statusCode(),throttled?null:retryAfter,now,admission);
+      var failure=PublicationAccessFailure.status(response.statusCode(),throttled?null:retryAfter,now,admission);
+      if(throttled)failure.serverFloor=PublicationAccessFailure.retryAfter(retryAfter,now);
+      throw failure;
     }
     return response;
   }

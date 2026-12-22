@@ -23,7 +23,7 @@ import software.amazon.awssdk.core.exception.SdkException;
 final class LotRetry {
   // Reasons of earlier versions that do not prove a definitive cause. UDP_LOT_PROOF_FAILED and
   // INVALID also covered a 503 or a 403. This version never writes them on a HELD row, hence each
-  // row is verified again once. EXHAUSTED installations resume only within their 24 hour proof.
+  // row is verified again once. Expired receipts require an effect-specific owner check.
   static final List<String> RESUMABLE=List.of("EXHAUSTED","INVALID","UDP_LOT_PROOF_FAILED",
       "UDP_PUBLICATION_ACCESS_DENIED","UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE","UDP_PUBLICATION_HTTP_PERMANENT",
       "UDP_PUBLICATION_REFERENCE_NOT_FOUND","UDP_PUBLICATION_RESPONSE_INVALID","UDP_PUBLICATION_RETRY_AFTER_INVALID");
@@ -34,6 +34,14 @@ final class LotRetry {
        or exists(select from ouf_udp.lot_authority_event w where w.denied and w.tenant_id=%1$s.tenant_id
          and w.source_id=%1$s.source_id and w.bundle_ref=%1$s.bundle_ref))
       """;
+  static final String CONFLICT="""
+      (exists(select from ouf_udp.lot_authority_fault f where f.tenant_id=%1$s.tenant_id
+        and f.source_id=%1$s.source_id and f.bundle_ref=%1$s.bundle_ref and f.cause='CONFLICT')
+       or exists(select from ouf_udp.lot_stream_fault f where f.tenant_id=%1$s.tenant_id and f.source_id=%1$s.source_id))
+      """;
+  static void warn(String reason){
+    org.slf4j.LoggerFactory.getLogger(LotRetry.class).warn("UDP_LOT_HELD reason={} Richiesta nuova conferma in THS",reason);
+  }
   private static final Set<String> OWNER_UNSETTLED=Set.of("UDP_SEMANTIC_REGISTRY_VERSION_UNSTABLE",
       "UDP_SEMANTIC_REFERENCE_UNRESOLVABLE");
   private static final long[] DELAYS={5,15,60,300,900};
@@ -77,8 +85,11 @@ final class LotRetry {
   }
 
   static OffsetDateTime next(int attempt,RuntimeException failure){
+    return next(attempt,failure,Instant.now());
+  }
+  static OffsetDateTime next(int attempt,RuntimeException failure,Instant now){
     long base=DELAYS[Math.clamp(attempt-1L,0,DELAYS.length-1)];
-    var after=Instant.now().plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
+    var after=now.plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
     if(failure instanceof PublicationAccessFailure remote && remote.retryNotBefore()!=null
         && after.isBefore(remote.retryNotBefore()))after=remote.retryNotBefore();
     return after.atOffset(ZoneOffset.UTC);

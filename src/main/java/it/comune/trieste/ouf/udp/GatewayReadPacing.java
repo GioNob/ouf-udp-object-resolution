@@ -30,10 +30,27 @@ final class GatewayReadPacing {
     return () -> { if(previous==null)leaseUntil.remove(); else leaseUntil.set(previous); };
   }
 
+  private record Recovery(java.util.function.Supplier<Instant> time,Runnable beforeSend){}
+  private static final ThreadLocal<Recovery> recovery=new ThreadLocal<>();
+
+  static Window recovery(java.util.function.Supplier<Instant> time,Runnable beforeSend){
+    var previous=recovery.get();
+    var lease=leaseUntil.get();
+    recovery.set(new Recovery(time,beforeSend));
+    return ()->{
+      if(previous==null)recovery.remove();else recovery.set(previous);
+      if(lease==null)leaseUntil.remove();else leaseUntil.set(lease);
+    };
+  }
+
+  static void renewed(Instant until){if(recovery.get()!=null)leaseUntil.set(until);}
+  static Instant now(){return recovery.get()==null?Instant.now():recovery.get().time.get();}
+  static void beforeSend(){if(recovery.get()!=null)recovery.get().beforeSend.run();}
+
   void before(Route route, int intervalMs) {
     while (true) {
       Instant due;
-      Instant now=Instant.now();
+      Instant now=now();
       synchronized (this) {
         due=next.get(route);
         Instant end=leaseUntil.get();

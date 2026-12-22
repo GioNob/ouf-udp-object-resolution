@@ -41,7 +41,7 @@ final class LotServing {
       select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
         'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
         body::text as lot_body,visible_hash,recorded_at,bundle_ref
-      from ouf_udp.lot_visible_object v where tenant_id=:tenant
+      from ouf_udp.codelist_visible_object v where tenant_id=:tenant
         and (:csvRule or not exists(select from ouf_udp.lot_attestation a where a.tenant_id=v.tenant_id
           and a.source_id=v.source_id and a.bundle_ref=v.bundle_ref and a.capabilities->>'sourceBinding'='OWNER'))
       """;
@@ -245,6 +245,16 @@ final class LotServing {
     if(!capability.equals("urban.object.search"))out.put("revisionId",revision);
     out.put("properties",properties);
     out.put("propertyDatatypes",datatypes);
+    if("urban.object.read".equals(capability) && body.has("conceptStatus")){
+      var states=new LinkedHashMap<String,String>();
+      for(var entry:body.get("conceptStatus").properties()){
+        String iri=entry.getKey();
+        if(columns?readable(row,body,auth,capability,iri):
+            permits(row,auth,capability,"object",id,Map.of("propertyIri",iri,"revisionRef",revision.toString())))
+          states.put(iri,properties.containsKey(iri)?"resolved":"unresolved");
+      }
+      if(!states.isEmpty())out.put("conceptStatus",states);
+    }
     if(columns)return !properties.isEmpty() && live(row,auth)?out:null;
     return permits(row,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString()))?out:null;
   }
@@ -255,15 +265,15 @@ final class LotServing {
     if(body.has("columnAccess") && (!live(current,auth) || !anyReadable(current,body,auth,"urban.object.history.read")))
       throw invisible();
     var rows=db.sql("""
-        select o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,g.seq as revision,
-          live.visible_hash,g.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
-        from ouf_udp.lot_object o join ouf_udp.lot_generation g using(visible_hash)
+        select o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,o.revision,
+          live.visible_hash,o.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
+        from ouf_udp.codelist_object_history o join ouf_udp.lot_generation g using(visible_hash)
         join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
         join ouf_udp.lot_current live on live.partition_id=g.partition_id
         where live.visible_hash=:h and p.enabled and not p.revoked and p.tenant_id=:t and c.bundle_ref=:bundle
-          and o.urban_object_id=:id and g.seq<:before
-          and (cast(:asOf as timestamptz) is null or g.recorded_at<=:asOf)
-        order by g.seq desc limit :limit
+          and o.urban_object_id=:id and o.revision<:before
+          and (cast(:asOf as timestamptz) is null or o.recorded_at<=:asOf)
+        order by o.revision desc limit :limit
         """).param("h",current.get("visible_hash")).param("t",auth.tenantId()).param("bundle",current.get("bundle_ref"))
         .param("id",current.get("urban_object_id")).param("before",before).param("asOf",asOf,Types.TIMESTAMP_WITH_TIMEZONE)
         .param("limit",size+1).query().listOfRows();
@@ -316,6 +326,8 @@ final class LotServing {
         select e.relationship_id,e.source_object_id,e.relation_iri,e.target_object_id
         from (
           select visible_hash,relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_edge
+          union all
+          select visible_hash,relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.codelist_visible_edge
           union all
           select v.h,r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id
           from ouf_udp.lot_reference r join ouf_udp.lot_current live on live.visible_hash=r.visible_hash

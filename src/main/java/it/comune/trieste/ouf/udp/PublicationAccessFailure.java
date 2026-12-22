@@ -8,14 +8,28 @@ import java.util.Set;
 final class PublicationAccessFailure extends IllegalStateException {
   private final boolean retryable;
   private final Instant retryNotBefore;
+  final CodelistRetry.Cause failedRead;
+  Instant serverFloor;
   private PublicationAccessFailure(String code,boolean retryable,Instant retryNotBefore){
-    super(code);this.retryable=retryable;this.retryNotBefore=retryNotBefore;
+    this(code,retryable,retryNotBefore,null);
+  }
+  private PublicationAccessFailure(String code,boolean retryable,Instant retryNotBefore,CodelistRetry.Cause read){
+    super(code);this.retryable=retryable;this.retryNotBefore=retryNotBefore;this.failedRead=read;
+  }
+  PublicationAccessFailure at(CodelistRetry.Cause read){
+    if(failedRead!=null)return this;
+    var tagged=new PublicationAccessFailure(getMessage(),retryable,retryNotBefore,read);
+    tagged.serverFloor=serverFloor;
+    return tagged;
   }
   boolean retryable(){return retryable;}
   Instant retryNotBefore(){return retryNotBefore;}
   static PublicationAccessFailure network(){return new PublicationAccessFailure("UDP_PUBLICATION_UNAVAILABLE",true,null);}
   static PublicationAccessFailure invalid(){return new PublicationAccessFailure("UDP_PUBLICATION_RESPONSE_INVALID",false,null);}
   static PublicationAccessFailure credential(){return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",false,null);}
+  static PublicationAccessFailure credentialUnavailable(CodelistRetry.Cause read){
+    return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",true,null,read);
+  }
   static PublicationAccessFailure status(int status,String retryAfter,Instant now){
     return status(status,retryAfter,now,null);
   }

@@ -84,6 +84,10 @@ class LotRuntimeTest {
   }
 
   void setupPending(LotHead head) throws Exception {
+    setupPending(head,false);
+  }
+
+  private void setupPending(LotHead head,boolean renewCheck) throws Exception {
     db.sql("truncate ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_late,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
     contract=new LotContract(validator);
     intake=new LotIntake(db,tx,nativeIntake,contract);
@@ -125,6 +129,18 @@ class LotRuntimeTest {
     gate=new LotCompatibility(authorization,contract,owner,db,tx);
     gate.head=head;
     var response=gate.checkMapping(JSON.writeValueAsBytes(candidate),new org.springframework.mock.web.MockHttpServletRequest());
+    if(renewCheck){
+      JsonNode first=JSON.valueToTree(response.getBody());
+      ageAttestation();
+      response=gate.checkMapping(JSON.writeValueAsBytes(candidate),new org.springframework.mock.web.MockHttpServletRequest());
+      JsonNode renewed=JSON.valueToTree(response.getBody());
+      assertThat(renewed.get("attestationRef")).isEqualTo(first.get("attestationRef"));
+      assertThat(OffsetDateTime.parse(str(renewed,"expiresAt")).isAfter(OffsetDateTime.now())).isTrue();
+      assertThat(gate.checkMapping(JSON.writeValueAsBytes(candidate),new org.springframework.mock.web.MockHttpServletRequest())
+          .getBody()).isEqualTo(response.getBody());
+      assertThat(count("lot_check_generation")).isOne();
+      assertThat(db.sql("select expires_at<clock_timestamp() from ouf_udp.lot_attestation").query(Boolean.class).single()).isTrue();
+    }
     assertThat(response.getStatusCode().value()).isEqualTo(200);
     assertThat(db.sql("select count(*) from ouf_udp.lot_profile").query(Long.class).single()).isZero();
     var udp=JSON.createObjectNode();
@@ -529,6 +545,211 @@ class LotRuntimeTest {
     assertThat(current()).isOne();
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
   }
+
+  private record Suspended(UUID from,UUID to,String iri,JsonNode request){}
+  private void suspended(JsonNode request,java.util.function.Consumer<Suspended> verify){
+    stage();
+    var claim=worker.claim();
+    var plan=worker.prepare(claim);
+    ObjectNode doc=plan.document().deepCopy();
+    var edge=((com.fasterxml.jackson.databind.node.ArrayNode)doc.get("edges")).remove(0);
+    ((com.fasterxml.jackson.databind.node.ArrayNode)doc.get("inverse")).remove(0);
+    String from=edge.get(0).asText(),iri=str(request,"propertyIri");
+    ((ObjectNode)doc.get("datatypes")).put(iri,CanonicalValueType.XSD+"anyURI");
+    doc.putArray("suspendedEdges").addObject().set("edge",edge);
+    ((ObjectNode)doc.at("/suspendedEdges/0")).putArray("requires").addArray().add(from).add(iri);
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      worker.publish(claim,new LotPromotion.Prepared(doc,plan.items(),HistoricalContractCatalog.hash(doc.toString()),plan.proof(),plan.renewal()));
+      // Synthetic installed rule, scoped to this rolled-back fixture.
+      var bundle=BUNDLE.deepCopy().put("generation",request.at("/target/generation").asText());
+      var leaf=bundle.withArray("include").addObject().put("field",str(request,"field")).put("dataAccessLabel","OPEN");
+      leaf.putObject("target").put("propertyIri",iri);
+      var published=leaf.putObject("codelist").put("ruleHash",request.at("/target/ruleHash").asText());
+      published.putObject("approval").put("receiptRef",request.at("/target/approvalRef").asText());
+      published.putObject("rule").put("field",str(request,"field")).put("propertyIri",iri)
+          .put("ruleId",request.at("/target/ruleId").asText()).put("ruleVersion",request.at("/target/ruleVersion").asLong())
+          .putObject("vocabulary").put("indexHash",request.at("/target/indexHash").asText());
+      db.sql("alter table ouf_udp.lot_profile disable trigger lot_pin").update();
+      db.sql("update ouf_udp.lot_profile set bundle=cast(:b as jsonb)").param("b",bundle.toString()).update();
+      db.sql("alter table ouf_udp.lot_profile enable trigger lot_pin").update();
+      db.sql("""
+          insert into ouf_udp.codelist_property_state(tenant_id,source_id,unit_ref,bundle_ref,partition_id,visible_hash,
+            urban_id,source_revision,handoff_id,field,iri,family,path,context,proof,observation_key)
+          select v.tenant_id,v.source_id,:unit,v.bundle_ref,g.partition_id,v.visible_hash,v.urban_object_id,
+            :revision,v.body->>'handoffId',:field,:iri,:family,'[]','{}',cast(:proof as jsonb),'observation'
+          from ouf_udp.lot_visible_object v join ouf_udp.lot_generation g using(visible_hash) where v.urban_object_id=:id
+          """).param("unit",BUNDLE.at("/source/unitProfileRef/unitRef").asText()).param("id",UUID.fromString(from))
+          .param("revision",str(request,"expectedSourceRevision")).param("field",str(request,"field")).param("iri",iri)
+          .param("family",request.at("/target/ruleId").asText()).param("proof",request.get("origin").toString()).update();
+      db.sql("insert into ouf_udp.codelist_pending(code_key) values(:k) on conflict do nothing")
+          .param("k",str(request,"pendingId")).update();
+      db.sql("""
+          insert into ouf_udp.codelist_pending_occurrence(id,pending_id,property_id,observation_key,reason,checked_hash)
+          select :id,p.id,s.id,s.observation_key,'NO_MATCH',:old from ouf_udp.codelist_property_state s
+          join ouf_udp.codelist_pending p on p.code_key=:k
+          """).param("id",UUID.fromString(str(request,"occurrenceId"))).param("k",str(request,"pendingId"))
+          .param("old",hash("prior")).update();
+      verify.accept(new Suspended(UUID.fromString(from),UUID.fromString(edge.get(2).asText()),iri,request));
+    });
+  }
+
+  @Test void discordantProofTargetsInstalledOrigin()throws Exception{
+    var request=CodelistValueVerifierTest.vector("13-").get("request");
+    suspended(request,s->{
+      assertThat(db.sql("select target_ref=bundle_ref from ouf_udp.codelist_target").query(Boolean.class).list())
+          .containsExactly(true);
+    });
+  }
+
+  private void operation(JsonNode request,String ref){
+    db.sql("""
+        insert into ouf_udp.codelist_recovery_operation(id,occurrence_id,expected_version,target_ref,effect_key,incident_key,state,fence)
+        select :id,id,version,:ref,:key,'dependency','RUNNING',7 from ouf_udp.codelist_pending_occurrence
+        """).param("id",UUID.fromString(str(request,"operationId"))).param("ref",ref)
+        .param("key",CodelistRecoveryApi.key(request)).update();
+    db.sql("insert into ouf_udp.codelist_recovery_outbox(operation_id,request) select id,cast(:q as jsonb) from ouf_udp.codelist_recovery_operation")
+        .param("q",request.toString()).update();
+  }
+
+  @Test void authorityRequiresTheExactAuthorizedProfile(){
+    CodelistPendingRepository.authorize(db,BUNDLE);
+    var changed=BUNDLE.deepCopy().put("bundleHash",hash("different"));
+    var failure=catchThrowableOfType(PublicationAccessFailure.class,
+        ()->CodelistPendingRepository.authorize(db,changed));
+    assertThat(failure.failedRead).isEqualTo(CodelistPendingRepository.authority(changed))
+        .isNotEqualTo(CodelistPendingRepository.authority(BUNDLE));
+  }
+
+  @Test void firstLotAndInstallWaitForTheirOwnArtifact()throws Exception{
+    for(boolean install:List.of(false,true)){
+      if(install)setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+      tx.executeWithoutResult(status->{
+        status.setRollbackOnly();
+        var checks=mock(LotContract.class);
+        checks.codes=mock(CodelistIndexCache.class);
+        var recovery=new CodelistLotRecovery(db,tx,checks);
+        var store=new CodelistRecoveryStore(db);
+        var attestation=install?db.sql("select attestation_ref from ouf_udp.lot_install_job").query(UUID.class).single():null;
+        var id=store.create(install?"INSTALL":"LOT",install?null:BUNDLE.at("/scope/bundleRef").asText(),
+            hash(UUID.randomUUID().toString()),attestation);
+        var digest=hash(id.toString());
+        var pin=new CodelistRetry.Cause(digest,"READ_ARTIFACT");
+        assertThat(store.reserve(id,pin).dispatch()).isTrue();
+        db.sql("update ouf_udp.codelist_recovery_session set started=clock_timestamp()-interval '25 hours' where operation_id=:id")
+            .param("id",id).update();
+        db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second' where id=:id")
+            .param("id",id).update();
+        recovery.tick();
+        if(install)gate.installNext();
+        assertThat(store.lock(id,pin).retry().state()).isEqualTo(CodelistRetry.State.PROBE);
+        verifyNoInteractions(checks.codes);
+        db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second' where id=:id")
+            .param("id",id).update();
+        recovery.tick();
+        verify(checks.codes).probe(digest);
+        verify(checks,never()).verifyStoredMapping(any(),any(CodelistProgress.class));
+        assertThat(store.lock(id,pin).retry().number()).isEqualTo(2);
+        recovery.tick();
+        verify(checks).verifyStoredMapping(any(),any(CodelistProgress.class));
+        assertThat(db.sql("select state from ouf_udp.codelist_recovery_operation where id=:id")
+            .param("id",id).query(String.class).single()).isEqualTo("VERIFIED");
+      });
+    }
+  }
+
+  @Test void exhaustedOccurrenceProbesOnlyItsFileAndRevocationFencesReply()throws Exception{
+    var request=CodelistValueVerifierTest.vector("13-").get("request");
+    suspended(request,s->{
+      var id=UUID.fromString(str(request,"operationId"));
+      var digest=request.at("/target/indexHash").asText();
+      operation(request,BUNDLE.at("/scope/bundleRef").asText());
+      db.sql("""
+          update ouf_udp.codelist_recovery_operation set attempts=128,due=clock_timestamp()-interval '1 minute',
+            failed_operation='READ_ARTIFACT',failed_dependency=:digest where id=:id
+          """).param("id",id).param("digest",digest).update();
+      db.sql("""
+          insert into ouf_udp.codelist_recovery_session(operation_id,number,started,attempts)
+          values(:id,1,clock_timestamp()-interval '8 hours',128)
+          """).param("id",id).update();
+      var cache=mock(CodelistIndexCache.class);
+      contract.codes=cache;
+      var outbox=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck");
+      outbox.tick();
+      assertThat(db.sql("select state from ouf_udp.codelist_recovery_operation where id=:id")
+          .param("id",id).query(String.class).single()).isEqualTo("PROBE");
+      verifyNoInteractions(cache);
+      db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second' where id=:id")
+          .param("id",id).update();
+      var restarted=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck");
+      doAnswer(call->{
+        db.sql("update ouf_udp.codelist_pending_occurrence set status='REVOKED',version=version+1").update();
+        return null;
+      }).when(cache).probe(digest);
+      restarted.tick();
+      restarted.tick();
+      verify(cache).probe(digest);
+      verifyNoMoreInteractions(cache);
+      verify(owner,never()).recheck(anyString(),any());
+      assertThat(db.sql("""
+          select state from ouf_udp.codelist_recovery_operation
+          where id=:id and attempts=128 and probes=1 and session_no=1
+          """).param("id",id).query(String.class).single()).isEqualTo("STALE_TARGET");
+    });
+  }
+
+  @Test void replacementFencesAndReusesSameRuleOperation()throws Exception{
+    var request=CodelistValueVerifierTest.vector("13-").get("request");
+    suspended(request,s->{
+      String old=request.at("/target/bundleRef").asText();
+      db.sql("""
+          insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,outcome_contract)
+          select :old,tenant_id,source_id,jsonb_set(bundle,'{scope,bundleRef}',to_jsonb(cast(:old as text))),outcome_contract
+          from ouf_udp.lot_profile
+          """).param("old",old).update();
+      operation(request,old);
+      var outbox=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck");
+      org.springframework.test.util.ReflectionTestUtils.invokeMethod(outbox,"schedule");
+      assertThat(db.sql("""
+          select r.target_ref from ouf_udp.codelist_recovery_operation r join ouf_udp.codelist_recovery_outbox b
+          on b.operation_id=r.id where r.state='READY' and r.fence>7 and r.effect_key=:key
+          and b.request#>>'{target,bundleRef}'=r.target_ref and b.request->>'operationId'=r.id::text
+          """).param("key",CodelistRecoveryApi.key(request)).query(String.class).list())
+          .containsExactly(BUNDLE.at("/scope/bundleRef").asText());
+    });
+  }
+
+  private void recovered(boolean history)throws Exception{
+    var request=CodelistValueVerifierTest.vector("13-").get("request");
+    suspended(request,s->{
+      operation(request,BUNDLE.at("/scope/bundleRef").asText());
+      db.sql("insert into ouf_udp.codelist_recovery_effect(effect_key,receipt) select effect_key,'{}' from ouf_udp.codelist_recovery_operation").update();
+      var serving=new LotServing(db);
+      var reader=new ServingAuthorizationContext("HUMAN","reviewer",TENANT,
+          Set.of("urban.object.read","urban.object.history.read","urban.relationship.read"),Set.of("OPEN"),"decision","request");
+      var before=serving.current(s.from(),reader).orElseThrow();
+      assertThat(serving.relationships(before,false,null,10,reader).items()).isEmpty();
+      var work=new CodelistRecoveryOutbox.Claim(UUID.fromString(str(request,"operationId")),7,request,BUNDLE,
+          null,null,null);
+      CodelistRecoveryProjection.publish(db,materializer,work,db.sql("select * from ouf_udp.codelist_property_state").query().singleRow(),"urn:test:concept");
+      var after=serving.current(s.from(),reader).orElseThrow();
+      if(history){
+        var page=serving.history(after,Long.MAX_VALUE,null,1,reader).items().getFirst();
+        assertThat(page.get("revision_id")).isEqualTo(after.get("current_revision_id"));
+        assertThat(page.get("recorded_at")).isNotEqualTo(before.get("recorded_at"));
+        assertThat(((Map<?,?>)page.get("properties")).get(s.iri())).isEqualTo("urn:test:concept");
+        assertThat(serving.history(after,((Number)page.get("revision_no")).longValue(),null,1,reader).items()
+            .getFirst().get("revision_id")).isEqualTo(before.get("current_revision_id"));
+      }else{
+        var direct=serving.relationships(after,false,null,10,reader).items();
+        assertThat(direct).hasSize(1);
+        assertThat(serving.relationships(serving.current(s.to(),reader).orElseThrow(),true,null,10,reader).items())
+            .isEqualTo(direct);
+      }
+    });
+  }
+  @Test void recoveredEdgeInBothDirections()throws Exception{recovered(false);}
+  @Test void recoveredHistoryIncludesBaseAndEffectiveRevision()throws Exception{recovered(true);}
 
   @Test void crashBeforeSwitchFencesOldWorkerAndReplayDoesNotPublishTwice(){
     stage();
@@ -1369,21 +1590,159 @@ class LotRuntimeTest {
     assertPromotedOnce();
   }
 
-  @Test void installationsHeldByTheEarlierVersionResumeOnlyWithinTheirProof() throws Exception {
+  private void ageAttestation(){
+    db.sql("alter table ouf_udp.lot_attestation disable trigger lot_attestation_immutable").update();
+    try{
+      db.sql("update ouf_udp.lot_attestation set expires_at=expires_at-interval '30 hours'").update();
+    }finally{db.sql("alter table ouf_udp.lot_attestation enable trigger lot_attestation_immutable").update();}
+  }
+
+  private void expiredInstallation() throws Exception {
+    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+    ageAttestation();
+    db.sql("""
+        update ouf_udp.lot_install_job set state='HELD',reason='EXHAUSTED',attempts=128,
+          retry_since=clock_timestamp()-interval '30 hours'
+        """).update();
+  }
+
+  private void recheck(String state){
+    recheck(state,null);
+  }
+
+  private void recheck(String state,String consent){
+    doAnswer(call->{
+      JsonNode request=call.getArgument(1);
+      var expected=JSON.createObjectNode().put("contract","ouf.lot-recheck.v1")
+          .put("effect",count("lot_installation")==0?"INSTALL":"PROMOTE:"+str(event,"outcomeHash"))
+          .put("attestationRef",str(installedQuery,"attestationRef")).put("candidateHash",str(installedQuery,"candidateHash"))
+          .put("publicationHash",hash(vector("onboarding").get("publication")));
+      for(String key:List.of("scope","onboardingVersionId","configurationHash","configRevision","bundleHash"))
+        expected.set(key,BUNDLE.get(key));
+      assertThat(request).isEqualTo(expected);
+      var answer=JSON.createObjectNode().put("state","APPROVED").put("proofRef",UUID.randomUUID().toString())
+          .put("validUntil",System.currentTimeMillis()+25000).put("consentExpiresAt",consent);
+      answer.set("request",expected);
+      switch(state){
+        case "APPROVED" -> {}
+        case "EXPIRED" -> answer.put("consentExpiresAt",java.time.Instant.now().minusSeconds(1).toString());
+        case "STALE" -> answer.put("validUntil",System.currentTimeMillis()-1);
+        case "LONG" -> answer.put("validUntil",System.currentTimeMillis()+60000);
+        case "MISSING" -> answer.remove("consentExpiresAt");
+        case "NUMERIC" -> answer.put("consentExpiresAt",System.currentTimeMillis()+60000);
+        case "EXTRA" -> answer.put("unexpected",true);
+        case "MISMATCH" -> expected.put("effect","OTHER");
+        default -> answer.put("state",state);
+      }
+      return JSON.writeValueAsBytes(answer);
+    }).when(owner).ownerRead(eq("lot-candidates"),any());
+  }
+
+  @Test void renewedCheckKeepsOneIdentityAndOneProofPerEffect() throws Exception {
+    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)),true);
+    long limit=System.currentTimeMillis()+600000;
+    recheck("APPROVED",java.time.Instant.ofEpochMilli(limit).toString());
+    gate.installNext();
+    restart();
+    gate.installNext();
+    assertThat(count("lot_installation")).isOne();
+    clearInvocations(owner);
+    stage();
+    recheck("STALE");
+    worker.tick();
+    assertThat(count("lot_generation")).isZero();
+    assertThat(count("lot_recheck")).isOne();
+    restart();
+    due();
+    recheck("APPROVED");
+    worker.tick();
+    assertPromotedOnce();
+    assertThat(db.sql("select effect from ouf_udp.lot_recheck where consent_until=:limit")
+        .param("limit",limit).query(String.class).list()).containsExactlyInAnyOrder("INSTALL","PROMOTE:"+str(event,"outcomeHash"));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"MISSING","NUMERIC","EXTRA","MISMATCH","LONG"})
+  void incompleteRecheckCannotInstall(String scenario) throws Exception {
+    expiredInstallation();
+    recheck(scenario);
+    gate.installNext();
+    assertThat(count("lot_installation")).isZero();
+    assertThat(count("lot_recheck")).isZero();
+  }
+
+  @Test void promotionVetoAfterRenewedInstallIsPermanent() throws Exception {
+    expiredInstallation();
+    recheck("APPROVED");
+    gate.installNext();
+    clearInvocations(owner);
+    stage();
+    recheck("VETO");
+    worker.tick();
+    restart();
+    recheck("APPROVED");
+    worker.tick();
+    assertThat(state()).isEqualTo("HELD UDP_LOT_VETO");
+    assertThat(count("lot_generation")).isZero();
+    assertThat(count("lot_recheck")).isOne();
+  }
+
+  @Test void expiredInstallationRequiresFreshEffectProofAfterThirtyHours() throws Exception {
+    expiredInstallation();
+    recheck("STALE");
+    gate.installNext();
+    assertThat(count("lot_installation")).isZero();
+    assertThat(count("lot_recheck")).isZero();
+    restart();
+    recheck("APPROVED");
+    due();
+    gate.installNext();
+    gate.installNext();
+    assertThat(count("lot_installation")).isOne();
+    assertThat(count("lot_authorized")).isOne();
+    assertThat(db.sql("select effect from ouf_udp.lot_recheck").query(String.class).single()).isEqualTo("INSTALL");
+    assertThat(db.sql("select expires_at<installed_at from ouf_udp.lot_attestation join ouf_udp.lot_installation using(attestation_ref)")
+        .query(Boolean.class).single()).isTrue();
+  }
+
+  @Test void promotionRechecksOnlyThePendingEffectAfterThirtyHours() throws Exception {
+    stage();
+    var healthy=owner.lotPublication(BUNDLE);
+    doThrow(PublicationAccessFailure.network()).when(owner).lotPublication(BUNDLE);
+    worker.tick();
+    db.sql("update ouf_udp.lot_candidate set state='HELD',reason='EXHAUSTED',retry_since=clock_timestamp()-interval '30 hours',retry_after=null").update();
+    restart();
+    doReturn(healthy).when(owner).lotPublication(BUNDLE);
+    recheck("APPROVED");
+    worker.tick();
+    assertPromotedOnce();
+    assertThat(count("lot_installation")).isOne();
+    assertThat(db.sql("select effect from ouf_udp.lot_recheck").query(String.class).single()).isEqualTo("PROMOTE:"+str(event,"outcomeHash"));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"EXPIRED,CONSENT_EXPIRED","VETO,VETO","REVOKED,REVOKED",
+      "CONTENT_CHANGED,CONTENT_CHANGED","CONFLICT,CONFLICT","SUPERSEDED,SUPERSEDED"})
+  void permanentRecheckDenialSurvivesRestart(String state,String reason) throws Exception {
+    expiredInstallation();
+    recheck(state);
+    gate.installNext();
+    restart();
+    recheck("APPROVED");
+    gate.installNext();
+    assertThat(db.sql("select state||' '||reason from ouf_udp.lot_install_job").query(String.class).single())
+        .isEqualTo("HELD UDP_LOT_"+reason);
+    assertThat(count("lot_installation")).isZero();
+    assertThat(count("lot_recheck")).isZero();
+  }
+
+  @Test void installationsHeldByTheEarlierVersionResumeUnlessRevoked() throws Exception {
     for(String reason:List.of("INVALID","EXHAUSTED","UDP_PUBLICATION_ACCESS_DENIED")){
       setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
       db.sql("update ouf_udp.lot_install_job set state='HELD',attempts=128,reason=:r").param("r",reason).update();
       gate.installNext();
       assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).as(reason).isEqualTo("INSTALLED");
     }
-    setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
-    db.sql("alter table ouf_udp.lot_attestation disable trigger lot_attestation_immutable").update();
-    try{
-      db.sql("update ouf_udp.lot_attestation set expires_at=clock_timestamp()-interval '1 second'").update();
-    }finally{db.sql("alter table ouf_udp.lot_attestation enable trigger lot_attestation_immutable").update();}
-    gate.installNext();
-    gate.installNext();
-    assertThat(db.sql("select state||' '||reason from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("HELD EXHAUSTED");
     setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
     authority("AUTHORIZATION",2,true);
     gate.installNext();

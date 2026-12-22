@@ -151,7 +151,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     }
     check(payload.path("publicationRef").equals(payload.at("/contractRefs/bundleRef")));
     var values=payload.path("canonicalPayload");
-    check(values.isObject() && hash(values).equals(str(payload,"contentHash"))
+    check(values.isObject() && contentHash(payload).equals(str(payload,"contentHash"))
         && payload.get("contentHash").equals(payload.at("/changeRepresentation/canonicalContentHash")));
   }
 

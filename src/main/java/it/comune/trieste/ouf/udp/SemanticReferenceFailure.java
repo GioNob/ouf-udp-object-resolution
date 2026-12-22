@@ -14,6 +14,8 @@ final class SemanticReferenceFailure extends IllegalArgumentException {
          and jsonb_exists(e.safe_detail,'semanticId') order by e.created_at desc,e.event_id desc limit 1)
       """;
   final Map<String,Object> detail;
+  CodelistRetry.Cause failedRead;
+  SemanticReferenceFailure at(CodelistRetry.Cause read){failedRead=read;return this;}
   SemanticReferenceFailure(String code, int index, Map<String,Object> pin) {
     super(code);
     detail = Map.of("index", index, "semanticId", safeId((String)pin.get("semanticId")), "revisionId", pin.get("revisionId"));

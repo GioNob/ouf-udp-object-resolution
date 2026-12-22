@@ -39,7 +39,9 @@ public class HandoffIntakeService {
     return acceptValidatedRoute(payload,true);
   }
   private Receipt acceptValidatedRoute(Map<String,Object> payload,boolean rowV1){
-    contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+    if(payload.containsKey("codeResolutions") && (!executionEnabled || !deferred || !payload.containsKey("apiObservation")))
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_CODELIST_PROFILE_REQUIRED");
+    validateShape(payload);
     boolean api=payload.containsKey("apiObservation");
     if(api && rowV1)
       throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_API_OBSERVATION_ROUTE_REQUIRED");
@@ -53,6 +55,15 @@ public class HandoffIntakeService {
     var prior=storedHandoff(id,encoded,api);
     if(prior.isPresent())return duplicate(hash,prior.get());
     if(api)validateApiProvenance(payload);
+    if(payload.containsKey("codeResolutions")){
+      var refs=object(payload,"contractRefs");
+      if(!db.sql("""
+          select exists(select from ouf_udp.lot_profile where tenant_id=:t and source_id=:s and bundle_ref=:r
+            and not revoked and jsonb_path_exists(bundle,'$.include[*].codelist.rule'))
+          """).param("t",tenantId).param("s",text(identity,"sourceId")).param("r",text(refs,"bundleRef"))
+          .query(Boolean.class).single())
+        throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_CODELIST_PROFILE_REQUIRED");
+    }
     if(rowV1){
       if(publications==null)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_RC3_ROW_V1_UNAVAILABLE");
       publications.resolveProvenance(payload);
@@ -292,8 +303,12 @@ public class HandoffIntakeService {
     return new SourceRaw(raw.id(),raw.state(),raw.locator(),"COMPACTED".equals(raw.state())?lake.verifyCompacted(raw):null);
   }
 
+  private void validateShape(Map<String,Object> payload){
+    if(payload.containsKey("codeResolutions"))LotContract.validatePayload(contracts,json.valueToTree(payload));
+    else contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+  }
   void validateApiEnvelope(Map<String,Object> payload){
-    contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+    validateShape(payload);
     validateApiProvenance(payload);
     ApiObservation.parse(payload);
     if (payload.containsKey("tenantId") && !tenantId.equals(payload.get("tenantId")))

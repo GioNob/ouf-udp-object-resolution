@@ -13,6 +13,7 @@ env:
   MAVEN_ARGS: --settings ${{ github.workspace }}/scripts/ci/maven-central-settings.xml
 jobs:
   predecessor-return:
+    permissions: {contents: read, actions: read}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -44,6 +45,8 @@ jobs:
           path: ~/.m2/repository
           key: ${{ runner.os }}-${{ runner.arch }}-udp-package-maven-v2-${{ hashFiles('**/pom.xml', 'scripts/ci/maven-central-settings.xml') }}
       - name: Exercise predecessor, candidate and return on one populated database
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/predecessor-return.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -75,6 +78,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate PET traceability overlay
         run: python3 scripts/ci/verify-pet-traceability.py
+      - name: Test predecessor publication and retrieval offline
+        run: python3 -B -m unittest discover -s tests -p test_predecessor.py
       - name: Validate deployed Flyway history
         run: |
           python3 -B -m unittest discover -s tests -p test_live_migration_compatibility.py
@@ -126,9 +131,9 @@ jobs:
             -t ouf-udp:${{ github.sha }}
           test "$(docker image inspect ouf-udp:${{ github.sha }} --format '{{.Config.User}}')" = "10004:10004"
       - name: Preserve tested image for governed delivery
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         env:
-          OUF_REVIEWED_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha }}
+          OUF_REVIEWED_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           umask 077
@@ -160,8 +165,8 @@ jobs:
           print('Tested image preserved; target authorization remains false.')
           PYIMAGE
       - name: Upload tested image without publishing a release
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: udp-governed-image-${{ github.run_id }}
           path: target/governed-image/
@@ -235,17 +240,21 @@ jobs:
           cache-dependency-path: |
             **/pom.xml
             scripts/ci/maven-central-settings.xml
-      - name: Execute reproducible performance gate
+      - name: Measure performance baseline (informational latency budgets)
         run: |
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 15m mvn -B -ntp -Dtest=PerformanceBaselineIT test
       - name: Freeze performance evidence checksums
         if: always()
-        run: if test -f target/performance-evidence/PERFORMANCE_RESULT.json; then (cd target/performance-evidence && sha256sum PERFORMANCE_RESULT.json PERFORMANCE_RESULT.md >SHA256SUMS); fi
+        run: |
+          cd target/performance-evidence
+          test -s PERFORMANCE_RESULT.json
+          test -s PERFORMANCE_RESULT.md
+          sha256sum PERFORMANCE_RESULT.json PERFORMANCE_RESULT.md >SHA256SUMS
       - name: Upload performance evidence
         if: always()
         uses: actions/upload-artifact@v4
-        with: {name: 'udp-performance-evidence-${{ github.run_id }}', path: 'target/performance-evidence/', retention-days: 30}
+        with: {name: 'udp-performance-evidence-${{ github.run_id }}', path: 'target/performance-evidence/', if-no-files-found: error, retention-days: 30}
   supply-chain-deployment:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

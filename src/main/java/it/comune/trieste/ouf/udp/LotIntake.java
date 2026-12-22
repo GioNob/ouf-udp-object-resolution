@@ -16,6 +16,7 @@ import org.springframework.web.server.ResponseStatusException;
 final class LotIntake {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
+  @org.springframework.beans.factory.annotation.Autowired CodelistLotRecovery codelistRecovery;
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
   record Ack(String ref,boolean duplicate){
     static final Ack PENDING=new Ack(null,false);
@@ -79,19 +80,22 @@ final class LotIntake {
     String handoff=delivery?str(body.get("item"),"handoffId"):null;
     String token=delivery?hash(List.of(key.tenant(),key.source(),idempotencyKey)):null;
     // Recheck the original bytes and position even on replay, outside the write transaction.
+    var pin=profile(key);
+    if(CodelistValueVerifier.present(pin))codelistRecovery.binding(pin,lot);
+    else contract.binding(pin,lot);
+    if(!delivery && "CSV".equals(pin.at("/source/mode").asText()))
+      check(List.of(str(body,"outcomeHash")).equals(outcomeHeaders));
     LotOccurrence.Proof evidence=null;
     LakeCatalogRepository.LakeObject stored=null;
     LakeCatalogRepository.Segment packed=null;
     if(delivery){
       var p=body.get("payload");
-      var pin=profile(key);
-      contract.binding(pin,lot);
       boolean columns=CsvColumnAccess.enabled(pin);
       if(columns && owner==null)throw LotHead.denied();
       check("CSV".equals(pin.at("/source/mode").asText())==(fileHash!=null));
       boolean technical=CsvLocalKey.present(pin);
+      if(technical || CodelistValueVerifier.present(pin))contract.envelope(body,true);
       if(technical){
-        contract.envelope(body,true);
         var at=LotOccurrence.parse(p);
         LotOccurrence.rowPin(pin,at.key(at.row(lot,pin)).equals(p.at("/sourceIdentity/sourceObjectId").textValue()));
       }
@@ -118,6 +122,8 @@ final class LotIntake {
       var original=owner==null?nativeIntake.lotRaw(raw,location):
           S3LakeObjectStorageAdapter.ownerStorage(()->nativeIntake.lotRaw(raw,location));
       evidence=LotOccurrence.verify(pin,lot,p,original,raw);
+      if(CodelistValueVerifier.present(pin))
+        CodelistPendingService.verify(pin,p,evidence.properties(),contract.readers(pin));
       if(fileHash!=null){
         LotOccurrence.verifyRow(db,pin,p,original,fileHash);
         if(projection!=null){
@@ -139,7 +145,7 @@ final class LotIntake {
           from ouf_udp.lot_candidate where id=:id for update
           """).param("id",key.id()).query().listOfRows().stream().findFirst();
       var bundle=profile(key);
-      contract.binding(bundle,lot);
+      check(pin.equals(bundle));
       // Retirements need the immutable CHECK key even when periodic admissions are off or expired.
       var partition=LotHead.periodicPartition(db,key.tenant(),key.source(),key.ref());
       boolean periodic=partition.isPresent();
@@ -148,7 +154,6 @@ final class LotIntake {
       var closing=previous.map(row->(String)row.get("outcome")).map(LotContract::read).orElse(null);
       if(delivery)check(csv==(fileHash!=null));
       if(csv){
-        if(!delivery)check(List.of(str(body,"outcomeHash")).equals(outcomeHeaders));
         if(owner==null && CsvRunAuthority.ownerProfile(db,key.tenant(),key.source(),key.ref()))throw LotHead.denied();
         if(!delivery && CsvLocalKey.present(bundle)){
           contract.envelope(body,false);

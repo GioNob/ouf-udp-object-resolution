@@ -30,7 +30,7 @@ class PublicationAccessFailureTest {
    }
   }finally{server.stop(0);Files.deleteIfExists(file);}
  }
- @Test void malformedSuccessfulResponseAndMissingCredentialArePermanent() throws Exception {
+ @Test void malformedResponseIsPermanentAndMissingCredentialIsRetried() throws Exception {
   var calls=new AtomicInteger();var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
   server.createContext("/",exchange->{calls.incrementAndGet();byte[] body="not-json-private".getBytes();exchange.sendResponseHeaders(200,body.length);exchange.getResponseBody().write(body);exchange.close();});
   server.start();var file=Files.createTempFile("udp-test-token-",".txt");Files.writeString(file,"test-only");
@@ -39,7 +39,9 @@ class PublicationAccessFailureTest {
    assertThatThrownBy(()->configuration.resolve("bundle","ROAD")).isInstanceOfSatisfying(PublicationAccessFailure.class,e->{
     assertThat(e.retryable()).isFalse();assertThat(e.getMessage()).isEqualTo("UDP_PUBLICATION_RESPONSE_INVALID");});
    Files.delete(file);
-   assertThatThrownBy(()->configuration.resolve("bundle","ROAD")).isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isFalse());
+   assertThatThrownBy(()->configuration.resolve("bundle","ROAD")).isInstanceOfSatisfying(PublicationAccessFailure.class,e->{
+    // The credential file can be replaced at any moment: the next attempt reads it again.
+    assertThat(e.retryable()).isTrue();assertThat(e.getMessage()).isEqualTo("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE");});
    assertThat(calls).hasValue(1);
   }finally{server.stop(0);Files.deleteIfExists(file);}
  }

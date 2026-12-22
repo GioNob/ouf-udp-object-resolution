@@ -29,7 +29,7 @@ class CsvOwnerContextTest {
         .withBean(ObjectMapper.class,()->new ObjectMapper())
         .withUserConfiguration(PublishedRuntimeConfiguration.class,RuntimeIntakeAuthorization.class,LotContract.class,LotHead.class,CsvOwnerClient.class,
             CsvRunAuthority.class,CsvOwnerFailures.class,RuntimeLakeApi.class,LotApi.class,LotIntake.class,
-            LotCompatibility.class,LotPromotion.class)
+            LotCompatibility.class,LotPromotion.class,CodelistLotRecovery.class)
         .run(context->{
           assertThat(context).hasNotFailed();
           var authority=context.getBean(CsvRunAuthority.class);

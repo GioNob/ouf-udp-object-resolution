@@ -18,19 +18,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.web.MockHttpServletRequest;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
-@SpringBootTest(classes={UdpApplication.class,LotRuntimeTest.Config.class})
 @EnabledIfEnvironmentVariable(named="OUF_UDP_DB_URL",matches=".+")
-class LotHeadPostgresTest {
-  @DynamicPropertySource static void properties(DynamicPropertyRegistry registry){LotRuntimeTest.properties(registry);}
+class LotHeadPostgresTest extends LotPostgresContext {
   @Autowired org.springframework.beans.factory.config.AutowireCapableBeanFactory beans;
   @Autowired JdbcClient db;
   @Autowired TransactionTemplate tx;
