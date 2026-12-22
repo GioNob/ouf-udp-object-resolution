@@ -30,6 +30,10 @@ final class PublicationAccessFailure extends IllegalStateException {
   static PublicationAccessFailure credentialUnavailable(CodelistRetry.Cause read){
     return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",true,null,read);
   }
+  static PublicationAccessFailure codelist(int status,String after,Instant now){
+    if(status>=500 && status<600)return deferred(retryAfter(after,now));
+    return status(status,after,now);
+  }
   static PublicationAccessFailure status(int status,String retryAfter,Instant now){
     return status(status,retryAfter,now,null);
   }

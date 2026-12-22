@@ -30,16 +30,18 @@ class CodelistRecoveryRuntimeTest {
   }
 
   @Test void effectIdentitySurvivesRestartAndRejectsLateRevision()throws Exception{
-    var v=vector("13-");
-    var request=v.get("request");
-    var response=v.get("completion");
+    var v=CodelistExchangeTest.vectors().get("RECHECK");
+    var request=v.at("/request/body");
+    var response=v.at("/response/body");
     CodelistRecoveryApi.reconcile(request,response);
     assertEquals(str(request,"idempotencyKey"),CodelistRecoveryApi.key(read(request.toString())));
     ObjectNode changed=response.deepCopy();
     changed.put("expectedSourceRevision","9");
     assertThrows(IllegalArgumentException.class,()->CodelistRecoveryApi.reconcile(request,changed));
     var stale=vector("14-");
-    CodelistRecoveryApi.reconcile(stale.get("request"),stale.get("completion"));
+    CodelistValueVerifier.validate("recovery",stale.get("request"));
+    CodelistValueVerifier.validate("recovery",stale.get("completion"));
+    CodelistRecoveryApi.correlate(stale.get("request"),stale.get("completion"));
     assertFalse(stale.get("completion").has("value"));
   }
 

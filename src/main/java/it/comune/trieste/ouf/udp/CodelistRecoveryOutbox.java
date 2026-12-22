@@ -16,7 +16,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
-@ConditionalOnProperty(name={"ouf.udp.codelist-recovery-enabled","ouf.udp.deferred-visibility.enabled",
+@ConditionalOnProperty(name={"ouf.udp.codelist-v1-enabled","ouf.udp.codelist-recovery-enabled","ouf.udp.deferred-visibility.enabled",
     "ouf.udp.execution.enabled"},havingValue="true")
 final class CodelistRecoveryOutbox {
   private final JdbcClient db;
@@ -36,7 +36,7 @@ final class CodelistRecoveryOutbox {
     this.db=db;this.tx=tx;this.owner=owner;this.contract=contract;this.path=path;
     this.store=new CodelistRecoveryStore(db);
     this.application=new CodelistRecoveryApplication(db,materializer);
-    check(path.matches("/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*"));
+    check(CodelistExchange.RECHECK.path().equals(path));
   }
 
   @Scheduled(fixedDelayString="${ouf.udp.codelist-poll-ms:1000}")
@@ -68,30 +68,29 @@ final class CodelistRecoveryOutbox {
     },until->{});
     try(var window=GatewayReadPacing.recovery(store::now,()->progress.before(recheck()))){
       progress.before(projection(work));
+      CodelistRecoveryApi.bind(work.request,work.target,work.leaf);
       var result=progress.get("verified");
-      if(result==null){
-        contract.verifyStoredMapping(work.target,progress);
-        var leaf=work.leaf;
-        var descriptor=index(work.target.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"));
-        var reader=contract.codes.load(work.target,leaf,descriptor);
-        progress.before(raw(work));
-        var input=progress.get("context");
-        if(input==null){
-          input=context(work);
-          progress.done("context",input);
-        }
-        progress.before(recheck());
-        result=owner.recheck(path,work.request);
-        CodelistRecoveryApi.reconcile(work.request,result);
-        if(result.has("value")){
-          var proof=result.get("value");
-          reader.verify(input,proof,proof.get("iri"));
-          var actual=reader.resolve(input);
-          check(Objects.equals(actual.reason(),proof.path("reason").textValue())
-              && Objects.equals(actual.date(),proof.path("referenceDate").textValue()));
-        }
-        progress.done("verified",result);
+      contract.verifyStoredMapping(work.target,progress);
+      var leaf=work.leaf;
+      var descriptor=index(work.target.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"));
+      var reader=contract.codes.load(work.target,leaf,descriptor);
+      progress.before(raw(work));
+      var input=progress.get("context");
+      if(input==null){
+        input=context(work);
+        progress.done("context",input);
       }
+      CodelistValueVerifier.same(input,work.context,"original","observedAt");
+      if(result==null){
+        progress.before(recheck());
+        result=owner.codelist(CodelistExchange.RECHECK,work.request);
+      }
+      CodelistRecoveryApi.reconcile(work.request,result);
+      if(result.has("value")){
+        var proof=result.get("value");
+        reader.verify(input,proof,proof.get("iri"));
+      }
+      if(progress.get("verified")==null)progress.done("verified",result);
       progress.before(projection(work));
       var verified=result;
       tx.executeWithoutResult(status->application.apply(work,verified));
@@ -109,9 +108,8 @@ final class CodelistRecoveryOutbox {
         case "READ_ARTIFACT" -> contract.codes.probe(cause.dependency());
         case "RECHECK" -> {
           check(recheck().equals(cause));
-          var response=owner.recheck(path,work.request);
-          CodelistRecoveryApi.reconcile(work.request,response);
-          check(Set.of("RESOLVED","STILL_UNRESOLVED").contains(str(response,"result")));
+          CodelistRecoveryApi.bind(work.request,work.target,work.leaf);
+          owner.codelist(CodelistExchange.PROBE_RECHECK,CodelistExchange.probe(work.request,work.fence));
         }
         case "READ_RAW" -> {
           check(raw(work).equals(cause));
@@ -200,6 +198,7 @@ final class CodelistRecoveryOutbox {
           left join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
           where r.occurrence_id=t.occurrence_id and not (r.state='STALE_TARGET'
             and r.expected_version=t.version and b.operation_id is not null and b.response is null
+            and not jsonb_exists(r.progress,'context')
             and b.request#>>'{target,ruleHash}'=t.target_leaf#>>'{codelist,ruleHash}')
             and (r.target_ref=t.target_ref
             or b.request#>>'{target,ruleHash}'=t.target_leaf#>>'{codelist,ruleHash}'
@@ -209,7 +208,7 @@ final class CodelistRecoveryOutbox {
     for(var row:rows){
       JsonNode request;
       try{request=CodelistRecoveryApi.request(row,store.now());}
-      catch(IllegalArgumentException | FrozenContractValidator.ContractViolation invalid){
+      catch(IllegalArgumentException | java.time.DateTimeException | FrozenContractValidator.ContractViolation invalid){
         String problem=hash(List.of("INVALID_REQUEST",row.get("tenant_id"),row.get("source_id"),row.get("target_ref")));
         incident(problem);
         db.sql("""
@@ -226,6 +225,7 @@ final class CodelistRecoveryOutbox {
             select from ouf_udp.codelist_recovery_session s where s.operation_id=r.id
               and s.number=r.session_no and s.exhausted_at is not null) then 'PROBE' else 'READY' end,fence=fence+1
           where r.effect_key=:key and r.state='STALE_TARGET' and r.expected_version=:version
+            and not jsonb_exists(r.progress,'context')
             and exists(select from ouf_udp.codelist_target t where t.occurrence_id=r.occurrence_id
               and t.version=r.expected_version and t.target_ref=:target)
             and not exists(select from ouf_udp.codelist_recovery_effect e where e.effect_key=r.effect_key)

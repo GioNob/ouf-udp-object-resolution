@@ -435,6 +435,8 @@ class LotRuntimeTest {
         .locations("classpath:db/migration","classpath:db/lot").load();
     next.validate();
     assertThat(next.migrate().migrationsExecuted).isZero();
+    assertThat(db.sql("select checksum from ouf_udp.flyway_schema_history where version='59' and success")
+        .query(Integer.class).single()).isEqualTo(347291376);
     assertThat(db.sql("select checksum from ouf_udp.flyway_schema_history where version='49' and success")
         .query(Integer.class).single()).isEqualTo(989364107);
     assertThat(db.sql("select count(*) from ouf_udp.lot_authorized").query(Long.class).single()).isOne();
@@ -674,14 +676,14 @@ class LotRuntimeTest {
           """).param("id",id).update();
       var cache=mock(CodelistIndexCache.class);
       contract.codes=cache;
-      var outbox=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck");
+      var outbox=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,CodelistExchange.RECHECK.path());
       outbox.tick();
       assertThat(db.sql("select state from ouf_udp.codelist_recovery_operation where id=:id")
           .param("id",id).query(String.class).single()).isEqualTo("PROBE");
       verifyNoInteractions(cache);
       db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second' where id=:id")
           .param("id",id).update();
-      var restarted=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck");
+      var restarted=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,CodelistExchange.RECHECK.path());
       doAnswer(call->{
         db.sql("update ouf_udp.codelist_pending_occurrence set status='REVOKED',version=version+1").update();
         return null;
@@ -690,7 +692,7 @@ class LotRuntimeTest {
       restarted.tick();
       verify(cache).probe(digest);
       verifyNoMoreInteractions(cache);
-      verify(owner,never()).recheck(anyString(),any());
+      verify(owner,never()).codelist(any(),any());
       assertThat(db.sql("""
           select state from ouf_udp.codelist_recovery_operation
           where id=:id and attempts=128 and probes=1 and session_no=1
@@ -708,7 +710,7 @@ class LotRuntimeTest {
           from ouf_udp.lot_profile
           """).param("old",old).update();
       operation(request,old);
-      var outbox=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck");
+      var outbox=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,CodelistExchange.RECHECK.path());
       org.springframework.test.util.ReflectionTestUtils.invokeMethod(outbox,"schedule");
       assertThat(db.sql("""
           select r.target_ref from ouf_udp.codelist_recovery_operation r join ouf_udp.codelist_recovery_outbox b

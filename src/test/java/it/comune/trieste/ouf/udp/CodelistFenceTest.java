@@ -115,7 +115,7 @@ class CodelistFenceTest {
     var tx=mock(TransactionTemplate.class);
     // The preflight transaction finds no current reservation.
     when(tx.execute(any())).thenReturn(false);
-    var worker=new CodelistRecoveryOutbox(db,tx,null,contract,null,"/recheck");
+    var worker=new CodelistRecoveryOutbox(db,tx,null,contract,null,CodelistExchange.RECHECK.path());
     var empty=JSON.createObjectNode();
     var claim=new CodelistRecoveryOutbox.Claim(id,7,empty,empty,empty,empty,ticket(PROBING));
     ReflectionTestUtils.invokeMethod(worker,"probe",claim);

@@ -21,13 +21,18 @@ final class CodelistRecoveryApplication {
     var rows=db.sql("""
         select t.visible_hash,t.urban_id,t.handoff_id,t.iri,t.occurrence_id,t.version
         from ouf_udp.codelist_recovery_operation r
+        join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
         join ouf_udp.codelist_target t on t.occurrence_id=r.occurrence_id
         join ouf_udp.codelist_pending_occurrence o on o.id=r.occurrence_id
         where r.id=:id and r.effect_key=:k and r.fence=:f and r.state=:state and r.lease_until>clock_timestamp()
           and t.version=r.expected_version and t.target_ref=r.target_ref
           and t.target_bundle=cast(:target as jsonb) and t.source_revision=:revision
+          and b.request=cast(:request as jsonb) and b.response is null
+          and t.original_ref=b.request->>'originalRef' and t.bundle_ref=b.request#>>'{origin,bundleRef}'
+          and t.target_leaf=cast(:leaf as jsonb)
         """+(probe?"":" for update of r,o")).param("state",probe?"PROBING":"RUNNING").param("id",work.id()).param("k",CodelistRecoveryApi.key(work.request())).param("f",work.fence())
         .param("target",work.target().toString()).param("revision",str(work.request(),"expectedSourceRevision"))
+        .param("request",work.request().toString()).param("leaf",work.leaf().toString())
         .query().listOfRows();
     if(rows.isEmpty())throw PublicationAccessFailure.network();
     return rows.getFirst();
@@ -35,12 +40,23 @@ final class CodelistRecoveryApplication {
 
   JsonNode apply(Claim work,JsonNode response){
     var request=work.request();
+    CodelistRecoveryApi.bind(request,work.target(),work.leaf());
     CodelistRecoveryApi.reconcile(request,response);
     String key=CodelistRecoveryApi.key(request);
     ApiQuarantineService.lockSource(db,str(request,"tenant"),str(request,"sourceId"));
-    var previous=db.sql("select receipt::text from ouf_udp.codelist_recovery_effect where effect_key=:k")
-        .param("k",key).query(String.class).optional();
-    if(previous.isPresent())return read(previous.get());
+    var previous=db.sql("""
+        select e.receipt::text from ouf_udp.codelist_recovery_effect e
+        join ouf_udp.codelist_recovery_operation r using(effect_key)
+        join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id and b.response=e.receipt
+        join ouf_udp.lot_authorized origin on origin.bundle_ref=b.request#>>'{origin,bundleRef}'
+        join ouf_udp.lot_authorized dest on dest.bundle_ref=r.target_ref
+        where e.effect_key=:k and r.id=:id and b.request=cast(:q as jsonb) and dest.bundle=cast(:target as jsonb)
+        """).param("k",key).param("id",work.id()).param("q",request.toString())
+        .param("target",work.target().toString()).query(String.class).optional();
+    if(previous.isPresent()){
+      check(read(previous.get()).equals(response));
+      return response;
+    }
     var row=current(work,false);
     String result=str(response,"result");
     db.sql("insert into ouf_udp.codelist_recovery_effect(effect_key,receipt) values(:k,cast(:r as jsonb))")
@@ -57,8 +73,8 @@ final class CodelistRecoveryApplication {
         .param("status",Set.of("STILL_UNRESOLVED","STALE_TARGET").contains(result)?"OPEN":result)
         .param("hash",request.at("/target/ruleHash").asText())
         .param("reason",response.at("/value/reason").textValue(),java.sql.Types.VARCHAR).update()==1);
-    db.sql("update ouf_udp.codelist_recovery_outbox set response=cast(:r as jsonb) where operation_id=:id")
-        .param("id",work.id()).param("r",response.toString()).update();
+    check(db.sql("update ouf_udp.codelist_recovery_outbox set response=cast(:r as jsonb) where operation_id=:id and response is null")
+        .param("id",work.id()).param("r",response.toString()).update()==1);
     new CodelistRecoveryStore(db).complete(work.ticket(),result);
     return response;
   }

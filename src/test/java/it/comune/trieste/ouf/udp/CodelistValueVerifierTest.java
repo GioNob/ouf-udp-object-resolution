@@ -124,7 +124,10 @@ class CodelistValueVerifierTest {
     if(v.has("outcome"))new FrozenContractValidator(JSON).validateDocument(
         CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1"),v.get("outcome"));
     if(v.has("request"))CodelistValueVerifier.validate("recovery",v.get("request"));
-    if(v.has("completion"))CodelistRecoveryApi.reconcile(v.get("request"),v.get("completion"));
+    if(v.has("completion")){
+      CodelistValueVerifier.validate("recovery",v.get("completion"));
+      CodelistRecoveryApi.correlate(v.get("request"),v.get("completion"));
+    }
   }
 
   @Test void frozenCasesAndIndividualRejections()throws Exception{

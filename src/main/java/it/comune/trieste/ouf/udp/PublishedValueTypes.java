@@ -91,8 +91,16 @@ final class PublishedValueTypes {
   }
 
   void verifyLotMaps(com.fasterxml.jackson.databind.JsonNode mapping){
+    verifyLotMaps(mapping,false);
+  }
+
+  void verifyLotMaps(com.fasterxml.jackson.databind.JsonNode mapping,boolean exchange){
     for(var map:mapping.get("valueMaps")){
       String vocabulary=valueMaps.get(LotContract.str(map,"valueMapRef"));
+      // CHECK can bind an index directly in mapping.valueMaps. The full index,
+      // revision and digest were verified by LotContract before this call.
+      if(exchange && vocabulary==null && "INDEX_REF".equals(map.at("/definition/kind").asText())
+          && CodelistValueVerifier.present(mapping))continue;
       if(vocabulary==null || !vocabulary.equals(semanticId(LotContract.str(map,"targetVocabulary"))))
         throw definitionError();
       // INDEX_REF membership is proved per occurrence against the pinned full index.

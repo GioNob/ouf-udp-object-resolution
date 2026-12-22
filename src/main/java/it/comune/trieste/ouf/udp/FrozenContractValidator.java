@@ -11,13 +11,23 @@ import org.springframework.stereotype.Component;
 public final class FrozenContractValidator {
   private final ObjectMapper json;
   private final JsonNode document;
+  private final boolean fragment;
   @org.springframework.beans.factory.annotation.Autowired
   public FrozenContractValidator(ObjectMapper json){this(json,null);}
   private FrozenContractValidator(ObjectMapper json,JsonNode document){
+    this(json,document,false);
+  }
+  private FrozenContractValidator(ObjectMapper json,JsonNode document,boolean fragment){
     this.json=json;
     this.document=document;
+    this.fragment=fragment;
   }
   // Resolve only the pinned document's own pointers, lazily for recursive definitions.
+  void validateFragment(JsonNode doc,String name,JsonNode value){
+    var schema=doc.path("$defs").get(name);
+    if(schema==null)fail("$");
+    new FrozenContractValidator(json,doc,true).validateLocal(schema,value);
+  }
   void validateDocument(JsonNode doc,JsonNode value){
     new FrozenContractValidator(json,doc).validateLocal(doc,value);
   }
@@ -51,11 +61,15 @@ public final class FrozenContractValidator {
     if(value.isTextual()&&"date-time".equals(schema.path("format").asText()))try{OffsetDateTime.parse(value.textValue());}catch(Exception e){fail(path);}
     if(value.isTextual()&&"date".equals(schema.path("format").asText()))try{java.time.LocalDate.parse(value.textValue());}catch(java.time.format.DateTimeParseException e){fail(path);}
     if(value.isObject()&&schema.has("minProperties")&&value.size()<schema.get("minProperties").intValue())fail(path);
+    if(fragment && value.isObject() && schema.has("maxProperties") && value.size()>schema.get("maxProperties").intValue())fail(path);
     for(var dep:schema.path("dependentRequired").properties())if(value.has(dep.getKey()))
       for(var key:dep.getValue())if(!value.has(key.asText()))fail(path);
     if(value.isObject())validateObject(schema,value,path,base);if(value.isArray())validateArray(schema,value,path,base);
     if(schema.has("allOf"))for(JsonNode item:schema.get("allOf"))validateNode(item,value,path,base);
-    if(schema.has("if")&&isValid(schema.get("if"),value,path,base)&&schema.has("then"))validateNode(schema.get("then"),value,path,base);
+    if(schema.has("if")){
+      String branch=isValid(schema.get("if"),value,path,base)?"then":"else";
+      if(schema.has(branch) && (fragment || branch.equals("then")))validateNode(schema.get(branch),value,path,base);
+    }
     if(schema.has("anyOf")){boolean valid=false;for(JsonNode option:schema.get("anyOf"))valid|=isValid(option,value,path,base);if(!valid)fail(path);}
   }
   void validateLocal(JsonNode expandedSchema,JsonNode value){

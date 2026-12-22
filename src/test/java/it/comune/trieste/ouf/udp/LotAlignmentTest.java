@@ -56,6 +56,30 @@ class LotAlignmentTest {
     }
   }
 
+  @Test void exactCodelistScopeCertificateAndFreshBearer()throws Exception{
+    var auth=new RuntimeIntakeAuthorization("tenant-a","ingestion");
+    auth.onboardingWorkload="onboarding";
+    var security=org.springframework.security.core.context.SecurityContextHolder.getContext();
+    try{
+      for(var route:List.of(CodelistExchange.READ,CodelistExchange.PROBE_READ,CodelistExchange.CHECK_U)){
+        String caller=route==CodelistExchange.CHECK_U?"onboarding":"ingestion";
+        for(String scope:List.of(route.scope(),"ouf.invalid")){
+          var request=client(caller,scope);
+          var jwt=org.springframework.security.oauth2.jwt.Jwt.withTokenValue("fixture")
+              .header("alg","RS256").expiresAt(Instant.now().plusSeconds(120)).build();
+          security.setAuthentication(new UdpIamSecurityConfiguration.TrustedJwtToken(jwt,
+              (TrustedPrincipal)request.getUserPrincipal(),List.of()));
+          if(route.scope().equals(scope)){
+            auth.admitCodelist(request,route);
+            assertThat(auth.require(request,scope,"allowed",null)).isEqualTo("tenant-a");
+            request.removeAttribute("jakarta.servlet.request.X509Certificate");
+          }
+          assertThatThrownBy(()->auth.admitCodelist(request,route)).isInstanceOf(ResponseStatusException.class);
+        }
+      }
+    }finally{org.springframework.security.core.context.SecurityContextHolder.clearContext();}
+  }
+
   @Test void exactDecimalsPointAndTextComposition(){
     var amount=read("\"+0012,500\"");
     assertThat(LotValues.decimal("DECIMAL_COMMA_V1",amount)).isEqualTo(read("{\"decimal\":\"12.5\"}"));
