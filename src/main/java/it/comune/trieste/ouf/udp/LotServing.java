@@ -77,6 +77,13 @@ final class LotServing {
                        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)
                        String nextCursor){}
   private static final String CONTRACT="ouf.published-data.v1";
+  private static final int PAGE_BYTES=3*1024*1024;
+  static final String ROW_TOO_LARGE="PUBLISHED_DATA_ROW_TOO_LARGE";
+
+  private static int jsonBytes(Object value){
+    try{return JSON.writeValueAsBytes(value).length;}
+    catch(com.fasterxml.jackson.core.JsonProcessingException failure){throw new IllegalStateException(failure);}
+  }
 
   PublishedPage published(JsonNode selector,ServingAuthorizationContext auth){
     auth.require("urban.object.search");
@@ -101,9 +108,7 @@ final class LotServing {
       throw failure;
     }
     if(page.previousHash!=null && !page.previousHash.equals(receipt.visibleHash()))throw changed();
-    String next=page.more?page.encode(receipt.visibleHash(),page.items.getLast().id()):null;
-    return new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),receipt.count(),
-        page.columns.stream().map(Column::new).toList(),page.items,next);
+    return page.finish(receipt);
   }
 
   private static ResponseStatusException changed(){
@@ -113,6 +118,7 @@ final class LotServing {
   private final class PublishedRows {
     final SortedSet<String> columns=new TreeSet<>();
     final List<Item> items=new ArrayList<>();
+    final List<Integer> prefixBytes=new ArrayList<>();
     final int size;
     final String binding,tenant;
     UUID after;
@@ -122,7 +128,7 @@ final class LotServing {
 
     PublishedRows(JsonNode selector,ServingAuthorizationContext auth){
       tenant=auth.tenantId();
-      size=selector.path("pageSize").asInt(50);
+      size=Math.min(50,selector.path("pageSize").asInt(50));
       binding=hash(List.of(CONTRACT,tenant,auth.subject(),str(selector,"sourceId"),str(selector,"canonicalType"),
           str(selector,"publicationRef"),str(selector,"practiceRef")));
       if(selector.has("cursor")){
@@ -153,9 +159,32 @@ final class LotServing {
       columns.addAll(values.keySet());
       // PostgreSQL uuid order is unsigned, unlike UUID.compareTo.
       if(after!=null && id.toString().compareTo(after.toString())<=0)return;
-      if(items.size()==size){more=true;return;}
+      if(more || items.size()==size){more=true;return;}
       values.replaceAll((key,value)->scalar(value,visible));
-      items.add(new Item(id,values));
+      var item=new Item(id,values);
+      int bytes=(items.isEmpty()?0:prefixBytes.getLast()+1)+jsonBytes(item);
+      if(bytes>PAGE_BYTES){more=true;return;}
+      items.add(item);
+      prefixBytes.add(bytes);
+    }
+
+    PublishedPage finish(CsvReceipt receipt){
+      // Only the full scan knows the readable columns and count. The empty array
+      // already includes both brackets, so add just the items and their commas.
+      var headers=columns.stream().map(Column::new).toList();
+      while(!items.isEmpty()){
+        String next=more?encode(receipt.visibleHash(),items.getLast().id()):null;
+        var envelope=new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),
+            receipt.count(),headers,List.of(),next);
+        if(jsonBytes(envelope)+prefixBytes.getLast()<=PAGE_BYTES)
+          return new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),
+              receipt.count(),headers,items,next);
+        items.removeLast();
+        prefixBytes.removeLast();
+        more=true;
+      }
+      if(more)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,ROW_TOO_LARGE);
+      return new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),receipt.count(),headers,items,null);
     }
 
     JsonNode scalar(JsonNode value,String visible){

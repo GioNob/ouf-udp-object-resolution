@@ -61,8 +61,9 @@ class PublishedDataTest {
         List.of(new LotServing.Column("urn:p")),List.of(new LotServing.Item(UUID.randomUUID(),Map.of("urn:p",JSON.valueToTree(1)))),null);
     when(service.published(eq(body),any())).thenReturn(page).thenThrow(LotServing.invisible())
         .thenThrow(new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT))
+        .thenThrow(new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY))
         .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("private",new java.sql.SQLException("private","57P03")));
-    for(int status:List.of(200,404,409,503)){
+    for(int status:List.of(200,404,409,422,503)){
       var res=mvc.perform(post(PATH).contentType("application/json").content(body.toString()).with(r->{
         TestAuthorization.bind(r,"a","HUMAN",Set.of("urban.object.search"));return r;
       })).andReturn().getResponse();
@@ -71,20 +72,20 @@ class PublishedDataTest {
       if(status==200)assertThat(JSON.readTree(res.getContentAsByteArray())).isEqualTo(JSON.valueToTree(page));
       if(status==404)assertThat(res.getContentAsString()).contains("CSV_GENERATION_NOT_VISIBLE");
       if(status==409)assertThat(res.getContentAsString()).contains("PUBLISHED_DATA_CHANGED");
+      if(status==422)assertThat(res.getContentAsString()).contains("PUBLISHED_DATA_ROW_TOO_LARGE");
       if(status==503)assertThat(res.getHeader("Retry-After")).isEqualTo("5");
     }
   }
 
-  @Test @SuppressWarnings({"rawtypes","unchecked"})
-  void pagesReevaluateColumnsAndBindTheGeneration() throws Exception {
+  @SuppressWarnings({"rawtypes","unchecked"})
+  private static LotServing serving(List<Map<String,Object>> rows,java.sql.ResultSet rs) throws Exception {
     var db=mock(JdbcClient.class);
     var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
     when(db.sql(anyString())).thenReturn(sql);
-    var rs=mock(java.sql.ResultSet.class);
     when(rs.getString(1)).thenReturn("lot");
     when(rs.getLong(2)).thenReturn(1L);
     when(rs.getString(3)).thenReturn(hash("v"));
-    when(rs.getInt(4)).thenReturn(240);
+    when(rs.getInt(4)).thenReturn(rows.size());
     when(sql.query(any(RowMapper.class))).thenAnswer(call->{
       var mapped=mock(JdbcClient.MappedQuerySpec.class);
       Object generation=call.<RowMapper<?>>getArgument(0).mapRow(rs,0);
@@ -93,6 +94,76 @@ class PublishedDataTest {
     });
     var results=mock(JdbcClient.ResultQuerySpec.class);
     when(sql.query()).thenReturn(results);
+    when(results.listOfRows()).thenReturn(rows);
+    return new LotServing(db);
+  }
+
+  private static Map<String,Object> wideRow(int id,String text){
+    var body=JSON.createObjectNode();
+    var values=body.putObject("properties");
+    var access=body.putObject("columnAccess");
+    var inputs=access.putObject("inputs");
+    var labels=access.putObject("labels");
+    for(int i=0;i<30;i++){
+      String key="urn:p:"+i;
+      values.put(key,text);
+      inputs.putArray(key);
+      labels.put(key,"OPEN");
+    }
+    return Map.of("urban_object_id",new UUID(0,id),"current_revision_id",UUID.randomUUID(),
+        "canonical_type","urn:t","_policy_source","s","_policy_job","j","lot_body",body.toString());
+  }
+
+  private final ServingAuthorizationContext human=new ServingAuthorizationContext(
+      "HUMAN","a","t",Set.of("urban.object.search"),Set.of("OPEN"),"d","r");
+
+  @Test void widePagesRespectSerializedUtf8AndTraverseEveryRow() throws Exception {
+    var rows=new ArrayList<Map<String,Object>>();
+    for(int i=0;i<55;i++)rows.add(wideRow(i,"è漢\"\\\n".repeat(600)));
+    var lots=serving(rows,mock(java.sql.ResultSet.class));
+    var request=selector();
+    var ids=new ArrayList<UUID>();
+    do{
+      var page=lots.published(request,human);
+      assertThat(JSON.writeValueAsBytes(page).length).isLessThanOrEqualTo(3*1024*1024);
+      assertThat(page.count()).isEqualTo(rows.size());
+      assertThat(page.items()).isNotEmpty();
+      page.items().forEach(item->ids.add(item.id()));
+      assertThat(ids.size()).isLessThanOrEqualTo(rows.size());
+      if(ids.size()==rows.size())assertThat(page.nextCursor()).isNull();
+      else request.put("cursor",page.nextCursor());
+    }while(ids.size()<rows.size());
+    assertThat(ids).containsExactlyElementsOf(rows.stream().map(row->(UUID)row.get("urban_object_id")).toList());
+  }
+
+  @Test void exactLimitIncludesEnvelopeAndContinuation() throws Exception {
+    var request=selector().put("pageSize",1);
+    var row=new HashMap<>(wideRow(1,""));
+    var lots=serving(List.of(row,wideRow(2,"next")),mock(java.sql.ResultSet.class));
+    var body=(com.fasterxml.jackson.databind.node.ObjectNode)JSON.readTree((String)row.get("lot_body"));
+    var values=(com.fasterxml.jackson.databind.node.ObjectNode)body.get("properties");
+    int remaining=3*1024*1024-JSON.writeValueAsBytes(lots.published(request,human)).length;
+    values.put("urn:p:0","x".repeat(remaining));
+    row.put("lot_body",body.toString());
+    var exact=lots.published(request,human);
+    assertThat(JSON.writeValueAsBytes(exact).length).isEqualTo(3*1024*1024);
+    assertThat(exact.nextCursor()).isNotNull();
+    values.put("urn:p:0","x".repeat(remaining+1));
+    row.put("lot_body",body.toString());
+    assertThatThrownBy(()->lots.published(request,human)).hasMessageContaining("PUBLISHED_DATA_ROW_TOO_LARGE");
+  }
+
+  @Test void oversizedRowFailsAtItsOwnCursor() throws Exception {
+    var lots=serving(List.of(wideRow(1,"ok"),wideRow(2,"漢".repeat(36000))),mock(java.sql.ResultSet.class));
+    var request=selector();
+    var first=lots.published(request,human);
+    assertThat(first.items()).hasSize(1);
+    request.put("cursor",first.nextCursor());
+    assertThatThrownBy(()->lots.published(request,human)).hasMessageContaining("PUBLISHED_DATA_ROW_TOO_LARGE");
+  }
+
+  @Test void pagesReevaluateColumnsAndBindTheGeneration() throws Exception {
+    var rs=mock(java.sql.ResultSet.class);
     var rows=new ArrayList<Map<String,Object>>();
     for(int i=0;i<240;i++)rows.add(Map.of("urban_object_id",new UUID(i-120L,0),
         "current_revision_id",UUID.randomUUID(),"canonical_type","urn:t","_policy_source","s","_policy_job","j",
@@ -101,9 +172,8 @@ class PublishedDataTest {
            "columnAccess":{"inputs":{"a":[],"b":[],"c":[]},"labels":{"a":"OPEN","b":"RESTRICTED","c":"OPEN"}}}
           """));
     rows.sort(Comparator.comparing(row->row.get("urban_object_id").toString()));
-    when(results.listOfRows()).thenReturn(rows);
-    var lots=new LotServing(db);
-    var body=selector();
+    var lots=serving(rows,rs);
+    var body=selector().put("pageSize",100);
     var reader=new ServingAuthorizationContext("HUMAN","a","t",Set.of("urban.object.search"),Set.of("OPEN"),"d","r");
     var grant=new ServingAuthorizationContext("HUMAN","a","t",Set.of("urban.object.search","urban.geometry.read"),
         Set.of("OPEN","RESTRICTED"),"d","r");

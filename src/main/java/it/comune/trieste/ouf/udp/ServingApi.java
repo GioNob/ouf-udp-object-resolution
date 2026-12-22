@@ -106,6 +106,7 @@ public class ServingApi {
           case 403 -> forbidden();
           case 404 -> problem(404,"CSV_GENERATION_NOT_VISIBLE");
           case 409 -> problem(409,"PUBLISHED_DATA_CHANGED");
+          case 422 -> problem(422,LotServing.ROW_TOO_LARGE);
           default -> throw error;
         };
       }
