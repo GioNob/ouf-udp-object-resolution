@@ -249,6 +249,16 @@ class CodelistExchangeTest {
     try(var files=Files.list(directory)){assertEquals(0,files.count());}
   }
 
+  @Test void coverageMustAgreeWithFrozenCsv(@TempDir Path directory)throws Exception{
+    var v=vectors();
+    var candidate=v.at("/CHECK_U/request/body").deepCopy();
+    var cache=new CodelistIndexCache(directory.toString(),true);
+    CodelistArtifacts.Fetch fetch=(route,q,page)->v.get(route.name()).at("/response/body");
+    CodelistArtifacts.prepare(cache,candidate,fetch);
+    ((ObjectNode)candidate.at("/evidence/model/source/observed")).put("rowCount",1);
+    assertThrows(IllegalArgumentException.class,()->CodelistArtifacts.prepare(cache,candidate,fetch));
+  }
+
   @Test void checkFetchesAndIndependentlyResolves(@TempDir Path directory)throws Exception{
     var v=vectors();
     var candidate=v.at("/CHECK_U/request/body");

@@ -31,7 +31,13 @@ final class PublicationAccessFailure extends IllegalStateException {
     return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",true,null,read);
   }
   static PublicationAccessFailure codelist(int status,String after,Instant now){
-    if(status>=500 && status<600)return deferred(retryAfter(after,now));
+    if(status==408 || status==429 || status>=500 && status<600){
+      try{
+        return deferred(retryAfter(after,now));
+      }catch(PublicationAccessFailure unusable){
+        return deferred(null);
+      }
+    }
     return status(status,after,now);
   }
   static PublicationAccessFailure status(int status,String retryAfter,Instant now){

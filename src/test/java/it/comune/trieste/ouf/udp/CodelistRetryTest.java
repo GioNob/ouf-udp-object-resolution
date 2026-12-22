@@ -15,6 +15,23 @@ class CodelistRetryTest {
   private CodelistRetry paused(){
     return last().failed(start,index,PublicationAccessFailure.network());
   }
+  @Test void unusableDelayKeepsTransientResponsesRetryable(){
+    var running=new CodelistRetry(READY,1,start,0,0,0,start,index).reserve(start);
+    for(int status:new int[]{408,429,500,503,599}){
+      for(var values:java.util.List.of(java.util.List.<String>of(),java.util.List.of("0"),
+          java.util.List.of("Wed, 02 Dec 2026 00:00:00 GMT"),java.util.List.of("bad"),
+          java.util.List.of("1","2"),java.util.List.of("999999999999999999"))){
+        var headers=java.net.http.HttpHeaders.of(java.util.Map.of("Retry-After",values),(k,v)->true);
+        var failure=assertThrows(RuntimeException.class,()->
+            CodelistExchange.CHECK_U.receive(null,status,headers,new byte[0],start));
+        var retry=running.failed(start,index,failure);
+        assertEquals(READY,retry.state(),status+" "+values);
+        assertFalse(retry.due().isBefore(start.plusSeconds(5)));
+        assertFalse(retry.due().isAfter(start.plusSeconds(6)));
+      }
+    }
+  }
+
   @Test void exhaustionStopsOrdinaryWork(){
     var p=paused();
     assertEquals(PROBE,p.state());

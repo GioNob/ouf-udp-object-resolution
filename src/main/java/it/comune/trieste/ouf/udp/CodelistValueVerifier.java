@@ -159,7 +159,7 @@ final class CodelistValueVerifier {
   }
 
   // Re-evaluate the evidence, including frequencies and conflicting observations of one code.
-  void coverage(JsonNode receipt,JsonNode evidence){
+  long coverage(JsonNode receipt,JsonNode evidence){
     var resolutions=new HashMap<JsonNode,Set<String>>();
     var ambiguous=new HashSet<JsonNode>();
     var tuples=new HashSet<JsonNode>();
@@ -191,6 +191,7 @@ final class CodelistValueVerifier {
         && missing==receipt.at("/rows/missing").longValue() && ambiguousRows==receipt.at("/rows/ambiguous").longValue()
         && resolutions.size()==receipt.at("/distinct/total").longValue() && distinct==receipt.at("/distinct/matched").longValue()
         && ambiguous.size()==receipt.at("/distinct/ambiguous").longValue());
+    return rows;
   }
 
   void verify(JsonNode input,JsonNode proof,JsonNode canonical){

@@ -52,14 +52,14 @@ enum CodelistExchange {
 
   JsonNode receive(JsonNode request,int status,HttpHeaders headers,byte[] bytes,Instant now){
     var delays=headers.allValues("Retry-After");
-    check(delays.isEmpty() || delays.size()==1 && delays.getFirst().matches("[1-9][0-9]*"));
-    String delay=delays.isEmpty()?null:delays.getFirst();
+    String delay=delays.size()==1 && delays.getFirst().matches("[1-9][0-9]*")?delays.getFirst():null;
+    if(status!=200 && status!=202)throw PublicationAccessFailure.codelist(status,delay,now);
+    check(delays.isEmpty() || delay!=null);
     if(status==202){
       check(route().path("pending").asBoolean() && delay!=null && bytes.length==0 &&
           headers.allValues("Cache-Control").equals(List.of("no-store")));
       throw PublicationAccessFailure.deferred(PublicationAccessFailure.retryAfter(delay,now));
     }
-    if(status!=200)throw PublicationAccessFailure.codelist(status,delay,now);
     check(bytes.length<=limit(true) && headers.allValues("Content-Type").equals(List.of("application/json"))
         && headers.allValues("Cache-Control").equals(List.of("no-store")) && delay==null);
     var result=decode(bytes);
