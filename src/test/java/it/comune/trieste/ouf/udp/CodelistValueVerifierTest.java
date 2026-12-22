@@ -28,8 +28,7 @@ class CodelistValueVerifierTest {
     assertTrue(proof.has("extensions"));
   }
 
-  @Test void installedPartialRuleRequiresCompleteLocalArtifacts(@org.junit.jupiter.api.io.TempDir Path dir)throws Exception{
-    var v=vector("10-");
+  static ObjectNode installed(JsonNode v,Path dir)throws Exception{
     var published=v.get("published");
     var receipt=v.get("receipt");
     var b=JSON.createObjectNode().put("generation",str(receipt,"generation"));
@@ -49,6 +48,12 @@ class CodelistValueVerifierTest {
     b.putArray("valueMaps").add(v.get("descriptor"));
     for(String name:List.of("receipt","evidence","index"))
       Files.writeString(dir.resolve(hash(v.get(name)).substring(7)+".json"),v.get(name).toString());
+    return b;
+  }
+
+  @Test void installedPartialRuleRequiresCompleteLocalArtifacts(@org.junit.jupiter.api.io.TempDir Path dir)throws Exception{
+    var v=vector("10-");
+    var b=installed(v,dir);
     var cache=new CodelistIndexCache(dir.toString(),true);
     assertEquals(1,cache.readers(b).size());
     var contract=new LotContract(new FrozenContractValidator(JSON));

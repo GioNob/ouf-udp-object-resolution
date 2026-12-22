@@ -114,7 +114,7 @@ final class CodelistIndexCache {
     return true;
   }
 
-  private String key(JsonNode b,JsonNode leaf,JsonNode descriptor){
+  static String key(JsonNode b,JsonNode leaf,JsonNode descriptor){
     return hash(List.of(b.get("scope"),b.get("model"),b.get("source"),b.path("generation"),leaf,descriptor));
   }
 
@@ -127,6 +127,8 @@ final class CodelistIndexCache {
     compiled.put(key,result);
     return result;
   }
+
+  CodelistValueVerifier cached(String key){return compiled.get(key);}
 
   CodelistValueVerifier verify(JsonNode b,JsonNode leaf,JsonNode descriptor,java.util.function.Function<String,JsonNode> get){
     var published=leaf.get("codelist");

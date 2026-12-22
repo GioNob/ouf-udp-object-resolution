@@ -17,6 +17,7 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class GovernedServingService {
   @org.springframework.beans.factory.annotation.Autowired(required=false) private LotServing lots;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) ConceptLabels concepts;
   private final JdbcClient db;private final ObjectMapper json;private final AcquisitionEvidenceService acquisition;public GovernedServingService(JdbcClient db,ObjectMapper json,AcquisitionEvidenceService acquisition){this.db=db;this.json=json;this.acquisition=acquisition;}
 
   @Transactional public Map<String,Object> current(UUID id,ServingAuthorizationContext auth){auth.require("urban.object.read");
@@ -119,7 +120,33 @@ public class GovernedServingService {
     Integer pollAfter=publicationRef==null&&empty&&!redacted?acquisition.pollAfterSeconds(type,null,auth):null;
     // A visible result proves the reference through its current publication support.
     String verifiedPublicationRef=items.isEmpty()?null:publicationRef;
-    return new SearchPage(items,nextCursor,redacted,SearchOutcome.forPage(nextCursor!=null,redacted,pollAfter,empty),pollAfter,verifiedPublicationRef);
+    var page=new SearchPage(items,nextCursor,redacted,SearchOutcome.forPage(nextCursor!=null,redacted,pollAfter,empty),pollAfter,verifiedPublicationRef);
+    return concepts==null?page:bounded(page);
+  }
+
+  private static final int PAGE_BYTES=3*1024*1024;
+
+  private int bytes(Object value){
+    try{return json.writeValueAsBytes(value).length;}
+    catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException(e);}
+  }
+
+  private SearchPage bounded(SearchPage page){
+    var items=page.items();
+    long total=0;
+    int fits=0;
+    for(int i=0;i<items.size();i++){
+      total+=bytes(items.get(i))+(i==0?0:1);
+      if(total>PAGE_BYTES)break;
+      if(i==items.size()-1 && bytes(page)<=PAGE_BYTES)return page;
+      String cursor=encode(items.get(i).get("urbanObjectId").toString());
+      var envelope=new SearchPage(List.of(),cursor,false,SearchOutcome.PARTIAL,null,page.publicationRef());
+      if(total+bytes(envelope)<=PAGE_BYTES)fits=i+1;
+    }
+    // A redacted page cannot issue a continuation cursor.
+    if(fits==0 || page.partial())throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,"UDP_PAGE_TOO_LARGE");
+    return new SearchPage(items.subList(0,fits),encode(items.get(fits-1).get("urbanObjectId").toString()),
+        false,SearchOutcome.PARTIAL,null,page.publicationRef());
   }
   @Transactional public Page<Map<String,Object>> relationships(UUID id,int requested,String cursor,ServingAuthorizationContext auth){return relationships(id,requested,cursor,"OUTBOUND",auth);}
   @Transactional public Page<Map<String,Object>> relationships(UUID id,int requested,String cursor,String direction,ServingAuthorizationContext auth){
@@ -149,10 +176,16 @@ public class GovernedServingService {
     }
     out.add(item);}return out;}
   private Map<String,Object> object(UUID id,ServingAuthorizationContext auth){return db.sql("select urban_object_id,canonical_type,status,current_revision_id,revision,redirect_to,(status='RETIRED' and exists(select 1 from ouf_udp.api_source_object a where a.urban_object_id=o.urban_object_id and a.state='RETIRED')) api_retired from ouf_udp.urban_object_record o where urban_object_id=:i and tenant_id=:t").param("i",id).param("t",auth.tenantId()).query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_VISIBLE"));}
-  private void properties(Map<String,Object> projection,UUID objectId,UUID revision,String capability,ServingAuthorizationContext auth){var readTime=PropertyEvidence.now(db);Map<String,Object> out=new LinkedHashMap<>();Map<String,Object> datatypes=new LinkedHashMap<>();List<Map<String,Object>> rows=db.sql("select p.property_iri,p.datatype,(r.authority_state->p.property_iri->>'containsGeometry')::boolean contains_geometry,p.value_json::text value,p.access_label,p.reconciliation_evidence::text reconciliation_evidence,r.authority_state->p.property_iri->>'status' reconciliation_status,(coalesce((h.payload_json#>>'{sourceIdentity,validFrom}')::timestamptz,'-infinity')<=transaction_timestamp() and coalesce((h.payload_json#>>'{sourceIdentity,validTo}')::timestamptz,'infinity')>transaction_timestamp()) geometry_current_valid,c.source_id as _policy_source,h.ingestion_run_id as _policy_job from ouf_udp.property_value p join ouf_udp.object_revision r on r.revision_id=p.revision_id join ouf_udp.property_contribution_record c on c.contribution_id=p.contribution_id join ouf_udp.handoff_intake h on h.handoff_id=c.handoff_id where p.revision_id=:r order by p.property_iri").param("r",revision).query().listOfRows();for(var row:rows){if((!"urban.object.history.read".equals(capability)&&("NO_VALID_CONTRIBUTION".equals(row.get("reconciliation_status"))||!LinkedPropertyAccess.validAt(row.get("reconciliation_evidence"),readTime)))||!LinkedPropertyAccess.permits(row.get("reconciliation_evidence"),objectId,revision,String.valueOf(row.get("property_iri")),capability,auth))continue;String label=row.get("access_label") instanceof String value?value:null;if(auth.permits(capability,"object",objectId,label,dataScope(row,Map.of("propertyIri",String.valueOf(row.get("property_iri")),"revisionRef",revision.toString())))){Object value=readAny(String.valueOf(row.get("value")));boolean geometry=CanonicalValueType.GEO.equals(row.get("datatype")) || (row.get("contains_geometry") instanceof Boolean typed
-        ?typed:value instanceof Map<?,?> envelope&&envelope.containsKey("crs")&&envelope.containsKey("geoJson"));if(geometry&&"urban.object.read".equals(capability)&&Boolean.FALSE.equals(row.get("geometry_current_valid")))continue;if(geometry&&(!LinkedPropertyAccess.permits(row.get("reconciliation_evidence"),objectId,revision,String.valueOf(row.get("property_iri")),"urban.geometry.read",auth)||!auth.permits("urban.geometry.read","object",objectId,label,dataScope(row,Map.of("projection","geometry","propertyIri",String.valueOf(row.get("property_iri")),"revisionRef",revision.toString()))))){audit(auth,"urban.geometry.read","object://"+objectId+"/property/"+row.get("property_iri"),label,"REDACTED");continue;}String iri=String.valueOf(row.get("property_iri"));out.put(iri,value);datatypes.put(iri,row.get("datatype"));}else audit(auth,capability,"object://"+objectId+"/property/"+row.get("property_iri"),label,"REDACTED");}
+  private void properties(Map<String,Object> projection,UUID objectId,UUID revision,String capability,ServingAuthorizationContext auth){var readTime=PropertyEvidence.now(db);Map<String,Object> out=new LinkedHashMap<>();Map<String,Object> datatypes=new LinkedHashMap<>();
+    var labels=new LinkedHashMap<String,Object>();
+    List<Map<String,Object>> rows=db.sql("select p.property_iri,p.datatype,case when jsonb_exists(h.payload_json->'codeResolutions',p.property_iri) then c.legacy_provenance_json#>>'{contractRefs,bundleRef}' end as bundle_ref,(r.authority_state->p.property_iri->>'containsGeometry')::boolean contains_geometry,p.value_json::text value,p.access_label,p.reconciliation_evidence::text reconciliation_evidence,r.authority_state->p.property_iri->>'status' reconciliation_status,(coalesce((h.payload_json#>>'{sourceIdentity,validFrom}')::timestamptz,'-infinity')<=transaction_timestamp() and coalesce((h.payload_json#>>'{sourceIdentity,validTo}')::timestamptz,'infinity')>transaction_timestamp()) geometry_current_valid,c.source_id as _policy_source,h.ingestion_run_id as _policy_job from ouf_udp.property_value p join ouf_udp.object_revision r on r.revision_id=p.revision_id join ouf_udp.property_contribution_record c on c.contribution_id=p.contribution_id join ouf_udp.handoff_intake h on h.handoff_id=c.handoff_id where p.revision_id=:r order by p.property_iri").param("r",revision).query().listOfRows();for(var row:rows){if((!"urban.object.history.read".equals(capability)&&("NO_VALID_CONTRIBUTION".equals(row.get("reconciliation_status"))||!LinkedPropertyAccess.validAt(row.get("reconciliation_evidence"),readTime)))||!LinkedPropertyAccess.permits(row.get("reconciliation_evidence"),objectId,revision,String.valueOf(row.get("property_iri")),capability,auth))continue;String label=row.get("access_label") instanceof String value?value:null;if(auth.permits(capability,"object",objectId,label,dataScope(row,Map.of("propertyIri",String.valueOf(row.get("property_iri")),"revisionRef",revision.toString())))){Object value=readAny(String.valueOf(row.get("value")));boolean geometry=CanonicalValueType.GEO.equals(row.get("datatype")) || (row.get("contains_geometry") instanceof Boolean typed
+        ?typed:value instanceof Map<?,?> envelope&&envelope.containsKey("crs")&&envelope.containsKey("geoJson"));if(geometry&&"urban.object.read".equals(capability)&&Boolean.FALSE.equals(row.get("geometry_current_valid")))continue;if(geometry&&(!LinkedPropertyAccess.permits(row.get("reconciliation_evidence"),objectId,revision,String.valueOf(row.get("property_iri")),"urban.geometry.read",auth)||!auth.permits("urban.geometry.read","object",objectId,label,dataScope(row,Map.of("projection","geometry","propertyIri",String.valueOf(row.get("property_iri")),"revisionRef",revision.toString()))))){audit(auth,"urban.geometry.read","object://"+objectId+"/property/"+row.get("property_iri"),label,"REDACTED");continue;}String iri=String.valueOf(row.get("property_iri"));out.put(iri,value);datatypes.put(iri,row.get("datatype"));
+      if(concepts!=null && !"urban.object.history.read".equals(capability))
+        concepts.add(labels,row,auth.tenantId(),"record",iri,value);
+    }else audit(auth,capability,"object://"+objectId+"/property/"+row.get("property_iri"),label,"REDACTED");}
     projection.put("properties",out);
     projection.put("propertyDatatypes",datatypes);
+    if(!labels.isEmpty())projection.put("conceptLabels",labels);
   }
   private void geometry(UUID id,Map<String,Object> out,ServingAuthorizationContext auth){
     var rows=db.sql("select g.geometry_revision_id,g.geometry_role,g.valid_from,g.valid_to,ST_AsGeoJSON(g.geometry) geojson,ST_AsGeoJSON(coalesce(g.canonical_geometry,g.geometry),15,0) canonical_geojson,g.canonical_srid,g.source_crs,g.evidence_json::text transformation,g.access_label,h.source_id as _policy_source,h.ingestion_run_id as _policy_job from ouf_udp.urban_geometry_role_current c join ouf_udp.urban_geometry g on g.geometry_revision_id=c.geometry_revision_id join ouf_udp.handoff_intake h on h.handoff_id=g.handoff_id where c.urban_object_id=:u and (g.valid_from is null or g.valid_from<=transaction_timestamp()) and (g.valid_to is null or g.valid_to>transaction_timestamp()) order by g.geometry_role").param("u",id).query().listOfRows();

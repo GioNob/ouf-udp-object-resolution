@@ -9,6 +9,7 @@ import java.util.*;
 final class CodelistValueVerifier {
   private record Entry(String notation, JsonNode concept){}
   private final Map<String,List<Entry>> entries=new HashMap<>();
+  private final Map<String,JsonNode> concepts;
   private final JsonNode rule, match, normalization;
   private final String digest;
   private final boolean exchange;
@@ -59,7 +60,7 @@ final class CodelistValueVerifier {
         && data.path("conceptCount").asLong()==data.path("concepts").size());
     interval(rule.get("validity"));
     if(rule.at("/validity/date").isTextual())LocalDate.parse(rule.at("/validity/date").asText());
-    var concepts=index(data.get("concepts"),"iri");
+    concepts=index(data.get("concepts"),"iri");
     for(var concept:concepts.values())interval(concept.get("validity"));
     if("LOCAL_MAP".equals(str(match,"criterion"))){
       check(local!=null && hash(local).equals(str(match,"localMapHash")));
@@ -67,6 +68,25 @@ final class CodelistValueVerifier {
       str(local,"authority");
       for(var e:local.get("entries"))add(str(e,"code"),concepts.get(str(e,"concept")));
     }else for(var concept:concepts.values())for(var code:concept.get("notations"))add(code.asText(),concept);
+  }
+
+  Map<String,String> preferred(String iri){
+    var concept=concepts.get(iri);
+    if(concept==null)return null;
+    return preferred(concept,match.path("language").asText(""));
+  }
+
+  static Map<String,String> preferred(JsonNode concept,String language){
+    JsonNode best=null;
+    int rank=0;
+    for(var label:concept.path("labels")){
+      if(!"PREF".equals(label.path("kind").asText()))continue;
+      String tag=str(label,"language");
+      int priority="it".equalsIgnoreCase(tag)?4:tag.regionMatches(true,0,"it-",0,3)?3:
+          language.equalsIgnoreCase(tag)?2:language.isEmpty()?1:0;
+      if(priority>rank){best=label;rank=priority;}
+    }
+    return best==null?null:Map.of("text",str(best,"text"),"language",str(best,"language"));
   }
 
   private void add(String notation,JsonNode concept){
