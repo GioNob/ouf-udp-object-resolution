@@ -6,6 +6,7 @@ import java.util.Set;
 
 /** Safe classification of read-only owner transport failures, without response bodies or credentials. */
 final class PublicationAccessFailure extends IllegalStateException {
+  private static final Instant POSTGRES_END=Instant.parse("+294277-01-01T00:00:00Z");
   private final boolean retryable;
   private final Instant retryNotBefore;
   final CodelistRetry.Cause failedRead;
@@ -31,12 +32,11 @@ final class PublicationAccessFailure extends IllegalStateException {
     return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",true,null,read);
   }
   static PublicationAccessFailure codelist(int status,String after,Instant now){
-    if(status==408 || status==429 || status>=500 && status<600){
-      try{
-        return deferred(retryAfter(after,now));
-      }catch(PublicationAccessFailure unusable){
-        return deferred(null);
-      }
+    if(status==202 || status==408 || status==429 || status>=500 && status<600){
+      // Only positive delta seconds, representable in the durable PostgreSQL due timestamp.
+      if(after==null || !after.matches("[1-9][0-9]{0,12}"))return deferred(null);
+      var due=now.plusSeconds(Long.parseLong(after));
+      return deferred(due.isBefore(POSTGRES_END)?due:null);
     }
     return status(status,after,now);
   }

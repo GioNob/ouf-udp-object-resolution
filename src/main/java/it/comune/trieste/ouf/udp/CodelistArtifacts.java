@@ -111,12 +111,10 @@ final class CodelistArtifacts {
         checked.put(local,map);
       }
       var reader=cache.verify(b,leaf,descriptor,checked::get);
-      long rows=reader.coverage(receipt,evidence);
+      var coverage=reader.coverage(receipt,evidence);
       var source=candidate.at("/evidence/model/source");
-      if("CSV".equals(source.path("mode").asText())){
-        var count=source.at("/observed/rowCount");
-        check(count.isIntegralNumber() && count.canConvertToLong() && rows==count.longValue());
-      }
+      if("CSV".equals(source.path("mode").asText()))
+        coverage.verifyCsv(source.path("observed"),str(rule,"field"));
       checked.forEach(cache::install);
       checked.keySet().forEach(fetch::installed);
     }

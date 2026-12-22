@@ -93,6 +93,17 @@ final class CodelistIndexCache {
     same(receipt,planned,"evidenceRef");
   }
 
+  // INSTALL replays the candidate without a fetcher. A compiled reader is not a CSV attestation.
+  void verifyCachedCsv(JsonNode bundle,JsonNode observed){
+    var readers=readers(bundle);
+    for(var leaf:bundle.get("include"))if(controlled(leaf)){
+      var field=str(leaf,"field");
+      var receipt=artifact(str(leaf.at("/codelist/verification"),"receiptHash"));
+      var evidence=artifact(str(receipt,"evidenceHash"));
+      readers.get(field).coverage(receipt,evidence).verifyCsv(observed,field);
+    }
+  }
+
   boolean compiled(JsonNode b){
     var maps=index(b.get("valueMaps"),"valueMapRef");
     for(var leaf:b.path("include"))if(controlled(leaf)){

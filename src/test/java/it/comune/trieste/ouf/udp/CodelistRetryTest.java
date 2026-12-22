@@ -17,19 +17,39 @@ class CodelistRetryTest {
   }
   @Test void unusableDelayKeepsTransientResponsesRetryable(){
     var running=new CodelistRetry(READY,1,start,0,0,0,start,index).reserve(start);
-    for(int status:new int[]{408,429,500,503,599}){
+    for(int status:new int[]{202,408,429,500,503,599}){
       for(var values:java.util.List.of(java.util.List.<String>of(),java.util.List.of("0"),
           java.util.List.of("Wed, 02 Dec 2026 00:00:00 GMT"),java.util.List.of("bad"),
-          java.util.List.of("1","2"),java.util.List.of("999999999999999999"))){
-        var headers=java.net.http.HttpHeaders.of(java.util.Map.of("Retry-After",values),(k,v)->true);
+          java.util.List.of("1","2"),java.util.List.of("999999999999999999"),java.util.List.of("32000000000000000"),
+          java.util.List.of("9999999999999"))){
+        var headers=java.net.http.HttpHeaders.of(java.util.Map.of("Retry-After",values,
+            "Cache-Control",java.util.List.of("no-store")),(k,v)->true);
         var failure=assertThrows(RuntimeException.class,()->
-            CodelistExchange.CHECK_U.receive(null,status,headers,new byte[0],start));
+            CodelistExchange.RECHECK.receive(null,status,headers,new byte[0],start));
         var retry=running.failed(start,index,failure);
         assertEquals(READY,retry.state(),status+" "+values);
         assertFalse(retry.due().isBefore(start.plusSeconds(5)));
         assertFalse(retry.due().isAfter(start.plusSeconds(6)));
+        assertSame(retry,retry.reserve(retry.due().minusMillis(1)));
+        assertEquals(RUNNING,retry.reserve(retry.due()).state());
+        var probe=paused();
+        assertEquals(PROBE,probe.reserve(probe.due()).failed(probe.due(),index,failure).state());
       }
     }
+  }
+
+  @Test void ownerRefusalsAndProtocolDriftRemainDefinitive(){
+    var headers=java.net.http.HttpHeaders.of(java.util.Map.of("Cache-Control",java.util.List.of("no-store"),
+        "Retry-After",java.util.List.of("0")),(k,v)->true);
+    for(int status:new int[]{400,401,403,404,409,410,413,415,422}){
+      var refusal=assertThrows(PublicationAccessFailure.class,()->
+          CodelistExchange.RECHECK.receive(null,status,headers,new byte[0],start));
+      assertFalse(temporary(refusal));
+    }
+    assertThrows(IllegalArgumentException.class,()->
+        CodelistExchange.RECHECK.receive(null,202,headers,new byte[]{1},start));
+    assertThrows(IllegalArgumentException.class,()->
+        CodelistExchange.PROBE_RECHECK.receive(null,202,headers,new byte[0],start));
   }
 
   @Test void exhaustionStopsOrdinaryWork(){

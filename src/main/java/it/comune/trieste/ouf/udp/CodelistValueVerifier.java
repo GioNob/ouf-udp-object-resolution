@@ -158,8 +158,20 @@ final class CodelistValueVerifier {
     return false;
   }
 
+  record Coverage(long rows,long missing,long originals){
+    void verifyCsv(JsonNode observed,String field){
+      var column=observed.path("columns").path(field);
+      count(observed.path("rowCount"),rows);
+      count(column.path("nullCount"),missing);
+      count(column.path("distinctCount"),originals);
+    }
+    private static void count(JsonNode declared,long actual){
+      check(declared.isIntegralNumber() && declared.canConvertToLong() && declared.longValue()==actual);
+    }
+  }
+
   // Re-evaluate the evidence, including frequencies and conflicting observations of one code.
-  long coverage(JsonNode receipt,JsonNode evidence){
+  Coverage coverage(JsonNode receipt,JsonNode evidence){
     var resolutions=new HashMap<JsonNode,Set<String>>();
     var ambiguous=new HashSet<JsonNode>();
     var tuples=new HashSet<JsonNode>();
@@ -191,7 +203,8 @@ final class CodelistValueVerifier {
         && missing==receipt.at("/rows/missing").longValue() && ambiguousRows==receipt.at("/rows/ambiguous").longValue()
         && resolutions.size()==receipt.at("/distinct/total").longValue() && distinct==receipt.at("/distinct/matched").longValue()
         && ambiguous.size()==receipt.at("/distinct/ambiguous").longValue());
-    return rows;
+    // CSV counts original values, even when multiple spellings resolve to the same notation.
+    return new Coverage(rows,missing,resolutions.size());
   }
 
   void verify(JsonNode input,JsonNode proof,JsonNode canonical){

@@ -57,6 +57,36 @@ class CodelistExchangeTest {
     assertEquals("probe",owner.codelistCredential(PROBE_RECHECK));
   }
 
+  @Test void transportUncertaintyAndBrokenQuotaDoNotCloseRecheck(@TempDir Path directory)throws Exception{
+    var owner=new PublishedRuntimeConfiguration(JSON,"https://gateway.invalid","unused",
+        "tenant",new ReferenceBatchSettings(262144,100,100,2097152,1,1,1));
+    owner.csvTokens=directory.toString();
+    Files.writeString(directory.resolve(RECHECK.scope()),"command");
+    var client=mock(java.net.http.HttpClient.class);
+    org.springframework.test.util.ReflectionTestUtils.setField(owner,"http",client);
+    java.net.http.HttpResponse<byte[]> response=mock(java.net.http.HttpResponse.class);
+    var session=mock(javax.net.ssl.SSLSession.class);
+    when(session.getLocalCertificates()).thenReturn(new java.security.cert.Certificate[]{
+        mock(java.security.cert.X509Certificate.class)});
+    when(response.sslSession()).thenReturn(Optional.of(session));
+    when(response.statusCode()).thenReturn(202);
+    when(response.body()).thenReturn(new byte[0]);
+    when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Cache-Control",List.of("no-store"),
+        "Retry-After",List.of("15"),"X-RateLimit-Reset",List.of("bad")),(k,v)->true));
+    doReturn(java.util.concurrent.CompletableFuture.completedFuture(response),
+        java.util.concurrent.CompletableFuture.failedFuture(new IllegalStateException()))
+        .when(client).sendAsync(any(),any());
+    var q=vectors().at("/RECHECK/request/body");
+    var clock=new java.util.concurrent.atomic.AtomicReference<>(Instant.EPOCH);
+    try(var window=GatewayReadPacing.recovery(clock::get,()->{})){
+      var wait=assertThrows(PublicationAccessFailure.class,()->owner.codelist(RECHECK,q));
+      clock.set(Instant.ofEpochSecond(30));
+      var unknown=assertThrows(PublicationAccessFailure.class,()->owner.codelist(RECHECK,q));
+      assertAll(()->assertEquals(Instant.ofEpochSecond(15),wait.retryNotBefore()),
+          ()->assertTrue(CodelistRetry.temporary(wait)),()->assertTrue(CodelistRetry.temporary(unknown)));
+    }
+  }
+
   @Test void waitAndPressureSurviveProbeAndRestart()throws Exception{
     var vectors=vectors();
     var q=vectors.at("/RECHECK/request/body");
@@ -65,7 +95,7 @@ class CodelistExchangeTest {
     assertEquals(Instant.ofEpochSecond(15),pending.retryNotBefore());
     ObjectNode malformed=wait.deepCopy();
     ((ObjectNode)malformed.get("headers")).remove("Retry-After");
-    assertThrows(IllegalArgumentException.class,()->receive(RECHECK,q,malformed));
+    assertNull(assertThrows(PublicationAccessFailure.class,()->receive(RECHECK,q,malformed)).retryNotBefore());
     var cause=new CodelistRetry.Cause(hash(q),"RECHECK");
     var now=Instant.EPOCH;
     var last=new CodelistRetry(CodelistRetry.State.RUNNING,1,now,128,128,0,now.plusSeconds(120),cause);
@@ -255,8 +285,44 @@ class CodelistExchangeTest {
     var cache=new CodelistIndexCache(directory.toString(),true);
     CodelistArtifacts.Fetch fetch=(route,q,page)->v.get(route.name()).at("/response/body");
     CodelistArtifacts.prepare(cache,candidate,fetch);
+    cache.verifyCachedCsv(candidate.get("mapping"),candidate.at("/evidence/model/source/observed"));
     ((ObjectNode)candidate.at("/evidence/model/source/observed")).put("rowCount",1);
     assertThrows(IllegalArgumentException.class,()->CodelistArtifacts.prepare(cache,candidate,fetch));
+    assertThrows(IllegalArgumentException.class,()->cache.verifyCachedCsv(candidate.get("mapping"),
+        candidate.at("/evidence/model/source/observed")));
+  }
+
+  @Test void frozenColumnCountsOriginalsBeforeNormalization(@TempDir Path directory)throws Exception{
+    var v=vectors();
+    var candidate=v.at("/CHECK_U/request/body");
+    var cache=new CodelistIndexCache(directory.toString(),true);
+    CodelistArtifacts.Fetch fetch=(route,q,page)->v.get(route.name()).at("/response/body");
+    var receipt=(ObjectNode)v.at("/ARTIFACT_U_receipt/response/body");
+    var evidence=(ObjectNode)v.at("/ARTIFACT_U_evidence/response/body");
+    var observations=(com.fasterxml.jackson.databind.node.ArrayNode)evidence.at("/content/observations");
+    var stats=(ObjectNode)candidate.at("/evidence/model/source/observed/columns/titolo");
+    Runnable prepare=()->{
+      evidence.put("digest",hash(evidence.get("content")));
+      ((ObjectNode)receipt.get("content")).put("evidenceHash",str(evidence,"digest"));
+      receipt.put("digest",hash(receipt.get("content")));
+      ((ObjectNode)candidate.at("/mapping/include/1/codelist/verification")).put("receiptHash",str(receipt,"digest"));
+      CodelistArtifacts.prepare(cache,candidate,fetch);
+    };
+    ((ObjectNode)observations.get(1)).put("original"," x-a ");
+    prepare.run(); // Two originals, one normalized notation.
+    observations.remove(1);
+    ((ObjectNode)observations.get(0)).put("frequency",2);
+    ((ObjectNode)receipt.at("/content/distinct")).put("matched",1).put("total",1);
+    assertAll(
+        ()->assertFalse(CodelistRetry.temporary(assertThrows(IllegalArgumentException.class,prepare::run))),
+        ()->{
+          stats.put("distinctCount",1).put("nullCount",1);
+          assertThrows(IllegalArgumentException.class,prepare::run);
+        },
+        ()->{
+          stats.put("distinctCount",1).put("nullCount",0);
+          prepare.run(); // sigla still has two distinct values.
+        });
   }
 
   @Test void checkFetchesAndIndependentlyResolves(@TempDir Path directory)throws Exception{

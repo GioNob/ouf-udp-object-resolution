@@ -292,6 +292,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     if(CodelistValueVerifier.present(b)){
       if(fetch!=null)CodelistArtifacts.prepare(contract.codes,candidate,fetch);
       contract.binding(b,pins);
+      if(fetch==null && contract.codes.enabled && "CSV".equals(b.at("/source/mode").asText()))
+        contract.codes.verifyCachedCsv(b,model.at("/source/observed"));
       for(var leaf:leaves.values())if(CodelistValueVerifier.controlled(leaf))
         contract.codes.evidence(leaf.get("codelist"));
     }

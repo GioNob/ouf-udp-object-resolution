@@ -466,7 +466,8 @@ public class PublishedRuntimeConfiguration {
         }
         throw PublicationAccessFailure.invalid();
       }
-      if(cause instanceof java.io.IOException)throw PublicationAccessFailure.network();
+      // No owner verdict. Codelist reads and the exact durable RECHECK can be repeated.
+      if(codes!=null || cause instanceof java.io.IOException)throw PublicationAccessFailure.network();
       throw PublicationAccessFailure.invalid();
     }
     if(csv || Boolean.TRUE.equals(lotTransport.get())){
@@ -476,7 +477,10 @@ public class PublishedRuntimeConfiguration {
     }
     var now=GatewayReadPacing.now();
     if(codes!=null){
-      pacing.observe(route,response.headers(),now,null);
+      try{pacing.observe(route,response.headers(),now,null);}
+      catch(PublicationAccessFailure malformedQuota){
+        // Optional gateway counters cannot override the owner's status or Retry-After.
+      }
       return response;
     }
     String retryAfter=response.headers().firstValue("Retry-After").orElse(null);
