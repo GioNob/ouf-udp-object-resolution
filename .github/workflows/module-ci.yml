@@ -81,7 +81,7 @@ jobs:
       - name: Verify Onboarding codelist exchange before running its code
         working-directory: contracts/ouf.codelist-exchange.v1
         run: |
-          echo 'ba978896482a2c03d95e5d71e7b6dc369fa671e106499ae298479be450e9243a  manifest.json' | sha256sum --check
+          echo '6db18a977eb8902beac8079bf52df54b75a278c28b8614f67c179621b84e40bf  manifest.json' | sha256sum --check
           node -e "for (const [file, hash] of Object.entries(require('./manifest.json').files)) require('node:assert').equal('sha256:'+require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync(file)).digest('hex'),hash)"
           node verify.mjs
       - name: Validate PET traceability overlay
