@@ -25,7 +25,6 @@ final class CodelistRecoveryOutbox {
   private final LotContract contract;
   private final CodelistRecoveryApplication application;
   private final String path;
-  private final Clock clock;
   private final CodelistRecoveryStore store;
   @org.springframework.beans.factory.annotation.Autowired HandoffIntakeService intake;
   record Claim(UUID id,long fence,JsonNode request,JsonNode target,JsonNode leaf,JsonNode context,
@@ -34,11 +33,7 @@ final class CodelistRecoveryOutbox {
   @org.springframework.beans.factory.annotation.Autowired
   CodelistRecoveryOutbox(JdbcClient db,TransactionTemplate tx,PublishedRuntimeConfiguration owner,
       LotContract contract,CanonicalMaterializer materializer,@Value("${ouf.udp.codelist-recheck-path}") String path){
-    this(db,tx,owner,contract,materializer,path,Clock.systemUTC());
-  }
-  CodelistRecoveryOutbox(JdbcClient db,TransactionTemplate tx,PublishedRuntimeConfiguration owner,
-      LotContract contract,CanonicalMaterializer materializer,String path,Clock clock){
-    this.db=db;this.tx=tx;this.owner=owner;this.contract=contract;this.path=path;this.clock=clock;
+    this.db=db;this.tx=tx;this.owner=owner;this.contract=contract;this.path=path;
     this.store=new CodelistRecoveryStore(db);
     this.application=new CodelistRecoveryApplication(db,materializer);
     check(path.matches("/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*"));
@@ -68,32 +63,47 @@ final class CodelistRecoveryOutbox {
   }
 
   private void recover(Claim work){
-    Cause stage=projection(work);
-    try{
-      contract.verifyStoredMapping(work.target);
-      var reader=contract.readers(work.target).get(str(work.leaf,"field"));
-      stage=raw(work);
-      var context=context(work);
-      stage=recheck();
-      var result=owner.recheck(path,work.request);
-      CodelistRecoveryApi.reconcile(work.request,result);
-      if(result.has("value")){
-        var proof=result.get("value");
-        reader.verify(context,proof,proof.get("iri"));
-        var actual=reader.resolve(context);
-        check(Objects.equals(actual.reason(),proof.path("reason").textValue())
-            && Objects.equals(actual.date(),proof.path("referenceDate").textValue()));
+    var progress=new CodelistProgress(tx,store,work.ticket,()->{
+      if(!current(work))throw new CodelistRecoveryStore.LeaseLost();
+    },until->{});
+    try(var window=GatewayReadPacing.recovery(store::now,()->progress.before(recheck()))){
+      progress.before(projection(work));
+      var result=progress.get("verified");
+      if(result==null){
+        contract.verifyStoredMapping(work.target,progress);
+        var leaf=work.leaf;
+        var descriptor=index(work.target.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"));
+        var reader=contract.codes.load(work.target,leaf,descriptor);
+        progress.before(raw(work));
+        var input=progress.get("context");
+        if(input==null){
+          input=context(work);
+          progress.done("context",input);
+        }
+        progress.before(recheck());
+        result=owner.recheck(path,work.request);
+        CodelistRecoveryApi.reconcile(work.request,result);
+        if(result.has("value")){
+          var proof=result.get("value");
+          reader.verify(input,proof,proof.get("iri"));
+          var actual=reader.resolve(input);
+          check(Objects.equals(actual.reason(),proof.path("reason").textValue())
+              && Objects.equals(actual.date(),proof.path("referenceDate").textValue()));
+        }
+        progress.done("verified",result);
       }
-      stage=projection(work);
-      tx.executeWithoutResult(status->application.apply(work,result));
+      progress.before(projection(work));
+      var verified=result;
+      tx.executeWithoutResult(status->application.apply(work,verified));
     }catch(RuntimeException failure){
-      finish(work,CodelistRetry.cause(stage,failure),failure);
+      finish(work,CodelistRetry.cause(progress.stage(),failure),failure);
     }
   }
 
   private void probe(Claim work){
     var cause=work.ticket.retry().cause();
-    try{
+    if(!Boolean.TRUE.equals(tx.execute(status->current(work) && store.dispatchProbe(work.ticket))))return;
+    try(var window=GatewayReadPacing.recovery(store::now,()->confirmProbe(work))){
       switch(cause.operation()){
         case "READ_ARTIFACT" -> contract.codes.probe(cause.dependency());
         case "RECHECK" -> {
@@ -119,17 +129,27 @@ final class CodelistRecoveryOutbox {
     finish(work,cause,null);
   }
 
-  private void finish(Claim work,Cause cause,RuntimeException failure){
+  private void confirmProbe(Claim work){
     tx.executeWithoutResult(status->{
-      if(db.sql("""
+      if(!current(work))throw new CodelistRecoveryStore.LeaseLost();
+      store.confirmProbe(work.ticket);
+    });
+  }
+
+  private boolean current(Claim work){
+    return db.sql("""
           select 1 from ouf_udp.codelist_recovery_operation r
           join ouf_udp.codelist_target t on t.occurrence_id=r.occurrence_id
             and t.version=r.expected_version and t.target_ref=r.target_ref
           where r.id=:id and r.fence=:f and t.target_bundle=cast(:b as jsonb)
           for update of r
           """).param("id",work.id).param("f",work.fence).param("b",work.target.toString())
-          .query(Integer.class).optional().isEmpty())return;
-      store.finish(work.ticket,clock.instant(),cause,failure);
+          .query(Integer.class).optional().isPresent();
+  }
+
+  private void finish(Claim work,Cause cause,RuntimeException failure){
+    tx.executeWithoutResult(status->{
+      if(current(work))store.finish(work.ticket,cause,failure);
     });
   }
 
@@ -151,6 +171,7 @@ final class CodelistRecoveryOutbox {
     var p=read(payload);
     check(p.path("rawObjectRef").equals(work.request.get("originalRef")));
     var lake=intake.sourceRaw(LotIntake.map(p),LotIntake.map(p.get("sourceIdentity")));
+    if(work.ticket.probe())confirmProbe(work);
     var raw=intake.lotRaw(lake);
     check(ApiObservation.itemHash((ObjectNode)raw).equals(ApiObservation.parse(LotIntake.map(p)).hash()));
     var indices=p.has("lotOccurrence")?LotOccurrence.parse(p).indices():List.<Integer>of();
@@ -186,7 +207,7 @@ final class CodelistRecoveryOutbox {
         """).query().listOfRows();
     for(var row:rows){
       JsonNode request;
-      try{request=CodelistRecoveryApi.request(row,clock.instant());}
+      try{request=CodelistRecoveryApi.request(row,store.now());}
       catch(IllegalArgumentException | FrozenContractValidator.ContractViolation invalid){
         String problem=hash(List.of("INVALID_REQUEST",row.get("tenant_id"),row.get("source_id"),row.get("target_ref")));
         incident(problem);
@@ -200,7 +221,7 @@ final class CodelistRecoveryOutbox {
       UUID id=UUID.fromString(str(request,"operationId"));
       var resumed=db.sql("""
           update ouf_udp.codelist_recovery_operation r
-          set target_ref=:target,state=case when exists(
+          set target_ref=:target,progress='{}',state=case when exists(
             select from ouf_udp.codelist_recovery_session s where s.operation_id=r.id
               and s.number=r.session_no and s.exhausted_at is not null) then 'PROBE' else 'READY' end,fence=fence+1
           where r.effect_key=:key and r.state='STALE_TARGET' and r.expected_version=:version
@@ -227,27 +248,26 @@ final class CodelistRecoveryOutbox {
       if(created==0)continue;
       db.sql("insert into ouf_udp.codelist_recovery_outbox(operation_id,request) values(:id,cast(:q as jsonb))")
           .param("id",id).param("q",request.toString()).update();
-      store.start(id,1,clock.instant());
+      store.start(id,1,store.now());
     }
   }
 
   Claim claim(){
-    var now=clock.instant();
     var rows=db.sql("""
         select r.id,b.request::text request,t.target_bundle::text target,
           t.target_leaf::text leaf,t.context::text context
         from ouf_udp.codelist_recovery_operation r join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
         join ouf_udp.codelist_target t on t.occurrence_id=r.occurrence_id and t.version=r.expected_version
           and t.target_ref=r.target_ref
-        where r.state in ('READY','RUNNING','PROBE','PROBING') and r.due<=:now
+        where r.state in ('READY','RUNNING','PROBE','PROBING') and r.due<=clock_timestamp()
         order by r.due,r.id limit 1 for update of r skip locked
-        """).param("now",CodelistRecoveryStore.utc(now)).query().listOfRows();
+        """).query().listOfRows();
     if(rows.isEmpty())return null;
     var row=rows.getFirst();
     UUID id=(UUID)row.get("id");
     var request=read((String)row.get("request"));
     var initial=new Cause(request.at("/target/indexHash").asText(),"READ_ARTIFACT");
-    var ticket=store.reserve(id,initial,clock.instant());
+    var ticket=store.reserve(id,initial);
     if(ticket==null || !ticket.dispatch())return null;
     return new Claim(id,ticket.fence(),request,read((String)row.get("target")),
         read((String)row.get("leaf")),read((String)row.get("context")),ticket);

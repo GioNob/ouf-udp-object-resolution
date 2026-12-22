@@ -168,15 +168,19 @@ final class LotContract {
     catch(FrozenContractValidator.ContractViolation invalid){throw new IllegalArgumentException(CsvLocalKey.INVALID);}
   }
 
-  void verifyStoredMapping(JsonNode b){
+  void verifyStoredMapping(JsonNode b){verifyStoredMapping(b,null);}
+
+  void verifyStoredMapping(JsonNode b,CodelistProgress progress){
     var pins=JSON.createObjectNode();
     pins.set("scope",b.path("scope"));
     pins.set("bundleHash",b.path("bundleHash"));
     pins.set("revision",b.at("/model/revision"));
-    binding(b,pins);
+    binding(b,pins,progress);
   }
 
-  void binding(JsonNode b,JsonNode lot){
+  void binding(JsonNode b,JsonNode lot){binding(b,lot,null);}
+
+  private void binding(JsonNode b,JsonNode lot,CodelistProgress progress){
     boolean controlled=CodelistValueVerifier.present(b);
     if(controlled){
       check(codes!=null && (!CsvLocalKey.present(b) || localBundle!=null));
@@ -230,7 +234,8 @@ final class LotContract {
       if("VALUE_MAP_V2".equals(str(leaf,"reader"))){
         var m=maps.get(str(leaf,"valueMapRef"));
         if(CodelistValueVerifier.controlled(leaf)){
-          codes.load(b,leaf,m);
+          if(progress==null)codes.load(b,leaf,m);
+          else progress.mapping(b,leaf,()->codes.load(b,leaf,m));
           continue;
         }
         var c=leaf.path("codelist");

@@ -36,6 +36,7 @@ public class PublishedResolutionLoop {
         catch(FrozenContractValidator.ContractViolation invalid){jobs.quarantine(claim,invalid.safeCode());return;}
       }
       if(recovery!=null)work=recovery.forClaim(claim,tenant);
+      try(var recoveryWindow=work==null?null:work.window()){
       if(work!=null){
         if(!work.begin())return;
       }else if(!gate.verify(claim))return;
@@ -48,8 +49,7 @@ public class PublishedResolutionLoop {
         jobs.quarantine(claim,"UDP_CODELIST_PROFILE_REQUIRED");return;
       }
       CodelistDelta.Verified controlled;
-      if(work!=null)work.stage("CHECK_AUTHORITY");
-      try{controlled=api && codelists!=null?codelists.verify(tenant,claim.payload(),profiles.materialization()):null;}
+      try{controlled=api && codelists!=null?codelists.verify(tenant,claim.payload(),profiles.materialization(),work==null?null:work.progress):null;}
       catch(FrozenContractValidator.ContractViolation | IllegalArgumentException | java.time.DateTimeException invalid){
         if(work!=null)throw invalid;
         jobs.quarantine(claim,"UDP_CODELIST_INVALID");return;
@@ -160,6 +160,7 @@ public class PublishedResolutionLoop {
         }else if(api){throw new IllegalStateException("UDP_API_IDENTITY_INCOMPLETE");}
         jobs.complete(claim);
       });
+      }
     }catch(SpatialMaterializer.WithdrawalReview failure){
       tx.executeWithoutResult(status->{
         jobs.lockClaim(claim);

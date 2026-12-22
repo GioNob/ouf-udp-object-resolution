@@ -80,6 +80,13 @@ public class ResolutionRepository {
         """)
       .param("tenant",tenant).param("published",published).param("w",worker).param("m",lease.toMillis()).query((r,n)->new Claim(r.getObject(1,UUID.class),r.getString(2),r.getString(3),read(r.getString(4)),worker,r.getString(5),r.getInt(6),r.getLong(7),r.getTimestamp(8).toInstant(),r.getTimestamp(9).toInstant())).optional();
   }
+  void renewClaim(Claim claim,java.time.Instant until){
+    // V42 routes RUNNING to the API clock, then V41 restores ROW_RUNNING for provenance jobs.
+    int changed=db.sql("update ouf_udp.materialization_job set state='RUNNING',lease_until=:until where "+CURRENT_CLAIM)
+        .param("until",CodelistRecoveryStore.utc(until)).param("j",claim.jobId()).param("handoff",claim.handoffId())
+        .param("w",claim.worker()).param("v",claim.stateVersion()).update();
+    if(changed!=1)throw new CodelistRecoveryStore.LeaseLost();
+  }
   public void lockClaim(Claim claim){
     if(db.sql("select 1 from ouf_udp.materialization_job where "+CURRENT_CLAIM+" for update")
         .param("j",claim.jobId()).param("w",claim.worker()).param("v",claim.stateVersion()).param("handoff",claim.handoffId())

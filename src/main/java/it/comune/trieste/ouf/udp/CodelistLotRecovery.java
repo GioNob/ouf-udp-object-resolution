@@ -1,6 +1,5 @@
 package it.comune.trieste.ouf.udp;
 
-import java.time.Instant;
 import java.util.UUID;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -49,12 +48,11 @@ final class CodelistLotRecovery {
     }
     if(!contract.codes.compiled(pin)){
       var ticket=tx.execute(status->{
-        var now=Instant.now();
-        var id=store.create(attestation==null?"LOT":"INSTALL",ref,hash(UUID.randomUUID().toString()),now,attestation);
+        var id=store.create(attestation==null?"LOT":"INSTALL",ref,hash(UUID.randomUUID().toString()),attestation);
         if(id==null)return null;
         for(var leaf:pin.path("include"))if(CodelistValueVerifier.controlled(leaf)){
           var receipt=str(leaf.at("/codelist/verification"),"receiptHash");
-          return store.reserve(id,new Cause(receipt,"READ_ARTIFACT"),now);
+          return store.reserve(id,new Cause(receipt,"READ_ARTIFACT"));
         }
         throw invalid();
       });
@@ -84,7 +82,7 @@ final class CodelistLotRecovery {
         """).query().listOfRows();
     if(rows.isEmpty())return null;
     var row=rows.getFirst();
-    var ticket=store.reserve((UUID)row.get("id"),null,Instant.now());
+    var ticket=store.reserve((UUID)row.get("id"),null);
     return ticket==null || !ticket.dispatch()?null:new Work(ticket,read((String)row.get("bundle")));
   }
 
@@ -101,8 +99,16 @@ final class CodelistLotRecovery {
   private void verify(Work work){
     var ticket=work.ticket;
     try{
-      if(ticket.probe())contract.codes.probe(ticket.retry().cause().dependency());
-      else contract.verifyStoredMapping(work.bundle);
+      if(ticket.probe()){
+        check("READ_ARTIFACT".equals(ticket.retry().cause().operation()));
+        if(!Boolean.TRUE.equals(tx.execute(status->current(work) && store.dispatchProbe(ticket))))return;
+        contract.codes.probe(ticket.retry().cause().dependency());
+      }else{
+        var progress=new CodelistProgress(tx,store,ticket,()->{
+          if(!current(work))throw new CodelistRecoveryStore.LeaseLost();
+        },until->{});
+        contract.verifyStoredMapping(work.bundle,progress);
+      }
     }catch(RuntimeException failure){
       finish(work,failure);
       throw failure;
@@ -110,17 +116,22 @@ final class CodelistLotRecovery {
     finish(work,null);
   }
 
-  private void finish(Work work,RuntimeException failure){
+  private boolean current(Work work){
     var ticket=work.ticket;
-    tx.executeWithoutResult(status->{
-      if(db.sql("""
+    return db.sql("""
           select 1 from ouf_udp.codelist_recovery_operation r
           join ouf_udp.codelist_mapping_read p on p.id=r.id
           where r.id=:id and r.fence=:f and p.bundle=cast(:b as jsonb) for update of r
           """).param("id",ticket.id()).param("f",ticket.fence()).param("b",work.bundle.toString())
-          .query(Integer.class).optional().isEmpty())return;
+          .query(Integer.class).optional().isPresent();
+  }
+
+  private void finish(Work work,RuntimeException failure){
+    var ticket=work.ticket;
+    tx.executeWithoutResult(status->{
+      if(!current(work))throw new CodelistRecoveryStore.LeaseLost();
       if(failure==null && !ticket.probe())store.complete(ticket,"VERIFIED");
-      else store.finish(ticket,Instant.now(),CodelistRetry.cause(ticket.retry().cause(),failure),failure);
+      else store.finish(ticket,CodelistRetry.cause(ticket.retry().cause(),failure),failure);
     });
   }
 }

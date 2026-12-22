@@ -44,7 +44,7 @@ record CodelistRetry(State state,long number,Instant started,long attempts,long 
 
   static boolean temporary(RuntimeException failure){
     if(failure instanceof PublicationAccessFailure remote)
-      return remote.retryable() || "UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE".equals(remote.getMessage());
+      return remote.retryable();
     if(failure instanceof IllegalStateException && java.util.Set.of("UDP_API_PUBLICATION_SOURCE_MISMATCH",
         "UDP_API_BINDING_DRIFT","UDP_SOURCE_EPOCH_CHANGED","UDP_HISTORICAL_CATALOG_INVALID",
         "UDP_HISTORICAL_CATALOG_DUPLICATE").contains(String.valueOf(failure.getMessage())))return false;

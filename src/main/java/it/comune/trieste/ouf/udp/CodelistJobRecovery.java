@@ -1,6 +1,5 @@
 package it.comune.trieste.ouf.udp;
 
-import java.time.Instant;
 import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -49,6 +48,36 @@ final class CodelistJobRecovery {
     final Map<String,Object> refs;
     private Ticket ticket;
     private Cause stage;
+    CodelistProgress progress;
+
+    GatewayReadPacing.Window window(){
+      return GatewayReadPacing.recovery(store::now,()->{
+        if(ticket.probe())confirmProbe();
+        else progress.before(stage);
+      });
+    }
+
+    private void confirmProbe(){
+      tx.executeWithoutResult(status->{
+        guard();
+        store.confirmProbe(ticket);
+      });
+    }
+
+    private void guard(){
+      jobs.lockClaim(claim);
+      if(revoked())throw invalid();
+    }
+
+    private void authority(Cause expected){
+      var bundle=read(db.sql("""
+          select bundle::text from ouf_udp.lot_profile
+          where bundle_ref=:r and tenant_id=:t and source_id=:s and not revoked
+          """).param("r",ref).param("t",tenant).param("s",source).query(String.class).optional()
+          .orElseThrow(LotContract::invalid));
+      check(CodelistPendingRepository.authority(bundle).equals(expected));
+      CodelistPendingRepository.authorize(db,bundle);
+    }
 
     Work(Claim claim,String tenant,String source,String ref,Map<String,Object> refs){
       this.claim=claim;this.tenant=tenant;this.source=source;this.ref=ref;this.refs=refs;
@@ -62,22 +91,22 @@ final class CodelistJobRecovery {
         default -> hash(ref);
       };
       stage=new Cause(dependency,operation);
+      if(progress!=null)progress.before(stage);
     }
 
     boolean begin(){
       ticket=tx.execute(status->{
         jobs.lockClaim(claim);
-        var now=Instant.now();
         var id=db.sql("""
             select id from ouf_udp.codelist_recovery_operation where kind='DELTA' and handoff_id=:h
               and state in ('READY','RUNNING','PROBE','PROBING')
             """).param("h",claim.handoffId()).query(UUID.class).optional().orElseGet(()->{
-          var created=store.create("DELTA",ref,hash(List.of(claim.handoffId(),claim.stateVersion())),now);
+          var created=store.create("DELTA",ref,hash(List.of(claim.handoffId(),claim.stateVersion())));
           db.sql("update ouf_udp.codelist_recovery_operation set handoff_id=:h where id=:id")
               .param("id",created).param("h",claim.handoffId()).update();
           return created;
         });
-        var next=store.reserve(id,stage,now);
+        var next=store.reserve(id,stage);
         if(next==null || !next.dispatch()){
           pause(next==null?store.lock(id,stage):next);
           return null;
@@ -91,14 +120,22 @@ final class CodelistJobRecovery {
       if(ticket==null)return false;
       if(revoked())throw invalid();
       if(ticket.probe()){
+        if(!Boolean.TRUE.equals(tx.execute(status->{
+          guard();
+          return store.dispatchProbe(ticket);
+        })))return false;
         probe(ticket.retry().cause());
         finish(null);
         return false;
       }
+      progress=new CodelistProgress(tx,store,ticket,this::guard,until->{
+        jobs.renewClaim(claim,until);
+        GatewayReadPacing.renewed(until);
+      });
+      progress.before(stage);
       var result=catalog.resolve(refs);
       if(!result.ready()){
-        stage=new Cause(hash(refs),"RESOLVE_REFERENCES");
-        throw PublicationAccessFailure.network();
+        throw PublicationAccessFailure.network().at(new Cause(hash(refs),"RESOLVE_REFERENCES"));
       }
       if(claim.integrityBaselineHash()!=null && !claim.integrityBaselineHash().equals(result.baselineHash()))
         throw new IllegalArgumentException("UDP_REFERENCE_INTEGRITY_DRIFT");
@@ -108,15 +145,15 @@ final class CodelistJobRecovery {
 
     private boolean revoked(){
       return db.sql("""
-          select revoked from ouf_udp.lot_profile where bundle_ref=:r and tenant_id=:t and source_id=:s
-          """).param("r",ref).param("t",tenant).param("s",source).query(Boolean.class).optional().orElse(true);
+          select p.revoked or %s from ouf_udp.lot_profile p where bundle_ref=:r and tenant_id=:t and source_id=:s
+          """.formatted(LotRetry.REVOKED.formatted("p"))).param("r",ref).param("t",tenant).param("s",source).query(Boolean.class).optional().orElse(true);
     }
 
     private void probe(Cause cause){
       stage=cause;
       switch(cause.operation()){
         case "READ_ARTIFACT" -> delta.probeArtifact(cause.dependency());
-        case "READ_RAW" -> delta.probeRaw(claim.payload(),cause);
+        case "READ_RAW" -> delta.probeRaw(claim.payload(),cause,this::confirmProbe);
         case "RESOLVE_PUBLICATION" -> {
           check(owner.routeId(ref).equals(cause.dependency()));
           owner.probePublication(ref,claim.typeCode(),source);
@@ -136,11 +173,7 @@ final class CodelistJobRecovery {
           check(hash(claim.handoffId()).equals(cause.dependency()));
           tx.executeWithoutResult(status->jobs.lockClaim(claim));
         }
-        case "CHECK_AUTHORITY" -> {
-          check(hash(ref).equals(cause.dependency()));
-          if(!db.sql("select exists(select from ouf_udp.lot_authorized where bundle_ref=:r)")
-              .param("r",ref).query(Boolean.class).single())throw PublicationAccessFailure.network();
-        }
+        case "CHECK_AUTHORITY" -> authority(cause);
         default -> throw invalid();
       }
     }
@@ -148,25 +181,32 @@ final class CodelistJobRecovery {
     void complete(){store.complete(ticket,"VERIFIED");}
 
     void fail(RuntimeException failure){
+      if(failure instanceof CodelistRecoveryStore.LeaseLost
+          || "UDP_RESOLUTION_LEASE_LOST".equals(failure.getMessage()))return;
       if(ticket==null)throw failure;
+      if(progress!=null)stage=progress.stage();
       if(failure instanceof org.springframework.web.server.ResponseStatusException status
-          && "UDP_CODELIST_CAPACITY".equals(status.getReason()))stage("CHECK_CAPACITY");
+          && "UDP_CODELIST_CAPACITY".equals(status.getReason()))stage=new Cause(hash(ref),"CHECK_CAPACITY");
       finish(failure);
     }
     private void finish(RuntimeException failure){
       tx.executeWithoutResult(status->{
         jobs.lockClaim(claim);
         if(revoked()){
-          store.finish(ticket,Instant.now(),stage,invalid());
-          jobs.quarantine(claim,"UDP_CODELIST_REVOKED");
+          if(store.finish(ticket,stage,invalid())!=null)jobs.quarantine(claim,"UDP_CODELIST_REVOKED");
           return;
         }
-        var result=store.finish(ticket,Instant.now(),CodelistRetry.cause(stage,failure),failure);
+        var outcome=failure;
+        if(outcome==null && "CHECK_AUTHORITY".equals(stage.operation())){
+          try{authority(stage);}
+          catch(RuntimeException lost){outcome=lost;}
+        }
+        var result=store.finish(ticket,CodelistRetry.cause(stage,outcome),outcome);
         if(result==null)return;
         if(result.retry().state()==CodelistRetry.State.INVALID){
-          if(failure instanceof SemanticReferenceFailure semantic)
+          if(outcome instanceof SemanticReferenceFailure semantic)
             jobs.quarantine(claim,semantic.getMessage(),semantic.detail);
-          else jobs.quarantine(claim,LotRetry.of(failure).reason());
+          else jobs.quarantine(claim,LotRetry.of(outcome).reason());
         }else pause(result);
       });
     }

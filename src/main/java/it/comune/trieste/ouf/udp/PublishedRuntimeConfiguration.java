@@ -380,6 +380,7 @@ public class PublishedRuntimeConfiguration {
         .header("Authorization","Bearer "+credential);
     var request=body==null ? builder.GET().build() : builder.header("Content-Type","application/json")
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
+    GatewayReadPacing.beforeSend();
     var pending=http.sendAsync(request,info->csv || info.statusCode()==200
         ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
@@ -409,7 +410,7 @@ public class PublishedRuntimeConfiguration {
       if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw PublicationAccessFailure.invalid();
       try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw PublicationAccessFailure.invalid();}
     }
-    var now=java.time.Instant.now();
+    var now=GatewayReadPacing.now();
     String retryAfter=response.headers().firstValue("Retry-After").orElse(null);
     boolean throttled=response.statusCode()==429 || response.statusCode()==503;
     var admission=throttled ? pacing.deferral(route,response.headers(),retryAfter,now)

@@ -16,11 +16,20 @@ record CodelistRecoveryStore(JdbcClient db) {
   }
   static OffsetDateTime utc(Instant time){return time.truncatedTo(java.time.temporal.ChronoUnit.MICROS).atOffset(ZoneOffset.UTC);}
 
-  UUID create(String kind,String ref,String key,Instant now){
-    return create(kind,ref,key,now,null);
+  static final class LeaseLost extends IllegalStateException {
+    LeaseLost(){super("UDP_CODELIST_LEASE_LOST");}
   }
 
-  UUID create(String kind,String ref,String key,Instant now,UUID attestation){
+  Instant now(){
+    return db.sql("select clock_timestamp()").query((r,i)->r.getTimestamp(1).toInstant()).single();
+  }
+
+  UUID create(String kind,String ref,String key){
+    return create(kind,ref,key,null);
+  }
+
+  UUID create(String kind,String ref,String key,UUID attestation){
+    var now=now();
     var id=UUID.randomUUID();
     int n=db.sql("""
         insert into ouf_udp.codelist_recovery_operation
@@ -56,8 +65,9 @@ record CodelistRecoveryStore(JdbcClient db) {
         .single();
   }
 
-  Ticket reserve(UUID id,Cause initial,Instant now){
+  Ticket reserve(UUID id,Cause initial){
     var ticket=lock(id,initial);
+    var now=now();
     var prior=ticket.retry;
     var next=prior.reserve(now);
     if(next==prior)return null;
@@ -72,39 +82,99 @@ record CodelistRecoveryStore(JdbcClient db) {
           where p.probe_key=:key and s.operation_id=:id and s.number=:n for update of p
           """).param("key",key).param("id",id).param("n",prior.number())
           .query((r,i)->new Slot(r.getTimestamp(1).toInstant(),r.getBoolean(2))).single();
-      if(slot.recovered){
+      now=now();
+      // Only a digest read is transferable without checking the other job's live inputs.
+      if(slot.recovered && "READ_ARTIFACT".equals(prior.cause().operation())){
         next=prior.reopened(now);
       }else if(slot.due.isAfter(now)){
         next=prior.pause(slot.due,prior.cause());
       }else{
-        db.sql("update ouf_udp.codelist_probe set due=:due,positive_at=null where probe_key=:key")
+        next=prior.reserve(now);
+        db.sql("""
+            update ouf_udp.codelist_probe set due=:due,positive_at=null,owner_id=:id,owner_fence=:f,
+              dispatched_at=null where probe_key=:key
+            """).param("id",id).param("f",ticket.fence+1)
             .param("due",utc(next.due())).param("key",key).update();
       }
     }
-    return save(ticket,next,now);
+    return save(ticket,next,now,false);
   }
   private record Slot(Instant due,boolean recovered){}
 
-  Ticket finish(Ticket ticket,Instant now,Cause evidence,RuntimeException failure){
-    var prior=ticket.retry;
-    boolean active=db.sql("""
+  private boolean active(Ticket ticket){
+    return db.sql("""
         select 1 from ouf_udp.codelist_recovery_operation
-        where id=:id and fence=:f and state=:state and lease_until>:now for update
-        """).param("id",ticket.id).param("f",ticket.fence).param("state",prior.state().name())
-        .param("now",utc(now)).query(Integer.class).optional().isPresent();
-    if(!active)return null;
-    var next=failure==null?prior.positive(now,evidence):prior.failed(now,evidence,failure);
-    if(ticket.probe()){
-      db.sql("""
-          update ouf_udp.codelist_probe set due=greatest(due,:due),
-            positive_at=case when :ok then :now else positive_at end where probe_key=:key
-          """).param("due",utc(next.due())).param("ok",next.state()==READY).param("now",utc(now))
-          .param("key",ticket.key(prior.cause())).update();
-    }
-    return save(ticket,next,now);
+        where id=:id and fence=:f and state=:state and lease_until>clock_timestamp() for update
+        """).param("id",ticket.id).param("f",ticket.fence).param("state",ticket.retry.state().name())
+        .query(Integer.class).optional().isPresent();
   }
 
-  private Ticket save(Ticket ticket,CodelistRetry next,Instant now){
+  // Consume the reservation once. Move the shared floor from booking to actual dispatch.
+  boolean dispatchProbe(Ticket ticket){
+    return ticket.probe() && active(ticket) && db.sql("""
+        update ouf_udp.codelist_probe p set dispatched_at=clock_timestamp(),
+          due=clock_timestamp()+interval '1 hour'
+        from ouf_udp.codelist_recovery_operation r
+        where p.probe_key=:key and p.owner_id=:id and p.owner_fence=:f and p.dispatched_at is null
+          and r.id=p.owner_id and r.fence=p.owner_fence and r.lease_until>clock_timestamp()
+        """).param("key",ticket.key(ticket.retry.cause())).param("id",ticket.id).param("f",ticket.fence)
+        .update()==1;
+  }
+
+  // Admission, credentials or lake metadata lookup can delay the actual read.
+  void confirmProbe(Ticket ticket){
+    if(!active(ticket) || db.sql("""
+        update ouf_udp.codelist_probe p set due=clock_timestamp()+interval '1 hour'
+        from ouf_udp.codelist_recovery_operation r
+        where p.probe_key=:key and p.owner_id=:id and p.owner_fence=:f and p.dispatched_at is not null
+          and r.id=p.owner_id and r.fence=p.owner_fence and r.lease_until>clock_timestamp()
+        """).param("key",ticket.key(ticket.retry.cause())).param("id",ticket.id).param("f",ticket.fence)
+        .update()!=1)throw new LeaseLost();
+  }
+
+  Ticket finish(Ticket ticket,Cause evidence,RuntimeException failure){
+    var prior=ticket.retry;
+    if(!active(ticket))return null;
+    var now=now();
+    var next=failure==null?prior.positive(now,evidence):prior.failed(now,evidence,failure);
+    if(ticket.probe()){
+      int changed=db.sql("""
+          update ouf_udp.codelist_probe set due=greatest(due,:due),
+            positive_at=case when :ok then :now else positive_at end where probe_key=:key
+            and owner_id=:id and owner_fence=:f and (not :ok or dispatched_at is not null)
+          """).param("due",utc(next.due())).param("ok",next.state()==READY).param("now",utc(now))
+          .param("id",ticket.id).param("f",ticket.fence).param("key",ticket.key(prior.cause())).update();
+      if(changed!=1)return null;
+    }
+    return save(ticket,next,now,true);
+  }
+
+  // Progress belongs to the immutable input, across workers and retry sessions.
+  com.fasterxml.jackson.databind.JsonNode progress(Ticket ticket){
+    return db.sql("""
+        select progress::text from ouf_udp.codelist_recovery_operation
+        where id=:id and fence=:f and state='RUNNING' and lease_until>clock_timestamp()
+        """).param("id",ticket.id).param("f",ticket.fence).query(String.class).optional()
+        .map(LotContract::read).orElseThrow(LeaseLost::new);
+  }
+
+  Instant renew(Ticket ticket,Cause stage,com.fasterxml.jackson.databind.JsonNode progress){
+    return db.sql("""
+        with boundary as (select clock_timestamp() as observed)
+        update ouf_udp.codelist_recovery_operation r
+        set progress=progress || cast(:progress as jsonb), failed_operation=:op,failed_dependency=:dep,
+            due=least(observed+interval '120 seconds',s.started+interval '24 hours'),
+            lease_until=least(observed+interval '120 seconds',s.started+interval '24 hours')
+        from boundary,ouf_udp.codelist_recovery_session s
+        where r.id=:id and r.fence=:f and r.state='RUNNING' and r.lease_until>observed
+          and s.operation_id=r.id and s.number=r.session_no
+        returning r.lease_until
+        """).param("id",ticket.id).param("f",ticket.fence).param("progress",progress.toString())
+        .param("op",stage.operation()).param("dep",stage.dependency())
+        .query((r,i)->r.getTimestamp(1).toInstant()).optional().orElseThrow(LeaseLost::new);
+  }
+
+  private Ticket save(Ticket ticket,CodelistRetry next,Instant now,boolean finishing){
     var prior=ticket.retry;
     var cause=next.cause();
     boolean exhausted=next.state()==PROBE;
@@ -125,24 +195,24 @@ record CodelistRecoveryStore(JdbcClient db) {
         """).param("id",ticket.id).param("n",next.number()).param("a",next.attempts())
         .param("probes",next.probes()-prior.probes()).param("exhausted",exhausted).param("now",utc(now))
         .param("dep",cause.dependency()).param("op",cause.operation()).update()==1);
-    check(db.sql("""
+    if(db.sql("""
         update ouf_udp.codelist_recovery_operation set state=:state,fence=fence+1,due=:due,
           session_no=:n,attempts=:a,probes=:probes,incident_key=:key,failed_dependency=:dep,failed_operation=:op,
           lease_until=case when :running then :lease end
-        where id=:id and fence=:f
-        """).param("id",ticket.id).param("f",ticket.fence).param("state",next.state().name())
+        where id=:id and fence=:f and (not :finishing or lease_until>clock_timestamp())
+        """).param("finishing",finishing).param("id",ticket.id).param("f",ticket.fence).param("state",next.state().name())
         .param("n",next.number()).param("a",next.total()).param("probes",next.probes()).param("key",incident)
         .param("dep",cause.dependency()).param("op",cause.operation()).param("due",utc(next.due()))
         .param("running",next.state()==RUNNING || next.state()==PROBING)
-        .param("lease",utc(next.state()==RUNNING?next.due():now.plusSeconds(120))).update()==1);
+        .param("lease",utc(next.state()==RUNNING?next.due():now.plusSeconds(120))).update()!=1)throw new LeaseLost();
     return new Ticket(ticket.id,ticket.fence+1,ticket.scope,incident,next);
   }
 
   void complete(Ticket ticket,String result){
-    check(db.sql("""
-        update ouf_udp.codelist_recovery_operation set state=:result
+    if(db.sql("""
+        update ouf_udp.codelist_recovery_operation set state=:result,progress='{}',lease_until=null
         where id=:id and fence=:f and state='RUNNING' and lease_until>clock_timestamp()
-        """).param("id",ticket.id).param("f",ticket.fence).param("result",result).update()==1);
+        """).param("id",ticket.id).param("f",ticket.fence).param("result",result).update()!=1)throw new LeaseLost();
     resolve(ticket.incident);
   }
 

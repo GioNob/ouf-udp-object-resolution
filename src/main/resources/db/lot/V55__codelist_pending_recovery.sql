@@ -36,7 +36,7 @@ create table ouf_udp.codelist_recovery_operation (
   check ((kind='OCCURRENCE')=(occurrence_id is not null)),
   session_no bigint not null default 1, probes bigint not null default 0,
   failed_dependency text, failed_operation text,
-  lease_until timestamptz,
+  lease_until timestamptz, progress jsonb not null default '{}',
   expected_version bigint not null, target_ref text references ouf_udp.lot_profile,
   effect_key text not null unique, state text not null default 'READY',
   fence bigint not null default 0, attempts bigint not null default 0,
@@ -63,7 +63,8 @@ join ouf_udp.lot_control_ready a using(attestation_ref)
 where r.kind='INSTALL' and j.state='READY';
 -- A crashed probe consumes the hour, including across operations sharing a dependency.
 create table ouf_udp.codelist_probe (
-  probe_key text primary key, due timestamptz not null, positive_at timestamptz
+  probe_key text primary key, due timestamptz not null, positive_at timestamptz,
+  owner_id uuid, owner_fence bigint, dispatched_at timestamptz
 );
 create table ouf_udp.codelist_recovery_session (
   operation_id uuid not null references ouf_udp.codelist_recovery_operation,

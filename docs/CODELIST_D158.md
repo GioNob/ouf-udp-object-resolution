@@ -7,7 +7,7 @@ La copia di `ouf.codelist.v1` proviene da `ouf-source-onboarding` al commit
 SHA-256 del manifesto copre i 31 file normativi. Mantenere LF anche su Windows.
 
 Con visibilità differita, Flyway deve leggere `classpath:db/migration,classpath:db/lot`.
-La prima versione libera è V55. V49–V54 appartengono già al secondo percorso.
+V55 aggiunge le tabelle e le viste dei vocabolari nel secondo percorso.
 Non vengono ricostruite occorrenze dalle vecchie anomalie UNRESOLVED_CODE.
 Senza originale, posizione e autorità occorre una rilettura autorizzata.
 
@@ -85,15 +85,26 @@ avanzamento del cursore. STILL_UNRESOLVED conclude il tentativo su quella regola
 | RUNNING | Verifica o effetto confermato | VERIFIED o esito contrattuale. Incidente risolto quando termina l'ultimo lavoro interessato |
 | Stati attivi | Revoca, sostituzione, errore definitivo | REVOKED, STALE_TARGET o INVALID. Nessuna pubblicazione da una prenotazione superata |
 
-La macchina è in `CodelistRetry.java`. V55, ancora in sviluppo, separa il
+La macchina è in `CodelistRetry.java`. V55 separa il
 numero di sessione, il cumulativo e le sonde. `CodelistRecoveryStore` serializza
 per operazione e riserva una sola sonda oraria per tenant, fonte, dipendenza e
-operazione guasta. Una risposta tardiva deve superare il controllo del fence
-e della scadenza. La soglia delle 24 ore include il tempo di esecuzione.
+operazione guasta. PostgreSQL determina l'ora di inizio, le scadenze, le
+prenotazioni e i rinnovi. La soglia delle 24 ore include il tempo di esecuzione.
+Prima della lettura il worker controlla versione e autorità, consuma una sola
+volta la prenotazione condivisa e fa decorrere l'ora dal controllo. Il gateway
+ripete il controllo dopo le attese di ammissione, subito prima dell'invio.
+Una risposta richiede ancora la stessa prenotazione valida. Alla scadenza il
+lavoro resta disponibile per la ripresa automatica.
 L'esito positivo consente la verifica ordinaria successiva. Non attribuisce
 autorità e non produce ricevute. I controlli di autorizzazione restano necessari.
 
-* **Occorrenze**. La sonda legge il solo artefatto guasto per impronta,
+Ogni regola verificata del profilo immutabile registra il proprio avanzamento.
+Il rinnovo vale fino a due minuti entro il termine della sessione. Il delta
+rinnova nello stesso passaggio anche la prenotazione del dispatcher.
+
+* **Occorrenze**. La ripresa riusa il contesto dell'occorrenza e la risposta
+  verificata prima della proiezione. Sostituire la destinazione azzera questi
+  dati e richiede una nuova verifica. La sonda legge il solo artefatto guasto per impronta,
   il RAW originario, la destinazione della proiezione o una sola rivalutazione
   idempotente sulla rotta di Ingestion. La rivalutazione usa la richiesta già
   registrata e ne riconcilia la risposta. Solo il percorso ordinario applica
@@ -103,7 +114,10 @@ autorità e non produce ricevute. I controlli di autorizzazione restano necessar
   503 per indisponibilità e riprende autonomamente la verifica del profilo
   immutabile. Anche l'INSTALL sospende la lettura del vocabolario in attesa
   dello stesso artefatto. Il worker non installa profili e non emette ACK.
-* **Delta**. Il dispatcher conserva il lease del job. La sonda salta la
+* **Delta**. Per lo stesso input il worker conserva le sole celle di provenienza
+  necessarie al salvataggio. Verifica l'autorità sul contenuto esatto del profilo
+  sia in lettura sia al salvataggio. Se manca, la sonda richiede lo stesso tenant,
+  fonte, riferimento e impronta del profilo autorizzato. La sonda salta la
   materializzazione e verifica la lettura guasta. Per Semantic usa una sola
   tupla sulla rotta batch o GET fallita, senza fallback. Per un file usa
   una sola lettura con controllo d'impronta, anche a cache calda. Il limite
@@ -114,36 +128,12 @@ Per la disattivazione fermare prima il recupero delle occorrenze e poi le
 nuove pubblicazioni. Conservare lettori, artefatti, chiavi, prove e scadenze
 finché le pubblicazioni installate restano attive.
 
-## Verifiche
+## Ritorno a main
 
-Nel task 232 le sei prove iniziali sono fallite sulle transizioni precedenti
-estratte dall'outbox. Le prove successive coprono anche 48 ore simulate,
-una seconda sessione esaurita, Retry-After, file mancanti o alterati e
-un server HTTP locale per Semantic. Su Windows passare la directory dei
-temporanei alla JVM di Surefire. Usare il repository Maven della worktree
-dopo avervi installato l'SDK di autorizzazione.
-
-```powershell
-New-Item -ItemType Directory -Force target/junit-tmp | Out-Null
-mvn -o "-Dmaven.repo.local=$PWD/target/m2" `
-  "-DargLine=-Djava.io.tmpdir=$PWD/target/junit-tmp" `
-  "-Dtest=CodelistRetryTest,CodelistRecoveryRuntimeTest,CodelistValueVerifierTest,PublicationAccessFailureTest,SemanticReferenceBatchTest,CodelistProbeTest,LotContractTest,LotCompatibilityTest" test
-```
-
-Le prove PostgreSQL del task sono scritte e non eseguite localmente.
-`CodelistRetryPostgresTest` verifica il conteggio dopo arresto, la sonda
-condivisa, un lotto indipendente e il delta. In `LotRuntimeTest` le prove
-`firstLotAndInstallWaitForTheirOwnArtifact` e
-`exhaustedOccurrenceProbesOnlyItsFileAndRevocationFencesReply` verificano
-i worker e una revoca durante la sonda.
-
-Usare solo PostgreSQL/PostGIS dedicato ai test con
-OUF_UDP_DB_URL, OUF_UDP_DB_USER e OUF_UDP_DB_PASSWORD. Le fixture del modulo
-azzerano le tabelle di prova.
-
-Restano da qualificare la distribuzione Semantic, le attestazioni incrociate,
-la rotta di rivalutazione, il recupero di relazioni sospese, i due worker
-concorrenti, arresti ai confini dell'effetto, una reale indisponibilità di più
-ore, la revoca e il cambio di pubblicazione durante la pausa, la saturazione
-e l'isolamento tra tenant. I test delle soglie con tempo sintetico non dimostrano
-la ripresa end-to-end.
+Il ritorno supportato è al codice di `main` precedente all'introduzione dei
+vocabolari. Interrompere le nuove consegne che richiedono l'estensione e
+completare la disattivazione prima del cambio di versione. Conservare lo schema
+e la cronologia Flyway. Il codice di `main` usa le proprie migrazioni e gestisce
+la ripresa delle pubblicazioni tramite `materialization_job` e `handoff_event`.
+Le operazioni dei vocabolari rimangono in PostgreSQL per la successiva
+riattivazione della versione che le gestisce.

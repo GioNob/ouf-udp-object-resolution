@@ -612,6 +612,15 @@ class LotRuntimeTest {
         .param("q",request.toString()).update();
   }
 
+  @Test void authorityRequiresTheExactAuthorizedProfile(){
+    CodelistPendingRepository.authorize(db,BUNDLE);
+    var changed=BUNDLE.deepCopy().put("bundleHash",hash("different"));
+    var failure=catchThrowableOfType(PublicationAccessFailure.class,
+        ()->CodelistPendingRepository.authorize(db,changed));
+    assertThat(failure.failedRead).isEqualTo(CodelistPendingRepository.authority(changed))
+        .isNotEqualTo(CodelistPendingRepository.authority(BUNDLE));
+  }
+
   @Test void firstLotAndInstallWaitForTheirOwnArtifact()throws Exception{
     for(boolean install:List.of(false,true)){
       if(install)setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
@@ -621,13 +630,14 @@ class LotRuntimeTest {
         checks.codes=mock(CodelistIndexCache.class);
         var recovery=new CodelistLotRecovery(db,tx,checks);
         var store=new CodelistRecoveryStore(db);
-        var now=java.time.Instant.now().minusSeconds(10);
         var attestation=install?db.sql("select attestation_ref from ouf_udp.lot_install_job").query(UUID.class).single():null;
         var id=store.create(install?"INSTALL":"LOT",install?null:BUNDLE.at("/scope/bundleRef").asText(),
-            hash(UUID.randomUUID().toString()),now.minusSeconds(86400),attestation);
+            hash(UUID.randomUUID().toString()),attestation);
         var digest=hash(id.toString());
         var pin=new CodelistRetry.Cause(digest,"READ_ARTIFACT");
-        assertThat(store.reserve(id,pin,now.minusSeconds(1)).dispatch()).isTrue();
+        assertThat(store.reserve(id,pin).dispatch()).isTrue();
+        db.sql("update ouf_udp.codelist_recovery_session set started=clock_timestamp()-interval '25 hours' where operation_id=:id")
+            .param("id",id).update();
         db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second' where id=:id")
             .param("id",id).update();
         recovery.tick();
@@ -638,10 +648,10 @@ class LotRuntimeTest {
             .param("id",id).update();
         recovery.tick();
         verify(checks.codes).probe(digest);
-        verify(checks,never()).verifyStoredMapping(any());
+        verify(checks,never()).verifyStoredMapping(any(),any(CodelistProgress.class));
         assertThat(store.lock(id,pin).retry().number()).isEqualTo(2);
         recovery.tick();
-        verify(checks).verifyStoredMapping(any());
+        verify(checks).verifyStoredMapping(any(),any(CodelistProgress.class));
         assertThat(db.sql("select state from ouf_udp.codelist_recovery_operation where id=:id")
             .param("id",id).query(String.class).single()).isEqualTo("VERIFIED");
       });
@@ -669,10 +679,9 @@ class LotRuntimeTest {
       assertThat(db.sql("select state from ouf_udp.codelist_recovery_operation where id=:id")
           .param("id",id).query(String.class).single()).isEqualTo("PROBE");
       verifyNoInteractions(cache);
-      var due=db.sql("select due from ouf_udp.codelist_recovery_operation where id=:id")
-          .param("id",id).query((r,i)->r.getTimestamp(1).toInstant()).single();
-      var restarted=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck",
-          java.time.Clock.fixed(due,java.time.ZoneOffset.UTC));
+      db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second' where id=:id")
+          .param("id",id).update();
+      var restarted=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck");
       doAnswer(call->{
         db.sql("update ouf_udp.codelist_pending_occurrence set status='REVOKED',version=version+1").update();
         return null;

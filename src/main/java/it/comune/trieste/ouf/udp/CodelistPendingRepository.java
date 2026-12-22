@@ -39,11 +39,23 @@ final class CodelistPendingRepository {
     if(CodelistValueVerifier.present(b))save(b,partition,visible,items);
   }
 
-  void delta(JsonNode b,UUID object,JsonNode p,JsonNode raw){
+  static CodelistRetry.Cause authority(JsonNode bundle){
+    return new CodelistRetry.Cause(hash(bundle),"CHECK_AUTHORITY");
+  }
+
+  static void authorize(JdbcClient db,JsonNode bundle){
+    var scope=bundle.get("scope");
+    if(!db.sql("""
+        select exists(select from ouf_udp.lot_authorized where bundle_ref=:r
+          and tenant_id=:t and source_id=:s and bundle=cast(:b as jsonb))
+        """).param("r",str(scope,"bundleRef")).param("t",str(scope,"tenant"))
+        .param("s",str(scope,"sourceId")).param("b",bundle.toString()).query(Boolean.class).single())
+      throw PublicationAccessFailure.network().at(authority(bundle));
+  }
+
+  void delta(JsonNode b,UUID object,JsonNode p,JsonNode contexts){
     var scope=b.get("scope");
-    String ref=str(scope,"bundleRef");
-    if(!db.sql("select exists(select from ouf_udp.lot_authorized where bundle_ref=:r and bundle=cast(:b as jsonb))")
-        .param("r",ref).param("b",b.toString()).query(Boolean.class).single())throw PublicationAccessFailure.network();
+    authorize(db,b);
     db.sql("""
         update ouf_udp.codelist_pending_occurrence o set status=:state,version=version+1
         from ouf_udp.codelist_property_state s where o.property_id=s.id and o.status='OPEN'
@@ -52,7 +64,7 @@ final class CodelistPendingRepository {
         """).param("t",str(scope,"tenant")).param("s",str(scope,"sourceId")).param("u",object)
         .param("h",str(p,"handoffId")).param("path",sourcePath(p).toString())
         .param("state","UPSERT".equals(str(p,"operation"))?"SUPERSEDED":"DELETED").update();
-    if(p.has("codeResolutions"))save(b,null,null,List.of(new LotGraph.Contribution(object,p,raw)));
+    if(p.has("codeResolutions"))save(b,null,null,List.of(new LotGraph.Contribution(object,p,contexts)));
   }
 
   private static JsonNode sourcePath(JsonNode p){
@@ -80,7 +92,8 @@ final class CodelistPendingRepository {
         String field=str(proof,"field"),iri=entry.getKey();
         var leaf=fields.get(field);
         String family=str(leaf.at("/codelist/rule"),"ruleId");
-        var context=CodelistPendingService.input(leaf,item.record(),indices,csv,p);
+        var context=visible==null?item.record().required(iri):
+            CodelistPendingService.input(leaf,item.record(),indices,csv,p);
         var row=batch.addObject().put("urban_id",item.urban().toString()).put("source_revision",revision)
             .put("handoff_id",item.handoff()).put("field",field).put("iri",iri).put("family",family);
         row.set("path",path);
