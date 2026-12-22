@@ -57,6 +57,14 @@ final class CsvLotFixture {
   }
 
   private CsvLotFixture(LotRuntimeTest runtime,String partition,boolean threeRows,Set<String> opened,JsonNode samples) throws Exception {
+    this(runtime,partition,threeRows?3:0,opened,samples);
+  }
+
+  static CsvLotFixture manyRows(LotRuntimeTest runtime,String partition,int count) throws Exception {
+    return new CsvLotFixture(runtime,partition,count,null,null);
+  }
+
+  private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples) throws Exception {
     this.runtime=runtime;
     practice=UUID.randomUUID().toString();
     columns=opened!=null;
@@ -105,9 +113,12 @@ final class CsvLotFixture {
     }
     ((ObjectNode)model.at("/result/binding")).put("planHash",hash(model.get("plan")));
     ObjectNode source=(ObjectNode)model.get("source");
-    if(threeRows){
-      ((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla","M03").put("lista","A").put("voce","X");
-      ((ObjectNode)source.get("observed")).put("rowCount",3).put("fileHash",hash(rows));
+    if(count>0){
+      while(rows.size()<count){
+        var code=String.format(Locale.ROOT,"M%02d",rows.size()+1);
+        ((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla",code).put("lista","A").put("voce","X");
+      }
+      ((ObjectNode)source.get("observed")).put("rowCount",count).put("fileHash",hash(rows));
     }
     source.put("sourceId",SOURCE);
     ((ObjectNode)model.at("/result/binding")).put("profileHash",hash(source)).put("basisHash",unsigned(model,"result"));

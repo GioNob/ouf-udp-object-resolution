@@ -745,6 +745,59 @@ class LotHeadPostgresTest {
     assertThat(current()).isZero();
   }
 
+  private static ObjectNode publishedQuery(CsvLotFixture csv){
+    var query=csv.search.deepCopy();
+    query.remove("limit");
+    return query;
+  }
+
+  @Test void publishedDataRestrictsColumnsAgainAfterFirstPageAndWithdrawal() throws Exception {
+    var csv=ownerCsv(false,Set.of("titolo"));
+    completeOwner(csv);
+    fixture.worker.tick();
+    var serving=new LotServing(db);
+    var request=publishedQuery(csv).put("pageSize",1);
+    var grant=new ServingAuthorizationContext("HUMAN","reader",TENANT,Set.of("urban.object.search"),
+        Set.of("OPEN","RESTRICTED"),"d","r");
+    var first=serving.published(request,grant);
+    assertThat(first.items().getFirst().values()).containsKey(CsvColumnAccessTest.CODE);
+    request.put("cursor",first.nextCursor());
+    var second=serving.published(request,human());
+    assertThat(second.count()).isEqualTo(serving.csvReceipt(csv.search,human()).count());
+    assertThat(second.items().getFirst().values()).containsOnlyKeys(CsvColumnAccessTest.TITLE);
+    assertThat(second.columns()).containsExactly(new LotServing.Column(CsvColumnAccessTest.TITLE));
+    assertThat(second.nextCursor()).isNull();
+    var foreign=new ServingAuthorizationContext("HUMAN","reader","other",grant.capabilities(),grant.allowedDataLabels(),"d","r");
+    assertThatThrownBy(()->serving.published(publishedQuery(csv),foreign)).hasMessageContaining("404");
+    assertThat(csv.decide("ONBOARDING",2,true)).isEqualTo(200);
+    assertThatThrownBy(()->serving.published(request,grant)).hasMessageContaining("404");
+  }
+
+  @Test void publishedDataTraverses240RootsInPostgresOrder() throws Exception {
+    var csv=installCsv(CsvLotFixture.manyRows(fixture,query.path("partitionKey").asText(),240));
+    csv.prepare(1,null);
+    fixture.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
+    reconcile(csv.deliveries,csv::accept);
+    fixture.worker.tick();
+    var serving=new LotServing(db);
+    var request=publishedQuery(csv);
+    var receipt=serving.csvReceipt(csv.search,human());
+    assertThat(receipt.count()).isEqualTo(240);
+    var ids=new ArrayList<UUID>();
+    for(int size:List.of(50,50,50,50,40)){
+      var page=serving.published(request,human());
+      assertThat(page.count()).isEqualTo(receipt.count());
+      assertThat(page.items()).hasSize(size);
+      page.items().forEach(item->ids.add(item.id()));
+      if(ids.size()<240)request.put("cursor",page.nextCursor());
+      else assertThat(page.nextCursor()).isNull();
+    }
+    assertThat(ids).containsExactlyElementsOf(db.sql("""
+        select urban_object_id from ouf_udp.lot_visible_object where visible_hash=:hash
+          and body->>'typeCode'=:type order by urban_object_id
+        """).param("hash",receipt.visibleHash()).param("type",csv.type).query(UUID.class).list());
+  }
+
   @Test void columnAccessSurvivesPromotionAndFiltersEveryRead() throws Exception {
     var csv=ownerCsv(false,Set.of("titolo"));
     completeOwner(csv);
@@ -783,6 +836,9 @@ class LotHeadPostgresTest {
     var service=new LotServing(db);
     var grant=new ServingAuthorizationContext("HUMAN","reader",TENANT,Set.of("urban.object.search"),Set.of("RESTRICTED"),"d","r");
     assertThat(service.csvReceipt(csv.search,grant).count()).isEqualTo(2);
+    var page=service.published(publishedQuery(csv).put("pageSize",1),grant);
+    assertThatThrownBy(()->service.published(publishedQuery(csv).put("cursor",page.nextCursor()),human()))
+        .hasMessageContaining("404");
     assertThatThrownBy(()->service.csvReceipt(csv.search,human())).isInstanceOfSatisfying(ResponseStatusException.class,e->{
       assertThat(e.getStatusCode().value()).isEqualTo(404);
       assertThat(e.getReason()).isEqualTo("UDP_OBJECT_NOT_VISIBLE");
@@ -1486,6 +1542,11 @@ class LotHeadPostgresTest {
     fixture.intake.outcome(second.outcome,List.of(str(second.outcome,"outcomeHash")));
     reconcile(second.deliveries,second::accept);
     assertThat(serving.csvReceipt(first.search,human())).isEqualTo(receipt);
+    var published=publishedQuery(first).put("pageSize",1);
+    var before=serving.published(published,human());
+    assertThat(first.type).isEqualTo(second.type);
+    assertThat(first.ref).isNotEqualTo(second.ref);
+    assertThatThrownBy(()->serving.published(publishedQuery(second),human())).hasMessageContaining("404");
     var racing=mock(ServingAuthorizationContext.class);
     when(racing.tenantId()).thenReturn(TENANT);
     when(racing.principalType()).thenReturn("HUMAN");
@@ -1497,6 +1558,10 @@ class LotHeadPostgresTest {
     assertThatThrownBy(()->serving.csvReceipt(first.search,racing)).isInstanceOf(ResponseStatusException.class);
     assertThat(switched.get()).isTrue();
     assertThat(serving.csvReceipt(second.search,human()).visibleHash()).isEqualTo(visible(second.outcome));
+    assertThatThrownBy(()->serving.published(published.put("cursor",before.nextCursor()),human()))
+        .hasMessageContaining("PUBLISHED_DATA_CHANGED");
+    assertThatThrownBy(()->serving.published(publishedQuery(first),human())).hasMessageContaining("404");
+    assertThat(serving.published(publishedQuery(second),human()).publicationRef()).isEqualTo(second.ref);
     assertThatThrownBy(()->serving.csvReceipt(first.search,human())).isInstanceOf(ResponseStatusException.class);
     assertThat(current()).isOne();
   }
