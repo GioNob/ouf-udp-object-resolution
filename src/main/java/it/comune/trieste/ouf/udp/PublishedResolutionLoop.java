@@ -14,6 +14,7 @@ public class PublishedResolutionLoop {
   private static final Logger LOG=LoggerFactory.getLogger(PublishedResolutionLoop.class);
   private final ResolutionRepository jobs;private final PublishedRuntimeConfiguration configuration;private final MaterializationReferenceGate gate;private final ObjectResolutionService resolution;private final CanonicalMaterializer materializer;private final SpatialMaterializer spatial;private final JdbcClient db;private final TransactionTemplate tx;
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistDelta codelists;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistJobRecovery recovery;
   private final RelationshipReconciliation relationships;
   private final GovernedIdentityResolutionService governed;
   private final GovernedIdentityIndexBackfill identityIndex;
@@ -27,13 +28,17 @@ public class PublishedResolutionLoop {
   @Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}",initialDelayString="${ouf.udp.execution.initial-delay-ms:1000}")
   public void tick(){
     var claimed=jobs.claimPublished(worker,Duration.ofMinutes(2));if(claimed.isEmpty())return;var claim=claimed.orElseThrow();
+    CodelistJobRecovery.Work work=null;
     try(var window=GatewayReadPacing.forClaim(claim)){
       boolean api=claim.payload().containsKey("apiObservation");
       if(api){
         try{jobs.validateStoredApiHandoff(claim);}
         catch(FrozenContractValidator.ContractViolation invalid){jobs.quarantine(claim,invalid.safeCode());return;}
       }
-      if(!gate.verify(claim))return;
+      if(recovery!=null)work=recovery.forClaim(claim,tenant);
+      if(work!=null){
+        if(!work.begin())return;
+      }else if(!gate.verify(claim))return;
       var refs=HandoffIntakeService.object(claim.payload(),"contractRefs");
       String bundle=HandoffIntakeService.text(refs,"bundleRef");
       var profiles=api?configuration.resolveForSource(bundle,claim.typeCode(),
@@ -43,17 +48,22 @@ public class PublishedResolutionLoop {
         jobs.quarantine(claim,"UDP_CODELIST_PROFILE_REQUIRED");return;
       }
       CodelistDelta.Verified controlled;
+      if(work!=null)work.stage("CHECK_AUTHORITY");
       try{controlled=api && codelists!=null?codelists.verify(tenant,claim.payload(),profiles.materialization()):null;}
       catch(FrozenContractValidator.ContractViolation | IllegalArgumentException | java.time.DateTimeException invalid){
+        if(work!=null)throw invalid;
         jobs.quarantine(claim,"UDP_CODELIST_INVALID");return;
       }
       var editorialEvidence=RowPropertyProvenance.verify(claim.payload(),profiles.bundle());
       var publishedAt=api?PublishedRuntimeConfiguration.publicationActivatedAt(profiles.bundle()):null;
-      gate.profilesReady(claim);
+      if(work==null)gate.profilesReady(claim);
+      else work.stage("READ_JOB");
       if(!api)materializer.validatePayload(claim.payload(),profiles.materialization());
       jobs.recordMaterializationType(claim,profiles.canonicalType());
+      var active=work;
       tx.executeWithoutResult(status->{
         jobs.lockClaim(claim);
+        if(active!=null)active.complete();
         db.sql("select pg_advisory_xact_lock(hashtextextended(:key,0))").param("key","resolution:"+profiles.canonicalType()).query().singleRow();
         var state=api?new ApiSourceObjects(db,tenant,claim):null;
         if(api){
@@ -156,16 +166,13 @@ public class PublishedResolutionLoop {
         spatial.recordWithdrawalReview(failure);
         jobs.quarantine(claim,"UDP_SPATIAL_AUTHORITY_CONFLICT");
       });
-    }catch(SemanticReferenceFailure failure){gate.reject(claim,failure);
-    }catch(PublicationAccessFailure failure){gate.transportFailure(claim,failure);
+    }catch(SemanticReferenceFailure failure){
+      if(work!=null)work.fail(failure);else gate.reject(claim,failure);
+    }catch(PublicationAccessFailure failure){
+      if(work!=null)work.fail(failure);else gate.transportFailure(claim,failure);
     }catch(RowPropertyProvenance.Failure failure){jobs.quarantine(claim,failure.getMessage());
     }catch(RuntimeException failure){
-      if(claim.payload().containsKey("codeResolutions")){
-        var verdict=LotRetry.of(failure);
-        if(verdict.temporary())gate.transportFailure(claim,PublicationAccessFailure.network());
-        else jobs.quarantine(claim,verdict.reason());
-        return;
-      }
+      if(work!=null){work.fail(failure);return;}
       String code=Objects.toString(failure.getMessage(),"UDP_RESOLUTION_FAILED");
       if(Set.of("UDP_API_BINDING_DRIFT","UDP_SOURCE_EPOCH_CHANGED","UDP_SPATIAL_AUTHORITY_CONFLICT","UDP_API_PUBLICATION_SOURCE_MISMATCH").contains(code))
         jobs.quarantine(claim,code);
@@ -178,4 +185,3 @@ public class PublishedResolutionLoop {
         .param("h",handoff).query(Boolean.class).single();
   }
 }
-

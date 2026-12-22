@@ -47,10 +47,30 @@ final class CodelistDelta {
       check(profile.properties().stream().anyMatch(r->iri.equals(r.propertyIri()) && iri.equals(r.sourceField())
           && r.accessLabel().equals(str(leaf,"dataAccessLabel")) && r.reconciliation()==null));
     }
-    var lake=intake.sourceRaw(payload,LotIntake.map(identity));
-    var item=intake.lotRaw(lake);
-    ApiConflictOccurrences.verifyItem(item,LotIntake.map(identity),ApiObservation.parse(payload),lake);
+    JsonNode item;
+    try{item=raw(payload);}
+    catch(RuntimeException failure){
+      if(!CodelistRetry.temporary(failure))throw failure;
+      var remote=failure instanceof PublicationAccessFailure f?f:PublicationAccessFailure.network();
+      throw remote.at(new CodelistRetry.Cause(hash(payload.get("rawObjectRef")),"READ_RAW"));
+    }
     CodelistPendingService.verify(b,p,item.path("properties"),contract.readers(b));
     return new Verified(b,p,item.path("properties"),pending);
   }
+
+  private JsonNode raw(Map<String,Object> payload){
+    var identity=HandoffIntakeService.object(payload,"sourceIdentity");
+    var lake=intake.sourceRaw(payload,identity);
+    var item=intake.lotRaw(lake);
+    ApiConflictOccurrences.verifyItem(item,identity,ApiObservation.parse(payload),lake);
+    return item;
+  }
+
+  void probeRaw(Map<String,Object> payload,CodelistRetry.Cause cause){
+    check(hash(payload.get("rawObjectRef")).equals(cause.dependency()));
+    raw(payload);
+  }
+
+  void probeArtifact(String digest){contract.codes.probe(digest);}
+  void probeCapacity(String tenant,String source){pending.checkCapacity(tenant,source,1);}
 }

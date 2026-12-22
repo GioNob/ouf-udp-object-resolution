@@ -117,11 +117,15 @@ final class CodelistPendingRepository {
           status='OPEN',reason=excluded.reason,checked_hash=excluded.checked_hash
         where o.property_id<>excluded.property_id and o.status='SUPERSEDED'
         """.formatted(filter)).param("key",key).update();
+    checkCapacity(tenant,source,0);
+  }
+
+  void checkCapacity(String tenant,String source,int incoming){
     long count=db.sql("""
         select count(*) from ouf_udp.codelist_pending_occurrence o join ouf_udp.codelist_property_state s on s.id=o.property_id
         where s.tenant_id=:t and s.source_id=:s and o.status='OPEN'
         """).param("t",tenant).param("s",source).query(Long.class).single();
-    if(!admits(count,0,limit))throw new org.springframework.web.server.ResponseStatusException(
+    if(!admits(count,incoming,limit))throw new org.springframework.web.server.ResponseStatusException(
         org.springframework.http.HttpStatus.INSUFFICIENT_STORAGE,"UDP_CODELIST_CAPACITY");
   }
 }

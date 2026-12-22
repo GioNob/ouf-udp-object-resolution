@@ -341,6 +341,15 @@ public class PublishedRuntimeConfiguration {
     }catch(java.io.IOException | InvalidPathException failure){throw PublicationAccessFailure.credential();}
   }
 
+  void probePublication(String ref,String type,String source){
+    var envelope=publication(ref);
+    if(!source.equals(envelope.get("sourceId")))throw invalid();
+    verifiedPublication(ref,type,envelope);
+  }
+  void probeReference(CodelistRetry.Cause cause){SemanticReferenceBatch.probe(this,cause);}
+
+  String routeId(String path){return LotContract.hash(List.of(gateway.toString(),path));}
+
   JsonNode recheck(String path,JsonNode request){
     LotContract.check(path.matches("/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*"));
     return secureLot(()->{
@@ -409,7 +418,9 @@ public class PublishedRuntimeConfiguration {
       throw PublicationAccessFailure.status(response.statusCode(),retryAfter,now,admission);
     if (response.statusCode()!=200 && !(body!=null && Set.of(404,405,413).contains(response.statusCode()))
         && !(legacy && Set.of(404,410).contains(response.statusCode()))) {
-      throw PublicationAccessFailure.status(response.statusCode(),throttled?null:retryAfter,now,admission);
+      var failure=PublicationAccessFailure.status(response.statusCode(),throttled?null:retryAfter,now,admission);
+      if(throttled)failure.serverFloor=PublicationAccessFailure.retryAfter(retryAfter,now);
+      throw failure;
     }
     return response;
   }

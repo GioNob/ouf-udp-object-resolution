@@ -24,6 +24,17 @@ final class CodelistIndexCache {
     this.directory=directory.isBlank()?null:Path.of(directory);
   }
 
+  static final class Unavailable extends org.springframework.web.server.ResponseStatusException {
+    final String digest;
+    Unavailable(String digest){
+      super(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"UDP_CODELIST_INDEX_UNAVAILABLE");
+      this.digest=digest;
+    }
+  }
+
+  // Bypass compiled readers. Only the exact failed file can supply fresh evidence.
+  void probe(String digest){artifact(digest);}
+
   private JsonNode artifact(String digest){
     check(directory!=null && digest.matches("sha256:[a-f0-9]{64}"));
     try{
@@ -36,14 +47,27 @@ final class CodelistIndexCache {
         return data;
       }
     }catch(java.io.IOException unavailable){
-      throw new org.springframework.web.server.ResponseStatusException(
-          org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"UDP_CODELIST_INDEX_UNAVAILABLE");
+      throw new Unavailable(digest);
     }
   }
 
   void evidence(JsonNode planned){
     var receipt=artifact(str(planned.get("verification"),"receiptHash"));
     same(receipt,planned,"evidenceRef");
+  }
+
+  boolean compiled(JsonNode b){
+    var maps=index(b.get("valueMaps"),"valueMapRef");
+    for(var leaf:b.path("include"))if(controlled(leaf)){
+      var descriptor=maps.get(str(leaf,"valueMapRef"));
+      check(descriptor!=null);
+      if(!compiled.containsKey(key(b,leaf.get("codelist"),descriptor)))return false;
+    }
+    return true;
+  }
+
+  private String key(JsonNode b,JsonNode published,JsonNode descriptor){
+    return hash(List.of(b.get("scope"),b.get("model"),b.get("source"),published,descriptor));
   }
 
   CodelistValueVerifier load(JsonNode b,JsonNode leaf,JsonNode descriptor){
@@ -60,7 +84,7 @@ final class CodelistIndexCache {
     for(var dep:leaf.path("dependsOn"))deps.add(dep.asText());
     for(var dep:List.of(rule.at("/match/descriptionField"),rule.at("/validity/field")))
       if(!dep.isMissingNode())check(deps.contains(dep.asText()) && !dep.equals(leaf.get("field")));
-    var key=hash(List.of(b.get("scope"),b.get("model"),b.get("source"),published,descriptor));
+    var key=key(b,published,descriptor);
     var cached=compiled.get(key);
     if(cached!=null)return cached;
     var verification=published.path("verification");

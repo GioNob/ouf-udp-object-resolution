@@ -72,24 +72,72 @@ solo con autorità valida. Lo storico del lotto continua a paginare per generazi
 di fonte. Il percorso API usa i normali checkpoint e delta ricostruibili, senza
 avanzamento del cursore. STILL_UNRESOLVED conclude il tentativo su quella regola.
 
-Il profilo D-155 attende 5/15/60/300/900 secondi più jitter fino al 20%,
-rispettando Retry-After. A 128 tentativi o 24 ore l'operazione passa a PROBE
-con incidente persistente. Le sonde ripetono la lettura idempotente alla
-cadenza più lunga. La prima risposta valida avvia e conclude la sessione
-successiva sullo stesso effetto. Per tornare indietro disattivare prima il
-recupero e poi le nuove pubblicazioni, mantenendo lettori, artefatti, chiavi,
-prove e scadenze finché le pubblicazioni installate restano attive.
+### Ripresa D-174 · profilo v1
+
+| Stato | Evento | Transizione persistente |
+|---|---|---|
+| READY, RUNNING scaduto | Scadenza raggiunta, meno di 128 tentativi e meno di 24 ore | RUNNING, prenotazione di due minuti al massimo, incremento dei tentativi di sessione e cumulativi |
+| RUNNING | Errore temporaneo con altro tentativo ammesso | READY, causa e scadenza con attese di 5/15/60/300/900 s, jitter fino al 20% e Retry-After |
+| READY, RUNNING | Limite raggiunto o prossima lettura oltre la finestra | PROBE, chiusura della sessione con incidente OPEN |
+| PROBE, PROBING scaduto | Ora trascorsa e ammissione consentita | PROBING, prenotazione dell'ora prima dell'I/O, incremento delle sole sonde |
+| PROBING | Indisponibilità o prova non pertinente | PROBE, resta la causa originale. Un arresto conserva l'ora prenotata |
+| PROBING, PROBE | Riscontro positivo sulla stessa causa dopo l'esaurimento | READY, sessione successiva con zero tentativi. Restano storico, cumulativo e incidente |
+| RUNNING | Verifica o effetto confermato | VERIFIED o esito contrattuale. Incidente risolto quando termina l'ultimo lavoro interessato |
+| Stati attivi | Revoca, sostituzione, errore definitivo | REVOKED, STALE_TARGET o INVALID. Nessuna pubblicazione da una prenotazione superata |
+
+La macchina è in `CodelistRetry.java`. V55, ancora in sviluppo, separa il
+numero di sessione, il cumulativo e le sonde. `CodelistRecoveryStore` serializza
+per operazione e riserva una sola sonda oraria per tenant, fonte, dipendenza e
+operazione guasta. Una risposta tardiva deve superare il controllo del fence
+e della scadenza. La soglia delle 24 ore include il tempo di esecuzione.
+L'esito positivo consente la verifica ordinaria successiva. Non attribuisce
+autorità e non produce ricevute. I controlli di autorizzazione restano necessari.
+
+* **Occorrenze**. La sonda legge il solo artefatto guasto per impronta,
+  il RAW originario, la destinazione della proiezione o una sola rivalutazione
+  idempotente sulla rotta di Ingestion. La rivalutazione usa la richiesta già
+  registrata e ne riconcilia la risposta. Solo il percorso ordinario applica
+  l'effetto. La sostituzione della pubblicazione a parità di chiave conserva
+  la sessione e la pausa. Una diversa regola autorizzata ha una chiave distinta.
+* **Primo lotto**. Prima dell'ACK, Ingestion conserva la consegna. UDP restituisce
+  503 per indisponibilità e riprende autonomamente la verifica del profilo
+  immutabile. Anche l'INSTALL sospende la lettura del vocabolario in attesa
+  dello stesso artefatto. Il worker non installa profili e non emette ACK.
+* **Delta**. Il dispatcher conserva il lease del job. La sonda salta la
+  materializzazione e verifica la lettura guasta. Per Semantic usa una sola
+  tupla sulla rotta batch o GET fallita, senza fallback. Per un file usa
+  una sola lettura con controllo d'impronta, anche a cache calda. Il limite
+  per file resta 64 MiB. Le letture RAW e RECHECK dipendono dai limiti
+  esistenti dei rispettivi servizi. Non esiste un endpoint di salute equivalente.
+
+Per la disattivazione fermare prima il recupero delle occorrenze e poi le
+nuove pubblicazioni. Conservare lettori, artefatti, chiavi, prove e scadenze
+finché le pubblicazioni installate restano attive.
 
 ## Verifiche
 
-Con JDK 21 e dipendenze disponibili in locale, dalla radice del modulo
+Nel task 232 le sei prove iniziali sono fallite sulle transizioni precedenti
+estratte dall'outbox. Le prove successive coprono anche 48 ore simulate,
+una seconda sessione esaurita, Retry-After, file mancanti o alterati e
+un server HTTP locale per Semantic. Su Windows passare la directory dei
+temporanei alla JVM di Surefire. Usare il repository Maven della worktree
+dopo avervi installato l'SDK di autorizzazione.
 
 ```powershell
-mvn -o "-Dtest=LotContractTest,LotCompatibilityTest,LotValuesTest,LotCsvQualityTest,LotCsvReviewTest,CodelistValueVerifierTest,CodelistRecoveryRuntimeTest" test 2>&1 | Select-Object -Last 30
-mvn -o "-Dtest=LotRuntimeTest,LotHeadPostgresTest,CanonicalMaterializerRuntimeTest,CodelistPostgresTest" test 2>&1 | Select-Object -Last 30
+New-Item -ItemType Directory -Force target/junit-tmp | Out-Null
+mvn -o "-Dmaven.repo.local=$PWD/target/m2" `
+  "-DargLine=-Djava.io.tmpdir=$PWD/target/junit-tmp" `
+  "-Dtest=CodelistRetryTest,CodelistRecoveryRuntimeTest,CodelistValueVerifierTest,PublicationAccessFailureTest,SemanticReferenceBatchTest,CodelistProbeTest,LotContractTest,LotCompatibilityTest" test
 ```
 
-Per la seconda prova usare solo PostgreSQL/PostGIS dedicato ai test con
+Le prove PostgreSQL del task sono scritte e non eseguite localmente.
+`CodelistRetryPostgresTest` verifica il conteggio dopo arresto, la sonda
+condivisa, un lotto indipendente e il delta. In `LotRuntimeTest` le prove
+`firstLotAndInstallWaitForTheirOwnArtifact` e
+`exhaustedOccurrenceProbesOnlyItsFileAndRevocationFencesReply` verificano
+i worker e una revoca durante la sonda.
+
+Usare solo PostgreSQL/PostGIS dedicato ai test con
 OUF_UDP_DB_URL, OUF_UDP_DB_USER e OUF_UDP_DB_PASSWORD. Le fixture del modulo
 azzerano le tabelle di prova.
 

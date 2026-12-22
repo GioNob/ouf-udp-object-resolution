@@ -27,18 +27,48 @@ create table ouf_udp.codelist_pending_occurrence (
 create index codelist_open on ouf_udp.codelist_pending_occurrence(status,opened_at,pending_id);
 create index codelist_property on ouf_udp.codelist_pending_occurrence(property_id);
 create table ouf_udp.codelist_recovery_operation (
-  id uuid primary key, occurrence_id uuid not null references ouf_udp.codelist_pending_occurrence,
-  expected_version bigint not null, target_ref text not null references ouf_udp.lot_profile,
+  id uuid primary key, occurrence_id uuid references ouf_udp.codelist_pending_occurrence,
+  kind text not null default 'OCCURRENCE' check(kind in ('OCCURRENCE','DELTA','LOT','INSTALL')),
+  attestation_ref uuid references ouf_udp.lot_install_request,
+  check ((kind='INSTALL')=(attestation_ref is not null)),
+  check ((kind='INSTALL')=(target_ref is null)),
+  handoff_id text,
+  check ((kind='OCCURRENCE')=(occurrence_id is not null)),
+  session_no bigint not null default 1, probes bigint not null default 0,
+  failed_dependency text, failed_operation text,
+  lease_until timestamptz,
+  expected_version bigint not null, target_ref text references ouf_udp.lot_profile,
   effect_key text not null unique, state text not null default 'READY',
   fence bigint not null default 0, attempts bigint not null default 0,
   due timestamptz not null default clock_timestamp(), incident_key text not null
 );
 create index codelist_due on ouf_udp.codelist_recovery_operation(state,due);
+create unique index codelist_delta_wait on ouf_udp.codelist_recovery_operation(handoff_id)
+  where kind='DELTA' and state in ('READY','RUNNING','PROBE','PROBING');
 create unique index codelist_one_worker on ouf_udp.codelist_recovery_operation(occurrence_id)
-  where state in ('READY','RUNNING','PROBE');
+  where state in ('READY','RUNNING','PROBE','PROBING');
+create unique index codelist_lot_wait on ouf_udp.codelist_recovery_operation(target_ref)
+  where kind='LOT' and state in ('READY','RUNNING','PROBE','PROBING','INVALID');
+create unique index codelist_install_wait on ouf_udp.codelist_recovery_operation(attestation_ref)
+  where kind='INSTALL' and state in ('READY','RUNNING','PROBE','PROBING','INVALID');
+-- INSTALL has a durable request but no installed lot_profile yet.
+create view ouf_udp.codelist_mapping_read as
+select r.id,p.bundle from ouf_udp.codelist_recovery_operation r
+join ouf_udp.lot_authorized p on p.bundle_ref=r.target_ref where r.kind='LOT'
+union all
+select r.id,i.mapping from ouf_udp.codelist_recovery_operation r
+join ouf_udp.lot_install_request i using(attestation_ref)
+join ouf_udp.lot_install_job j using(attestation_ref)
+join ouf_udp.lot_control_ready a using(attestation_ref)
+where r.kind='INSTALL' and j.state='READY';
+-- A crashed probe consumes the hour, including across operations sharing a dependency.
+create table ouf_udp.codelist_probe (
+  probe_key text primary key, due timestamptz not null, positive_at timestamptz
+);
 create table ouf_udp.codelist_recovery_session (
   operation_id uuid not null references ouf_udp.codelist_recovery_operation,
   number bigint not null, started timestamptz not null, attempts bigint not null default 0,
+  failed_dependency text, failed_operation text, probes bigint not null default 0,
   exhausted_at timestamptz, primary key(operation_id,number)
 );
 create table ouf_udp.codelist_recovery_outbox (
@@ -52,9 +82,6 @@ create table ouf_udp.codelist_recovery_effect (
 create table ouf_udp.codelist_incident (
   incident_key text primary key, opened_at timestamptz not null default clock_timestamp(),
   status text not null default 'OPEN'
-);
-create table ouf_udp.codelist_incident_job (
-  incident_key text not null references ouf_udp.codelist_incident, job_id uuid primary key
 );
 create table ouf_udp.codelist_projection (
   revision_id uuid primary key default gen_random_uuid(), visible_hash text not null, urban_object_id uuid not null,

@@ -612,6 +612,83 @@ class LotRuntimeTest {
         .param("q",request.toString()).update();
   }
 
+  @Test void firstLotAndInstallWaitForTheirOwnArtifact()throws Exception{
+    for(boolean install:List.of(false,true)){
+      if(install)setupPending(new LotHead(db,tx,new RuntimeIntakeAuthorization(TENANT)));
+      tx.executeWithoutResult(status->{
+        status.setRollbackOnly();
+        var checks=mock(LotContract.class);
+        checks.codes=mock(CodelistIndexCache.class);
+        var recovery=new CodelistLotRecovery(db,tx,checks);
+        var store=new CodelistRecoveryStore(db);
+        var now=java.time.Instant.now().minusSeconds(10);
+        var attestation=install?db.sql("select attestation_ref from ouf_udp.lot_install_job").query(UUID.class).single():null;
+        var id=store.create(install?"INSTALL":"LOT",install?null:BUNDLE.at("/scope/bundleRef").asText(),
+            hash(UUID.randomUUID().toString()),now.minusSeconds(86400),attestation);
+        var digest=hash(id.toString());
+        var pin=new CodelistRetry.Cause(digest,"READ_ARTIFACT");
+        assertThat(store.reserve(id,pin,now.minusSeconds(1)).dispatch()).isTrue();
+        db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second' where id=:id")
+            .param("id",id).update();
+        recovery.tick();
+        if(install)gate.installNext();
+        assertThat(store.lock(id,pin).retry().state()).isEqualTo(CodelistRetry.State.PROBE);
+        verifyNoInteractions(checks.codes);
+        db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second' where id=:id")
+            .param("id",id).update();
+        recovery.tick();
+        verify(checks.codes).probe(digest);
+        verify(checks,never()).verifyStoredMapping(any());
+        assertThat(store.lock(id,pin).retry().number()).isEqualTo(2);
+        recovery.tick();
+        verify(checks).verifyStoredMapping(any());
+        assertThat(db.sql("select state from ouf_udp.codelist_recovery_operation where id=:id")
+            .param("id",id).query(String.class).single()).isEqualTo("VERIFIED");
+      });
+    }
+  }
+
+  @Test void exhaustedOccurrenceProbesOnlyItsFileAndRevocationFencesReply()throws Exception{
+    var request=CodelistValueVerifierTest.vector("13-").get("request");
+    suspended(request,s->{
+      var id=UUID.fromString(str(request,"operationId"));
+      var digest=request.at("/target/indexHash").asText();
+      operation(request,BUNDLE.at("/scope/bundleRef").asText());
+      db.sql("""
+          update ouf_udp.codelist_recovery_operation set attempts=128,due=clock_timestamp()-interval '1 minute',
+            failed_operation='READ_ARTIFACT',failed_dependency=:digest where id=:id
+          """).param("id",id).param("digest",digest).update();
+      db.sql("""
+          insert into ouf_udp.codelist_recovery_session(operation_id,number,started,attempts)
+          values(:id,1,clock_timestamp()-interval '8 hours',128)
+          """).param("id",id).update();
+      var cache=mock(CodelistIndexCache.class);
+      contract.codes=cache;
+      var outbox=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck");
+      outbox.tick();
+      assertThat(db.sql("select state from ouf_udp.codelist_recovery_operation where id=:id")
+          .param("id",id).query(String.class).single()).isEqualTo("PROBE");
+      verifyNoInteractions(cache);
+      var due=db.sql("select due from ouf_udp.codelist_recovery_operation where id=:id")
+          .param("id",id).query((r,i)->r.getTimestamp(1).toInstant()).single();
+      var restarted=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,"/recheck",
+          java.time.Clock.fixed(due,java.time.ZoneOffset.UTC));
+      doAnswer(call->{
+        db.sql("update ouf_udp.codelist_pending_occurrence set status='REVOKED',version=version+1").update();
+        return null;
+      }).when(cache).probe(digest);
+      restarted.tick();
+      restarted.tick();
+      verify(cache).probe(digest);
+      verifyNoMoreInteractions(cache);
+      verify(owner,never()).recheck(anyString(),any());
+      assertThat(db.sql("""
+          select state from ouf_udp.codelist_recovery_operation
+          where id=:id and attempts=128 and probes=1 and session_no=1
+          """).param("id",id).query(String.class).single()).isEqualTo("STALE_TARGET");
+    });
+  }
+
   @Test void replacementFencesAndReusesSameRuleOperation()throws Exception{
     var request=CodelistValueVerifierTest.vector("13-").get("request");
     suspended(request,s->{
@@ -644,7 +721,7 @@ class LotRuntimeTest {
       var before=serving.current(s.from(),reader).orElseThrow();
       assertThat(serving.relationships(before,false,null,10,reader).items()).isEmpty();
       var work=new CodelistRecoveryOutbox.Claim(UUID.fromString(str(request,"operationId")),7,request,BUNDLE,
-          null,null,1,java.time.Instant.now(),"dependency",false);
+          null,null,null);
       CodelistRecoveryProjection.publish(db,materializer,work,db.sql("select * from ouf_udp.codelist_property_state").query().singleRow(),"urn:test:concept");
       var after=serving.current(s.from(),reader).orElseThrow();
       if(history){

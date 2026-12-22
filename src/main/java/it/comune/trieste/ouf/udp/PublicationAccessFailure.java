@@ -8,8 +8,18 @@ import java.util.Set;
 final class PublicationAccessFailure extends IllegalStateException {
   private final boolean retryable;
   private final Instant retryNotBefore;
+  final CodelistRetry.Cause failedRead;
+  Instant serverFloor;
   private PublicationAccessFailure(String code,boolean retryable,Instant retryNotBefore){
-    super(code);this.retryable=retryable;this.retryNotBefore=retryNotBefore;
+    this(code,retryable,retryNotBefore,null);
+  }
+  private PublicationAccessFailure(String code,boolean retryable,Instant retryNotBefore,CodelistRetry.Cause read){
+    super(code);this.retryable=retryable;this.retryNotBefore=retryNotBefore;this.failedRead=read;
+  }
+  PublicationAccessFailure at(CodelistRetry.Cause read){
+    var tagged=new PublicationAccessFailure(getMessage(),retryable,retryNotBefore,read);
+    tagged.serverFloor=serverFloor;
+    return tagged;
   }
   boolean retryable(){return retryable;}
   Instant retryNotBefore(){return retryNotBefore;}

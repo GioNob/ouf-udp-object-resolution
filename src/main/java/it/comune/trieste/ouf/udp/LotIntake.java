@@ -16,6 +16,7 @@ import org.springframework.web.server.ResponseStatusException;
 final class LotIntake {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
+  @org.springframework.beans.factory.annotation.Autowired CodelistLotRecovery codelistRecovery;
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
   record Ack(String ref,boolean duplicate){
     static final Ack PENDING=new Ack(null,false);
@@ -80,7 +81,8 @@ final class LotIntake {
     String token=delivery?hash(List.of(key.tenant(),key.source(),idempotencyKey)):null;
     // Recheck the original bytes and position even on replay, outside the write transaction.
     var pin=profile(key);
-    contract.binding(pin,lot);
+    if(CodelistValueVerifier.present(pin))codelistRecovery.binding(pin,lot);
+    else contract.binding(pin,lot);
     if(!delivery && "CSV".equals(pin.at("/source/mode").asText()))
       check(List.of(str(body,"outcomeHash")).equals(outcomeHeaders));
     LotOccurrence.Proof evidence=null;

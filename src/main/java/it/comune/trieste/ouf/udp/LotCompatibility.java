@@ -26,6 +26,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
   @org.springframework.beans.factory.annotation.Autowired CsvOwnerClient ownerClient;
+  @org.springframework.beans.factory.annotation.Autowired CodelistLotRecovery codelistRecovery;
   private final RuntimeIntakeAuthorization auth;
   private final LotContract contract;
   private final PublishedRuntimeConfiguration publications;
@@ -572,6 +573,9 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           from ouf_udp.lot_install_job j join ouf_udp.lot_install_request r using(attestation_ref)
           join ouf_udp.lot_attestation a using(attestation_ref)
           where j.state='READY' and j.due<=clock_timestamp()
+            and not exists(select from ouf_udp.codelist_recovery_operation w
+              where w.attestation_ref=j.attestation_ref and w.kind='INSTALL'
+                and w.state in ('READY','RUNNING','PROBE','PROBING'))
           order by j.due,j.attestation_ref limit 1 for update of j skip locked
         )
         update ouf_udp.lot_install_job j set attempts=attempts+1,due=clock_timestamp()+interval '5 minutes'
@@ -634,7 +638,10 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     boolean owner="OWNER".equals(request.get("binding"));
     check(owner || !CsvColumnAccess.enabled(b));
     boolean local=CsvLocalKey.present(b);
-    if(CodelistValueVerifier.present(b))contract.publication(b);
+    if(CodelistValueVerifier.present(b)){
+      contract.publication(b);
+      codelistRecovery.prepare(b,(UUID)request.get("attestation_ref"));
+    }
     if(local){
       contract.verifyStoredMapping(b);
       check(owner && request.get("evidence_hash") instanceof String digest && digest.matches("sha256:[0-9a-f]{64}"));
