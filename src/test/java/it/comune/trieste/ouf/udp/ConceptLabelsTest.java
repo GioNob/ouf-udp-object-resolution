@@ -61,6 +61,20 @@ class ConceptLabelsTest {
       assertEquals(Map.of("plain",iri),filtered.get("properties"));
     }
     denied.clear();
+    // The label is optional: a missing or damaged index never hides the data.
+    var broken=dir.resolve("broken");
+    java.nio.file.Files.createDirectory(broken);
+    for(int damaged=0;damaged<2;damaged++){
+      if(damaged==1)try(var files=java.nio.file.Files.list(dir)){
+        for(var file:files.filter(f->f.toString().endsWith(".json")).toList())
+          java.nio.file.Files.writeString(broken.resolve(file.getFileName()),"{}");
+      }
+      serving.concepts=new ConceptLabels(db,new CodelistIndexCache(broken.toString(),true));
+      var plain=serving.project(row,"urban.object.read",auth);
+      assertFalse(plain.containsKey("conceptLabels"));
+      assertEquals(Map.of(p,iri,"plain",iri),plain.get("properties"));
+    }
+    serving.concepts=enabled;
     body.withObject("/conceptStatus").put(p,"unresolved");
     row.put("lot_body",body.toString());
     when(query.optional()).thenReturn(Optional.empty(),Optional.of("recovered"),Optional.of(bundle.toString()));

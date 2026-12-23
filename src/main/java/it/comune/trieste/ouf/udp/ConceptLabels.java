@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 @Component
 @ConditionalOnProperty(name={"ouf.udp.codelist-v1-enabled","ouf.udp.deferred-visibility.enabled"},havingValue="true")
 final class ConceptLabels {
+  private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(ConceptLabels.class);
   private final JdbcClient db;
   private final CodelistIndexCache cache;
   private record Rule(String tenant,String source,String bundle,String node,String property){}
@@ -34,7 +35,13 @@ final class ConceptLabels {
       if(!CodelistValueVerifier.controlled(leaf) || !rule.node().equals(leaf.at("/target/node").asText())
           || !rule.property().equals(leaf.at("/target/propertyIri").asText()))continue;
       var descriptor=index(bundle.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"));
-      var reader=cache.load(bundle,leaf,descriptor);
+      CodelistValueVerifier reader;
+      try{reader=cache.load(bundle,leaf,descriptor);}
+      catch(RuntimeException unavailable){
+        // A label is only a courtesy. The canonical concept stays readable without its index.
+        log.warn("concept labels unavailable property={}",rule.property(),unavailable);
+        return null;
+      }
       keys.put(rule,CodelistIndexCache.key(bundle,leaf,descriptor));
       return reader;
     }
