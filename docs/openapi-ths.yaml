@@ -178,12 +178,12 @@ paths:
         '409': {description: commandKey already used with another body}
         '422': {description: Doubt outside the page or entry not offered}
         '503': {description: Nothing saved; repeat the identical command after the indicated delay}
-  /api/udp/v1/governance/codelist/doubts/summary:
+  /api/udp/v1/operations/codelist-doubts:
     post:
       operationId: summarizeCodelistDoubts
       x-ouf-capability: codelist.doubt.count
       x-ouf-mcp-eligible: true
-      description: Column titles, numbers and day of the last notice. Never values or entries.
+      description: Column titles and numbers. Never values or entries. Reached only with the receipt signed by the Gateway. The view NOTICE answers at most once a day for each person, the view SUMMARY always.
       responses:
         '200': {description: Doubts waiting for a decision, grouped by source and column}
         '403': {description: Counting is not authorized}

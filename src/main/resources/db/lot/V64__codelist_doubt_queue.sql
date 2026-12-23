@@ -121,5 +121,7 @@ create table ouf_udp.codelist_doubt_command (
 );
 create trigger codelist_doubt_command_history before update or delete on ouf_udp.codelist_doubt_command
   for each row execute function ouf_udp.reject_append_only_mutation();
--- One notice for each tenant: the new day replaces the previous one.
-create table ouf_udp.codelist_doubt_notice (tenant_id text primary key, day date not null, created_at timestamptz not null default clock_timestamp());
+-- The last day each person was told that something waits. The new day replaces the previous one.
+create table ouf_udp.codelist_doubt_notice (
+  tenant_id text not null, subject text not null, day date not null, primary key(tenant_id,subject)
+);

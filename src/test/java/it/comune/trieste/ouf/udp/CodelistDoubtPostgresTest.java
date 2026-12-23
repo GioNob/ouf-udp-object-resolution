@@ -41,9 +41,9 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     contract.codes=mock(CodelistIndexCache.class);
     when(contract.codes.load(any(),any(),any()))
         .thenReturn(new CodelistValueVerifier(CodelistV3Test.reader(CodelistV3Test.vector("08-intersection"))));
-    return new CodelistDoubts(db,tx,contract);
+    return new CodelistDoubts(db,tx,contract,"Europe/Rome");
   }
-  private CodelistDoubtWorker worker()throws Exception{return new CodelistDoubtWorker(db,tx,materializer,doubts(),"Europe/Rome");}
+  private CodelistDoubtWorker worker()throws Exception{return new CodelistDoubtWorker(db,tx,materializer);}
   private void applyAll()throws Exception{while(worker().step(100));}
   private static JsonNode open(CodelistDoubts doubts,ServingAuthorizationContext who){return doubts.read(who,null,null);}
   private static JsonNode approve(CodelistDoubts doubts,ServingAuthorizationContext who,JsonNode page,UUID command,Map<String,String> choices){
@@ -194,7 +194,7 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     // The process stops inside a block: nothing of that block remains.
     var broken=mock(CanonicalMaterializer.class);
     tx.executeWithoutResult(status->{
-      assertTrue(new CodelistDoubtWorker(db,tx,broken,doubts,"Europe/Rome").step(2));
+      assertTrue(new CodelistDoubtWorker(db,tx,broken).step(2));
       status.setRollbackOnly();
     });
     assertEquals(2,links(source,A));
@@ -206,6 +206,55 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
         .param("s",source.source).query(Integer.class).single());
     assertEquals(0,db.sql("select count(*) from ouf_udp.codelist_decision_work w join ouf_udp.codelist_decision d on d.id=w.decision_id where d.source_id=:s")
         .param("s",source.source).query(Integer.class).single());
+  }
+
+  @Test void aBlockCostsTheSameNumberOfReadingsWhateverItsRows()throws Exception{
+    applyAll();
+    var readings=new TreeSet<Integer>();
+    for(int size:List.of(3,60)){
+      var source=source();
+      source.load(IntStream.range(0,size).mapToObj(i->row("007","x","2024-01-01")).toList());
+      var doubts=doubts();
+      var who=person(source.tenant,"p");
+      var page=open(doubts,who);
+      approve(doubts,who,page,UUID.randomUUID(),all(page,A));
+      var counted=spy(db);
+      assertTrue(new CodelistDoubtWorker(counted,tx,materializer).step(100));
+      assertEquals(size,links(source,A));
+      readings.add(mockingDetails(counted).getInvocations().size());
+      applyAll();
+    }
+    assertEquals(1,readings.size(),readings.toString());
+  }
+
+  @Test void aRowThatBreaksTheBlockIsFoundAndPutOffAlone()throws Exception{
+    applyAll();
+    var source=source();
+    var rows=IntStream.range(0,7).mapToObj(i->row("007","x","2024-01-01")).toList();
+    source.load(rows);
+    var doubts=doubts();
+    var who=person(source.tenant,"p");
+    var page=open(doubts,who);
+    approve(doubts,who,page,UUID.randomUUID(),all(page,A));
+    db.sql("""
+        create function ouf_udp.fixture_fault() returns trigger language plpgsql as $f$ begin
+          if new.urban_object_id='%s' then raise exception 'FIXTURE'; end if; return new; end $f$
+        """.formatted(rows.get(4).object())).update();
+    db.sql("create trigger fixture_fault before insert on ouf_udp.codelist_projection for each row execute function ouf_udp.fixture_fault()").update();
+    try{assertTrue(worker().step(100));}
+    finally{db.sql("drop function ouf_udp.fixture_fault() cascade").update();}
+    assertEquals(6,links(source,A));
+    // The work is kept, so the row is tried again by itself.
+    assertEquals(1,db.sql("""
+        select count(*) from ouf_udp.codelist_question where source_id=:s and status='OPEN' and apply_after>clock_timestamp()
+        """).param("s",source.source).query(Integer.class).single());
+    db.sql("""
+        update ouf_udp.codelist_pending_occurrence o set apply_after=null from ouf_udp.codelist_property_state s
+        where s.id=o.property_id and s.source_id=:s
+        """).param("s",source.source).update();
+    db.sql("update ouf_udp.codelist_decision_work set due=clock_timestamp()").update();
+    applyAll();
+    assertEquals(7,links(source,A));
   }
 
   @Test void oneUnusableRowIsDeferredWithoutHoldingTheOthers()throws Exception{
@@ -359,23 +408,31 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     assertFalse(summary.toString().contains("007") || summary.toString().contains(A));
   }
 
-  @Test void oneNoticeADayAndOnlyWhileSomethingWaits()throws Exception{
+  @Test void eachPersonIsToldOnceADayAndOnlyWhileSomethingWaitsForThem()throws Exception{
     var source=source();
     var doubts=doubts();
     var counter=person(source.tenant,"p",CodelistDoubts.COUNT);
     var day=java.time.LocalDate.of(2099,1,1);
-    doubts.announce(day);
-    assertTrue(doubts.summary(counter).get("noticeDay").isNull());
+    assertEquals("{\"contract\":\"ouf.codelist-doubts.v1\",\"notice\":false}",doubts.notice(counter,day).toString());
     source.load(List.of(row("007","x","2024-01-01")));
-    doubts.announce(day);
-    assertEquals("2099-01-01",str(doubts.summary(counter),"noticeDay"));
-    assertEquals(0,doubts.announce(day));
-    doubts.announce(day.plusDays(1));
-    assertEquals("2099-01-02",str(doubts.summary(counter),"noticeDay"));
+    // A person who can see none of it is not told, and does not use up the notice of the others.
+    var blind=new ServingAuthorizationContext("HUMAN","blind",source.tenant,Set.of(CodelistDoubts.COUNT),Set.of("RESTRICTED"),"d","c");
+    assertFalse(doubts.notice(blind,day).get("notice").booleanValue());
+    var told=doubts.notice(counter,day);
+    assertTrue(told.get("notice").booleanValue());
+    assertEquals(1,told.get("values").intValue());
+    assertFalse(told.toString().contains("007") || told.toString().contains(A));
+    assertEquals(2,doubts.notice(counter,day).size());
+    assertFalse(doubts.notice(counter,day.minusDays(1)).get("notice").booleanValue());
+    assertTrue(doubts.notice(person(source.tenant,"q",CodelistDoubts.COUNT),day).get("notice").booleanValue());
+    assertTrue(doubts.notice(counter,day.plusDays(1)).get("notice").booleanValue());
+    // Asking on purpose always answers and never uses up a notice.
+    assertEquals(1,doubts.summary(counter).get("values").intValue());
     var who=person(source.tenant,"p");
     var page=open(doubts,who);
     approve(doubts,who,page,UUID.randomUUID(),all(page,null));
-    assertTrue(doubts.summary(counter).get("noticeDay").isNull());
+    assertFalse(doubts.notice(counter,day.plusDays(2)).get("notice").booleanValue());
+    assertThrows(SecurityException.class,()->doubts.notice(who,day));
   }
 
   @Test void sameRowKeepsTheChoiceChangedOrNewRowsAskAgain()throws Exception{
@@ -452,6 +509,11 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     return request;
   }
 
+  private static jakarta.servlet.http.HttpServletRequest received(jakarta.servlet.http.HttpServletRequest request){
+    request.setAttribute(ObjectSearchReceiptFilter.class.getName()+".verifiedReceipt",ObjectSearchReceiptFilter.DOUBTS_PATH);
+    return request;
+  }
+
   @Test void requestsAndRepliesFollowTheContractUnderRealGrants()throws Exception{
     var source=new CodelistDoubtFixture(db,tx,new CodelistPendingRepository(db,KEY),"tenant-a","OPEN","OPEN");
     source.load(List.of(row("007 "+"x".repeat(600),"x","2024-01-01")));
@@ -486,6 +548,12 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     var forged=http("tenant-a",both,Set.of("OPEN"),ask);
     forged.addHeader("X-Principal-Type","HUMAN");
     assertEquals(400,api.read(forged).getStatusCode().value());
+    // The chat's answer needs the receipt of the Gateway, also for a person with the permission.
+    var count=Set.of(CodelistDoubts.COUNT);
+    assertEquals(403,api.summary(http("tenant-a",count,Set.of("OPEN"),"{\"view\":\"SUMMARY\"}")).getStatusCode().value());
+    for(String bad:List.of("{}","{\"view\":\"ALL\"}","{\"view\":\"NOTICE\",\"page\":1}","{\"view\":null}"))
+      assertEquals(422,api.summary(received(http("tenant-a",count,Set.of("OPEN"),bad))).getStatusCode().value(),bad);
+    assertEquals(200,api.summary(received(http("tenant-a",count,Set.of("OPEN"),"{\"view\":\"NOTICE\"}"))).getStatusCode().value());
     var broken=mock(CodelistDoubts.class);
     when(broken.read(any(),any(),any())).thenThrow(new org.springframework.dao.QueryTimeoutException("x"));
     var wait=new CodelistDoubtsApi(broken).read(http("tenant-a",both,Set.of("OPEN"),ask));

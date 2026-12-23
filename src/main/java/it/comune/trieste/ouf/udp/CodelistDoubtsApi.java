@@ -11,14 +11,14 @@ import org.springframework.web.server.ResponseStatusException;
 
 /** ouf.codelist-doubts.v1. Absent, not refused, while the switch is off. */
 @RestController
-@RequestMapping("/api/udp/v1/governance/codelist/doubts")
 @ConditionalOnProperty(name={"ouf.udp.codelist-doubts.enabled","ouf.udp.codelist-v3-enabled",
     "ouf.udp.deferred-visibility.enabled"},havingValue="true")
 final class CodelistDoubtsApi {
+  private static final String PERSON="/api/udp/v1/governance/codelist/doubts";
   private final CodelistDoubts doubts;
   CodelistDoubtsApi(CodelistDoubts doubts){this.doubts=doubts;}
 
-  @PostMapping("/read") ResponseEntity<?> read(HttpServletRequest request){
+  @PostMapping(PERSON+"/read") ResponseEntity<?> read(HttpServletRequest request){
     return answer(()->{
       var q=body(request,Set.of("contract"),Set.of("listId","page"));
       malformed(q.has("listId")==q.has("page"));
@@ -27,7 +27,7 @@ final class CodelistDoubtsApi {
     });
   }
 
-  @PostMapping("/approve") ResponseEntity<?> approve(HttpServletRequest request){
+  @PostMapping(PERSON+"/approve") ResponseEntity<?> approve(HttpServletRequest request){
     return answer(()->{
       var q=body(request,Set.of("contract","listId","page","commandKey","choices"),Set.of());
       malformed(q.get("choices").isArray() && q.get("choices").size()<=CodelistDoubts.PAGE);
@@ -43,10 +43,15 @@ final class CodelistDoubtsApi {
     });
   }
 
-  @PostMapping("/summary") ResponseEntity<?> summary(HttpServletRequest request){
+  /** For the chat, only through the receipt of the Gateway: numbers and column titles. */
+  @PostMapping(ObjectSearchReceiptFilter.DOUBTS_PATH) ResponseEntity<?> summary(HttpServletRequest request){
     return answer(()->{
-      body(request,Set.of("contract"),Set.of());
-      return doubts.summary(ServingApi.context(request));
+      ObjectSearchReceiptFilter.requireVerifiedReceipt(request,ObjectSearchReceiptFilter.DOUBTS_PATH);
+      var q=json(request);
+      fields(q,Set.of("view"),Set.of());
+      malformed(Set.of("NOTICE","SUMMARY").contains(q.get("view").asText()));
+      return q.get("view").asText().equals("NOTICE")?doubts.notice(ServingApi.context(request))
+          :doubts.summary(ServingApi.context(request));
     });
   }
 
@@ -79,13 +84,17 @@ final class CodelistDoubtsApi {
     q.fieldNames().forEachRemaining(k->malformed(required.contains(k) || optional.contains(k)));
     for(var k:required)malformed(q.has(k));
   }
-  private static JsonNode body(HttpServletRequest request,Set<String> required,Set<String> optional)throws java.io.IOException{
+  private static JsonNode json(HttpServletRequest request)throws java.io.IOException{
     malformed(request.getQueryString()==null);
     var bytes=request.getInputStream().readNBytes(131073);
     malformed(bytes.length<=131072);
     JsonNode q=null;
     try{q=LotContract.decode(bytes);}
     catch(RuntimeException invalid){malformed(false);}
+    return q;
+  }
+  private static JsonNode body(HttpServletRequest request,Set<String> required,Set<String> optional)throws java.io.IOException{
+    var q=json(request);
     fields(q,required,optional);
     malformed(CodelistDoubts.CONTRACT.equals(q.get("contract").textValue()));
     return q;

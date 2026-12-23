@@ -3,7 +3,6 @@ package it.comune.trieste.ouf.udp;
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import java.util.*;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -23,11 +22,8 @@ final class CodelistDoubtWorker {
   private final JdbcClient db;
   private final TransactionTemplate tx,row;
   private final CanonicalMaterializer materializer;
-  private final CodelistDoubts doubts;
-  private final java.time.ZoneId zone;
-  CodelistDoubtWorker(JdbcClient db,TransactionTemplate tx,CanonicalMaterializer materializer,CodelistDoubts doubts,
-      @Value("${ouf.udp.codelist-doubts.zone:Europe/Rome}") String zone){
-    this.db=db;this.tx=tx;this.materializer=materializer;this.doubts=doubts;this.zone=java.time.ZoneId.of(zone);
+  CodelistDoubtWorker(JdbcClient db,TransactionTemplate tx,CanonicalMaterializer materializer){
+    this.db=db;this.tx=tx;this.materializer=materializer;
     row=new TransactionTemplate(Objects.requireNonNull(tx.getTransactionManager()));
     row.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
   }
@@ -36,12 +32,6 @@ final class CodelistDoubtWorker {
   void tick(){
     try{for(int i=0;i<20 && step(200);i++);}
     catch(RuntimeException unavailable){log.warn("UDP_DOUBT_APPLICATION_INCOMPLETE");}
-  }
-
-  @Scheduled(fixedDelayString="${ouf.udp.codelist-doubts.notice-poll-ms:600000}")
-  void notice(){
-    try{doubts.announce(java.time.LocalDate.now(zone));}
-    catch(RuntimeException unavailable){log.warn("UDP_DOUBT_NOTICE_INCOMPLETE");}
   }
 
   boolean step(int limit){

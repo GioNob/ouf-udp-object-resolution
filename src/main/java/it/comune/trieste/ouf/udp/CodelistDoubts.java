@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -35,8 +36,10 @@ final class CodelistDoubts {
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final LotContract contract;
-  CodelistDoubts(JdbcClient db,TransactionTemplate tx,LotContract contract){
-    this.db=db;this.tx=tx;this.contract=contract;
+  private final java.time.ZoneId zone;
+  CodelistDoubts(JdbcClient db,TransactionTemplate tx,LotContract contract,
+      @Value("${ouf.udp.codelist-doubts.zone:Europe/Rome}") String zone){
+    this.db=db;this.tx=tx;this.contract=contract;this.zone=java.time.ZoneId.of(zone);
   }
 
   private record DoubtList(UUID id,long size){
@@ -372,7 +375,7 @@ final class CodelistDoubts {
   /** Column titles and numbers only: this is the one answer a chat may read. */
   ObjectNode summary(ServingAuthorizationContext auth){
     var access=new Access(auth,COUNT);
-    var out=JSON.createObjectNode().put("contract",CONTRACT);
+    var out=JSON.createObjectNode().put("contract",CONTRACT).put("notice",false);
     long values=0,rows=0;
     var columns=JSON.createArrayNode();
     for(var row:db.sql("""
@@ -390,17 +393,21 @@ final class CodelistDoubts {
           .put("column",title((String)row.get("field"))).put("values",n).put("rows",m);
     }
     out.put("values",values).put("rows",rows).set("columns",columns);
-    var day=values==0?null:db.sql("select day::text from ouf_udp.codelist_doubt_notice where tenant_id=:t")
-        .param("t",auth.tenantId()).query(String.class).optional().orElse(null);
-    return out.put("noticeDay",day);
+    return out;
   }
 
-  /** At most one notice a day for each tenant, and only while something is waiting. */
-  int announce(java.time.LocalDate day){
-    return db.sql("""
-        insert into ouf_udp.codelist_doubt_notice as n(tenant_id,day)
-        select distinct tenant_id,cast(:day as date) from ouf_udp.codelist_question where asking
-        on conflict(tenant_id) do update set day=excluded.day,created_at=excluded.created_at where n.day<excluded.day
-        """).param("day",day.toString()).update();
+  ObjectNode notice(ServingAuthorizationContext auth){return notice(auth,java.time.LocalDate.now(zone));}
+  /** At most one a day for each person, and only while something waits for them. The first reader of the day takes it. */
+  ObjectNode notice(ServingAuthorizationContext auth,java.time.LocalDate day){
+    new Access(auth,COUNT);
+    var none=JSON.createObjectNode().put("contract",CONTRACT).put("notice",false);
+    if(db.sql("select exists(select from ouf_udp.codelist_doubt_notice where tenant_id=:t and subject=:u and day>=cast(:day as date))")
+        .param("t",auth.tenantId()).param("u",auth.subject()).param("day",day.toString()).query(Boolean.class).single())return none;
+    var out=summary(auth);
+    if(out.get("values").longValue()==0 || db.sql("""
+        insert into ouf_udp.codelist_doubt_notice as n(tenant_id,subject,day) values(:t,:u,cast(:day as date))
+        on conflict(tenant_id,subject) do update set day=excluded.day where n.day<excluded.day
+        """).param("t",auth.tenantId()).param("u",auth.subject()).param("day",day.toString()).update()==0)return none;
+    return out.put("notice",true);
   }
 }
