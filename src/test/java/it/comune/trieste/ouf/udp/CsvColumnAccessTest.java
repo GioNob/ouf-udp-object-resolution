@@ -561,6 +561,33 @@ class CsvColumnAccessTest {
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+      "true,false,false,true,OPEN","false,false,false,true,RESTRICTED",
+      "true,true,false,true,RESTRICTED","true,true,true,true,OPEN","true,false,false,false,RESTRICTED"})
+  void localRowKeyLinks(boolean nameOpen,boolean mixed,boolean partOpen,boolean choice,String expected) throws Exception {
+    var b=CsvLotFixture.linked(runtime,"partition",choice).mapping;
+    var key=(ObjectNode)b.at("/include/0");
+    var name=((ObjectNode)b.at("/include/1")).deepCopy().put("field","nome");
+    ((ObjectNode)name.get("target")).put("node","record").put("propertyIri","urn:name");
+    CsvLotFixture.classify(name,nameOpen);
+    b.withArray("include").add(name);
+    if(mixed){
+      var part=key.deepCopy().put("field","zona");
+      ((ObjectNode)part.get("target")).put("propertyIri","urn:zone");
+      CsvLotFixture.classify(part,partOpen);
+      b.withArray("include").add(part);
+      ((ObjectNode)b.at("/groups/0")).withArray("key").add("zona");
+    }
+    CsvLotFixture.classify(key,false);
+    ((ObjectNode)key.get("target")).put("role","LOCAL_KEY").remove("propertyIri");
+    var access=CsvColumnAccess.classification(b);
+    assertThat(access.toString()).doesNotContain("sigla");
+    var rule=access.at("/relations/urn:related");
+    assertThat(rule.path("label").asText()).isEqualTo(expected);
+    for(String side:List.of("source","target"))assertThat(rule.path(side).size()).isZero();
+  }
+
   @Test void sharedIriInheritsEveryPathsRestrictions() throws Exception {
     var b=CsvLotFixture.linked(runtime,"partition",true).mapping;
     var other=((ObjectNode)b.at("/nodes/0")).deepCopy().put("id","second");

@@ -115,18 +115,21 @@ final class CsvColumnAccess {
   }
 
   private static boolean publicKeys(Collection<JsonNode> groups,Map<String,JsonNode> fields){
-    boolean included=false;
+    boolean included=false,local=false;
     for(var group:groups){
       if(!"INCLUDE".equals(group.path("action").textValue()))continue;
       included=true;
       if(group.path("key").isEmpty())return false;
       for(var key:group.path("key")){
         var leaf=fields.get(key.textValue());
-        // D-160: the descriptive substitute still requires a HUMAN decision.
-        if(leaf==null || CsvLocalKey.technical(leaf) || !"OPEN".equals(str(leaf,"dataAccessLabel")))return false;
+        if(leaf==null)return false;
+        if(CsvLocalKey.technical(leaf))local=true;
+        else if(!"OPEN".equals(str(leaf,"dataAccessLabel")))return false;
       }
     }
-    return included;
+    return included && (!local || fields.values().stream().anyMatch(leaf->
+        !CsvLocalKey.technical(leaf) && "record".equals(leaf.at("/target/node").textValue())
+        && "OPEN".equals(str(leaf,"dataAccessLabel"))));
   }
 
   // A nested leaf contributes to EVERY hop on the way to it. Parent columns,
