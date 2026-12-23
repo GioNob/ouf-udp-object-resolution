@@ -33,7 +33,7 @@ class PublishedDataTest {
     verifyNoInteractions(service);
   }
 
-  private static com.fasterxml.jackson.databind.node.ObjectNode selector(){
+  static com.fasterxml.jackson.databind.node.ObjectNode selector(){
     return JSON.createObjectNode().put("sourceId","s").put("canonicalType","t")
         .put("publicationRef","ref:v:"+hash("bundle")).put("practiceRef",UUID.randomUUID().toString());
   }
@@ -136,13 +136,13 @@ class PublishedDataTest {
 
   private static final Set<String> CAPS=Set.of("urban.object.search","urban.object.read",
       "urban.object.related_search","urban.relationship.read");
-  private static ServingAuthorizationContext access(String actor,String... labels){
+  static ServingAuthorizationContext access(String actor,String... labels){
     return new ServingAuthorizationContext("HUMAN",actor,"t",CAPS,Set.of(labels),"d","r");
   }
 
-  private static Map<String,Object> vertex(int id,String type,String text,String label){
+  private static Map<String,Object> vertex(int id,String type,String text,String label,String secret){
     var body=JSON.createObjectNode().put("typeCode",type);
-    body.putObject("properties").put("urn:p",text).put("urn:private","hidden");
+    body.putObject("properties").put("urn:p",text).put("urn:private",secret);
     var access=body.putObject("columnAccess");
     access.putObject("labels").put("urn:p","OPEN").put("urn:private","RESTRICTED");
     var inputs=access.putObject("inputs");
@@ -155,14 +155,18 @@ class PublishedDataTest {
         "_policy_source","s","_policy_job","j","visible_hash",hash("v"),"lot_body",body.toString());
   }
 
-  @SuppressWarnings({"rawtypes","unchecked"})
   private static LotServing graph(int count,int links,String text,String label,java.sql.ResultSet rs) throws Exception {
+    return graph(count,links,text,label,"hidden",rs);
+  }
+
+  @SuppressWarnings({"rawtypes","unchecked"})
+  static LotServing graph(int count,int links,String text,String label,String secret,java.sql.ResultSet rs) throws Exception {
     var roots=new ArrayList<Map<String,Object>>();
     var targets=new ArrayList<Map<String,Object>>();
     var edges=new ArrayList<Map<String,Object>>();
-    for(int r=1;r<=count;r++)roots.add(vertex(r,"t","root",label));
+    for(int r=1;r<=count;r++)roots.add(vertex(r,"t","root",label,secret));
     for(int i=1;i<=links;i++){
-      var child=vertex(10000+i,"B",text+i,label);
+      var child=vertex(10000+i,"B",text+i,label,secret);
       targets.add(child);
       for(var row:roots)edges.add(Map.of("source_object_id",child.get("urban_object_id"),
           "target_object_id",row.get("urban_object_id"),"relation_iri","urn:r","relationship_id",UUID.randomUUID()));

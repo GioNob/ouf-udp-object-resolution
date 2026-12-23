@@ -80,6 +80,8 @@ final class CodelistValueVerifier {
     }else for(var concept:concepts.values())for(var code:concept.get("notations"))add(code.asText(),concept);
   }
 
+  JsonNode concept(String iri){return concepts.get(iri);}
+
   Map<String,String> preferred(String iri){
     if(v2!=null)return v2.index.preferred(iri);
     var concept=concepts.get(iri);

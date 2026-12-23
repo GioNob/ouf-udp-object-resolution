@@ -65,6 +65,9 @@ final class CodelistV2Cache {
     catch(java.io.IOException failure){throw invalid();}
   }
 
+  // Names need only the content-addressed index, not the receipt that verifies a column.
+  CodelistV2Index vocabulary(JsonNode rule){return load(rule,null,false).index;}
+
   private Entry load(JsonNode rule,CodelistArtifacts.Fetch source,boolean fresh){
     String profile=rule.has("engineHash")?V3:V2;
     String digest=str(rule,"indexHash");
