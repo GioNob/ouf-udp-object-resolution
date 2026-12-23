@@ -249,6 +249,11 @@ final class CodelistV2 {
     if(evidence.path("observations").size()>100000)throw new Limit();
   }
 
+  private String reference(JsonNode input){
+    for(var cell:input)if(validity.get("field").equals(cell.get("field")))return cell.path("original").asText("");
+    return "";
+  }
+
   void verifyEvidence(JsonNode receipt,JsonNode evidence){
     evidenceLimit(evidence);
     schema("receipt",receipt);
@@ -266,7 +271,11 @@ final class CodelistV2 {
     var seen=new HashSet<Map<String,JsonNode>>();
     var distinct=new Counts();
     var rows=new Counts();
-    for(var observation:evidence.get("observations")){
+    var observations=new ArrayList<JsonNode>();
+    evidence.get("observations").forEach(observations::add);
+    // The engine keeps one index per interval. Adjacent dates share it, whatever the order of the source.
+    if(engine!=null && validity.has("field"))observations.sort(Comparator.comparing(o->reference(o.get("input"))));
+    for(var observation:observations){
       var input=observation.get("input");
       // Omitted and null slots are equivalent, including discarded proposal fields.
       var full=originals(input);

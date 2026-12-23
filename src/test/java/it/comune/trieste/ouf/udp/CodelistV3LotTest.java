@@ -58,4 +58,11 @@ class CodelistV3LotTest {
     }
     assertEquals(3,omitted);
   }
+
+  @Test void evidenceVisitsAdjacentDatesTogether()throws Exception{
+    try(var file=getClass().getResourceAsStream("/codelist-v3-lot/dated-evidence.json")){
+      var reader=CodelistV3Test.reader(decode(file.readAllBytes()));
+      assertTrue(reader.engine.builds<=60,"builds "+reader.engine.builds);
+    }
+  }
 }

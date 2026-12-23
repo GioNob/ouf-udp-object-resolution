@@ -56,6 +56,7 @@ final class CodelistV3 {
   private final String primary;
   private RowIndex index;
   private CellBounds bounds;
+  int builds;
   private final Map<Map<String,JsonNode>,RowIndex.Outcome> decisions=new LinkedHashMap<>(128,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Map<String,JsonNode>,RowIndex.Outcome> e){return size()>100000;}
   };
@@ -91,7 +92,10 @@ final class CodelistV3 {
       var originals=new HashMap<String,String>();
       key.forEach((field,value)->originals.put(field,value.textValue()));
       try{
-        if(index==null || !index.covers(day))index=new RowIndex(TABLES,primary,routes,optional,range,concepts,day);
+        if(index==null || !index.covers(day)){
+          builds++;
+          index=new RowIndex(TABLES,primary,routes,optional,range,concepts,day);
+        }
         return index.resolve(originals,day);
       }catch(IllegalArgumentException stop){
         if(!CellBounds.limit(stop))throw stop;
