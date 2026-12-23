@@ -38,6 +38,23 @@ class PublishedDataTest {
         .put("publicationRef","ref:v:"+hash("bundle")).put("practiceRef",UUID.randomUUID().toString());
   }
 
+  @Test void v2RequiresChoiceFlagAndHumanAdmission(){
+    var service=mock(GovernedServingService.class);
+    var runner=new ApplicationContextRunner().withBean(GovernedServingService.class,()->service)
+        .withPropertyValues("ouf.udp.published-data.enabled=true").withUserConfiguration(ServingApi.class);
+    for(boolean enabled:List.of(false,true)){
+      runner.withPropertyValues("ouf.udp.links-choice="+enabled).run(ctx->{
+        var mvc=MockMvcBuilders.standaloneSetup(ctx.getBeansWithAnnotation(RestController.class).values().toArray()).build();
+        var body=selector().put("contract","ouf.published-data.v2");
+        var res=mvc.perform(post(PATH).contentType("application/json").content(body.toString()).with(r->{
+          TestAuthorization.bind(r,"a","SERVICE",Set.of("urban.object.search"));return r;
+        })).andReturn().getResponse();
+        assertThat(res.getStatus()).isEqualTo(enabled?403:400);
+      });
+    }
+    verifyNoInteractions(service);
+  }
+
   @Test void httpContractIsClosedAndHumanOnly() throws Exception {
     var service=mock(GovernedServingService.class);
     var mvc=MockMvcBuilders.standaloneSetup(new ServingApi.Published(service)).build();
@@ -116,6 +133,130 @@ class PublishedDataTest {
 
   private final ServingAuthorizationContext human=new ServingAuthorizationContext(
       "HUMAN","a","t",Set.of("urban.object.search"),Set.of("OPEN"),"d","r");
+
+  private static final Set<String> CAPS=Set.of("urban.object.search","urban.object.read",
+      "urban.object.related_search","urban.relationship.read");
+  private static ServingAuthorizationContext access(String actor,String... labels){
+    return new ServingAuthorizationContext("HUMAN",actor,"t",CAPS,Set.of(labels),"d","r");
+  }
+
+  private static Map<String,Object> vertex(int id,String type,String text,String label){
+    var body=JSON.createObjectNode().put("typeCode",type);
+    body.putObject("properties").put("urn:p",text).put("urn:private","hidden");
+    var access=body.putObject("columnAccess");
+    access.putObject("labels").put("urn:p","OPEN").put("urn:private","RESTRICTED");
+    var inputs=access.putObject("inputs");
+    inputs.putArray("urn:p");
+    inputs.putArray("urn:private");
+    var rule=access.putObject("relations").putObject("urn:r").put("label",label);
+    rule.putArray("source");
+    rule.putArray("target");
+    return Map.of("urban_object_id",new UUID(0,id),"current_revision_id",new UUID(1,id),"canonical_type",type,
+        "_policy_source","s","_policy_job","j","visible_hash",hash("v"),"lot_body",body.toString());
+  }
+
+  @SuppressWarnings({"rawtypes","unchecked"})
+  private static LotServing graph(int count,int links,String text,String label,java.sql.ResultSet rs) throws Exception {
+    var roots=new ArrayList<Map<String,Object>>();
+    var targets=new ArrayList<Map<String,Object>>();
+    var edges=new ArrayList<Map<String,Object>>();
+    for(int r=1;r<=count;r++)roots.add(vertex(r,"t","root",label));
+    for(int i=1;i<=links;i++){
+      var child=vertex(10000+i,"B",text+i,label);
+      targets.add(child);
+      for(var row:roots)edges.add(Map.of("source_object_id",child.get("urban_object_id"),
+          "target_object_id",row.get("urban_object_id"),"relation_iri","urn:r","relationship_id",UUID.randomUUID()));
+    }
+    var serving=serving(roots,rs);
+    serving.linksChoice=true;
+    var plan=mock(JdbcClient.MappedQuerySpec.class);
+    when(plan.optional()).thenReturn(Optional.of("""
+        {"include":[{"target":{"node":"child","propertyIri":"urn:p"}},
+                    {"target":{"node":"child","propertyIri":"urn:private"}}],
+         "nodes":[{"id":"child","parent":"record","path":[{"direction":"INVERSE","propertyIri":"urn:r"}]}],
+         "projections":[{"typeCode":"B","node":"child","step":1}]}
+        """));
+    when(serving.db.sql("query").query(String.class)).thenReturn(plan);
+    for(boolean edge:List.of(false,true)){
+      var spec=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+      var result=mock(JdbcClient.ResultQuerySpec.class);
+      when(result.listOfRows()).thenReturn(edge?edges:targets);
+      when(spec.query()).thenReturn(result);
+      when(serving.db.sql(contains(edge?"from ouf_udp.lot_edge":"urban_object_id in (:ids)"))).thenReturn(spec);
+    }
+    clearInvocations(serving.db);
+    return serving;
+  }
+
+  @Test void v2SharedInverseObjectsAreBatchedAndCountedOnlyAcrossAuthorizedEdges() throws Exception {
+    var req=selector().put("contract",CsvLinks.CONTRACT);
+    for(String label:List.of("OPEN","RESTRICTED")){
+      var lots=graph(2,2,"child",label,mock(java.sql.ResultSet.class));
+      var reader=access("a","OPEN");
+      var grant=access("a","OPEN","RESTRICTED");
+      var page=lots.publishedV2(req,reader);
+      verify(lots.db,times(1)).sql(contains("from ouf_udp.lot_edge"));
+      verify(lots.db,times(1)).sql(contains("urban_object_id in (:ids)"));
+      assertThat(page.path("count").asInt()).isEqualTo(2);
+      assertThat(page.path("linksRestricted").booleanValue()).isEqualTo(label.equals("RESTRICTED"));
+      assertThat(page.toString()).doesNotContain("hidden");
+      if(label.equals("RESTRICTED")){
+        assertThat(page.toString()).doesNotContain("child","urn:r");
+        assertThat(lots.relatedCount(req,reader).path("count").asInt()).isZero();
+        page=lots.publishedV2(req,grant);
+      }
+      assertThat(page.at("/items/0/groups/0/objects")).isEqualTo(page.at("/items/1/groups/0/objects"));
+      assertThat(page.at("/items/0/groups/0/objects/0/properties/0/node").textValue()).isEqualTo("child");
+      assertThat(page.at("/items/0/properties/0/node").textValue()).isEqualTo("record");
+      assertThat(lots.relatedCount(req,grant)).isEqualTo(read("{\"unit\":\"LINKS\",\"count\":4}"));
+      var denied=spy(grant);
+      doReturn(false).when(denied).permits(eq("urban.object.read"),eq("object"),eq(new UUID(0,10001)),anyString(),anyMap());
+      assertThat(lots.relatedCount(req,denied).path("count").asInt()).isEqualTo(2);
+      assertThat(lots.publishedV2(req,denied).toString()).doesNotContain("child1");
+      assertThat(lots.publishedV2(req,human).toString()).doesNotContain("child1");
+    }
+  }
+
+  @Test void groupSeeksReauthorizeAndFenceBeforeDelivery() throws Exception {
+    var rs=mock(java.sql.ResultSet.class);
+    var lots=graph(2,51,"linked","RESTRICTED",rs);
+    var request=selector().put("contract",CsvLinks.CONTRACT).put("pageSize",1);
+    var grant=access("a","OPEN","RESTRICTED");
+    var first=lots.publishedV2(request,grant);
+    assertThat(first.at("/items/0/groups/0/objects").size()).isEqualTo(50);
+    var more=request.deepCopy().put("cursor",first.at("/items/0/groups/0/nextCursor").textValue());
+    var last=lots.publishedV2(more,grant);
+    assertThat(last.at("/items/0/groups/0/objects").size()).isOne();
+    assertThat(last.at("/items/0/groups/0/nextCursor").isNull()).isTrue();
+    assertThat(last.toString()).contains("linked51").doesNotContain("linked50");
+    assertThatThrownBy(()->lots.publishedV2(more,access("a","OPEN"))).hasMessageContaining("404");
+    assertThatThrownBy(()->lots.publishedV2(more,access("b","OPEN","RESTRICTED"))).hasMessageContaining("400");
+    assertThatThrownBy(()->lots.publishedV2(more.deepCopy().put("sourceId","other"),grant)).hasMessageContaining("400");
+    var second=lots.publishedV2(request.deepCopy().put("cursor",first.get("nextCursor").textValue()),grant);
+    assertThat(second.at("/items/0/id")).isNotEqualTo(first.at("/items/0/id"));
+    when(rs.getString(3)).thenReturn(hash("v"),hash("changed"));
+    assertThatThrownBy(()->lots.publishedV2(more,grant)).hasMessageContaining("409");
+    assertThatThrownBy(()->lots.publishedV2(more,grant)).hasMessageContaining("409");
+  }
+
+  @Test void v2LimitsUtf8RowsAndIndivisibleObjects() throws Exception {
+    var reader=access("a","OPEN");
+    var req=selector().put("contract",CsvLinks.CONTRACT).put("pageSize",100);
+    var lots=graph(51,1,"child","OPEN",mock(java.sql.ResultSet.class));
+    var page=lots.publishedV2(req,reader);
+    assertThat(page.get("items").size()).isEqualTo(50);
+    assertThat(page.get("count").asInt()).isEqualTo(51);
+    var wide=graph(1,4,"漢".repeat(300000),"OPEN",mock(java.sql.ResultSet.class));
+    var first=wide.publishedV2(req,reader);
+    assertThat(JSON.writeValueAsBytes(first).length).isLessThanOrEqualTo(3*1024*1024);
+    assertThat(first.at("/items/0/groups/0/objects").size()).isEqualTo(3);
+    var more=wide.publishedV2(req.deepCopy().put("cursor",first.at("/items/0/groups/0/nextCursor").asText()),reader);
+    assertThat(more.at("/items/0/groups/0/objects").size()).isOne();
+    var huge=graph(1,1,"漢".repeat(1100000),"OPEN",mock(java.sql.ResultSet.class));
+    var deferred=huge.publishedV2(req,reader);
+    req.put("cursor",deferred.at("/items/0/groups/0/nextCursor").asText());
+    assertThatThrownBy(()->huge.publishedV2(req,reader)).hasMessageContaining("422");
+  }
 
   @Test void widePagesRespectSerializedUtf8AndTraverseEveryRow() throws Exception {
     var rows=new ArrayList<Map<String,Object>>();

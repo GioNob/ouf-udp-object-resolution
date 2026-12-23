@@ -1,0 +1,347 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.LotServing.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.ByteBuffer;
+import java.util.*;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+
+/** Request-local CSV projection. Only the installed plan defines paths, never the caller. */
+final class CsvLinks {
+  static final String CONTRACT="ouf.published-data.v2";
+  private static final String SEARCH="urban.object.search", READ="urban.object.read";
+  private static final String RELATED="urban.object.related_search";
+  private static final Comparator<UUID> ORDER=Comparator.comparing(UUID::toString);
+  private final LotServing lots;
+  private final JsonNode selector;
+  private final ServingAuthorizationContext auth;
+  private final String binding;
+  private final boolean aggregate;
+  private final Generation pinned;
+  private final Map<UUID,Vertex> vertices=new HashMap<>();
+  private final List<UUID> roots=new ArrayList<>();
+  private final Map<UUID,SortedMap<String,SortedSet<UUID>>> groups=new HashMap<>();
+  private final Map<String,Set<String>> projected=new HashMap<>();
+  private final Set<UUID> counted=new HashSet<>();
+  private final LotServing.Scalars scalars;
+  private JsonNode dependencies;
+  private int total;
+  private boolean restricted;
+  private UUID root,after;
+  private String pathHash,previous;
+
+  private record Vertex(Map<String,Object> row,JsonNode body){
+    UUID id(){return (UUID)row.get("urban_object_id");}
+    String type(){return body.path("typeCode").textValue();}
+  }
+
+  CsvLinks(LotServing lots,JsonNode selector,ServingAuthorizationContext auth,boolean aggregate){
+    this.lots=lots;
+    this.selector=selector;
+    this.auth=auth;
+    this.aggregate=aggregate;
+    auth.require(aggregate?RELATED:SEARCH);
+    if(!lots.linksChoice || !"HUMAN".equals(auth.principalType()))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    binding=hash(List.of(CONTRACT,auth.tenantId(),auth.subject(),str(selector,"sourceId"),
+        str(selector,"canonicalType"),str(selector,"publicationRef"),str(selector,"practiceRef")));
+    if(selector.has("cursor"))decodeCursor(str(selector,"cursor"));
+    scalars=lots.new Scalars(auth.tenantId());
+    pinned=currentGeneration(previous);
+    if(previous!=null && !previous.equals(pinned.visibleHash()))throw changed();
+  }
+
+  private Generation currentGeneration(String prior){
+    try{return lots.generation(selector,auth.tenantId());}
+    catch(ResponseStatusException failure){
+      if(prior!=null && failure.getStatusCode().value()==404 && lots.replaced(selector,auth,prior))throw changed();
+      throw failure;
+    }
+  }
+
+  private void fence(){
+    if(!pinned.equals(currentGeneration(pinned.visibleHash())))throw changed();
+  }
+
+  // Seek positions have no authority. The digest separates identities, rows, generations and paths.
+  private String token(String visible,UUID row,String path,UUID last){
+    var hex=HexFormat.of();
+    var b=ByteBuffer.allocate(path==null?80:129);
+    b.put(hex.parseHex(visible.substring(7))).putLong(row.getMostSignificantBits()).putLong(row.getLeastSignificantBits());
+    if(path!=null){
+      b.put(hex.parseHex(path.substring(7))).put((byte)(last==null?0:1));
+      b.putLong(last==null?0:last.getMostSignificantBits()).putLong(last==null?0:last.getLeastSignificantBits());
+    }
+    b.put(hex.parseHex(hash(Arrays.asList(binding,visible,row,path,last)).substring(7)));
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(b.array());
+  }
+
+  private static ResponseStatusException badCursor(){
+    return new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
+  }
+
+  private void decodeCursor(String token){
+    try{
+      var b=ByteBuffer.wrap(Base64.getUrlDecoder().decode(token));
+      if(b.remaining()!=80 && b.remaining()!=129)throw badCursor();
+      byte[] digest=new byte[32];
+      b.get(digest);
+      previous="sha256:"+HexFormat.of().formatHex(digest);
+      root=new UUID(b.getLong(),b.getLong());
+      if(b.remaining()>32){
+        b.get(digest);
+        pathHash="sha256:"+HexFormat.of().formatHex(digest);
+        if(b.get()==1)after=new UUID(b.getLong(),b.getLong());
+      }
+      if(!token(previous,root,pathHash,after).equals(token))throw badCursor();
+    }catch(IllegalArgumentException malformed){throw badCursor();}
+  }
+
+  private boolean property(Vertex v,String capability,String iri){
+    if(v.body.has("columnAccess"))return readable(v.row,v.body,auth,capability,iri);
+    // Older, unclassified CSV roots use the same whole-object labels as v1.
+    var labels=v.body.path("labels");
+    var scope=Map.of("propertyIri",iri,"revisionRef",v.row.get("current_revision_id").toString());
+    return allowed(v.row,labels,auth,capability,"object",v.id(),Map.of("canonicalType",v.row.get("canonical_type").toString()))
+        && allowed(v.row,labels,auth,capability,"object",v.id(),scope)
+        && (!v.body.path("properties").path(iri).has("geoJson")
+            || allowed(v.row,labels,auth,"urban.geometry.read","object",v.id(),scope));
+  }
+
+  private boolean visibleRoot(Vertex v){
+    var names=v.body.path("properties").fieldNames();
+    while(names.hasNext())if(property(v,aggregate?RELATED:SEARCH,names.next()))return true;
+    return false;
+  }
+
+  private void load(){
+    int bound=Math.min(10000,lots.csvMaxRows);
+    if(pinned.represented()<1 || pinned.represented()>bound)throw invisible();
+    var mapping=read(lots.db.sql("""
+        select jsonb_build_object('include',p.bundle->'include','nodes',p.bundle->'nodes',
+          'projections',p.bundle->'projections','dependencies',g.document->'dependencies')::text
+        from ouf_udp.lot_profile p join ouf_udp.lot_candidate c using(bundle_ref)
+        join ouf_udp.lot_generation g on g.candidate_id=c.id
+        where p.bundle_ref=:ref and p.tenant_id=:tenant and g.visible_hash=:hash
+        """).param("ref",str(selector,"publicationRef")).param("tenant",auth.tenantId()).param("hash",pinned.visibleHash())
+        .query(String.class).optional().orElseThrow(LotServing::invisible));
+    dependencies=mapping.path("dependencies");
+    for(var leaf:mapping.path("include")){
+      if(CsvLocalKey.technical(leaf))continue;
+      var target=leaf.get("target");
+      projected.computeIfAbsent(str(target,"node"),k->new HashSet<>()).add(str(target,"propertyIri"));
+    }
+    var rows=lots.rows("""
+         and visible_hash=:hash and body->>'typeCode'=:type
+         order by urban_object_id limit :bound
+        """,auth,false).param("hash",pinned.visibleHash()).param("type",str(selector,"canonicalType"))
+        .param("bound",bound+1).query().listOfRows();
+    if(rows.size()!=pinned.represented()){fence();throw invisible();}
+    int size=Math.min(50,selector.path("pageSize").asInt(50));
+    for(var row:rows){
+      var v=new Vertex(row,stored((String)row.get("lot_body")));
+      if(!visibleRoot(v))continue;
+      total++;
+      if(aggregate || (pathHash!=null?root.equals(v.id()):
+          (root==null || ORDER.compare(v.id(),root)>0) && roots.size()<=size)){
+        vertices.put(v.id(),v);
+        roots.add(v.id());
+      }
+    }
+    if(total==0 || pathHash!=null && roots.isEmpty()){fence();throw invisible();}
+    var rules=stored((String)rows.getFirst().get("lot_body")).path("columnAccess").path("relations");
+    for(var node:mapping.path("nodes"))for(var hop:node.path("path")){
+      restricted|=!"OPEN".equals(rules.path(str(hop,"propertyIri")).path("label").textValue());
+    }
+    if(!roots.isEmpty() && !rules.isEmpty())
+      traverse(mapping,roots.subList(0,aggregate?roots.size():Math.min(size,roots.size())));
+  }
+
+  private record Step(String node,int step,String type,String iri,boolean inverse,boolean terminal){}
+  private record Position(String node,int step){}
+  private record Visit(UUID root,Position position,UUID object){}
+
+  private void traverse(JsonNode mapping,List<UUID> selected){
+    var nodes=index(mapping.get("nodes"),"id");
+    var children=new HashMap<Position,List<Step>>();
+    for(var projection:mapping.get("projections")){
+      String node=str(projection,"node");
+      int step=projection.get("step").intValue();
+      if(step==0)continue;
+      var plan=nodes.get(node);
+      var hop=plan.get("path").get(step-1);
+      var parent=step==1?new Position(str(plan,"parent"),0):new Position(node,step-1);
+      String type=hop.has("recordGroup")?str(selector,"canonicalType"):str(projection,"typeCode");
+      children.computeIfAbsent(parent,k->new ArrayList<>()).add(new Step(node,step,type,
+          str(hop,"propertyIri"),"INVERSE".equals(str(hop,"direction")),step==plan.get("path").size()));
+    }
+    var start=new Position("record",0);
+    if(!children.containsKey(start))return;
+    var frontier=new LinkedHashSet<Visit>();
+    for(UUID id:selected)frontier.add(new Visit(id,start,id));
+    while(!frontier.isEmpty()){
+      var ids=new HashSet<UUID>();
+      for(var visit:frontier)ids.add(visit.object);
+      var edges=loadEdges(ids);
+      var next=new LinkedHashSet<Visit>();
+      for(var visit:frontier){
+        var from=vertices.get(visit.object);
+        for(var edge:edges.getOrDefault(visit.object,List.of())){
+          for(var step:children.get(visit.position)){
+            if(!step.iri.equals(edge.get("relation_iri")))continue;
+            var id=(UUID)edge.get(step.inverse?"source_object_id":"target_object_id");
+            var to=vertices.get(id);
+            if(to==null || !step.type.equals(to.type())
+                || !lots.authorizedEdge(from.row,from.body,to.row,to.body,step.inverse,edge,auth))continue;
+            if(aggregate){
+              if(!anyReadable(to.row,to.body,auth,RELATED))continue;
+              counted.add((UUID)edge.get("relationship_id"));
+            }else if(step.terminal && (pathHash==null || pathHash.equals(hash(step.node)))){
+              groups.computeIfAbsent(visit.root,k->new TreeMap<>())
+                  .computeIfAbsent(step.node,k->new TreeSet<>(ORDER)).add(id);
+            }
+            var position=new Position(step.node,step.terminal?0:step.step);
+            if(children.containsKey(position))next.add(new Visit(aggregate?id:visit.root,position,id));
+          }
+        }
+      }
+      frontier=next;
+    }
+  }
+
+  // One frontier per depth, never one query per row. Load a shared vertex only once.
+  private Map<UUID,List<Map<String,Object>>> loadEdges(Set<UUID> ids){
+    var adjacency=new HashMap<UUID,List<Map<String,Object>>>();
+    var missing=new HashSet<UUID>();
+    var frontier=new ArrayList<>(ids);
+    for(int start=0;start<frontier.size();start+=10000){
+      var batch=frontier.subList(start,Math.min(start+10000,frontier.size()));
+      var edges=lots.db.sql("""
+        select e.relationship_id,e.source_object_id,e.relation_iri,e.target_object_id
+        from (
+          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_edge where visible_hash=:h
+          union all
+          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.codelist_visible_edge where visible_hash=:h
+          union all
+          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_reference where visible_hash=:h
+        ) e where source_object_id in (:ids) or target_object_id in (:ids)
+        """).param("h",pinned.visibleHash()).param("ids",batch).query().listOfRows();
+      var anchors=new HashSet<>(batch);
+      for(var edge:edges)for(String side:List.of("source_object_id","target_object_id")){
+        UUID id=(UUID)edge.get(side);
+        if(anchors.contains(id))adjacency.computeIfAbsent(id,k->new ArrayList<>()).add(edge);
+        if(!vertices.containsKey(id))missing.add(id);
+      }
+    }
+    // Bound the number of bind parameters even on wide graphs.
+    var pending=new ArrayList<>(missing);
+    for(int start=0;start<pending.size();start+=10000){
+      var batch=pending.subList(start,Math.min(start+10000,pending.size()));
+      var rows=lots.rows("""
+           and bundle_ref=:ref and urban_object_id in (:ids)
+          """,auth,false).param("ref",str(selector,"publicationRef")).param("ids",batch).query().listOfRows();
+      for(var row:rows){
+        var vertex=new Vertex(row,stored((String)row.get("lot_body")));
+        String expected=dependencies.path(vertex.id().toString()).asText(pinned.visibleHash());
+        if(expected.equals(row.get("visible_hash")))vertices.put(vertex.id(),vertex);
+      }
+    }
+    return adjacency;
+  }
+
+  JsonNode count(){
+    load();
+    fence();
+    return JSON.createObjectNode().put("unit","LINKS").put("count",counted.size());
+  }
+
+  private ObjectNode object(Vertex vertex,String node,boolean linked){
+    var object=JSON.createObjectNode().put("id",vertex.id().toString());
+    var properties=object.putArray("properties");
+    var names=new TreeSet<String>();
+    vertex.body.path("properties").fieldNames().forEachRemaining(names::add);
+    for(String iri:names){
+      // A recordGroup can alias a root. Only fields actually mapped to this path belong here.
+      if(linked && !projected.getOrDefault(node,Set.of()).contains(iri))continue;
+      if(!property(vertex,SEARCH,iri)
+          || linked && !readable(vertex.row,vertex.body,auth,READ,iri))continue;
+      var value=scalars.scalar(vertex.body.get("properties").get(iri),(String)vertex.row.get("visible_hash"));
+      properties.addObject().put("node",node).put("propertyIri",iri).set("value",value);
+    }
+    return object;
+  }
+
+  private static ResponseStatusException oversized(){
+    return new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,ROW_TOO_LARGE);
+  }
+
+  // Reserve one seek token per readable group before filling it. A large linked object
+  // can therefore start its own continuation without forcing the root to be repeated.
+  private ObjectNode row(UUID id,int budget){
+    var item=pathHash==null?object(vertices.get(id),"record",false):JSON.createObjectNode().put("id",id.toString());
+    var list=item.putArray("groups");
+    var candidates=new LinkedHashMap<String,List<ObjectNode>>();
+    for(var entry:groups.getOrDefault(id,Collections.emptySortedMap()).entrySet()){
+      String path=entry.getKey();
+      var objects=new ArrayList<ObjectNode>();
+      for(UUID key:entry.getValue()){
+        if(after!=null && ORDER.compare(key,after)<=0)continue;
+        var value=object(vertices.get(key),path,true);
+        if(value.path("properties").isEmpty())continue;
+        objects.add(value);
+        if(objects.size()>50)break;
+      }
+      if(objects.isEmpty())continue;
+      candidates.put(path,objects);
+      list.addObject().put("path",path).put("nextCursor",token(pinned.visibleHash(),id,hash(path),null)).putArray("objects");
+    }
+    if(pathHash!=null && list.isEmpty()){fence();throw invisible();}
+    int used=jsonBytes(item);
+    for(var group:list){
+      String path=str(group,"path");
+      var objects=candidates.get(path);
+      var shown=((ObjectNode)group).withArray("objects");
+      int saved=jsonBytes(group.get("nextCursor"))-4;
+      for(var value:objects){
+        boolean last=shown.size()+1==objects.size();
+        int bytes=jsonBytes(value)+(shown.isEmpty()?0:1)-(last?saved:0);
+        if(shown.size()==50 || used+bytes>budget)break;
+        shown.add(value);
+        used+=bytes;
+        if(last)((ObjectNode)group).putNull("nextCursor");
+        else ((ObjectNode)group).put("nextCursor",token(pinned.visibleHash(),id,hash(path),UUID.fromString(str(value,"id"))));
+      }
+      if(pathHash!=null && shown.isEmpty())throw oversized();
+    }
+    return item;
+  }
+
+  JsonNode page(){
+    load();
+    var result=JSON.createObjectNode().put("contract",CONTRACT).put("publicationRef",str(selector,"publicationRef"))
+        .put("visibleHash",pinned.visibleHash()).put("count",total).put("linksRestricted",restricted).putNull("nextCursor");
+    var items=result.putArray("items");
+    int used=jsonBytes(result);
+    int size=Math.min(50,selector.path("pageSize").asInt(50));
+    for(UUID id:roots){
+      if(items.size()==size)break;
+      String next=items.size()+1<roots.size()?token(pinned.visibleHash(),id,null,null):null;
+      int remaining=PAGE_BYTES-used-(items.isEmpty()?0:1)-(jsonBytes(next)-4);
+      var item=row(id,remaining);
+      int bytes=jsonBytes(item);
+      if(bytes>remaining){
+        if(items.isEmpty())throw oversized();
+        break;
+      }
+      used+=bytes+(items.isEmpty()?0:1);
+      items.add(item);
+      result.put("nextCursor",next);
+    }
+    fence();
+    return result;
+  }
+}
+

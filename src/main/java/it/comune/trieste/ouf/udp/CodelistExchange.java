@@ -40,12 +40,23 @@ enum CodelistExchange {
   byte[] request(JsonNode body){
     byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     check(bytes.length<=limit(false,body));
-    if(v2(body)){
+    boolean v2=v2(body);
+    boolean choice=this==CHECK_U && body.path("mapping").has(CsvColumnAccess.CHOICE);
+    if(v2){
       check(this==CHECK_U || this==MANIFEST_U || this==PAGE_U || this==ARTIFACT_U_evidence || this==ARTIFACT_U_receipt);
       if(this==CHECK_U){
         CodelistV2Profiles.expect(body.path("publication"),"CHECK",true,true);
         CodelistV2Profiles.expect(body.path("evidence"),"CHECK",true,true);
       }
+    }
+    if(choice){
+      var schema=(ObjectNode)(v2?CodelistV2Profiles.profile("exchange",SCHEMA):SCHEMA).deepCopy();
+      var defs=(ObjectNode)schema.get("$defs");
+      defs.set("bundle",CsvColumnAccess.choiceSchema(defs.get("bundle")));
+      var proof=(ObjectNode)defs.at("/proof/properties");
+      proof.set("thsApproval",CsvColumnAccess.choiceSchema(proof.get("thsApproval")));
+      VALIDATOR.validateFragment(schema,str(route(),"request"),body);
+    }else if(v2){
       validateV2(str(route(),"request"),body);
     }else if(this!=RECHECK)validate(str(route(),"request"),body);
     switch(this){

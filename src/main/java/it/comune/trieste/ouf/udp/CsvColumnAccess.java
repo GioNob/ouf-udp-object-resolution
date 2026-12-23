@@ -10,6 +10,30 @@ final class CsvColumnAccess {
   private static final String POLICY="urn:ouf:csv:access:v1";
   static final String RESTRICTED="RESTRICTED";
 
+  static final String CHOICE="openLinksV1";
+
+  static boolean choice(JsonNode mapping){
+    if(!mapping.has(CHOICE))return false;
+    if(!mapping.get(CHOICE).booleanValue() || !enabled(mapping)
+        || !"CSV".equals(mapping.at("/source/mode").textValue()) || mapping.path("nodes").isEmpty())
+      throw confirmation();
+    return true;
+  }
+
+  static Conflict confirmation(){
+    return new Conflict("CSV_LINK_APPROVAL_INVALID","Conferma THS dei collegamenti assente o incoerente con la revisione.");
+  }
+
+  // The pinned contracts are also used for historical replay. Extend only private schema copies.
+  static JsonNode choiceSchema(JsonNode frozen){
+    var extended=JSON.createObjectNode();
+    extended.setAll((ObjectNode)frozen);
+    var fields=extended.putObject("properties");
+    fields.setAll((ObjectNode)frozen.get("properties"));
+    fields.putObject(CHOICE).put("const",true);
+    return extended;
+  }
+
   static boolean enabled(JsonNode mapping){
     return marked(mapping.path("include"));
   }
@@ -90,8 +114,59 @@ final class CsvColumnAccess {
     return result;
   }
 
+  private static boolean publicKeys(Collection<JsonNode> groups,Map<String,JsonNode> fields){
+    boolean included=false,local=false;
+    for(var group:groups){
+      if(!"INCLUDE".equals(group.path("action").textValue()))continue;
+      included=true;
+      if(group.path("key").isEmpty())return false;
+      for(var key:group.path("key")){
+        var leaf=fields.get(key.textValue());
+        if(leaf==null)return false;
+        if(CsvLocalKey.technical(leaf))local=true;
+        else if(!"OPEN".equals(str(leaf,"dataAccessLabel")))return false;
+      }
+    }
+    return included && (!local || fields.values().stream().anyMatch(leaf->
+        !CsvLocalKey.technical(leaf) && "record".equals(leaf.at("/target/node").textValue())
+        && "OPEN".equals(str(leaf,"dataAccessLabel"))));
+  }
+
+  // A nested leaf contributes to EVERY hop on the way to it. Parent columns,
+  // identity inputs and the direct keys of those hops constrain the entire path.
+  private static Map<String,Boolean> publicRelations(JsonNode mapping,Map<String,JsonNode> fields){
+    var nodes=index(mapping.get("nodes"),"id");
+    var publicNodes=new HashMap<String,Boolean>();
+    for(var leaf:fields.values()){
+      String node=str(leaf.get("target"),"node");
+      if(nodes.containsKey(node))publicNodes.merge(node,"OPEN".equals(str(leaf,"dataAccessLabel")),Boolean::logicalAnd);
+    }
+    var result=new HashMap<String,Boolean>();
+    for(String id:publicNodes.keySet()){
+      var path=new HashSet<String>();
+      var seen=new HashSet<String>();
+      boolean open=true;
+      for(String n=id;!"record".equals(n);){
+        var node=nodes.get(n);
+        check(node!=null && seen.add(n));
+        open&=publicNodes.getOrDefault(n,true);
+        for(var hop:node.get("path")){
+          path.add(str(hop,"propertyIri"));
+          for(var key:hop.get("key"))open&="OPEN".equals(str(fields.get(key.textValue()),"dataAccessLabel"));
+        }
+        n=str(node,"parent");
+      }
+      for(String iri:path)result.merge(iri,open,Boolean::logicalAnd);
+    }
+    return result;
+  }
+
   // Keep direct arcs only. Validate the DAG without recursion, including long CSV chains.
   static ObjectNode classification(JsonNode mapping){
+    return classification(mapping,true);
+  }
+
+  static ObjectNode classification(JsonNode mapping,boolean linksChoice){
     check("CSV".equals(mapping.at("/source/mode").textValue()));
     var fields=index(mapping.get("include"),"field");
     var access=JSON.createObjectNode();
@@ -152,10 +227,14 @@ final class CsvColumnAccess {
     check(visited==inputs.size());
     var relations=access.putObject("relations");
     var groups=index(mapping.get("groups"),"id");
+    boolean eligible=linksChoice && choice(mapping) && publicKeys(groups.values(),fields);
+    // Each OPEN leaf has already proved all its immediate inputs OPEN, over an acyclic graph.
+    var openRelations=eligible?publicRelations(mapping,fields):Map.<String,Boolean>of();
     for(var node:mapping.get("nodes"))for(var hop:node.get("path")){
       String target=str(hop,"propertyIri");
       boolean forward="FORWARD".equals(str(hop,"direction"));
-      var rule=JSON.createObjectNode().put("label",RESTRICTED);
+      boolean open=openRelations.getOrDefault(target,false);
+      var rule=JSON.createObjectNode().put("label",open?"OPEN":RESTRICTED);
       var parent=rule.putArray(forward?"source":"target");
       var child=rule.putArray(forward?"target":"source");
       for(var key:hop.get("key"))parent.add(iri(fields.get(key.textValue())));
@@ -164,8 +243,22 @@ final class CsvColumnAccess {
         check(group!=null);
         for(var key:group.get("key"))child.add(iri(fields.get(key.textValue())));
       }else child.addAll(parent);
-      // A repeated relation IRI must identify the same inputs in both directions.
-      check(!relations.has(target) || rule.equals(relations.get(target)));
+      // A policy is keyed by IRI. Never let a later path relax a label or discard an input.
+      var previous=relations.get(target);
+      if(previous!=null){
+        // Only a named path proves a separate use of this IRI.
+        if(!previous.equals(rule)){
+          check(linksChoice);
+          str(node,"id");
+        }
+        if(RESTRICTED.equals(str(previous,"label")))rule.put("label",RESTRICTED);
+        for(String side:List.of("source","target")){
+          var inputsForSide=new LinkedHashSet<JsonNode>();
+          previous.get(side).forEach(inputsForSide::add);
+          rule.get(side).forEach(inputsForSide::add);
+          rule.putArray(side).addAll(inputsForSide);
+        }
+      }
       relations.set(target,rule);
     }
     return access;
@@ -231,7 +324,10 @@ final class CsvColumnAccess {
         case "RELATIONSHIP" -> relations.path(target).path("label").textValue();
         default -> throw invalid();
       };
-      check(str(policy,"label").equals(expected));
+      if(!str(policy,"label").equals(expected)){
+        if(mapping.has(CHOICE) && "RELATIONSHIP".equals(scope))throw confirmation();
+        throw invalid();
+      }
     }
   }
 

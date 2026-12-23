@@ -15,7 +15,16 @@ import org.springframework.web.server.ResponseStatusException;
 @Component
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotServing {
-  private final JdbcClient db;
+  final JdbcClient db;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.links-choice:false}") boolean linksChoice;
+
+  JsonNode publishedV2(JsonNode selector,ServingAuthorizationContext auth){
+    return new CsvLinks(this,selector,auth,false).page();
+  }
+
+  JsonNode relatedCount(JsonNode selector,ServingAuthorizationContext auth){
+    return new CsvLinks(this,selector,auth,true).count();
+  }
   @org.springframework.beans.factory.annotation.Autowired(required=false) ConceptLabels concepts;
   LotServing(JdbcClient db){this.db=db;}
 
@@ -33,7 +42,7 @@ final class LotServing {
         "published-configuration");
   }
 
-  private static JsonNode stored(String body){
+  static JsonNode stored(String body){
     try{return JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(body);}
     catch(java.io.IOException malformed){throw invalid();}
   }
@@ -48,7 +57,11 @@ final class LotServing {
       """;
 
   private JdbcClient.StatementSpec rows(String filter,ServingAuthorizationContext auth){
-    String select=SELECT.formatted(concepts==null?"":"""
+    return rows(filter,auth,concepts!=null);
+  }
+
+  JdbcClient.StatementSpec rows(String filter,ServingAuthorizationContext auth,boolean conceptNode){
+    String select=SELECT.formatted(!conceptNode?"":"""
         ,case when jsonb_exists(v.body,'conceptStatus') then
           (select d.payload#>>'{lotOccurrence,node}' from ouf_udp.lot_delivery d
            where d.handoff_id=v.body->>'handoffId') end as concept_node
@@ -57,7 +70,7 @@ final class LotServing {
   }
 
   record CsvReceipt(String publicationRef,String lotId,long sequenceNo,String visibleHash,int count,String state){}
-  private record Generation(String lotId,long sequence,String visibleHash,int represented){}
+  record Generation(String lotId,long sequence,String visibleHash,int represented){}
 
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}")
   int csvMaxRows=10000;
@@ -71,7 +84,7 @@ final class LotServing {
   }
 
   // The selector has no partition key. An ambiguous publication cannot attest a single lot.
-  private Generation generation(JsonNode selector,String tenant){
+  Generation generation(JsonNode selector,String tenant){
     var matches=db.sql("""
         select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer
         from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
@@ -104,10 +117,10 @@ final class LotServing {
                        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)
                        String nextCursor){}
   private static final String CONTRACT="ouf.published-data.v1";
-  private static final int PAGE_BYTES=3*1024*1024;
+  static final int PAGE_BYTES=3*1024*1024;
   static final String ROW_TOO_LARGE="PUBLISHED_DATA_ROW_TOO_LARGE";
 
-  private static int jsonBytes(Object value){
+  static int jsonBytes(Object value){
     try{return JSON.writeValueAsBytes(value).length;}
     catch(com.fasterxml.jackson.core.JsonProcessingException failure){throw new IllegalStateException(failure);}
   }
@@ -121,7 +134,15 @@ final class LotServing {
       receipt=scan(selector,auth,page);
     }catch(ResponseStatusException failure){
       // Replacement can remove the original selector. Withdrawal alone is never a conflict.
-      if(failure.getStatusCode().value()==404 && page.after!=null && db.sql("""
+      if(failure.getStatusCode().value()==404 && page.after!=null && replaced(selector,auth,page.previousHash))throw changed();
+      throw failure;
+    }
+    if(page.previousHash!=null && !page.previousHash.equals(receipt.visibleHash()))throw changed();
+    return page.finish(receipt);
+  }
+
+  boolean replaced(JsonNode selector,ServingAuthorizationContext auth,String previousHash){
+    return db.sql("""
           select exists(select from ouf_udp.lot_generation old
             join ouf_udp.lot_current head on head.partition_id=old.partition_id and head.seq>old.seq
             join ouf_udp.lot_candidate c on c.id=old.candidate_id
@@ -129,16 +150,12 @@ final class LotServing {
             where old.visible_hash=:hash and head.tenant_id=:tenant and head.source_id=:source
               and p.bundle_ref=:ref and p.bundle->>'onboardingVersionId'=:practice
               and p.bundle#>>'{scope,typeCode}'=:type and not p.revoked)
-          """).param("hash",page.previousHash).param("tenant",auth.tenantId()).param("source",str(selector,"sourceId"))
+          """).param("hash",previousHash).param("tenant",auth.tenantId()).param("source",str(selector,"sourceId"))
           .param("ref",str(selector,"publicationRef")).param("practice",str(selector,"practiceRef"))
-          .param("type",str(selector,"canonicalType")).query(Boolean.class).single())throw changed();
-      throw failure;
-    }
-    if(page.previousHash!=null && !page.previousHash.equals(receipt.visibleHash()))throw changed();
-    return page.finish(receipt);
+          .param("type",str(selector,"canonicalType")).query(Boolean.class).single();
   }
 
-  private static ResponseStatusException changed(){
+  static ResponseStatusException changed(){
     return new ResponseStatusException(HttpStatus.CONFLICT,"PUBLISHED_DATA_CHANGED");
   }
 
@@ -147,14 +164,15 @@ final class LotServing {
     final List<Item> items=new ArrayList<>();
     final List<Integer> prefixBytes=new ArrayList<>();
     final int size;
-    final String binding,tenant;
+    final String binding;
+    final Scalars scalars;
     UUID after;
     String previousHash;
     boolean more;
-    JsonNode concepts;
 
     PublishedRows(JsonNode selector,ServingAuthorizationContext auth){
-      tenant=auth.tenantId();
+      String tenant=auth.tenantId();
+      scalars=new Scalars(tenant);
       size=Math.min(50,selector.path("pageSize").asInt(50));
       binding=hash(List.of(CONTRACT,tenant,auth.subject(),str(selector,"sourceId"),str(selector,"canonicalType"),
           str(selector,"publicationRef"),str(selector,"practiceRef")));
@@ -187,7 +205,7 @@ final class LotServing {
       // PostgreSQL uuid order is unsigned, unlike UUID.compareTo.
       if(after!=null && id.toString().compareTo(after.toString())<=0)return;
       if(more || items.size()==size){more=true;return;}
-      values.replaceAll((key,value)->scalar(value,visible));
+      values.replaceAll((key,value)->scalars.scalar(value,visible));
       var item=new Item(id,values);
       int bytes=(items.isEmpty()?0:prefixBytes.getLast()+1)+jsonBytes(item);
       if(bytes>PAGE_BYTES){more=true;return;}
@@ -213,13 +231,19 @@ final class LotServing {
       if(more)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,ROW_TOO_LARGE);
       return new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),receipt.count(),headers,items,null);
     }
+  }
+
+  final class Scalars {
+    final String tenant;
+    private final Map<String,JsonNode> lists=new HashMap<>();
+    Scalars(String tenant){this.tenant=tenant;}
 
     JsonNode scalar(JsonNode value,String visible){
       if(value.has("localConcept")){
-        if(concepts==null)concepts=stored(db.sql("""
+        var concepts=lists.computeIfAbsent(visible,key->stored(db.sql("""
             select (document->'nativeLists')::text from ouf_udp.lot_current
             where tenant_id=:tenant and visible_hash=:hash
-            """).param("tenant",tenant).param("hash",visible).query(String.class).optional().orElseThrow(LotServing::invisible));
+            """).param("tenant",tenant).param("hash",visible).query(String.class).optional().orElseThrow(LotServing::invisible)));
         value=concepts.path(value.get("localConcept").asText()).path("notation");
       }
       if(value.has("geoJson"))value=value.path("geoJson").path("coordinates");
@@ -324,7 +348,7 @@ final class LotServing {
 
   // Inputs can be suppressed by materialization (e.g. a local vocabulary).
   // Authorize their IRIs from the frozen mapping even when absent from properties.
-  private static boolean readable(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,
+  static boolean readable(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,
                                   String capability,String property){
     var access=body.path("columnAccess");
     var pending=new ArrayDeque<String>();
@@ -369,14 +393,14 @@ final class LotServing {
     return true;
   }
 
-  private static boolean anyReadable(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String capability){
+  static boolean anyReadable(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String capability){
     var names=body.path("properties").fieldNames();
     while(names.hasNext())if(readable(row,body,auth,capability,names.next()))return true;
     return false;
   }
 
   // Aggregate searches fence the entire evaluation with two reads of the same current generation.
-  private static boolean allowed(Map<String,Object> row,JsonNode labels,ServingAuthorizationContext auth,
+  static boolean allowed(Map<String,Object> row,JsonNode labels,ServingAuthorizationContext auth,
                                  String capability,String kind,Object id,Map<String,String> scope){
     var attributes=new HashMap<>(scope);
     attributes.put("sourceRef",row.get("_policy_source").toString());
@@ -551,9 +575,8 @@ final class LotServing {
         if(target.isEmpty())continue;
         var opposite=target.get();
         var otherBody=stored((String)opposite.get("lot_body"));
-        if(anyReadable(opposite,otherBody,auth,"urban.object.read")
-            && endpoint(origin,body,inbound?"target":"source",edge,scope,auth)
-            && endpoint(opposite,otherBody,inbound?"source":"target",edge,scope,auth))visible.add(edge);
+        if(authorizedEdge(origin,body,opposite,otherBody,inbound,edge,auth)
+            && live(origin,auth) && live(opposite,auth))visible.add(edge);
         continue;
       }
       if(target.isPresent() && permits(target.get(),auth,"urban.object.read","object",other,Map.of())
@@ -566,16 +589,29 @@ final class LotServing {
     return new GovernedServingService.Page<>(visible,next,partial);
   }
 
+  // Bulk readers fence the pinned generation (including its dependencies) once after evaluation.
+  boolean authorizedEdge(Map<String,Object> origin,JsonNode body,Map<String,Object> other,JsonNode otherBody,
+                         boolean inbound,Map<String,Object> edge,ServingAuthorizationContext auth){
+    var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
+        "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
+    return origin.get("urban_object_id").equals(edge.get(inbound?"target_object_id":"source_object_id"))
+        && other.get("urban_object_id").equals(edge.get(inbound?"source_object_id":"target_object_id"))
+        && anyReadable(origin,body,auth,"urban.object.read") && anyReadable(other,otherBody,auth,"urban.object.read")
+        && endpoint(origin,body,inbound?"target":"source",edge,scope,auth)
+        && endpoint(other,otherBody,inbound?"source":"target",edge,scope,auth);
+  }
+
   private boolean endpoint(Map<String,Object> row,JsonNode body,String side,Map<String,Object> edge,
                            Map<String,String> scope,ServingAuthorizationContext auth){
     var rule=body.path("columnAccess").path("relations").path(scope.get("relationIri"));
-    if(!CsvColumnAccess.RESTRICTED.equals(rule.path("label").textValue()) || !rule.path(side).isArray())return false;
+    String label=rule.path("label").textValue();
+    if(!(CsvColumnAccess.RESTRICTED.equals(label) || linksChoice && "OPEN".equals(label)) || !rule.path(side).isArray())return false;
     for(var input:rule.get(side))if(!readable(row,body,auth,"urban.object.read",input.asText()))return false;
     var attributes=new HashMap<>(scope);
     attributes.put("sourceRef",row.get("_policy_source").toString());
     attributes.put("jobRef",row.get("_policy_job").toString());
     attributes.put("revisionRef",row.get("current_revision_id").toString());
     return auth.permits("urban.relationship.read","relationship",edge.get("relationship_id"),
-        CsvColumnAccess.RESTRICTED,attributes) && live(row,auth);
+        label,attributes);
   }
 }
