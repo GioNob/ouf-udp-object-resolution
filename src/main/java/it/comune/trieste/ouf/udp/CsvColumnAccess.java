@@ -52,6 +52,39 @@ final class CsvColumnAccess {
     return str(leaf.get("target"),"propertyIri");
   }
 
+  static final class Conflict extends IllegalArgumentException {
+    final String reason;
+    Conflict(String code,String reason){super(code);this.reason=reason;}
+  }
+
+  private static Conflict datatype(){
+    return new Conflict("CSV_PROPERTY_DATATYPE_CONFLICT","Tipi di dato incompatibili per la stessa proprietà.");
+  }
+
+  private static Conflict materialization(){
+    return new Conflict("CSV_PROPERTY_MATERIALIZATION_CONFLICT","Regole di materializzazione discordanti per la stessa proprietà.");
+  }
+
+  private static Conflict access(){
+    return new Conflict("CSV_PROPERTY_ACCESS_CONFLICT","Etichette di accesso discordanti per la stessa proprietà.");
+  }
+
+  static boolean repeated(JsonNode mapping){
+    var seen=new HashSet<String>();
+    for(var leaf:mapping.path("include"))if(!CsvLocalKey.technical(leaf) && !seen.add(iri(leaf)))return true;
+    return false;
+  }
+
+  // Field names identify the operands, not the operation performed on them.
+  private static ObjectNode rule(JsonNode leaf){
+    ObjectNode result=leaf.deepCopy();
+    result.retain("reader","transformations","constructor","nativeList","valueMapRef","codelist");
+    for(var input:result.at("/constructor/inputs"))((ObjectNode)input).remove("fieldName");
+    if(result.has("nativeList"))((ObjectNode)result.get("nativeList")).remove("listField");
+    if(result.has("codelist"))((ObjectNode)result.get("codelist")).remove("descriptionField");
+    return result;
+  }
+
   // Keep direct arcs only. Validate the DAG without recursion, including long CSV chains.
   static ObjectNode classification(JsonNode mapping){
     check("CSV".equals(mapping.at("/source/mode").textValue()));
@@ -62,21 +95,46 @@ final class CsvColumnAccess {
     var geometries=access.putObject("geometries");
     var pending=new HashMap<String,Integer>();
     var dependents=new HashMap<String,List<String>>();
+    boolean scoped=repeated(mapping);
+    var byNode=JSON.createObjectNode();
+    var properties=JSON.createObjectNode();
+    var first=new HashMap<String,JsonNode>();
+    if(scoped){
+      access.set("byNode",byNode);
+      access.set("properties",properties);
+      var types=access.putObject("nodesByType");
+      for(var p:mapping.path("projections"))types.put(str(p,"typeCode"),str(p,"node"));
+    }
     for(var leaf:fields.values()){
-      verifyLeaf(leaf);
-      if(CsvLocalKey.technical(leaf))continue;
+      if(CsvLocalKey.technical(leaf)){verifyLeaf(leaf);continue;}
       String target=iri(leaf),label=str(leaf,"dataAccessLabel");
-      check(!labels.has(target));
+      String id=scoped?str(leaf,"field"):target;
+      if(scoped){
+        String node=str(leaf.get("target"),"node");
+        if(!byNode.has(node))byNode.putObject(node);
+        var columns=(ObjectNode)byNode.get(node);
+        check(!columns.has(target));
+        columns.put(target,id);
+        properties.put(id,target);
+        var previous=first.putIfAbsent(target,leaf);
+        if(previous!=null){
+          if(!label.equals(str(previous,"dataAccessLabel")))throw access();
+          if(!LotValues.output(leaf).equals(LotValues.output(previous)))throw datatype();
+          if(!rule(leaf).equals(rule(previous)))throw materialization();
+        }
+      }
+      verifyLeaf(leaf);
       labels.put(target,label);
       if("POINT_FROM_LAT_LON_V1".equals(leaf.at("/constructor/constructorId").textValue()))geometries.put(target,true);
-      var deps=inputs.putArray(target);
+      var deps=inputs.putArray(id);
       for(var name:leaf.path("dependsOn")){
         var input=fields.get(name.textValue());
         check(input!=null && !CsvLocalKey.technical(input) && (RESTRICTED.equals(label) || "OPEN".equals(str(input,"dataAccessLabel"))));
-        deps.add(iri(input));
-        dependents.computeIfAbsent(iri(input),k->new ArrayList<>()).add(target);
+        String dependency=scoped?name.textValue():iri(input);
+        deps.add(dependency);
+        dependents.computeIfAbsent(dependency,k->new ArrayList<>()).add(id);
       }
-      pending.put(target,deps.size());
+      pending.put(id,deps.size());
     }
     var ready=new ArrayDeque<String>();
     pending.forEach((id,n)->{if(n==0)ready.add(id);});
@@ -86,7 +144,7 @@ final class CsvColumnAccess {
       for(String id:dependents.getOrDefault(ready.remove(),List.of()))
         if(pending.merge(id,-1,Integer::sum)==0)ready.add(id);
     }
-    check(visited==labels.size());
+    check(visited==inputs.size());
     var relations=access.putObject("relations");
     var groups=index(mapping.get("groups"),"id");
     for(var node:mapping.get("nodes"))for(var hop:node.get("path")){
@@ -108,11 +166,49 @@ final class CsvColumnAccess {
     return access;
   }
 
+  static boolean sourcesMatch(JsonNode mapping,JsonNode publication){
+    var mappings=publication.at("/semanticMapping/propertyMappings");
+    if(!mappings.isArray())return false;
+    int i=0;
+    for(var leaf:mapping.get("include")){
+      if(CsvLocalKey.technical(leaf))continue;
+      if(i>=mappings.size())return false;
+      var source=mappings.get(i++);
+      if(!leaf.get("field").equals(source.get("sourceField"))
+          || !iri(leaf).equals(source.path("targetPropertyIri").textValue())
+          || !leaf.get("reader").equals(source.get("transform")))return false;
+    }
+    return i==mappings.size();
+  }
+
+  // One source mapping per non-technical column, one published rule and policy per IRI.
+  private static void verifyShared(JsonNode mapping,JsonNode publication,JsonNode materialized,JsonNode labels){
+    if(!sourcesMatch(mapping,publication))throw materialization();
+    var rules=new HashMap<String,JsonNode>();
+    for(var rule:materialized){
+      String target=str(rule,"propertyIri");
+      var previous=rules.putIfAbsent(target,rule);
+      if(previous!=null && !previous.path("datatype").equals(rule.path("datatype")))throw datatype();
+      if(!str(rule,"accessLabel").equals(labels.path(target).textValue()))throw access();
+      if(previous!=null || !target.equals(str(rule,"sourceField")))throw materialization();
+    }
+    for(var leaf:mapping.get("include")){
+      if(CsvLocalKey.technical(leaf))continue;
+      var rule=rules.get(iri(leaf));
+      if(rule==null)throw materialization();
+      if(!LotValues.output(leaf).equals(CanonicalValueType.BASE.get(str(rule,"datatype"))))throw datatype();
+    }
+    for(var policy:publication.path("dataAccessPolicies"))
+      if("PROPERTY".equals(policy.path("scope").textValue())
+          && !str(policy,"label").equals(labels.path(str(policy,"target")).textValue()))throw access();
+  }
+
   static void verifyPublication(JsonNode mapping,JsonNode publication){
     var access=classification(mapping);
     var labels=access.get("labels");
     var relations=access.get("relations");
     var materialized=publication.at("/extractionProfile/runtime/udp/materialization/properties");
+    if(access.has("byNode"))verifyShared(mapping,publication,materialized,labels);
     check(materialized.isArray() && materialized.size()==labels.size());
     for(var entry:index(materialized,"propertyIri").entrySet())
       check(str(entry.getValue(),"accessLabel").equals(labels.path(entry.getKey()).textValue()));

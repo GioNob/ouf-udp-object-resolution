@@ -2,7 +2,6 @@ package it.comune.trieste.ouf.udp;
 
 import java.time.*;
 import java.time.format.DateTimeFormatter;
-import java.util.Set;
 
 /** Safe classification of read-only owner transport failures, without response bodies or credentials. */
 final class PublicationAccessFailure extends IllegalStateException {
@@ -23,7 +22,7 @@ final class PublicationAccessFailure extends IllegalStateException {
     return new PublicationAccessFailure("UDP_PUBLICATION_UNAVAILABLE",true,due);
   }
   static PublicationAccessFailure status(int status,String retryAfter,Instant now,Instant quota){
-    if(Set.of(408,429,500,502,503,504).contains(status))
+    if(status==408 || status==429 || status/100==5)
       return deferred(GatewayReadPacing.later(retryAfter(retryAfter,now),quota));
     return new PublicationAccessFailure(status==401||status==403?"UDP_PUBLICATION_ACCESS_DENIED":
       status==404||status==410?"UDP_PUBLICATION_REFERENCE_NOT_FOUND":"UDP_PUBLICATION_HTTP_PERMANENT",false,null);

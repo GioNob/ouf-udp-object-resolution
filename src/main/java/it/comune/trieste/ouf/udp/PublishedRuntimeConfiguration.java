@@ -130,7 +130,13 @@ public class PublishedRuntimeConfiguration {
     if(!(bundle.get("dataAccessPolicies") instanceof List<?> policies)||policies.isEmpty())throw invalid();
     for(Object p:policies){if(!(p instanceof Map<?,?> policy)||!Set.of("PROPERTY","RELATIONSHIP").contains(policy.get("scope")))throw invalid();labels.put(String.valueOf(policy.get("scope"))+":"+policy.get("target"),String.valueOf(policy.get("label")));}
     if(!(semantic.get("propertyMappings") instanceof List<?> mappings)||(mappings.isEmpty()&&compositions.isEmpty()))throw invalid();
-    var targets=new HashSet<String>();for(Object m:mappings){if(!(m instanceof Map<?,?> mapping))throw invalid();if(!targets.add(String.valueOf(mapping.get("targetPropertyIri"))))throw invalid();}
+    boolean shared=mappingBundle!=null && CsvColumnAccess.enabled(mappingBundle) && CsvColumnAccess.repeated(mappingBundle);
+    if(shared && !local)CsvColumnAccess.verifyPublication(mappingBundle,json.valueToTree(bundle));
+    var targets=new HashSet<String>();
+    for(Object m:mappings){
+      if(!(m instanceof Map<?,?> mapping))throw invalid();
+      if(!targets.add(String.valueOf(mapping.get("targetPropertyIri"))) && !shared)throw invalid();
+    }
     for(var entry:compositions.entrySet())if(!targets.add(entry.getKey()) ||
         !text(entry.getValue(),"dataAccessLabel").equals(labels.get("PROPERTY:"+entry.getKey())))throw invalid();
     for(var property:materialization.properties())if(!targets.remove(property.propertyIri())||!property.sourceField().equals(property.propertyIri())||!property.accessLabel().equals(labels.get("PROPERTY:"+property.propertyIri())))throw invalid();
@@ -353,7 +359,7 @@ public class PublishedRuntimeConfiguration {
         .header("Authorization","Bearer "+credential);
     var request=body==null ? builder.GET().build() : builder.header("Content-Type","application/json")
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
-    var pending=http.sendAsync(request,info->csv || info.statusCode()==200
+    var pending=http.sendAsync(request,info->info.statusCode()==200 || (csv && info.statusCode()/100!=5)
         ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
     HttpResponse<byte[]> response;

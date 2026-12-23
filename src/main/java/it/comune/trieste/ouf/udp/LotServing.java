@@ -298,18 +298,28 @@ final class LotServing {
                                   String capability,String property){
     var access=body.path("columnAccess");
     var pending=new ArrayDeque<String>();
-    pending.add(property);
+    boolean scoped=access.has("byNode");
+    String start=property;
+    if(scoped){
+      String node=access.path("nodesByType").path(body.path("typeCode").asText()).textValue();
+      if(node==null)return false;
+      start=access.path("byNode").path(node).path(property).textValue();
+      if(start==null || !property.equals(access.path("properties").path(start).textValue()))return false;
+    }
+    pending.add(start);
     var seen=new HashSet<String>();
     while(!pending.isEmpty()){
-      String iri=pending.remove();
-      if(!seen.add(iri))continue;
-      var deps=access.path("inputs").path(iri);
+      String field=pending.remove();
+      if(!seen.add(field))continue;
+      String iri=scoped?access.path("properties").path(field).textValue():field;
+      if(iri==null)return false;
+      var deps=access.path("inputs").path(field);
       String label=access.path("labels").path(iri).asText("");
       if(!deps.isArray() || !Set.of("OPEN","RESTRICTED").contains(label))return false;
       Object id=row.get("urban_object_id");
       String type=row.get("canonical_type").toString(),revision=row.get("current_revision_id").toString();
-      if(!property.equals(iri)){
-        var ref=body.path("inputRefs").path(iri);
+      if(!start.equals(field)){
+        var ref=body.path("inputRefs").path(field);
         type=ref.path("canonicalType").textValue();
         revision=ref.path("revisionId").textValue();
         String object=ref.path("objectId").textValue();

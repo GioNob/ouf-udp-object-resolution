@@ -31,20 +31,23 @@ final class LotValues {
   private static final Pattern OFFSET=Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}"
       +"(?::[0-9]{2}(?:\\.[0-9]{1,9})?)?(?:Z|[+-][0-9]{2}:[0-9]{2})");
 
+  static String output(JsonNode leaf){
+    if("POINT_FROM_LAT_LON_V1".equals(leaf.at("/constructor/constructorId").asText()))return "geometry";
+    if(leaf.has("nativeList"))return "LIST".equals(leaf.at("/nativeList/kind").asText())?"string":"concept";
+    String reader=str(leaf,"reader");
+    check(READERS.contains(reader));
+    return "VALUE_MAP_V2".equals(reader)?"concept":PublishedValueTypes.READER_TYPES.get(reader);
+  }
+
   static void type(JsonNode leaf,UdpPorts.PropertyRule rule,UdpPorts.SpatialProfile spatial){
     String type=rule.canonicalType().type();
-    check(!rule.canonicalType().list());
+    check(!rule.canonicalType().list() && type.equals(output(leaf)));
     if("POINT_FROM_LAT_LON_V1".equals(leaf.at("/constructor/constructorId").asText())){
       check("geometry".equals(type) && spatial!=null && spatial.geometry()!=null);
       var g=spatial.geometry();
       check(g.sourceField().equals(rule.propertyIri()) && g.accessLabel().equals(rule.accessLabel())
           && "EPSG:4326".equals(g.expectedSourceCrs()) && g.canonicalSrid()==4326
           && (g.crsPolicy()==null || "XY".equals(g.crsPolicy().sourceAxisOrder())));
-    }else if(leaf.has("nativeList")){
-      check("LIST".equals(leaf.at("/nativeList/kind").asText())?"string".equals(type):"concept".equals(type));
-    }else{
-      String reader=str(leaf,"reader");
-      check(READERS.contains(reader) && type.equals("VALUE_MAP_V2".equals(reader)?"concept":PublishedValueTypes.READER_TYPES.get(reader)));
     }
   }
 
