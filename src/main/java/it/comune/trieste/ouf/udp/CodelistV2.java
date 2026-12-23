@@ -6,6 +6,7 @@ import static it.comune.trieste.ouf.udp.CodelistValueVerifier.same;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.net.URI;
+import ouf.codelist.bounds.CellBounds;
 import java.util.*;
 
 /** Independent interpreter. Inputs and evidence never leave the provenance boundary. */
@@ -124,8 +125,18 @@ final class CodelistV2 {
     }
   }
 
+  /** The v3 proof cannot carry an original beyond the contract. The lake record is then the only source. */
+  static boolean oversize(JsonNode input){
+    for(var cell:input)if(CellBounds.oversize(cell.path("original").textValue()))return true;
+    return false;
+  }
+
   private Map<String,JsonNode> tuple(JsonNode input){
-    schema("input",input);
+    if(engine!=null && oversize(input)){
+      var shape=input.deepCopy();
+      for(var cell:shape)if(CellBounds.oversize(cell.path("original").textValue()))((ObjectNode)cell).putNull("original");
+      schema("input",shape);
+    }else schema("input",input);
     var result=originals(input);
     check(inputs.containsAll(result.keySet()));
     for(var name:inputs)result.putIfAbsent(name,JSON.nullNode());

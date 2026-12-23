@@ -5,15 +5,17 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.LocalDate;
 import java.util.*;
+import ouf.codelist.bounds.CellBounds;
 import ouf.codelist.v3.*;
 import ouf.codelist.v3.Projection.*;
 
 /** One projection per verified rule. Cache decisions only, never the issuer's ordering of originals. */
 final class CodelistV3 {
-  private static final G14.Tables TABLES=tables();
-  private static G14.Tables tables(){
+  private static final byte[] LISTS=lists();
+  private static final G14.Tables TABLES=G14.tables(LISTS);
+  private static byte[] lists(){
     try(var in=CodelistV3.class.getResourceAsStream("/contracts/ouf.codelist.v3/g14.txt")){
-      return G14.tables(Objects.requireNonNull(in).readAllBytes());
+      return Objects.requireNonNull(in).readAllBytes();
     }catch(java.io.IOException bad){throw invalid();}
   }
 
@@ -53,6 +55,7 @@ final class CodelistV3 {
   private final Set<String> optional;
   private final String primary;
   private RowIndex index;
+  private CellBounds bounds;
   private final Map<Map<String,JsonNode>,RowIndex.Outcome> decisions=new LinkedHashMap<>(128,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Map<String,JsonNode>,RowIndex.Outcome> e){return size()>100000;}
   };
@@ -85,10 +88,16 @@ final class CodelistV3 {
     out.put("referenceDate",raw);
     var outcome=decisions.computeIfAbsent(tuple,key->{
       var day=LocalDate.parse(raw);
-      if(index==null || !index.covers(day))index=new RowIndex(TABLES,primary,routes,optional,range,concepts,day);
       var originals=new HashMap<String,String>();
       key.forEach((field,value)->originals.put(field,value.textValue()));
-      return index.resolve(originals,day);
+      try{
+        if(index==null || !index.covers(day))index=new RowIndex(TABLES,primary,routes,optional,range,concepts,day);
+        return index.resolve(originals,day);
+      }catch(IllegalArgumentException stop){
+        if(!CellBounds.limit(stop))throw stop;
+        if(bounds==null)bounds=new CellBounds(TABLES,LISTS,primary,routes,range,concepts);
+        return bounds.resolve(originals,day);
+      }
     });
     var result=outcome.result();
     out.put("class",result.kind().name()).put("reason",result.reason().name());

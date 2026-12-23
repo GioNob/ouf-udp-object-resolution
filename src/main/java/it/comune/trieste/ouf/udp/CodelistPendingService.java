@@ -98,6 +98,10 @@ final class CodelistPendingService {
           check(canonical==null);
           if(!proofs.has(iri))continue;
         }
+        if(CodelistV2.v3Leaf(leaf) && CodelistV2.oversize(originals(leaf,raw,indices,csv))){
+          check(canonical==null && !proofs.has(iri));
+          continue;
+        }
         check(expected.add(iri) && proofs.has(iri));
         var proof=single(proofs.get(iri));
         check(CodelistV2.value(proof) && target.equals(proof.get("target")));

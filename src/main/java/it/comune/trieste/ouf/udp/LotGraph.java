@@ -471,6 +471,11 @@ final class LotGraph {
       if(CodelistValueVerifier.controlled(leaf)){
         var proof=CodelistPendingService.single(c.payload().path("codeResolutions").path(iri));
         boolean third=CodelistV2.v3Leaf(leaf);
+        if(third && proof.isMissingNode()){
+          var originals=CodelistPendingService.originals(leaf,c.record(),indices,csv);
+          check(CodelistV2.oversize(originals));
+          proof=readers.get(field).resolveV2(originals);
+        }
         if(missing && !third || v2 && CodelistV2.fieldMissing(proof)){
           check(value==null);
           if(v2)missingCells.merge(field,1L,Long::sum);

@@ -1,8 +1,11 @@
 package it.comune.trieste.ouf.udp;
 
 import static it.comune.trieste.ouf.udp.LotContract.*;
+import static org.junit.jupiter.api.Assertions.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -28,10 +31,31 @@ class CodelistV3LotTest {
     return new LotGraph(bundle,lot.required("outcome")).build(items.reversed(),readers);
   }
 
-  @ParameterizedTest @ValueSource(strings={"optional-key","no-key"})
+  @ParameterizedTest @ValueSource(strings={"optional-key","no-key","long-cells"})
   void ingestionLots(String name)throws Exception{
     try(var file=getClass().getResourceAsStream("/codelist-v3-lot/"+name+".json")){
       graph(decode(file.readAllBytes()));
     }
+  }
+
+  @Test void onlyAnOversizedOriginalMayTravelWithoutProof()throws Exception{
+    JsonNode lot;
+    try(var file=getClass().getResourceAsStream("/codelist-v3-lot/long-cells.json")){lot=decode(file.readAllBytes());}
+    var rule=lot.at("/published/rule");
+    var readers=Map.of(str(rule,"field"),new CodelistValueVerifier(CodelistV3Test.reader(lot)));
+    int omitted=0;
+    for(var message:lot.required("handoffs")){
+      var p=(ObjectNode)message.required("payload").deepCopy();
+      if(!"record".equals(p.at("/lotOccurrence/node").textValue()))continue;
+      var record=lot.required("records").required(p.at("/lotOccurrence/ordinal").intValue());
+      if(p.has("codeResolutions"))p.remove("codeResolutions");
+      else{
+        omitted++;
+        CodelistPendingService.verify(lot.get("bundle"),p,record,readers);
+        ((ObjectNode)p.get("canonicalPayload")).put(str(rule.get("target"),"propertyIri"),"urn:synthetic:100002");
+      }
+      assertThrows(IllegalArgumentException.class,()->CodelistPendingService.verify(lot.get("bundle"),p,record,readers));
+    }
+    assertEquals(3,omitted);
   }
 }
