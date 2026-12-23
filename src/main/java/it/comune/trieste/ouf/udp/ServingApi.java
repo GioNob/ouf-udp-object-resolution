@@ -75,6 +75,7 @@ public class ServingApi {
   static class Published implements CsvOwnerFailures.DatabaseHandler {
     private final GovernedServingService service;
     @org.springframework.beans.factory.annotation.Value("${ouf.udp.links-choice:false}") boolean linksChoice;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) ConceptLabels concepts;
     Published(GovernedServingService service){this.service=service;}
 
     @PostMapping("/api/udp/v1/objects/published")
@@ -100,7 +101,11 @@ public class ServingApi {
         if(!"HUMAN".equals(auth.principalType()))return forbidden();
         auth.owner().require("urban.object.search",new it.comune.trieste.ouf.authorization.ResourceContext(
             "capability",null,auth.tenantId(),null,Map.of()));
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(body.has("contract")?service.publishedV2(body,auth):service.published(body,auth));
+        if(!body.has("contract"))
+          return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.published(body,auth));
+        var page=service.publishedV2(body,auth);
+        if(concepts!=null)concepts.publishedNames(page,auth.tenantId(),body.get("sourceId").textValue());
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(page);
       }catch(SecurityException denied){return forbidden();}
       catch(ResponseStatusException error){
         return switch(error.getStatusCode().value()){
