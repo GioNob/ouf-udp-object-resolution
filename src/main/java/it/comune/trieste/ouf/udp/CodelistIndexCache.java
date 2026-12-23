@@ -11,6 +11,7 @@ import static it.comune.trieste.ouf.udp.CodelistValueVerifier.*;
 
 @Component
 final class CodelistIndexCache {
+  static final int MAX_BYTES=64*1024*1024;
   private final Path directory;
   final boolean enabled;
   private final Map<String,CodelistValueVerifier> compiled=Collections.synchronizedMap(
@@ -39,9 +40,10 @@ final class CodelistIndexCache {
     check(directory!=null && digest.matches("sha256:[a-f0-9]{64}"));
     try{
       var file=directory.resolve(digest.substring(7)+".json");
-      try(var stream=Files.newInputStream(file)){
-        var bytes=stream.readNBytes(67108865);
-        check(bytes.length<=67108864);
+      check(!Files.isSymbolicLink(file));
+      try(var stream=Files.newInputStream(file,LinkOption.NOFOLLOW_LINKS)){
+        var bytes=stream.readNBytes(MAX_BYTES+1);
+        check(bytes.length<=MAX_BYTES);
         var data=decode(bytes);
         check(hash(data).equals(digest));
         return data;
@@ -51,9 +53,55 @@ final class CodelistIndexCache {
     }
   }
 
+  JsonNode obtain(String digest,java.util.function.Supplier<JsonNode> missing){
+    try{return artifact(digest);}
+    catch(Unavailable absent){
+      check(enabled && !Files.isSymbolicLink(directory));
+      if(!Files.notExists(directory.resolve(digest.substring(7)+".json"),LinkOption.NOFOLLOW_LINKS))throw absent;
+      var value=missing.get();
+      check(hash(value).equals(digest));
+      return value;
+    }
+  }
+
+  synchronized void install(String digest,JsonNode data){
+    check(enabled && directory!=null && hash(data).equals(digest) && !Files.isSymbolicLink(directory));
+    var file=directory.resolve(digest.substring(7)+".json");
+    if(Files.exists(file,LinkOption.NOFOLLOW_LINKS)){artifact(digest);return;}
+    try{
+      var bytes=JSON.writeValueAsBytes(data);
+      check(bytes.length<=MAX_BYTES);
+      if(Files.getFileStore(directory).getUsableSpace()<MAX_BYTES+bytes.length)throw new Unavailable(digest);
+      var temp=Files.createTempFile(directory,".pending-",".tmp");
+      try{
+        try(var channel=java.nio.channels.FileChannel.open(temp,StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS)){
+          var buffer=java.nio.ByteBuffer.wrap(bytes);
+          while(buffer.hasRemaining())channel.write(buffer);
+          channel.force(true);
+        }
+        Files.move(temp,file,StandardCopyOption.ATOMIC_MOVE);
+        if(directory.getFileSystem().supportedFileAttributeViews().contains("posix")){
+          try(var dir=java.nio.channels.FileChannel.open(directory,StandardOpenOption.READ)){dir.force(true);}
+        }
+      }finally{Files.deleteIfExists(temp);}
+      artifact(digest);
+    }catch(java.io.IOException unavailable){throw new Unavailable(digest);}
+  }
+
   void evidence(JsonNode planned){
     var receipt=artifact(str(planned.get("verification"),"receiptHash"));
     same(receipt,planned,"evidenceRef");
+  }
+
+  // INSTALL replays the candidate without a fetcher. A compiled reader is not a CSV attestation.
+  void verifyCachedCsv(JsonNode bundle,JsonNode observed){
+    var readers=readers(bundle);
+    for(var leaf:bundle.get("include"))if(controlled(leaf)){
+      var field=str(leaf,"field");
+      var receipt=artifact(str(leaf.at("/codelist/verification"),"receiptHash"));
+      var evidence=artifact(str(receipt,"evidenceHash"));
+      readers.get(field).coverage(receipt,evidence).verifyCsv(observed,field);
+    }
   }
 
   boolean compiled(JsonNode b){
@@ -61,16 +109,28 @@ final class CodelistIndexCache {
     for(var leaf:b.path("include"))if(controlled(leaf)){
       var descriptor=maps.get(str(leaf,"valueMapRef"));
       check(descriptor!=null);
-      if(!compiled.containsKey(key(b,leaf.get("codelist"),descriptor)))return false;
+      if(!compiled.containsKey(key(b,leaf,descriptor)))return false;
     }
     return true;
   }
 
-  private String key(JsonNode b,JsonNode published,JsonNode descriptor){
-    return hash(List.of(b.get("scope"),b.get("model"),b.get("source"),published,descriptor));
+  static String key(JsonNode b,JsonNode leaf,JsonNode descriptor){
+    return hash(List.of(b.get("scope"),b.get("model"),b.get("source"),b.path("generation"),leaf,descriptor));
   }
 
   CodelistValueVerifier load(JsonNode b,JsonNode leaf,JsonNode descriptor){
+    check(descriptor!=null);
+    var key=key(b,leaf,descriptor);
+    var cached=compiled.get(key);
+    if(cached!=null)return cached;
+    var result=verify(b,leaf,descriptor,this::artifact);
+    compiled.put(key,result);
+    return result;
+  }
+
+  CodelistValueVerifier cached(String key){return compiled.get(key);}
+
+  CodelistValueVerifier verify(JsonNode b,JsonNode leaf,JsonNode descriptor,java.util.function.Function<String,JsonNode> get){
     var published=leaf.get("codelist");
     var rule=published.get("rule");
     check("VALUE_MAP_V2".equals(str(leaf,"reader")) && descriptor!=null
@@ -84,11 +144,8 @@ final class CodelistIndexCache {
     for(var dep:leaf.path("dependsOn"))deps.add(dep.asText());
     for(var dep:List.of(rule.at("/match/descriptionField"),rule.at("/validity/field")))
       if(!dep.isMissingNode())check(deps.contains(dep.asText()) && !dep.equals(leaf.get("field")));
-    var key=key(b,published,descriptor);
-    var cached=compiled.get(key);
-    if(cached!=null)return cached;
     var verification=published.path("verification");
-    var receipt=artifact(str(verification,"receiptHash"));
+    var receipt=get.apply(str(verification,"receiptHash"));
     validate("receipt",receipt);
     same(verification,receipt,"assessmentRef");
     same(receipt,b.get("scope"),"tenant","sourceId");
@@ -107,15 +164,13 @@ final class CodelistIndexCache {
       check(counts.path("total").asLong()==counts.path("matched").asLong()+counts.path("unmatched").asLong()
           +counts.path("missing").asLong() && counts.path("ambiguous").asLong()<=counts.path("unmatched").asLong());
     }
-    var evidence=artifact(str(receipt,"evidenceHash"));
+    var evidence=get.apply(str(receipt,"evidenceHash"));
     validate("evidence",evidence);
     same(evidence,receipt,"tenant","sourceId","analysisId","revision","field","practiceRef","profileHash",
         "pinVersion","catalogHash","generation","basis","evidenceRef");
     check(evidence.get("schemaHash").equals(b.at("/source/schemaHash")));
-    var result=new CodelistValueVerifier(published,descriptor,artifact(str(rule.get("vocabulary"),"indexHash")),
-        rule.path("match").has("localMapHash")?artifact(str(rule.get("match"),"localMapHash")):null);
-    compiled.put(key,result);
-    return result;
+    return new CodelistValueVerifier(published,descriptor,get.apply(str(rule.get("vocabulary"),"indexHash")),
+        rule.path("match").has("localMapHash")?get.apply(str(rule.get("match"),"localMapHash")):null,enabled);
   }
 
   Map<String,CodelistValueVerifier> readers(JsonNode b){

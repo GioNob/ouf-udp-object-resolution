@@ -100,6 +100,16 @@ public class RuntimeIntakeAuthorization {
   }
   @Value("${ouf.udp.deferred-visibility.enabled:false}") boolean deferred;
 
+  void admitCodelist(HttpServletRequest request,CodelistExchange route){
+    if(route==CodelistExchange.CHECK_U)admitMapping(request);
+    else admitIngestion(request,route.scope());
+    var principal=OwnerAuthorization.bind(request).principal();
+    if(!principal.scopes().equals(Set.of(route.scope())) || onboardingWorkload.equals(ingestionWorkload)
+        || ingestionWorkload.equals(authorizationWorkload) || onboardingWorkload.isBlank() || ingestionWorkload.isBlank())
+      throw denied();
+    currentIdentity(request,OwnerAuthorization.bind(request));
+  }
+
   void admitMapping(HttpServletRequest request){
     admit(request,LotCompatibility.CHECK);
     var principal=OwnerAuthorization.bind(request).principal();

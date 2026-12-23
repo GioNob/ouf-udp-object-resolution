@@ -186,6 +186,8 @@ class Qualification(unittest.TestCase):
         module = runpy.run_path(str(ROOT / "scripts/test-lot-return.py"))
         db = ROOT / "src/main/resources/db"
         rows = module["migration_history"](db)
+        self.assertEqual(rows[54:59], ["55|339990765", "56|1236294670", "57|-1910330116",
+                                        "58|-2061061339", "59|347291376"])
         self.assertEqual(rows[47:50], ["48|188485382", "49|989364107", "50|-1402417124"])
         owner = (db / "lot/V51__csv_owner_run.sql").read_bytes()
         checksum = zlib.crc32(b"".join(owner.splitlines()))

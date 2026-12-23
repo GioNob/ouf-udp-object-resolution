@@ -34,13 +34,44 @@ final class CodelistRecoveryApi {
         .put("ruleVersion",rule.path("ruleVersion").asLong()).put("ruleHash",str(published,"ruleHash"))
         .put("indexHash",str(rule.get("vocabulary"),"indexHash")).put("approvalRef",str(published.get("approval"),"receiptRef"));
     request.put("idempotencyKey",key(request));
-    CodelistValueVerifier.validate("recovery",request);
-    return request;
+    // Normalize Jackson's numeric node widths exactly as on an outbox round trip.
+    ObjectNode normalized=(ObjectNode)read(request.toString());
+    validate(normalized);
+    return normalized;
+  }
+
+  static void validate(JsonNode request){
+    CodelistExchange.validate("recheck",request);
+    check(key(request).equals(str(request,"idempotencyKey")));
+    Instant.parse(str(request,"createdAt"));
+    if(request.hasNonNull("referenceDate"))LocalDate.parse(str(request,"referenceDate"));
+  }
+
+  static void bind(JsonNode request,JsonNode bundle,JsonNode leaf){
+    validate(request);
+    var scope=bundle.get("scope");
+    var target=request.get("target");
+    var published=leaf.get("codelist");
+    var rule=published.get("rule");
+    CodelistValueVerifier.same(scope,request,"tenant","sourceId");
+    CodelistValueVerifier.same(scope,target,"bundleRef");
+    CodelistValueVerifier.same(bundle,target,"generation");
+    CodelistValueVerifier.same(rule,request,"field","propertyIri");
+    CodelistValueVerifier.same(rule,target,"ruleId","ruleVersion");
+    CodelistValueVerifier.same(rule.get("vocabulary"),target,"indexHash");
+    CodelistValueVerifier.same(published,target,"ruleHash");
+    check(hash(rule).equals(str(target,"ruleHash")) &&
+        published.at("/approval/receiptRef").equals(target.get("approvalRef")));
   }
 
   static void reconcile(JsonNode request,JsonNode response){
-    CodelistValueVerifier.validate("recovery",request);
-    CodelistValueVerifier.validate("recovery",response);
+    validate(request);
+    CodelistExchange.validate("completion",response);
+    Instant.parse(str(response,"completedAt"));
+    correlate(request,response);
+  }
+
+  static void correlate(JsonNode request,JsonNode response){
     check("RECHECK_COMPLETED".equals(str(response,"eventType")));
     CodelistValueVerifier.same(request,response,"operationId","idempotencyKey","tenant","sourceId","occurrenceId",
         "expectedSourceRevision","expectedOccurrenceVersion");
@@ -48,7 +79,7 @@ final class CodelistRecoveryApi {
         request.at("/target/bundleRef").equals(response.get("targetBundleRef")));
     if(response.has("value")){
       var proof=response.get("value");
-      CodelistValueVerifier.same(request,proof,"field","propertyIri");
+      CodelistValueVerifier.same(request,proof,"field","propertyIri","referenceDate");
       CodelistValueVerifier.same(request.get("target"),proof,"ruleId","ruleVersion","ruleHash");
     }
   }

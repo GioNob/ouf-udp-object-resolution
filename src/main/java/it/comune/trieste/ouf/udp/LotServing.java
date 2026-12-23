@@ -16,6 +16,7 @@ import org.springframework.web.server.ResponseStatusException;
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotServing {
   private final JdbcClient db;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) ConceptLabels concepts;
   LotServing(JdbcClient db){this.db=db;}
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) LocalAuthorization policy;
@@ -40,14 +41,19 @@ final class LotServing {
   private static final String SELECT="""
       select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
         'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
-        body::text as lot_body,visible_hash,recorded_at,bundle_ref
+        body::text as lot_body,visible_hash,recorded_at,bundle_ref%s
       from ouf_udp.codelist_visible_object v where tenant_id=:tenant
         and (:csvRule or not exists(select from ouf_udp.lot_attestation a where a.tenant_id=v.tenant_id
           and a.source_id=v.source_id and a.bundle_ref=v.bundle_ref and a.capabilities->>'sourceBinding'='OWNER'))
       """;
 
   private JdbcClient.StatementSpec rows(String filter,ServingAuthorizationContext auth){
-    return db.sql(SELECT+filter).param("tenant",auth.tenantId()).param("csvRule",csvRule(auth.tenantId()));
+    String select=SELECT.formatted(concepts==null?"":"""
+        ,case when jsonb_exists(v.body,'conceptStatus') then
+          (select d.payload#>>'{lotOccurrence,node}' from ouf_udp.lot_delivery d
+           where d.handoff_id=v.body->>'handoffId') end as concept_node
+        """);
+    return db.sql(select+filter).param("tenant",auth.tenantId()).param("csvRule",csvRule(auth.tenantId()));
   }
 
   record CsvReceipt(String publicationRef,String lotId,long sequenceNo,String visibleHash,int count,String state){}
@@ -245,6 +251,29 @@ final class LotServing {
     if(!capability.equals("urban.object.search"))out.put("revisionId",revision);
     out.put("properties",properties);
     out.put("propertyDatatypes",datatypes);
+    if(concepts!=null && body.has("conceptStatus") && !"urban.object.history.read".equals(capability)){
+      var labels=new LinkedHashMap<String,Object>();
+      String node=(String)row.get("concept_node");
+      for(var entry:properties.entrySet()){
+        String property=entry.getKey();
+        if(!body.get("conceptStatus").has(property))continue;
+        var source=row;
+        // Recovery overlays the canonical IRI without rewriting the original status.
+        if("unresolved".equals(body.get("conceptStatus").path(property).asText())){
+          var target=db.sql("""
+              select r.target_ref from ouf_udp.codelist_authorized_projection p
+              join ouf_udp.codelist_recovery_operation r using(effect_key)
+              where p.visible_hash=:h and p.urban_object_id=:u and p.iri=:iri and p.concept=:value
+              """).param("h",row.get("visible_hash")).param("u",id).param("iri",property)
+              .param("value",entry.getValue()).query(String.class).optional();
+          if(target.isEmpty())continue;
+          source=new HashMap<>(row);
+          source.put("bundle_ref",target.get());
+        }
+        concepts.add(labels,source,auth.tenantId(),node,property,entry.getValue());
+      }
+      if(!labels.isEmpty())out.put("conceptLabels",labels);
+    }
     if("urban.object.read".equals(capability) && body.has("conceptStatus")){
       var states=new LinkedHashMap<String,String>();
       for(var entry:body.get("conceptStatus").properties()){

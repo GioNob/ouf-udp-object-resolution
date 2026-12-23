@@ -9,8 +9,10 @@ import java.util.*;
 final class CodelistValueVerifier {
   private record Entry(String notation, JsonNode concept){}
   private final Map<String,List<Entry>> entries=new HashMap<>();
+  private final Map<String,JsonNode> concepts;
   private final JsonNode rule, match, normalization;
   private final String digest;
+  private final boolean exchange;
   private static final FrozenContractValidator VALIDATOR=new FrozenContractValidator(JSON);
   private static final Map<String,JsonNode> SCHEMAS=new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -34,6 +36,10 @@ final class CodelistValueVerifier {
   }
 
   CodelistValueVerifier(JsonNode published,JsonNode descriptor,JsonNode data,JsonNode local){
+    this(published,descriptor,data,local,true);
+  }
+  CodelistValueVerifier(JsonNode published,JsonNode descriptor,JsonNode data,JsonNode local,boolean exchange){
+    this.exchange=exchange;
     validate("rule",published);
     validate("index",data);
     rule=published.get("rule");
@@ -54,7 +60,7 @@ final class CodelistValueVerifier {
         && data.path("conceptCount").asLong()==data.path("concepts").size());
     interval(rule.get("validity"));
     if(rule.at("/validity/date").isTextual())LocalDate.parse(rule.at("/validity/date").asText());
-    var concepts=index(data.get("concepts"),"iri");
+    concepts=index(data.get("concepts"),"iri");
     for(var concept:concepts.values())interval(concept.get("validity"));
     if("LOCAL_MAP".equals(str(match,"criterion"))){
       check(local!=null && hash(local).equals(str(match,"localMapHash")));
@@ -62,6 +68,25 @@ final class CodelistValueVerifier {
       str(local,"authority");
       for(var e:local.get("entries"))add(str(e,"code"),concepts.get(str(e,"concept")));
     }else for(var concept:concepts.values())for(var code:concept.get("notations"))add(code.asText(),concept);
+  }
+
+  Map<String,String> preferred(String iri){
+    var concept=concepts.get(iri);
+    if(concept==null)return null;
+    return preferred(concept,match.path("language").asText(""));
+  }
+
+  static Map<String,String> preferred(JsonNode concept,String language){
+    JsonNode best=null;
+    int rank=0;
+    for(var label:concept.path("labels")){
+      if(!"PREF".equals(label.path("kind").asText()))continue;
+      String tag=str(label,"language");
+      int priority="it".equalsIgnoreCase(tag)?4:tag.regionMatches(true,0,"it-",0,3)?3:
+          language.equalsIgnoreCase(tag)?2:language.isEmpty()?1:0;
+      if(priority>rank){best=label;rank=priority;}
+    }
+    return best==null?null:Map.of("text",str(best,"text"),"language",str(best,"language"));
   }
 
   private void add(String notation,JsonNode concept){
@@ -153,11 +178,70 @@ final class CodelistValueVerifier {
     return false;
   }
 
+  record Coverage(long rows,long missing,long originals){
+    void verifyCsv(JsonNode observed,String field){
+      var column=observed.path("columns").path(field);
+      count(observed.path("rowCount"),rows);
+      count(column.path("nullCount"),missing);
+      count(column.path("distinctCount"),originals);
+    }
+    private static void count(JsonNode declared,long actual){
+      check(declared.isIntegralNumber() && declared.canConvertToLong() && declared.longValue()==actual);
+    }
+  }
+
+  // Re-evaluate the evidence, including frequencies and conflicting observations of one code.
+  Coverage coverage(JsonNode receipt,JsonNode evidence){
+    var resolutions=new HashMap<JsonNode,Set<String>>();
+    var ambiguous=new HashSet<JsonNode>();
+    var tuples=new HashSet<JsonNode>();
+    long rows=0,matched=0,missing=0,ambiguousRows=0;
+    for(var observation:evidence.get("observations")){
+      com.fasterxml.jackson.databind.node.ObjectNode tuple=observation.deepCopy();
+      long frequency=tuple.remove("frequency").longValue();
+      check(tuples.add(tuple));
+      rows=Math.addExact(rows,frequency);
+      var code=tuple.get("original");
+      if(LotValues.missing(code)){missing+=frequency;continue;}
+      var input=JSON.createObjectNode();
+      input.set("original",code);
+      if(match.has("descriptionField"))input.set(str(match,"descriptionField"),tuple.get("description"));
+      var date=tuple.get("referenceDate");
+      var validity=rule.get("validity");
+      if(validity.has("field"))input.set(str(validity,"field"),date);
+      if(date!=null && date.isTextual())input.put("observedAt",date.asText()+"T00:00:00Z");
+      var actual=resolve(input);
+      resolutions.computeIfAbsent(code,k->new HashSet<>()).add(actual.iri());
+      if(actual.iri()!=null)matched+=frequency;
+      else if("AMBIGUOUS_CODE".equals(actual.reason()) || "NORMALIZATION_COLLISION".equals(actual.reason())){
+        ambiguousRows+=frequency;
+        ambiguous.add(code);
+      }
+    }
+    long distinct=resolutions.values().stream().filter(set->set.size()==1 && !set.contains(null)).count();
+    check(rows==receipt.at("/rows/total").longValue() && matched==receipt.at("/rows/matched").longValue()
+        && missing==receipt.at("/rows/missing").longValue() && ambiguousRows==receipt.at("/rows/ambiguous").longValue()
+        && resolutions.size()==receipt.at("/distinct/total").longValue() && distinct==receipt.at("/distinct/matched").longValue()
+        && ambiguous.size()==receipt.at("/distinct/ambiguous").longValue());
+    // CSV counts original values, even when multiple spellings resolve to the same notation.
+    return new Coverage(rows,missing,resolutions.size());
+  }
+
   void verify(JsonNode input,JsonNode proof,JsonNode canonical){
     validate("value",proof);
     same(rule,proof,"field","propertyIri");
     same(input,proof,"original");
-    if("unresolved".equals(str(proof,"status"))){check(canonical==null);return;}
+    if("unresolved".equals(str(proof,"status"))){
+      check(canonical==null);
+      // Older versions remain pending for reconciliation under the current rule.
+      if(exchange && rule.get("ruleVersion").equals(proof.get("ruleVersion")) && rule.get("ruleId").equals(proof.get("ruleId"))){
+        check(digest.equals(str(proof,"ruleHash")));
+        var actual=resolve(input);
+        check(actual.iri()==null && Objects.equals(actual.reason(),proof.path("reason").textValue())
+            && Objects.equals(actual.date(),proof.path("referenceDate").textValue()));
+      }
+      return;
+    }
     same(rule,proof,"ruleId","ruleVersion");
     var result=resolve(input);
     check(digest.equals(str(proof,"ruleHash")) && proof.get("iri").equals(canonical)

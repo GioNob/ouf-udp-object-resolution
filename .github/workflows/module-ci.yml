@@ -76,6 +76,14 @@ jobs:
       AWS_REGION: us-east-1
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - name: Verify Onboarding codelist exchange before running its code
+        working-directory: contracts/ouf.codelist-exchange.v1
+        run: |
+          echo 'da4d8704c46e654e672a374adfec8951e4d3a9564f8d7960ab66325b33681a03  manifest.json' | sha256sum --check
+          node -e "for (const [file, hash] of Object.entries(require('./manifest.json').files)) require('node:assert').equal('sha256:'+require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync(file)).digest('hex'),hash)"
+          node verify.mjs
       - name: Validate PET traceability overlay
         run: python3 scripts/ci/verify-pet-traceability.py
       - name: Test predecessor publication and retrieval offline
@@ -84,6 +92,7 @@ jobs:
         run: |
           python3 -B -m unittest discover -s tests -p test_live_migration_compatibility.py
           python3 scripts/ci/verify-live-migration-compatibility.py
+          python3 -B -m unittest discover -s tests -p test_lot_qualification.py -k test_return_verifies_all_migrations_including_owner
       - name: Validate MCP capability manifest
         run: python3 scripts/ci/verify-mcp-capability-manifest.py
       - name: Run agent tool-selection regression

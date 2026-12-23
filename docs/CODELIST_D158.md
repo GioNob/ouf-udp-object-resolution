@@ -8,29 +8,33 @@ SHA-256 del manifesto copre i 31 file normativi. Mantenere LF anche su Windows.
 
 Con visibilità differita, Flyway deve leggere `classpath:db/migration,classpath:db/lot`.
 V55 aggiunge le tabelle e le viste dei vocabolari nel secondo percorso.
+V59 conserva le prenotazioni delle letture Semantic, le risposte temporanee
+e le sessioni esaurite. Proteggere queste tabelle come la provenienza del lotto.
 Non vengono ricostruite occorrenze dalle vecchie anomalie UNRESOLVED_CODE.
 Senza originale, posizione e autorità occorre una rilettura autorizzata.
 
 | Proprietà sotto `ouf.udp` | Uso |
 |---|---|
 | `codelist-v1-enabled` | false. Abilita nuove attestazioni e installazioni. |
-| `codelist-recovery-enabled` | false. Avvia il recupero con execution e deferred-visibility attivi. |
-| `codelist-index-directory` | Directory locale protetta, popolata dal distributore degli artefatti verificati. |
+| `codelist-gateway-url` | Obbligatorio con `codelist-v1-enabled=true`. Impostare `OUF_UDP_CODELIST_GATEWAY_URL` sul nome HTTPS dedicato del Gateway, senza credenziali, percorso, query o frammento. Solo MANIFEST_U, PAGE_U, ARTIFACT_U, RECHECK e PROBE_RECHECK usano questo indirizzo. Le altre rotte mantengono `execution.gateway-url`. |
+| `codelist-recovery-enabled` | false. Avvia il recupero e abilita READ e PROBE con codelist-v1, execution e deferred-visibility attivi. |
+| `codelist-index-directory` | Directory persistente preesistente, riservata al servizio, con pubblicazione atomica dei file. |
 | `codelist-identity-key` | Segreto stabile Base64 di almeno 32 byte decodificati. Fornire dal gestore dei segreti. La rotazione richiede migrazione delle identità. |
 | `codelist-pending-limit` | 100000 occorrenze aperte per tenant e fonte. |
-| `codelist-recheck-path` | Percorso relativo alla radice del gateway HTTPS, obbligatorio per il recupero. |
+| `codelist-recheck-path` | Per il recupero impostare `/api/internal/v1/ingestion/codelist/recheck`. |
+| `execution.csv-token-directory` | Anche per gli scambi del vocabolario, file distinti con nome uguale allo scope esatto di ciascun POST uscente. |
 | `codelist-poll-ms` | 1000. Al massimo 16 nuove operazioni e una consegna per ciclo e istanza. |
 
 Distribuire prima migrazione e lettori spenti. Prima del CHECK verificare
-le protezioni MCP, configurare chiave e directory e installare gli artefatti
-come file immutabili `<64 cifre esadecimali di H>.json` con sostituzione atomica.
+le protezioni MCP e configurare chiave e directory. CHECK ottiene da Semantic
+gli artefatti mancanti e li deposita come file `<64 cifre esadecimali di H>.json`.
 Sono richiesti indice completo, ricevuta, evidenza e l'eventuale mappa locale.
-Il limite locale è 64 MiB per documento. Un produttore paginato deve consegnare
-l'indice completo ricomposto e attestato. Il percorso deriva dalla sola impronta.
+Il limite locale è 64 MiB per documento, compreso l'indice ricomposto da UDP.
+Conservare almeno altri 64 MiB liberi sul volume. Il percorso deriva dalla sola impronta.
 La cache conserva al massimo 32 regole compilate. Una mancanza temporanea
 restituisce indisponibilità e un contenuto discordante impedisce l'uso.
 
-Concordare `extensions: ["ouf.codelist.v1"]` in evidence del CHECK, nelle due
+Concordare `extensions: ["ouf.codelist.v1"]` in publication ed evidence del CHECK, nelle due
 attestazioni di INSTALL e nella richiesta di verifica dell'installazione per il grant.
 Restano validi i controlli preesistenti di autorità, pin, THS e generazione.
 L'approvazione e la verifica dell'eventuale delega additiva spettano a Onboarding.
@@ -38,6 +42,35 @@ UDP non genera approvazioni. Per il trasporto il validatore applica il profilo
 esteso in Java e conserva lo schema RC3 originale. Una ripetizione del lotto
 è identificata dagli indici di lotOccurrence. Una proprietà scalare ammette
 una prova singola o un array di una prova per handoff.
+
+## Scambio con Onboarding, Semantic e Ingestion
+
+Il pacchetto di Onboarding è in `contracts/ouf.codelist-exchange.v1`.
+Verificare il manifesto prima di eseguire `node verify.mjs`. La CI controlla
+anche il collegamento al manifesto di `ouf.codelist.v1`. I selettori della
+pratica con prove dei lettori viaggiano solo tra MCP, Onboarding e Semantic.
+La suite verifica l'intero gruppo da PROPOSE a VERIFY, pagine e pin CSV.
+Gli schemi UDP escludono questi campi aggiuntivi.
+
+Il Gateway deve autorizzare il certificato e il token di servizio con il solo
+scope corrispondente alla rotta di `routes.json`. Per UDP servono
+`ouf.semantic.row-model.read`, `ouf.semantic.codelist.artifact.read`,
+`ouf.ingestion.codelist.recheck` e `ouf.ingestion.codelist.recheck.probe`.
+I due ultimi scope servono solo per il recupero. La lettura fallita conserva
+richiesta e pagina esatte. Il worker riprende una lettura per ciclo, anche
+dopo riavvio. La sonda positiva abilita una sessione successiva. Solo un
+CHECK autenticato può completare il deposito e ottenere l'attestazione.
+Il chiamante ripresenta lo stesso candidato dopo il 503. Il limite di ammissione
+è 16 letture aperte e 1 GiB stimato per le risposte temporanee, riservando
+64 MiB per lettura in corso. Dopo la rilettura del file verificato UDP libera
+la copia temporanea e conserva i contatori.
+
+### Errori transitori
+
+UDP tratta come attesa ogni 5xx, compreso il 500 del contratto, per letture
+idempotenti e comandi deduplicati. La regola vale solo per gli scambi dei
+vocabolari. Un esito di trasporto sconosciuto conserva l'intento durevole. Un
+corpo discordante, un diniego o una deriva restano definitivi.
 
 ## Esercizio e ripresa
 
@@ -105,11 +138,12 @@ rinnova nello stesso passaggio anche la prenotazione del dispatcher.
 * **Occorrenze**. La ripresa riusa il contesto dell'occorrenza e la risposta
   verificata prima della proiezione. Sostituire la destinazione azzera questi
   dati e richiede una nuova verifica. La sonda legge il solo artefatto guasto per impronta,
-  il RAW originario, la destinazione della proiezione o una sola rivalutazione
-  idempotente sulla rotta di Ingestion. La rivalutazione usa la richiesta già
-  registrata e ne riconcilia la risposta. Solo il percorso ordinario applica
-  l'effetto. La sostituzione della pubblicazione a parità di chiave conserva
-  la sessione e la pausa. Una diversa regola autorizzata ha una chiave distinta.
+  il RAW originario o la destinazione della proiezione. Per RECHECK interroga
+  esclusivamente `/api/internal/v1/ingestion/codelist/probe`, legando la
+  risposta alla richiesta, alla generazione e al fence. La rivalutazione
+  ordinaria ripresenta la richiesta già registrata e ne riconcilia la risposta.
+  Dopo la preparazione del contesto, la chiave resta vincolata al medesimo
+  intento. Una diversa regola autorizzata ha una chiave distinta.
 * **Primo lotto**. Prima dell'ACK, Ingestion conserva la consegna. UDP restituisce
   503 per indisponibilità e riprende autonomamente la verifica del profilo
   immutabile. Anche l'INSTALL sospende la lettura del vocabolario in attesa
@@ -122,7 +156,7 @@ rinnova nello stesso passaggio anche la prenotazione del dispatcher.
   tupla sulla rotta batch o GET fallita, senza fallback. Per un file usa
   una sola lettura con controllo d'impronta, anche a cache calda. Il limite
   per file resta 64 MiB. Le letture RAW e RECHECK dipendono dai limiti
-  esistenti dei rispettivi servizi. Non esiste un endpoint di salute equivalente.
+  esistenti dei rispettivi servizi.
 
 Per la disattivazione fermare prima il recupero delle occorrenze e poi le
 nuove pubblicazioni. Conservare lettori, artefatti, chiavi, prove e scadenze
