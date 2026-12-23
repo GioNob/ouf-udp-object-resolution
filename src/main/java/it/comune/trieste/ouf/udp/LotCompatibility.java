@@ -791,5 +791,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   }
 
   @ExceptionHandler({IllegalArgumentException.class,FrozenContractValidator.ContractViolation.class})
-  ResponseEntity<?> invalidCandidate(){return ResponseEntity.unprocessableEntity().build();}
+  ResponseEntity<?> invalidCandidate(RuntimeException failure){
+    org.slf4j.LoggerFactory.getLogger(LotCompatibility.class).warn("UDP_MAPPING_REFUSED cause={}",FailureTrace.of(failure));
+    return ResponseEntity.unprocessableEntity().build();
+  }
 }
