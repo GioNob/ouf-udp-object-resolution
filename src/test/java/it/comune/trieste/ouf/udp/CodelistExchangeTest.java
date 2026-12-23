@@ -157,7 +157,7 @@ class CodelistExchangeTest {
   }
 
   @Test void pinned()throws Exception{
-    assertEquals("6b2302dc9cc1ef5ccedd639c58f63e7e60f8f0af956b43ef01be9f6cd5e07cad",sha(ROOT.resolve("manifest.json")));
+    assertEquals("da4d8704c46e654e672a374adfec8951e4d3a9564f8d7960ab66325b33681a03",sha(ROOT.resolve("manifest.json")));
     var files=decode(Files.readAllBytes(ROOT.resolve("manifest.json"))).get("files");
     try(var entries=Files.list(ROOT)){assertEquals(files.size()+1,entries.count());}
     for(var file:files.properties())assertEquals(file.getValue().asText(),"sha256:"+sha(ROOT.resolve(file.getKey())));
