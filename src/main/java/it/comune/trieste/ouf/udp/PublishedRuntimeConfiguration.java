@@ -330,6 +330,24 @@ public class PublishedRuntimeConfiguration {
     return lotContract!=null && lotContract.codes!=null && lotContract.codes.active(mapping);
   }
 
+  static void nativeVocabularies(JsonNode pinned,JsonNode nativeBundle){
+    // Shared CSV mappings have already passed verifyPublication, including source order.
+    // A local key closes the native mapping to three fields. The map stays pinned in the lot mapping.
+    boolean local=CsvLocalKey.present(pinned);
+    boolean shared=CsvColumnAccess.enabled(pinned) && CsvColumnAccess.repeated(pinned);
+    for(var leaf:pinned.get("include"))if(CodelistValueVerifier.controlled(leaf)){
+      int matches=0;
+      for(var property:nativeBundle.at("/semanticMapping/propertyMappings")){
+        if(!leaf.at("/target/propertyIri").equals(property.get("targetPropertyIri")))continue;
+        if(shared && !leaf.get("field").equals(property.get("sourceField")))continue;
+        if(!leaf.get("field").equals(property.get("sourceField")) || !leaf.get("reader").equals(property.get("transform"))
+            || (!local || property.has("valueMapRef")) && !leaf.get("valueMapRef").equals(property.get("valueMapRef")))throw invalid();
+        matches++;
+      }
+      if(matches!=1)throw invalid();
+    }
+  }
+
   private void verifyLotPins(JsonNode pinned,Map<String,Object> historical){
     JsonNode pins=json.valueToTree(historical.get("semanticReferenceBindings"));
     boolean controlled=exchangeEnabled(pinned) && CodelistValueVerifier.present(pinned);
@@ -337,19 +355,7 @@ public class PublishedRuntimeConfiguration {
       JsonNode nativeBundle=json.valueToTree(historical);
       if(CodelistV2.bundle(pinned))LotContract.check(CodelistV2.profile(pinned).equals(nativeBundle.at("/extensions/0").textValue()));
       LotCompatibility.negotiated(nativeBundle,true,CodelistV2.bundle(pinned));
-      // Shared CSV mappings have already passed verifyPublication, including source order.
-      boolean shared=CsvColumnAccess.enabled(pinned) && CsvColumnAccess.repeated(pinned);
-      for(var leaf:pinned.get("include"))if(CodelistValueVerifier.controlled(leaf)){
-        int matches=0;
-        for(var property:nativeBundle.at("/semanticMapping/propertyMappings")){
-          if(!leaf.at("/target/propertyIri").equals(property.get("targetPropertyIri")))continue;
-          if(shared && !leaf.get("field").equals(property.get("sourceField")))continue;
-          if(!leaf.get("field").equals(property.get("sourceField")) || !leaf.get("reader").equals(property.get("transform"))
-              || !leaf.get("valueMapRef").equals(property.get("valueMapRef")))throw invalid();
-          matches++;
-        }
-        if(matches!=1)throw invalid();
-      }
+      nativeVocabularies(pinned,nativeBundle);
     }
     for(var mappingPin:pinned.get("valueMaps")){
       int found=0;
