@@ -1,0 +1,155 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.*;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** One installed and authorized CSV source. Rows carry synthetic v3 proofs, everything else is the real schema. */
+final class CodelistDoubtFixture {
+  static final String KEY=Base64.getEncoder().encodeToString(new byte[32]);
+  static final List<String> AB=List.of("urn:fixture:a","urn:fixture:b");
+  record Row(UUID object,String code,String title,String when,List<String> offered){}
+  final JdbcClient db;
+  final TransactionTemplate tx;
+  final CodelistPendingRepository pending;
+  final String tenant,source=UUID.randomUUID().toString(),partition=UUID.randomUUID().toString();
+  final ObjectNode bundle;
+  final JsonNode vector;
+  String ref,visible;
+  private int revision,sequence;
+
+  CodelistDoubtFixture(JdbcClient db,TransactionTemplate tx,CodelistPendingRepository pending,String tenant,String label)
+      throws Exception{
+    this.db=db;this.tx=tx;this.pending=pending;this.tenant=tenant;
+    var v=CodelistV3Test.vector("08-intersection");
+    var rule=(ObjectNode)v.at("/published/rule");
+    rule.putArray("dependsOn").add("title").add("when");
+    ((ObjectNode)rule.get("validity")).put("clock","FIELD_DATE").put("field","when").remove("date");
+    ((ObjectNode)v.get("published")).put("ruleHash",hash(rule));
+    vector=v;
+    bundle=(ObjectNode)CodelistV2FlowTest.candidate(v).get("mapping");
+    bundle.put("contract","ouf.mapping-bundle.v1").put("configurationHash",hash("configuration"));
+    ((ObjectNode)bundle.get("model")).put("contract","ouf.row-model.v2");
+    ((ObjectNode)bundle.get("scope")).put("tenant",tenant).put("sourceId",source).put("typeCode","record");
+    ((ObjectNode)bundle.get("source")).put("mode","CSV").putObject("unitProfileRef").put("unitRef",partition);
+    ((ObjectNode)bundle.at("/include/0")).put("dataAccessLabel",label);
+    db.sql("insert into ouf_udp.lot_partition(id) values(:p)").param("p",partition).update();
+    install();
+  }
+
+  String iri(){return bundle.at("/include/0/target/propertyIri").textValue();}
+
+  void install(){
+    ref=UUID.randomUUID().toString();
+    ((ObjectNode)bundle.get("scope")).put("bundleRef",ref);
+    bundle.put("configRevision",++revision).remove("bundleHash");
+    bundle.put("bundleHash",unsigned(bundle,"bundleHash"));
+    var attestation=UUID.randomUUID();
+    tx.executeWithoutResult(status->{
+      db.sql("""
+          insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,enabled,outcome_contract)
+          values(:r,:t,:s,cast(:b as jsonb),true,'ouf.lot-outcome.v1')
+          """).param("r",ref).param("t",tenant).param("s",source).param("b",bundle.toString()).update();
+      db.sql("""
+          insert into ouf_udp.lot_attestation(attestation_ref,tenant_id,source_id,bundle_ref,candidate_hash,publication_hash,
+            bundle_hash,configuration_hash,config_revision,capabilities,expires_at)
+          values(:a,:t,:s,:r,'candidate','publication',:h,:c,:n,jsonb_build_object('onboardingVersionId',cast(:a as text)),clock_timestamp()+interval '1 day')
+          """).param("a",attestation).param("t",tenant).param("s",source).param("r",ref).param("h",str(bundle,"bundleHash"))
+          .param("c",str(bundle,"configurationHash")).param("n",revision).update();
+      db.sql("""
+          insert into ouf_udp.lot_install_request(attestation_ref,candidate_hash,mapping,attestations)
+          values(:a,'candidate',cast(:b as jsonb),'[]')
+          """).param("a",attestation).param("b",bundle.toString()).update();
+      db.sql("insert into ouf_udp.lot_asset(attestation_ref,file_hash,unit_hash,row_hashes) values(:a,'file','unit','[]')")
+          .param("a",attestation).update();
+      db.sql("update ouf_udp.lot_install_job set state='INSTALLED' where attestation_ref=:a").param("a",attestation).update();
+      db.sql("insert into ouf_udp.lot_installation(bundle_ref,attestation_ref,ingestion_attestation) values(:r,:a,'synthetic')")
+          .param("r",ref).param("a",attestation).update();
+      control("ONBOARDING","install",null);
+      for(String producer:List.of("ONBOARDING","AUTHORIZATION")){
+        var event=UUID.randomUUID();
+        db.sql("""
+            insert into ouf_udp.lot_authority_event(producer,event_id,tenant_id,source_id,bundle_ref,version,seq,effective_at,fresh_until,denied)
+            values(:p,:e,:t,:s,:r,:n,1,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 day',false)
+            """).param("p",producer).param("e",event).param("t",tenant).param("s",source).param("r",ref).param("n",revision).update();
+        db.sql("""
+            insert into ouf_udp.lot_control(producer,event_id,tenant_id,source_id,bundle_ref,kind,body_hash,authority_seq,authority_version,withdrawal_head)
+            values(:p,:e,:t,:s,:r,'authority','synthetic',1,1,0)
+            """).param("p",producer).param("e",event).param("t",tenant).param("s",source).param("r",ref).update();
+        db.sql("""
+            insert into ouf_udp.lot_v62(producer,event_id,tenant_id,source_id,bundle_ref,scope,applies,version_id,
+              authority_seq,authority_version,withdrawal_head,wire_body,body_hash,receipt_ref)
+            values(:p,:e,:t,:s,:r,:r,true,:a,1,1,0,'{}','synthetic',gen_random_uuid())
+            """).param("p",producer).param("e",event).param("t",tenant).param("s",source).param("r",ref).param("a",attestation).update();
+      }
+    });
+  }
+
+  private void control(String producer,String kind,Long sequence){
+    db.sql("""
+        insert into ouf_udp.lot_control(producer,event_id,tenant_id,source_id,bundle_ref,kind,body_hash,source_seq,version_id,effective_at)
+        values(:p,gen_random_uuid(),:t,:s,:r,:k,'synthetic',:n,gen_random_uuid(),clock_timestamp())
+        """).param("p",producer).param("t",tenant).param("s",source).param("r",ref).param("k",kind)
+        .param("n",sequence,java.sql.Types.BIGINT).update();
+  }
+
+  void revoke(){control("ONBOARDING","withdrawal",1L);}
+
+  /** Same order as LotPromotion: source lock, objects, occurrences, then the visible pointer. */
+  String load(List<Row> rows){
+    return tx.execute(status->{
+      ApiQuarantineService.lockSource(db,tenant,source);
+      String h=UUID.randomUUID().toString();
+      db.sql("insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot,state) values(:h,:p,:r,cast(:l as jsonb),'PROMOTED')")
+          .param("h",h).param("p",partition).param("r",ref).param("l",JSON.createObjectNode().put("sequenceNo",++sequence).toString()).update();
+      db.sql("insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document) values(:h,:h,:p,:n,'{}')")
+          .param("h",h).param("p",partition).param("n",sequence).update();
+      var items=new ArrayList<LotGraph.Contribution>();
+      for(var row:rows){
+        String handoff=UUID.randomUUID().toString();
+        db.sql("""
+            insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
+            values(:h,:u,'urn:fixture:type',jsonb_build_object('handoffId',cast(:o as text),'properties',jsonb_build_object(),
+              'conceptStatus',jsonb_build_object(cast(:iri as text),'unresolved')))
+            """).param("h",h).param("u",row.object()).param("o",handoff).param("iri",iri()).update();
+        var p=JSON.createObjectNode().put("handoffId",handoff).put("ingestionRunId",h);
+        p.putObject("lotOccurrence").put("node",bundle.at("/include/0/target/node").textValue()).put("group","g")
+            .put("step",0).put("ordinal",items.size()).putArray("indices");
+        p.putObject("codeResolutions").set(iri(),proof(row));
+        p.putObject("canonicalPayload");
+        var raw=JSON.createObjectNode().put("code",row.code()).put("title",row.title()).put("when",row.when());
+        items.add(new LotGraph.Contribution(row.object(),p,raw));
+      }
+      pending.promote(bundle,partition,h,items);
+      db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h where id=:p")
+          .param("n",sequence).param("h",h).param("p",partition).update();
+      return visible=h;
+    });
+  }
+
+  ObjectNode proof(Row row){
+    var rule=bundle.at("/include/0/codelist/rule");
+    var proof=JSON.createObjectNode().put("contract","ouf.codelist.value.v3");
+    for(var k:List.of("ruleId","ruleVersion","indexHash","revisionId","target","dependsOn"))proof.set(k,rule.get(k));
+    proof.set("ruleHash",bundle.at("/include/0/codelist/ruleHash"));
+    var originals=proof.putArray("originals");
+    originals.addObject().put("field","code").put("original",row.code());
+    originals.addObject().put("field","title").put("original",row.title());
+    originals.addObject().put("field","when").put("original",row.when());
+    proof.put("referenceDate",row.when()).putArray("routesUsed");
+    if(row.offered().isEmpty())return proof.put("class","NEGATIVE").put("reason","NONE");
+    proof.put("class","DOUBT").put("reason","CONFLICTING_EVIDENCE").set("alternatives",JSON.valueToTree(row.offered()));
+    return proof;
+  }
+
+  long groups(){
+    return db.sql("""
+        select count(distinct o.pending_id) from ouf_udp.codelist_pending_occurrence o
+        join ouf_udp.codelist_property_state s on s.id=o.property_id
+        where s.tenant_id=:t and s.source_id=:s and o.status='OPEN'
+        """).param("t",tenant).param("s",source).query(Long.class).single();
+  }
+}

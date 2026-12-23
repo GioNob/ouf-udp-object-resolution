@@ -83,6 +83,22 @@ final class CodelistPendingRepository {
         rule.get("target"),str(rule,"field"),routes));
   }
 
+  static boolean doubt(JsonNode proof){
+    return CodelistV2.third(proof) && "DOUBT".equals(proof.path("class").asText());
+  }
+
+  /** What a person is asked: the value, the other columns the rule compares and the entries offered. Never the date. */
+  String question(String tenant,String source,String unit,String field,String iri,String family,JsonNode rule,
+      Map<String,JsonNode> originals,JsonNode proof){
+    var cells=new TreeMap<String,JsonNode>();
+    cells.put(field,originals.getOrDefault(field,JSON.nullNode()));
+    for(var route:rule.get("routes"))
+      cells.put(str(route,"field"),originals.getOrDefault(str(route,"field"),JSON.nullNode()));
+    var offered=new TreeSet<String>();
+    for(var entry:proof.path("alternatives"))offered.add(entry.textValue());
+    return protect(List.of(tenant,source,unit,field,iri,family,cells,offered));
+  }
+
   private void save(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items){
     var scope=b.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId"),unit=str(b.at("/source/unitProfileRef"),"unitRef");
@@ -122,7 +138,9 @@ final class CodelistPendingRepository {
         row.put("observation_key",protect(List.of(tenant,source,unit,item.urban().toString(),revision,iri,path,v2?originals:context)));
         boolean unresolved=CodelistV2.third(proof)?!proof.has("iri"):"unresolved".equalsIgnoreCase(str(proof,"status"));
         if(unresolved && !CodelistV2.fieldMissing(proof)){
-          row.put("code_key",protect(List.of(tenant,source,unit,field,iri,family,v2?originals:proof.get("original"))));
+          row.put("code_key",CodelistV2.third(proof)?
+              question(tenant,source,unit,field,iri,family,leaf.at("/codelist/rule"),originals,proof):
+              protect(List.of(tenant,source,unit,field,iri,family,v2?originals:proof.get("original"))));
         }
       }
     }
@@ -146,11 +164,12 @@ final class CodelistPendingRepository {
         " and s.proof->>'class' is distinct from 'NEGATIVE' on conflict do nothing")
         .param("key",key).update();
     db.sql("""
-        insert into ouf_udp.codelist_pending_occurrence as o(pending_id,observation_key,property_id,reason,checked_hash)
-        select case when s.proof->>'class'='NEGATIVE' then null else p.id end,s.observation_key,s.id,s.proof->>'reason',s.proof->>'ruleHash'
+        insert into ouf_udp.codelist_pending_occurrence as o(pending_id,observation_key,property_id,reason,checked_hash,question_version)
+        select case when s.proof->>'class'='NEGATIVE' then null else p.id end,s.observation_key,s.id,s.proof->>'reason',s.proof->>'ruleHash',2
         from (select * %s) s left join ouf_udp.codelist_pending p using(code_key)
         on conflict(observation_key) do update set property_id=excluded.property_id,pending_id=excluded.pending_id,latest_proof=null,version=o.version+1,
-          status='OPEN',reason=excluded.reason,checked_hash=excluded.checked_hash
+          status='OPEN',reason=excluded.reason,checked_hash=excluded.checked_hash,
+          question_version=excluded.question_version
         where o.property_id<>excluded.property_id and o.status='SUPERSEDED'
         """.formatted(filter)).param("key",key).update();
   }

@@ -622,9 +622,13 @@ class LotRuntimeTest {
     recheckAfterPublication("DOUBT",false);
   }
 
+  @Test void v3DoubtWithOtherEntriesOfferedBecomesAnotherQuestion()throws Exception{
+    recheckAfterPublication("DOUBT",true);
+  }
+
   private void recheckAfterPublication(String kind,boolean missing)throws Exception{
     boolean third=!"UNRESOLVED".equals(kind);
-    var vector=third?CodelistV3Test.vector("01-lexical"):CodelistV2Test.vector(missing?"08-intersection":"01-lexical");
+    var vector=third?CodelistV3Test.vector(missing?"08-intersection":"01-lexical"):CodelistV2Test.vector(missing?"08-intersection":"01-lexical");
     var reader=new CodelistValueVerifier(third?CodelistV3Test.reader(vector):CodelistV2Test.reader(vector));
     var fixture=CodelistV2FlowTest.candidate(vector);
     var rule=vector.at("/published/rule");
@@ -634,8 +638,8 @@ class LotRuntimeTest {
     var target=(ObjectNode)request.get("target");
     for(String k:List.of("ruleId","ruleVersion","generation","indexHash"))target.set(k,rule.get(k));
     target.set("ruleHash",vector.at("/published/ruleHash"));
-    ObjectNode prior=vector.at(missing?"/cases/2/expected":"/cases/0/expected").deepCopy();
-    if(missing)prior.set("failedField",rule.get("field"));
+    ObjectNode prior=vector.at(!missing?"/cases/0/expected":third?"/cases/1/expected":"/cases/2/expected").deepCopy();
+    if(missing && !third)prior.set("failedField",rule.get("field"));
     prior.remove("iri");
     prior.put("ruleId","urn:rule:previous").put("ruleHash",hash("prior")).putArray("routesUsed");
     if(third){
@@ -652,6 +656,7 @@ class LotRuntimeTest {
       var verified=mock(LotContract.class);
       verified.codes=mock(CodelistIndexCache.class);
       when(verified.codes.load(any(),any(),any())).thenReturn(reader);
+      verified.pending=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]));
       for(int restart=0;restart<2;restart++){
         var outbox=new CodelistRecoveryOutbox(db,tx,owner,verified,materializer,CodelistExchange.RECHECK.path());
         outbox.v1Enabled=false;
@@ -660,6 +665,15 @@ class LotRuntimeTest {
         outbox.tick();
       }
       verify(owner,never()).codelist(any(),any());
+      if(missing && third){
+        assertThat(count("codelist_projection")).isZero();
+        assertThat(db.sql("""
+            select count(*) from ouf_udp.codelist_pending_occurrence o join ouf_udp.codelist_pending p on p.id=o.pending_id
+            where o.status='OPEN' and o.version=2 and o.question_version=2 and o.latest_proof->>'class'='DOUBT'
+              and p.code_key<>:old
+            """).param("old",str(request,"pendingId")).query(Integer.class).single()).isOne();
+        return;
+      }
       if(missing){
         assertThat(count("codelist_current")).isZero();
         assertThat(count("codelist_projection")).isZero();
