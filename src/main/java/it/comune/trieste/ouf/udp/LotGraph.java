@@ -573,7 +573,7 @@ final class LotGraph {
   }
 
   // As LotCells.project in Ingestion: the cells of the node and of every node below it, in this occurrence.
-  private boolean content(JsonNode row,String node,List<Integer> indices){
+  private boolean content(Map<Slot,Contribution> delivered,JsonNode row,String node,List<Integer> indices){
     for(var leaf:fields.values()){
       if(CsvLocalKey.technical(leaf))continue;
       String owner=str(leaf.get("target"),"node"),at=owner;
@@ -581,13 +581,36 @@ final class LotGraph {
       if(!at.equals(node))continue;
       for(var position:LotOccurrence.positions(row,nodes.get(owner).path("portion").asText()))
         if(position.size()>=indices.size() && position.subList(0,indices.size()).equals(indices)
-            && !LotValues.missing(raw(row,str(leaf,"field"),position)))return true;
+            && present(delivered,row,leaf,position))return true;
     }
     return false;
   }
 
+  // Blank text still has an outcome of its own, and a rule may answer from another field.
+  private boolean present(Map<Slot,Contribution> delivered,JsonNode row,JsonNode leaf,List<Integer> position){
+    String field=str(leaf,"field");
+    if(!CodelistV2.leaf(leaf))return !LotValues.missing(raw(row,field,position));
+    if(!CodelistPendingService.missing(cell(row,field,position)))return true;
+    var target=leaf.get("target");
+    var c=delivered.get(new Slot(terminal(str(target,"node")),position));
+    return c!=null && CodelistV2.v3Leaf(leaf) && !CodelistV2.fieldMissing(
+        CodelistPendingService.single(c.payload().path("codeResolutions").path(str(target,"propertyIri"))));
+  }
+
+  // A node with nothing to say is not delivered, but its empty cells are in the counts of the lot.
+  private void absent(JsonNode row,String node,List<Integer> indices){
+    for(var leaf:fields.values()){
+      String field=str(leaf,"field");
+      if(!CodelistV2.leaf(leaf) || !node.equals(str(leaf.get("target"),"node"))
+          || !CodelistPendingService.missing(cell(row,field,indices)))continue;
+      missingCells.merge(field,1L,Long::sum);
+      if(CodelistV2.v3Leaf(leaf))observeClass(field,hash(CodelistV2.originals(
+          CodelistPendingService.originals(leaf,row,indices,csv))),"missing");
+    }
+  }
+
   private void link(Contribution parent,Contribution child,JsonNode p,JsonNode step,List<Integer> indices,
-                    List<List<String>> requires){
+                    List<List<String>> requires,boolean content){
     if(parent==null)throw new Unresolved("NO_MATCH");
     var k=key(p,step,parent.record(),indices);
     UUID target=child==null?null:child.urban();
@@ -602,11 +625,7 @@ final class LotGraph {
         }else target=resolve(keys,k);
       }else target=resolve(keys,k);
     }
-    if(k==null && step.path("optionalKey").asBoolean()){
-      boolean content=fields.values().stream().filter(l->p.get("node").equals(l.at("/target/node")))
-          .anyMatch(l->!LotValues.missing(raw(parent.record(),str(l,"field"),indices)));
-      if(!content){check(child==null);return;}
-    }
+    check(k!=null || content || !step.path("optionalKey").asBoolean());
     if(target==null)throw new Unresolved("NO_MATCH");
     check(child==null || target.equals(child.urban()));
     String a=parent.urban().toString(),b=target.toString(),iri=str(step,"propertyIri");
@@ -772,9 +791,13 @@ final class LotGraph {
           var slot=new Slot(type,indices);
           var child=row.get(slot);
           if(child!=null)visited.add(slot);
-          if(hop.has("recordGroup") && child==null && parts(record.record(),hop.get("key"),true,indices).isEmpty())continue;
+          else if(step==n.get("path").size())absent(record.record(),node,indices);
+          boolean content=content(row,record.record(),node,indices);
           // Ingestion sends nothing for a node without a key when all the cells below it are empty.
-          if(child==null && hop.get("key").isEmpty() && !content(record.record(),node,indices))continue;
+          // Neither step of an optional path is there, so do not look for the parent of the second one.
+          boolean group=hop.has("recordGroup"),optional=hop.path("optionalKey").asBoolean();
+          if(child==null && (group || !content) && (hop.get("key").isEmpty()
+              || (group || optional) && parts(record.record(),hop.get("key"),true,indices).isEmpty()))continue;
           var requires=new ArrayList<List<String>>();
           for(var keyField:hop.path("key")){
             var leaf=fields.get(keyField.asText());
@@ -785,7 +808,7 @@ final class LotGraph {
                 .path("conceptStatus").path(iri).asText()))requires.add(List.of(source.urban().toString(),iri));
           }
           try{
-            link(row.get(new Slot(parent,indices.subList(0,prefix))),child,p,hop,indices,requires);
+            link(row.get(new Slot(parent,indices.subList(0,prefix))),child,p,hop,indices,requires,content);
           }catch(Unresolved missingEndpoint){
             if(requires.isEmpty())throw missingEndpoint;
             // Keep the remaining lot publishable, but never close a dependency

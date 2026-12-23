@@ -42,6 +42,20 @@ final class CodelistPendingService {
     return originals(leaf,raw,indices,csv,proof,true);
   }
 
+  // The tuple of an occurrence that was not delivered: no proof lists its cells.
+  static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv){
+    var names=new LinkedHashSet<String>();
+    names.add(str(leaf,"field"));
+    for(var dep:leaf.at("/codelist/rule/dependsOn"))names.add(dep.textValue());
+    var result=JSON.createArrayNode();
+    for(var name:names){
+      var cell=LotOccurrence.value(raw,name,indices,csv);
+      check(cell.isMissingNode() || cell.isTextual() || cell.isNull());
+      result.addObject().put("field",name).set("original",cell.isMissingNode()?JSON.nullNode():cell);
+    }
+    return result;
+  }
+
   private static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv,JsonNode proof,boolean complete){
     var names=new LinkedHashSet<String>();
     names.add(str(leaf,"field"));
