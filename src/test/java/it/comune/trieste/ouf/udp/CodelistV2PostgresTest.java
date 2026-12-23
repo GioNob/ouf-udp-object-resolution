@@ -62,7 +62,7 @@ class CodelistV2PostgresTest extends LotPostgresContext {
       sql=new String(Objects.requireNonNull(resource).readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
     }
     var query="""
-        select count(*) from (values ('code',cast(:proof as jsonb),'old',:checked,:iri)) s(field,proof,family,checked_hash,iri)
+        select count(*) from (values ('code',cast(:proof as jsonb),'old',:checked,:iri,'A')) s(field,proof,family,checked_hash,iri,bundle_ref)
         cross join (values (cast(:origin as jsonb),'A')) origin(bundle,bundle_ref)
         cross join (values ('{"configRevision":2}'::jsonb,'B')) t(bundle,bundle_ref)
         cross join (values (cast(:target as jsonb))) leaf(value)
