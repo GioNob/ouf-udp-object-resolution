@@ -51,29 +51,63 @@ final class CodelistDoubtWorker {
           from ouf_udp.codelist_question where doubt_id=:doubt and decision_id=:d and status='OPEN'
             and (apply_after is null or apply_after<=clock_timestamp()) limit :n
           """).param("doubt",decision.get("doubt_id")).param("d",id).param("n",limit).query().listOfRows();
-      var targets=new HashMap<List<Object>,Map<String,Object>>();
-      for(var item:rows)try{
-        row.executeWithoutResult(savepoint->apply(id,(String)decision.get("concept"),item,targets));
-      }catch(RuntimeException failure){
-        // One unusable row never holds back the others.
-        log.warn("UDP_DOUBT_ROW_DEFERRED {}",failure.getClass().getSimpleName());
-        db.sql("update ouf_udp.codelist_pending_occurrence set apply_after=clock_timestamp()+interval '15 minutes' where id=:o")
-            .param("o",item.get("occurrence_id")).update();
-      }
+      // Rows of one published lot are linked together. A record of a vertical API is a publication of its own.
+      var groups=new LinkedHashMap<List<Object>,List<Map<String,Object>>>();
+      for(var item:rows)groups.computeIfAbsent(Arrays.asList(item.get("field"),item.get("iri"),item.get("checked_hash"),
+          item.get("visible_hash"),item.get("visible_hash")==null?item.get("occurrence_id"):null),k->new ArrayList<>()).add(item);
+      for(var group:groups.values())attempt(id,(String)decision.get("concept"),group);
       schedule(id,decision.get("doubt_id"),rows.isEmpty());
       return true;
     }));
   }
 
-  private void apply(UUID decision,String concept,Map<String,Object> item,Map<List<Object>,Map<String,Object>> targets){
-    var target=targets.computeIfAbsent(List.of(item.get("field"),item.get("iri"),item.get("checked_hash")),
-        k->CodelistDoubts.target(db,item));
-    CodelistRecoveryProjection.publish(db,materializer,new CodelistRecoveryProjection.Origin(null,decision,
-        read((String)target.get("bundle")),(String)item.get("source_revision")),item,concept);
+  // One unusable row never holds back the others: a failing group is halved until only that row is put off.
+  private void attempt(UUID decision,String concept,List<Map<String,Object>> rows){
+    try{row.executeWithoutResult(savepoint->apply(decision,concept,rows));}
+    catch(RuntimeException failure){
+      if(rows.size()==1){
+        log.warn("UDP_DOUBT_ROW_DEFERRED {}",failure.getClass().getSimpleName());
+        defer(rows);
+        return;
+      }
+      attempt(decision,concept,rows.subList(0,rows.size()/2));
+      attempt(decision,concept,rows.subList(rows.size()/2,rows.size()));
+    }
+  }
+
+  private void apply(UUID decision,String concept,List<Map<String,Object>> rows){
+    var first=rows.getFirst();
+    var origin=new CodelistRecoveryProjection.Origin(null,decision,
+        read((String)CodelistDoubts.target(db,first).get("bundle")),(String)first.get("source_revision"));
+    var linked=rows;
+    if(first.get("visible_hash")==null)CodelistRecoveryProjection.publish(db,materializer,origin,first,concept);
+    else{
+      var objects=CodelistRecoveryProjection.publish(db,origin,rows,concept);
+      linked=rows.stream().filter(item->objects.contains(item.get("urban_id"))).toList();
+      var left=rows.stream().filter(item->!objects.contains(item.get("urban_id"))).toList();
+      if(!left.isEmpty()){
+        log.warn("UDP_DOUBT_ROW_DEFERRED count={}",left.size());
+        defer(left);
+      }
+    }
     check(db.sql("""
-        update ouf_udp.codelist_pending_occurrence set status='RESOLVED',version=version+1,decision_id=:d
-        where id=:o and version=:v and status='OPEN'
-        """).param("d",decision).param("o",item.get("occurrence_id")).param("v",item.get("version")).update()==1);
+        update ouf_udp.codelist_pending_occurrence o set status='RESOLVED',version=o.version+1,decision_id=:d
+        from jsonb_to_recordset(cast(:rows as jsonb)) x(id uuid,version bigint)
+        where o.id=x.id and o.version=x.version and o.status='OPEN'
+        """).param("d",decision).param("rows",list(linked)).update()==linked.size());
+  }
+
+  private void defer(List<Map<String,Object>> rows){
+    db.sql("""
+        update ouf_udp.codelist_pending_occurrence o set apply_after=clock_timestamp()+interval '15 minutes'
+        from jsonb_to_recordset(cast(:rows as jsonb)) x(id uuid) where o.id=x.id
+        """).param("rows",list(rows)).update();
+  }
+
+  private static String list(List<Map<String,Object>> rows){
+    var out=JSON.createArrayNode();
+    for(var item:rows)out.addObject().put("id",item.get("occurrence_id").toString()).put("version",((Number)item.get("version")).longValue());
+    return out.toString();
   }
 
   // Rows whose authority is only suspended keep the work. A revoked publication ends it.

@@ -18,32 +18,7 @@ final class CodelistRecoveryProjection {
 
   static void publish(JdbcClient db,CanonicalMaterializer materializer,Origin origin,Map<String,Object> row,String concept){
     if(row.get("visible_hash")!=null){
-      check(db.sql("""
-          insert into ouf_udp.codelist_projection(visible_hash,urban_object_id,effect_key,decision_id,target_ref,iri,concept)
-          select v.visible_hash,v.urban_object_id,:k,:d,:target,:iri,:concept from ouf_udp.lot_visible_object v
-          where v.visible_hash=:h and v.urban_object_id=:u and v.body->>'handoffId'=:handoff
-            and not jsonb_exists(v.body->'properties',:iri)
-          """).param("h",row.get("visible_hash")).param("u",row.get("urban_id")).param("k",origin.effect(),java.sql.Types.VARCHAR)
-          .param("d",origin.decision(),java.sql.Types.OTHER)
-          .param("target",origin.decision()==null?null:str(origin.target().get("scope"),"bundleRef"),java.sql.Types.VARCHAR)
-          .param("iri",row.get("iri")).param("concept",concept).param("handoff",row.get("handoff_id")).update()==1);
-      // Check the same directed triple used by both serving directions before
-      // closing the last dependency. A lost endpoint rolls back the effect too.
-      if(!db.sql("""
-          select not exists(
-            select from ouf_udp.lot_current g
-            cross join lateral jsonb_to_recordset(g.document->'suspendedEdges') x(edge jsonb,requires jsonb)
-            where g.visible_hash=:h and x.requires @> jsonb_build_array(
-              jsonb_build_array(cast(:u as text),cast(:iri as text)))
-              and (x.edge is null or (
-                not exists(select from jsonb_array_elements(x.requires) req
-                  where not exists(select from ouf_udp.codelist_authorized_projection p
-                    where p.visible_hash=g.visible_hash and p.urban_object_id=(req->>0)::uuid and p.iri=req->>1))
-                and not exists(select from ouf_udp.codelist_visible_edge e
-                  where e.visible_hash=g.visible_hash and e.source_object_id=(x.edge->>0)::uuid
-                    and e.relation_iri=x.edge->>1 and e.target_object_id=(x.edge->>2)::uuid))))
-          """).param("h",row.get("visible_hash")).param("u",row.get("urban_id")).param("iri",row.get("iri"))
-          .query(Boolean.class).single())throw PublicationAccessFailure.network();
+      check(publish(db,origin,List.of(row),concept).size()==1);
     }else{
       var original=db.sql("""
           select h.payload_json::text payload,p.profile::text profile from ouf_udp.handoff_intake h
@@ -58,5 +33,45 @@ final class CodelistRecoveryProjection {
       materializer.recoverConcept((String)row.get("handoff_id"),(UUID)row.get("urban_id"),
           LotIntake.map(read((String)original.get("payload"))),profile,(String)row.get("iri"),concept,origin.target());
     }
+  }
+
+  /**
+   * Adds the link to many rows of one published lot with one reading of its authority. All rows share lot and property.
+   * Returns the objects linked: an object that is no longer visible, or already has a value, is left out.
+   */
+  static Set<UUID> publish(JdbcClient db,Origin origin,List<Map<String,Object>> rows,String concept){
+    var items=JSON.createArrayNode();
+    for(var row:rows)items.addObject().put("u",row.get("urban_id").toString()).put("handoff",(String)row.get("handoff_id"));
+    Object lot=rows.getFirst().get("visible_hash"),iri=rows.getFirst().get("iri");
+    var linked=new HashSet<>(db.sql("""
+        with item as materialized (select * from jsonb_to_recordset(cast(:items as jsonb)) x(u uuid,handoff text))
+        insert into ouf_udp.codelist_projection(visible_hash,urban_object_id,effect_key,decision_id,target_ref,iri,concept)
+        select v.visible_hash,v.urban_object_id,:k,:d,:target,:iri,:concept from ouf_udp.lot_visible_object v
+        join item on item.u=v.urban_object_id and item.handoff=v.body->>'handoffId'
+        where v.visible_hash=:h and not jsonb_exists(v.body->'properties',:iri)
+        returning urban_object_id
+        """).param("items",items.toString()).param("h",lot).param("k",origin.effect(),java.sql.Types.VARCHAR)
+        .param("d",origin.decision(),java.sql.Types.OTHER)
+        .param("target",origin.decision()==null?null:str(origin.target().get("scope"),"bundleRef"),java.sql.Types.VARCHAR)
+        .param("iri",iri).param("concept",concept).query(UUID.class).list());
+    // Check the same directed triple used by both serving directions before
+    // closing the last dependency. A lost endpoint rolls back the effect too.
+    if(!linked.isEmpty() && !db.sql("""
+        with item as materialized (select * from jsonb_to_recordset(cast(:items as jsonb)) x(u text)),
+        touched as materialized (
+          select g.visible_hash,x.edge,x.requires from ouf_udp.lot_current g
+          cross join lateral jsonb_to_recordset(g.document->'suspendedEdges') x(edge jsonb,requires jsonb)
+          cross join lateral jsonb_array_elements(x.requires) need
+          where g.visible_hash=:h and need->>1=:iri and need->>0 in (select u from item))
+        select not exists(select from touched x where x.edge is null or (
+          not exists(select from jsonb_array_elements(x.requires) req
+            where not exists(select from ouf_udp.codelist_authorized_projection p
+              where p.visible_hash=x.visible_hash and p.urban_object_id=(req->>0)::uuid and p.iri=req->>1))
+          and not exists(select from ouf_udp.codelist_visible_edge e
+            where e.visible_hash=x.visible_hash and e.source_object_id=(x.edge->>0)::uuid
+              and e.relation_iri=x.edge->>1 and e.target_object_id=(x.edge->>2)::uuid)))
+        """).param("items",items.toString()).param("h",lot).param("iri",iri).query(Boolean.class).single())
+      throw PublicationAccessFailure.network();
+    return linked;
   }
 }
