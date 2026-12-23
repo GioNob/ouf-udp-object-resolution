@@ -173,6 +173,61 @@ class CodelistV2PostgresTest extends LotPostgresContext {
         .param("q",q.toString()).query(Integer.class).single());
   }
 
+  @Test void onlyDoubtsHavePendingGroupsWhileNegativesRemainRecheckable()throws Exception{
+    var v=CodelistV3Test.vector("08-intersection");
+    var reader=CodelistV3Test.reader(v);
+    var repo=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]),100);
+    String partition=UUID.randomUUID().toString();
+    db.sql("insert into ouf_udp.lot_partition(id) values(:p)").param("p",partition).update();
+    var b=(ObjectNode)candidate(v).get("mapping");
+    var scope=(ObjectNode)b.get("scope");
+    ((ObjectNode)b.get("source")).put("mode","CSV").putObject("unitProfileRef").put("unitRef",partition);
+    b.put("contract","ouf.mapping-bundle.v1");
+    ((ObjectNode)b.get("model")).put("contract","ouf.row-model.v2");
+    String ref=UUID.randomUUID().toString();
+    scope.put("bundleRef",ref);
+    b.put("configRevision",1).put("bundleHash",unsigned(b,"bundleHash"));
+    db.sql("""
+        insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,outcome_contract)
+        values(:r,:t,:s,cast(:b as jsonb),'ouf.lot-outcome.v1')
+        """).param("r",ref).param("t",str(scope,"tenant")).param("s",str(scope,"sourceId")).param("b",b.toString()).update();
+    db.sql("insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:r,:p,:r,'{}')")
+        .param("r",ref).param("p",partition).update();
+    db.sql("""
+        insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
+        values(:r,:r,:p,:i,'{}')
+        """).param("r",ref).param("p",partition).param("i",1).update();
+    var items=new ArrayList<LotGraph.Contribution>();
+    for(var c:v.get("cases")){
+      var proof=reader.resolve(c.get("input"));
+      var raw=JSON.createObjectNode();
+      for(var cell:c.get("input"))raw.set(str(cell,"field"),cell.get("original"));
+      var p=JSON.createObjectNode().put("handoffId",UUID.randomUUID().toString()).put("ingestionRunId",ref);
+      p.putObject("lotOccurrence").put("node",str(proof.get("target"),"node")).put("group","g")
+          .put("step",0).put("ordinal",items.size()).putArray("indices");
+      String property=str(proof.get("target"),"propertyIri");
+      p.putObject("codeResolutions").set(property,proof);
+      var canonical=p.putObject("canonicalPayload");
+      if(proof.has("iri"))canonical.set(property,proof.get("iri"));
+      items.add(new LotGraph.Contribution(UUID.randomUUID(),p,raw));
+    }
+    repo.promote(b,partition,ref,items);
+    repo.promote(b,partition,ref,items);
+    var states=db.sql("""
+        select s.proof->>'class' kind,o.pending_id is not null pending,
+          s.proof->'alternatives' alternatives,o.reason=s.proof->>'reason' consistent
+        from ouf_udp.codelist_property_state s join ouf_udp.codelist_pending_occurrence o on s.id=o.property_id
+        where s.visible_hash=:ref order by kind
+        """).param("ref",ref).query().listOfRows();
+    assertEquals(2,states.size());
+    assertEquals("DOUBT",states.getFirst().get("kind"));
+    assertEquals(true,states.getFirst().get("pending"));
+    assertEquals(true,states.getFirst().get("consistent"));
+    assertNotNull(states.getFirst().get("alternatives"));
+    assertEquals("NEGATIVE",states.getLast().get("kind"));
+    assertEquals(false,states.getLast().get("pending"));
+  }
+
   @Test void immutableGenerationStoresPeriodAndSeparateStableTriple()throws Exception{
     var v=vector("10-time");
     var reader=CodelistV2Test.reader(v);

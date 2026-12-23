@@ -50,10 +50,11 @@ final class CodelistRecoveryApplication {
     check(work.ticket().v2() && CodelistV2.leaf(work.leaf()));
     CodelistRecoveryApi.bind(work.request(),work.target(),work.leaf());
     CodelistV2.schema("value",proof);
+    check(CodelistV2.third(proof)==CodelistV2.v3Leaf(work.leaf()));
     CodelistValueVerifier.same(work.request().get("target"),proof,"ruleId","ruleVersion","ruleHash","indexHash");
     check(work.leaf().at("/codelist/rule/target").equals(proof.get("target")));
     var receipt=JSON.createObjectNode().put("idempotencyKey",CodelistRecoveryApi.key(work.request()))
-        .put("result","RESOLVED".equals(str(proof,"status"))?"RESOLVED":"STILL_UNRESOLVED");
+        .put("result",proof.has("iri")?"RESOLVED":"STILL_UNRESOLVED");
     receipt.set("value",proof);
     return publish(work,receipt);
   }
@@ -84,10 +85,24 @@ final class CodelistRecoveryApplication {
       CodelistRecoveryProjection.publish(db,materializer,work,row,concept);
     }
     current(work,false);
+    var value=response.path("value");
+    boolean third=CodelistV2.third(value);
+    boolean doubt=third && "DOUBT".equals(value.path("class").asText());
+    if(doubt)db.sql("""
+        insert into ouf_udp.codelist_pending(code_key)
+        select s.code_key from ouf_udp.codelist_property_state s
+        join ouf_udp.codelist_pending_occurrence o on s.id=o.property_id where o.id=:o
+        on conflict do nothing
+        """).param("o",row.get("occurrence_id")).update();
     check(db.sql("""
-        update ouf_udp.codelist_pending_occurrence set version=version+1,status=:status,
+        update ouf_udp.codelist_pending_occurrence o set version=version+1,status=:status,
+          latest_proof=cast(:proof as jsonb),
+          pending_id=case when :doubt then (select p.id from ouf_udp.codelist_property_state s
+            join ouf_udp.codelist_pending p using(code_key) where s.id=o.property_id)
+            when :third then null else o.pending_id end,
           checked_hash=:hash,reason=coalesce(:reason,reason) where id=:o and version=:v and status='OPEN'
         """).param("o",row.get("occurrence_id")).param("v",row.get("version"))
+        .param("third",third).param("doubt",doubt).param("proof",third?value.toString():null,java.sql.Types.VARCHAR)
         .param("status",Set.of("STILL_UNRESOLVED","STALE_TARGET").contains(result)?"OPEN":result)
         .param("hash",request.at("/target/ruleHash").asText())
         .param("reason",response.at("/value/reason").textValue(),java.sql.Types.VARCHAR).update()==1);

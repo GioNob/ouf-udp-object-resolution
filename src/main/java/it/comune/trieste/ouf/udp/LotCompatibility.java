@@ -269,7 +269,9 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     }
     // RowPublication.check adds attestations only after both preflights.
     boolean v2=CodelistV2.bundle(b);
-    if(v2)CodelistV2.require(contract.codes!=null && contract.codes.supportsV2(),CodelistV2.UNSUPPORTED);
+    if(v2)CodelistV2.require(contract.codes!=null && contract.codes.active(b),CodelistV2.UNSUPPORTED);
+    if(v2)for(var doc:List.of(candidate.path("publication"),proof))
+      CodelistV2.require(CodelistV2.profile(b).equals(doc.at("/extensions/0").textValue()),CodelistV2.UNSUPPORTED);
     if(CodelistValueVerifier.present(b))CodelistV2Profiles.expect(candidate.path("publication"),"CHECK",v2,v2);
     exact(negotiated(proof,CodelistValueVerifier.present(b),v2),"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
         "generation","authorityPolicyRef","changeRepresentationProfile","sourceSchemaRef","model","manifest",
@@ -286,7 +288,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     if(CodelistValueVerifier.present(b))CodelistExchange.CHECK_U.request(candidate);
     else contract.binding(b,pins);
     if(CodelistValueVerifier.present(b)){
-      if(v2)CodelistV2Profiles.validate("model","row-model.v2.codelist-v1",model);
+      if(v2)CodelistV2Profiles.validate("model","row-model.v2.codelist-v1",model,CodelistV2.third(proof));
       else new FrozenContractValidator(JSON).validateDocument(CodelistValueVerifier.schema("row-model.v2.codelist-v1"),model);
     }else if("CSV".equals(b.at("/source/mode").asText()))contract.verifyCsvModel(model);
     if(CsvLocalKey.present(b))CsvLocalKey.model(model);
@@ -402,7 +404,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     boolean v2=CodelistV2.bundle(b);
     boolean controlled=CodelistValueVerifier.present(b) && contract.codes!=null && contract.codes.active(b);
     if(v2 || CodelistV2.extension(candidate.path("publication")) || CodelistV2.extension(candidate.path("evidence")))
-      CodelistV2.require(v2 && controlled && contract.codes.supportsV2(),CodelistV2.UNSUPPORTED);
+      CodelistV2.require(v2 && controlled,CodelistV2.UNSUPPORTED);
     if(controlled){
       auth.admitCodelist(request,CodelistExchange.CHECK_U);
       check(request.getHeader("Idempotency-Key")==null && request.getHeader("Content-Encoding")==null);
@@ -436,7 +438,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     ObjectNode caps=JSON.valueToTree(Map.of("contracts",CONTRACTS,"readers",new TreeSet<>(LotValues.READERS),
         "onboardingVersionId",str(b,"onboardingVersionId"),
         "adapterProfileRef",str(candidate.at("/publication/extractionProfile/runtime/execution"),"adapterProfileRef")));
-    if(CodelistValueVerifier.present(b))caps.putArray("extensions").add(v2?CodelistV2.V2:CodelistV2.V1);
+    if(CodelistValueVerifier.present(b))caps.putArray("extensions").add(CodelistV2.profile(b));
     if(csv){
       var observed=candidate.at("/evidence/model/source/observed");
       caps.put("fileHash",str(observed,"fileHash")).put("rowCount",observed.get("rowCount").intValue())
@@ -515,7 +517,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           .stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
       if(controlled){
         var extended=new LinkedHashMap<String,Object>(attestation);
-        extended.put("extensions",v2?List.of(CodelistV2.V2):CODELIST);
+        extended.put("extensions",List.of(CodelistV2.profile(b)));
         CodelistExchange.CHECK_U.response(candidate,read(JSON.valueToTree(extended).toString()));
         return extended;
       }
@@ -587,7 +589,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   private JsonNode grantQuery(JsonNode query){
     if(!query.has("extensions"))return query;
     boolean v2=CodelistV2.extension(query);
-    if(contract.codes==null || !contract.codes.supportsV2())check(JSON.valueToTree(CODELIST).equals(query.get("extensions")));
+    if(contract.codes==null || !(CodelistV2.third(query)?contract.codes.supportsV3():contract.codes.supportsV2()))check(JSON.valueToTree(CODELIST).equals(query.get("extensions")));
     else CodelistV2Profiles.expect(query,"GRANT",v2,true);
     return negotiated(query,true,v2);
   }
@@ -598,7 +600,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           and source_id=:s and bundle_ref=:r and jsonb_exists(capabilities,'extensions')
         """).param("id",id).param("t",tenant).param("s",source).param("r",ref).query(String.class).optional();
     boolean consistent=Objects.equals(expected.map(LotContract::read).orElse(null),query.get("extensions"));
-    if(contract.codes==null || !contract.codes.supportsV2())check(consistent);
+    if(contract.codes==null || !(CodelistV2.third(query)?contract.codes.supportsV3():contract.codes.supportsV2()))check(consistent);
     else CodelistV2.require(consistent,CodelistV2.UNSUPPORTED);
   }
 
@@ -695,7 +697,10 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     for(var a:pair.values()){
       boolean v2=CodelistV2.bundle(b);
       if(CodelistValueVerifier.present(b)){
-        if(v2)CodelistV2Profiles.expect(a,"INSTALL",true,true);
+        if(v2){
+          CodelistV2.require(CodelistV2.profile(b).equals(a.at("/extensions/0").textValue()),CodelistV2.UNSUPPORTED);
+          CodelistV2Profiles.expect(a,"INSTALL",true,true);
+        }
         else check(JSON.valueToTree(CODELIST).equals(a.get("extensions")));
         if(v2)CodelistExchange.validateV2("check"+str(a,"consumer"),a);
         else CodelistExchange.validate("check"+str(a,"consumer"),a);

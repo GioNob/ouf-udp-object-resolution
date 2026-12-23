@@ -18,6 +18,7 @@ import org.springframework.transaction.support.TransactionTemplate;
     "ouf.udp.codelist-v1-enabled"},havingValue="true")
 final class CodelistFetch implements CodelistArtifacts.Fetch {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.codelist-v2-enabled:false}") boolean v2Enabled;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.codelist-v3-enabled:false}") boolean v3Enabled;
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.codelist-v1-enabled:false}") boolean v1Enabled=true;
   private final JdbcClient db;
   private final TransactionTemplate tx;
@@ -54,14 +55,14 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
   }
 
   @Override public JsonNode get(CodelistExchange route,JsonNode request,JsonNode page){
-    CodelistV2.require(CodelistV2.extension(request)?v2Enabled:v1Enabled,CodelistV2.UNSUPPORTED);
+    CodelistV2.require(CodelistV2.third(request)?v3Enabled:CodelistV2.extension(request)?v2Enabled:v1Enabled,CodelistV2.UNSUPPORTED);
     String id=key(route,request,page);
     var work=tx.execute(status->{
       // Short admission lock only. Reserve room for the largest reply per active read.
       db.sql("select pg_advisory_xact_lock(hashtextextended('udp:codelist:fetch',0))").query().singleRow();
       if(!db.sql("""
           select exists(select from ouf_udp.codelist_fetch where id=:id and state<>'INSTALLED'
-              and not (state='INVALID' and request#>>'{extensions,0}'='ouf.codelist.v2'))
+              and not (state='INVALID' and request#>>'{extensions,0}' in ('ouf.codelist.v2','ouf.codelist.v3')))
             or (select count(*) filter(where state in ('READY','RUNNING','PROBE','PROBING')) < 16
                 and coalesce(sum(coalesce(pg_column_size(response),67108864)),0) <= 1073741824-67108864
                 from ouf_udp.codelist_fetch where state not in ('INSTALLED','INVALID'))
@@ -71,7 +72,7 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
           values(:id,:route,cast(:q as jsonb),cast(:pin as jsonb))
           on conflict(id) do update set state='READY',started=clock_timestamp(),due=clock_timestamp(),
             session_no=f.session_no+1,attempts=0,response=null where f.state='INSTALLED'
-              or (f.request#>>'{extensions,0}'='ouf.codelist.v2' and
+              or (f.request#>>'{extensions,0}' in ('ouf.codelist.v2','ouf.codelist.v3') and
                 ((f.state='INVALID' and f.page_pin->>'closedReason' is distinct from 'LIMIT') or (f.state='VERIFIED' and jsonb_exists(f.response,'extensions'))))
           """).param("id",id).param("route",route.name()).param("q",request.toString())
           .param("pin",page==null?null:page.toString(),java.sql.Types.VARCHAR).update();
@@ -98,19 +99,19 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
   @Scheduled(fixedDelayString="${ouf.udp.codelist-poll-ms:1000}")
   void tick(){
     try{
-      if(v2Enabled)db.sql("""
+      if(v2Enabled || v3Enabled)db.sql("""
           insert into ouf_udp.codelist_incident(incident_key)
           select id from ouf_udp.codelist_fetch where state in ('READY','RUNNING')
-            and request#>>'{extensions,0}'='ouf.codelist.v2'
+            and case request#>>'{extensions,0}' when 'ouf.codelist.v2' then :v2 when 'ouf.codelist.v3' then :v3 else false end
             and started<=clock_timestamp()-interval '24 hours'
           on conflict(incident_key) do update set status='OPEN'
             where ouf_udp.codelist_incident.status<>'OPEN'
-          """).update();
+          """).param("v2",v2Enabled).param("v3",v3Enabled).update();
       var work=tx.execute(status->db.sql("""
           select id from ouf_udp.codelist_fetch where state in ('READY','RUNNING','PROBE','PROBING')
-            and case when request#>>'{extensions,0}'='ouf.codelist.v2' then :enabled else :legacy end
+            and case request#>>'{extensions,0}' when 'ouf.codelist.v3' then :third when 'ouf.codelist.v2' then :enabled else :legacy end
             and due<=clock_timestamp() order by due,id limit 1 for update skip locked
-          """).param("enabled",v2Enabled).param("legacy",v1Enabled).query(String.class).optional().map(this::reserve).orElse(null));
+          """).param("third",v3Enabled).param("enabled",v2Enabled).param("legacy",v1Enabled).query(String.class).optional().map(this::reserve).orElse(null));
       if(work!=null)execute(work);
     }catch(PublicationAccessFailure deferred){
       // Persisted by execute. No polling inside a job.
@@ -151,7 +152,7 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
 
   private void authorizeScope(Work work){
     var scope=work.page.get("scope");
-    if(!v2Enabled || db.sql("""
+    if(!(CodelistV2.third(work.request)?v3Enabled:v2Enabled) || db.sql("""
           select exists(select from ouf_udp.lot_control where tenant_id=:t and source_id=:s and bundle_ref=:r
             and kind='withdrawal') or exists(select from ouf_udp.lot_authority_event
             where tenant_id=:t and source_id=:s and bundle_ref=:r and denied)

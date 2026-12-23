@@ -60,7 +60,7 @@ class CodelistV2FlowTest {
     public JsonNode get(CodelistExchange route,JsonNode q,JsonNode pin){
       var reply=JSON.createObjectNode();
       assertTrue(CodelistV2.extension(q));
-      assertEquals(JSON.createArrayNode().add(CodelistV2.V2),q.get("extensions"));
+      assertEquals(JSON.createArrayNode().add(CodelistV2.third(vector.get("published"))?CodelistV2.V3:CodelistV2.V2),q.get("extensions"));
       if(!q.has("kind")){
         LotCompatibility.exact(q,"indexRef","indexHash","ordinal","extensions");
         CodelistValueVerifier.same(q,vector.get("manifest"),"indexRef","indexHash");
@@ -101,7 +101,7 @@ class CodelistV2FlowTest {
     var refs=m.putArray("pages");
     var pages=v.putArray("pages");
     for(int i=0;i<all.size();i+=256){
-      var page=pages.addObject().put("contract","ouf.codelist.page.v2").put("number",i/256);
+      var page=pages.addObject().put("contract",CodelistV2.third(m)?"ouf.codelist.page.v3":"ouf.codelist.page.v2").put("number",i/256);
       for(var k:List.of("indexRef","revisionId","generation"))page.set(k,m.get(k));
       var concepts=page.putArray("concepts");
       for(int j=i;j<Math.min(all.size(),i+256);j++)concepts.add(all.get(j));
@@ -310,8 +310,11 @@ class CodelistV2FlowTest {
     assertThrows(IllegalArgumentException.class,()->reader(broken));
   }
 
-  @Test void checkThenColdInstallAndNoDowngrade()throws Exception{
-    var v=vector("01-lexical");
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void checkThenColdInstallAndNoDowngrade(boolean third)throws Exception{
+    String profile=third?CodelistV2.V3:CodelistV2.V2;
+    var v=third?CodelistV3Test.vector("01-lexical"):vector("01-lexical");
     ObjectNode c=CodelistExchangeTest.vectors().at("/CHECK_U/request/body").deepCopy();
     var b=(ObjectNode)c.get("mapping");
     var pub=(ObjectNode)c.get("publication");
@@ -345,7 +348,7 @@ class CodelistV2FlowTest {
     for(String k:List.of("rows","distinct")){
       var counts=(ObjectNode)receipt.get(k);
       for(var name:new ArrayList<>(counts.properties()))counts.put(name.getKey(),0);
-      counts.put("matched",k.equals("rows")?rows:1).put("total",k.equals("rows")?rows:1);
+      counts.put(third?"positive":"matched",k.equals("rows")?rows:1).put("total",k.equals("rows")?rows:1);
     }
     receipt.put("status","VERIFIED").put("evidenceHash",hash(v.get("evidence")));
     resize(v,manifest.get("conceptCount").intValue());
@@ -365,8 +368,8 @@ class CodelistV2FlowTest {
     ths.set("basisHash",binding.get("basisHash"));
     mappedRule.set("approval",ths);
     mapped.set("codelist",mappedRule);
-    pub.putArray("extensions").add(CodelistV2.V2);
-    evidence.putArray("extensions").add(CodelistV2.V2);
+    pub.putArray("extensions").add(profile);
+    evidence.putArray("extensions").add(profile);
     pub.put("checksum",unsigned(pub,"checksum"));
     ((ObjectNode)b.get("scope")).put("bundleRef",str(pub,"bundleId")+":"+pub.get("bundleVersion").asText()+":"+str(pub,"checksum"));
     b.put("bundleHash",unsigned(b,"bundleHash"));
@@ -378,15 +381,19 @@ class CodelistV2FlowTest {
     var source=new Source(v);
     assertThrows(CodelistV2.Unsupported.class,()->LotCompatibility.verifyCandidate(c,contract,source));
     assertEquals(0,source.manifests);
-    contract.codes=cache(1000000);
+    contract.codes=new CodelistIndexCache(directory.toString(),false);
+    contract.codes.v3Enabled=third;
+    contract.codes.configureV2(!third,1000000);
     var wire=decode(CodelistExchange.CHECK_U.request(c));
     assertTrue(wire.equals(c));
     ObjectNode answer=CodelistExchangeTest.vectors().at("/CHECK_U/response/body").deepCopy();
-    answer.putArray("extensions").add(CodelistV2.V2);
+    answer.putArray("extensions").add(profile);
     answer.set("bundleHash",b.get("bundleHash"));
     CodelistExchange.CHECK_U.response(c,answer);
     LotCompatibility.verifyCandidate(c,contract,source);
-    contract.codes=cache(1000000);
+    contract.codes=new CodelistIndexCache(directory.toString(),false);
+    contract.codes.v3Enabled=third;
+    contract.codes.configureV2(!third,1000000);
     var install=JSON.createObjectNode().put("eventId",UUID.randomUUID().toString());
     for(var k:List.of("tenant","sourceId","bundleRef"))install.set(k,b.get("scope").get(k));
     install.set("asset",c.get("asset"));
@@ -400,7 +407,7 @@ class CodelistV2FlowTest {
     assertEquals(2,LotCompatibility.receipts(b,attestations,null).size());
     assertTrue(replay.equals(c));
     LotCompatibility.verifyCandidate(replay,contract);
-    install.putArray("extensions").add(CodelistV2.V2);
+    install.putArray("extensions").add(profile);
     assertThrows(IllegalArgumentException.class,()->LotControl.installCandidate(install));
     assertEquals(1,source.manifests);
     evidence.putArray("extensions").add(CodelistV2.V1);

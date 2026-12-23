@@ -9,7 +9,7 @@ import org.springframework.stereotype.Component;
 @Component
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression(
-    "${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false}")
+    "${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false} or ${ouf.udp.codelist-v3-enabled:false}")
 final class ConceptLabels {
   private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(ConceptLabels.class);
   private final JdbcClient db;

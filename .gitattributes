@@ -5,3 +5,5 @@
 /src/test/resources/giro25/v2/*.csv-key-128.schema.json -text
 /src/test/resources/giro25/v2/csv-130/*.json -text
 contracts/ouf.codelist.v2/** text eol=lf
+contracts/ouf.codelist.v3/** text eol=lf
+src/main/java/ouf/codelist/v3/*.java text eol=lf

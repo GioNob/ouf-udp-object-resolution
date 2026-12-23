@@ -39,8 +39,8 @@ final class CodelistV2Cache {
     return entry==null?null:entry.readers.get(key);
   }
 
-  private static JsonNode fetch(CodelistArtifacts.Fetch source,CodelistExchange route,ObjectNode query,JsonNode pin){
-    query.putArray("extensions").add(V2);
+  private static JsonNode fetch(CodelistArtifacts.Fetch source,CodelistExchange route,ObjectNode query,JsonNode pin,String profile){
+    query.putArray("extensions").add(profile);
     route.request(query);
     var answer=source.get(route,query,pin);
     route.response(query,answer);
@@ -57,7 +57,7 @@ final class CodelistV2Cache {
 
   private JsonNode artifact(JsonNode bundle,String kind,String digest,CodelistArtifacts.Fetch source){
     return get(digest,source,()->fetch(source,CodelistExchange.valueOf("ARTIFACT_U_"+kind),
-        CodelistArtifacts.request(bundle,kind,digest),null));
+        CodelistArtifacts.request(bundle,kind,digest),null,profile(bundle)));
   }
 
   private long size(JsonNode value){
@@ -66,13 +66,14 @@ final class CodelistV2Cache {
   }
 
   private Entry load(JsonNode rule,CodelistArtifacts.Fetch source,boolean fresh){
+    String profile=rule.has("engineHash")?V3:V2;
     String digest=str(rule,"indexHash");
     if(!fresh)synchronized(this){
       var entry=indexes.get(digest);
       if(entry!=null)return entry;
     }
     var data=get(digest,source,()->{
-      ObjectNode manifest=fetch(source,MANIFEST_U,CodelistArtifacts.indexRequest(rule,-1),null).deepCopy();
+      ObjectNode manifest=fetch(source,MANIFEST_U,CodelistArtifacts.indexRequest(rule,-1),null,profile).deepCopy();
       manifest.remove("indexHash");
       return manifest;
     });
@@ -87,7 +88,7 @@ final class CodelistV2Cache {
     for(var pin:manifest.get("pages")){
       var page=get(str(pin,"pageHash"),source,()->{
         var q=CodelistArtifacts.indexRequest(rule,pin.get("number").intValue());
-        var reply=fetch(source,PAGE_U,q,pin);
+        var reply=fetch(source,PAGE_U,q,pin,profile);
         CodelistV2Index.page(pin,reply);
         same(manifest,reply,"indexRef","revisionId","generation");
         return reply;
@@ -120,7 +121,7 @@ final class CodelistV2Cache {
   }
 
   CodelistValueVerifier verify(JsonNode b,JsonNode leaf,JsonNode descriptor,CodelistArtifacts.Fetch source,boolean fresh){
-    require(files.supportsV2(),UNSUPPORTED);
+    require(files.active(b),UNSUPPORTED);
     check(descriptor!=null && "VALUE_MAP_V2".equals(str(leaf,"reader"))
         && "CONCEPT".equals(leaf.at("/target/role").asText())
         && !leaf.has("constructor") && !leaf.has("transformations") && !leaf.has("nativeList"));

@@ -53,7 +53,7 @@ record CodelistRecoveryStore(JdbcClient db) {
   Ticket lock(UUID id,Cause initial){
     return db.sql("""
         select r.*,s.started,s.attempts session_attempts,
-          jsonb_path_exists(coalesce(p.bundle,i.mapping),'$.include[*].codelist ? (@.contract == "ouf.codelist.rule.v2")') v2,
+          jsonb_path_exists(coalesce(p.bundle,i.mapping),'$.include[*].codelist ? (@.contract == "ouf.codelist.rule.v2" || @.contract == "ouf.codelist.rule.v3")') v2,
           coalesce(p.tenant_id,a.tenant_id) tenant_id,coalesce(p.source_id,a.source_id) source_id
         from ouf_udp.codelist_recovery_operation r
         join ouf_udp.codelist_recovery_session s on s.operation_id=r.id and s.number=r.session_no

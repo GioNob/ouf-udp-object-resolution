@@ -295,7 +295,7 @@ final class LotPromotion {
     check(external.size()<=10000);
     for(var row:external)graph.available((String)row.get("key"),UUID.fromString((String)row.get("urban")),(String)row.get("visible_hash"));
     graph.prepareIdentities(items);
-    var document=graph.build(items);
+    var document=graph.build(items,readers,contract.codes!=null && contract.codes.supportsV3());
     if(classified)document.set("columnAccess",columnAccess);
     for(var object:document.get("objects")){
       var entries=object.get("properties").fields();

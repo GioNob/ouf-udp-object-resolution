@@ -31,7 +31,7 @@ final class LotContract {
   void publication(JsonNode b){
     checkChoice(b);
     if(!CodelistValueVerifier.present(b))return;
-    if(CodelistV2.bundle(b))CodelistV2.require(codes!=null && codes.supportsV2(),CodelistV2.UNSUPPORTED);
+    if(CodelistV2.bundle(b))CodelistV2.require(codes!=null && codes.active(b),CodelistV2.UNSUPPORTED);
     check(codes!=null && codes.active(b) && pending!=null);
     pending.protect(b.get("scope"));
   }
@@ -131,8 +131,9 @@ final class LotContract {
   void handoffShape(JsonNode body){
     if(body.path("payload").has("codeResolutions")){
       if(CodelistV2Profiles.handoff(body.path("payload"))){
-        CodelistV2.require(codes!=null && codes.supportsV2(),CodelistV2.UNSUPPORTED);
-        CodelistV2Profiles.validate("handoff","lot-outcome.v1.codelist-v1",body);
+        boolean third=CodelistV2Profiles.thirdHandoff(body.path("payload"));
+        CodelistV2.require(codes!=null && (third?codes.supportsV3():codes.supportsV2()),CodelistV2.UNSUPPORTED);
+        CodelistV2Profiles.validate("handoff","lot-outcome.v1.codelist-v1",body,third);
         return;
       }
       var doc=CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1");
@@ -146,10 +147,51 @@ final class LotContract {
     validator.validateLocal(handoff.at("/properties/item"),item);
   }
 
+  private JsonNode outcomeShape(JsonNode body){
+    if(codes==null || !codes.supportsV3())return body;
+    ObjectNode base=body.deepCopy();
+    for(var metric:base.path("measures")){
+      if(!metric.isObject())throw invalid();
+      var summary=((ObjectNode)metric).remove("summary");
+      if(summary==null)continue;
+      check(summary.size()==7 && "ouf.codelist.summary.v3".equals(str(summary,"contract"))
+          && Set.of("VERIFIED","VERIFIED_PARTIAL").contains(str(summary,"status")));
+      for(String key:List.of("route","meaning","explanation"))str(summary,key);
+      for(String key:List.of("distinct","rows"))
+        validator.validateFragment(CodelistV2.Third.SCHEMA,"counts",summary.required(key));
+    }
+    for(var a:base.path("anomalies"))if("DOUBT".equals(a.path("code").textValue()))
+      ((ObjectNode)a).put("code","UNRESOLVED_CODE");
+    return base;
+  }
+
+  static void verifySummary(JsonNode metric,long doubts){
+    var summary=metric.path("summary");
+    var coverage=metric.path("coverage");
+    check(metric.path("distribution").isArray() && metric.path("distribution").isEmpty());
+    for(String key:List.of("distinct","rows")){
+      var counts=summary.path(key);
+      long positive=counts.path("positive").asLong(-1),negative=counts.path("negative").asLong(-1);
+      long doubt=counts.path("doubt").asLong(-1),missing=counts.path("missing").asLong(-1);
+      boolean rows="rows".equals(key);
+      String suffix=rows?"Rows":"";
+      check(positive>=0 && negative>=0 && doubt>=0 && missing>=0
+          && positive+negative+doubt+missing==counts.path("total").asLong(-1)
+          && positive+negative+doubt==metric.path(rows?"observations":"distinct").asLong(-1)
+          && positive==coverage.path("matched"+suffix).asLong(-1)
+          && negative+doubt==coverage.path("unmatched"+suffix).asLong(-1)
+          && coverage.path("ambiguous"+suffix).asLong(-1)==0);
+      if(rows)check(missing==metric.path("missing").asLong(-1) && doubt==doubts
+          && (negative+doubt==0?"VERIFIED":"VERIFIED_PARTIAL").equals(str(summary,"status")));
+      else for(String kind:List.of("positive","negative","doubt","missing"))
+        check(counts.get(kind).longValue()<=summary.path("rows").path(kind).asLong(-1));
+    }
+  }
+
   void envelope(JsonNode body,boolean delivery){
     if(!delivery){
       if(body.has("pendingSummary"))
-        validator.validateDocument(CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1"),body);
+        validator.validateDocument(CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1"),outcomeShape(body));
       else validator.validateLocal(outcome,body);
       check(unsigned(body,"outcomeHash").equals(str(body,"outcomeHash")));
       return;
@@ -205,7 +247,7 @@ final class LotContract {
       check(codes!=null && (!CsvLocalKey.present(b) || localBundle!=null));
       codes.version(b);
       var schema=CodelistValueVerifier.schema("mapping-bundle.v1.codelist-v1");
-      if(CodelistV2.bundle(b))schema=CodelistV2Profiles.profile("bundle",schema);
+      if(CodelistV2.bundle(b))schema=CodelistV2Profiles.profile("bundle",schema,CodelistV2.V3.equals(CodelistV2.profile(b)));
       validator.validateDocument(mappingSchema(schema,b),b);
     }
     boolean local=localBundle!=null && CsvLocalKey.present(b);
@@ -459,6 +501,12 @@ final class LotContract {
       else check(unresolved==0 || reviews.contains(f));
       var m=measures.get(f);
       if(m==null)continue;
+      boolean third=CodelistV2.v3Leaf(fields.get(f));
+      check(third==m.has("summary"));
+      if(third){
+        check(unresolved==0);
+        verifySummary(m,anomalies.getOrDefault(List.of(f,"DOUBT"),0L));
+      }else check(!anomalies.containsKey(List.of(f,"DOUBT")));
       var c=m.get("coverage");
       long observations=m.get("observations").longValue(),distinct=m.get("distinct").longValue();
       if(csv && complete)check(observations+m.get("missing").asLong()==x.get("represented").asLong());

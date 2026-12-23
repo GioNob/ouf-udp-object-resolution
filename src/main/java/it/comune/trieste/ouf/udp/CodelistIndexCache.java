@@ -14,8 +14,8 @@ final class CodelistIndexCache {
   // Reuse a single scheduler when both profiles are installed.
   @org.springframework.context.annotation.Bean
   @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name={"ouf.udp.execution.enabled",
-      "ouf.udp.deferred-visibility.enabled","ouf.udp.codelist-v2-enabled"},havingValue="true")
-  @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression("!${ouf.udp.codelist-v1-enabled:false}")
+      "ouf.udp.deferred-visibility.enabled"},havingValue="true")
+  @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression("!${ouf.udp.codelist-v1-enabled:false} and (${ouf.udp.codelist-v2-enabled:false} or ${ouf.udp.codelist-v3-enabled:false})")
   static CodelistFetch v2OnlyFetch(org.springframework.jdbc.core.simple.JdbcClient db,
       org.springframework.transaction.support.TransactionTemplate tx,PublishedRuntimeConfiguration client){
     return new CodelistFetch(db,tx,client);
@@ -26,18 +26,27 @@ final class CodelistIndexCache {
   final boolean enabled;
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistIdentity identity;
   private boolean v2Enabled;
+  @Value("${ouf.udp.codelist-v3-enabled:false}") boolean v3Enabled;
   CodelistV2Cache v2;
   @org.springframework.beans.factory.annotation.Autowired
   void configureV2(@Value("${ouf.udp.codelist-v2-enabled:false}") boolean active,
       @Value("${ouf.udp.codelist-v2-cache-bytes:134217728}") long bytes){
-    if(active)check(bytes>0);
+    if(active || v3Enabled)check(bytes>0);
     v2Enabled=active;
-    if(active)v2=new CodelistV2Cache(this,bytes);
+    if(active || v3Enabled)v2=new CodelistV2Cache(this,bytes);
   }
   boolean supportsV2(){return v2Enabled;}
-  boolean active(JsonNode b){return b!=null && CodelistV2.bundle(b)?v2Enabled:enabled;}
+  boolean supportsV3(){return v3Enabled;}
+  boolean active(JsonNode b){
+    if(b==null)return enabled;
+    return switch(CodelistV2.profile(b)){
+      case CodelistV2.V3 -> v3Enabled;
+      case CodelistV2.V2 -> v2Enabled;
+      default -> enabled;
+    };
+  }
   void version(JsonNode b){
-    CodelistV2.require(!CodelistV2.bundle(b) || supportsV2(),CodelistV2.UNSUPPORTED);
+    CodelistV2.require(!CodelistV2.bundle(b) || active(b),CodelistV2.UNSUPPORTED);
   }
   private final Map<String,CodelistValueVerifier> compiled=Collections.synchronizedMap(
       new LinkedHashMap<>(16,.75f,true){
@@ -81,7 +90,7 @@ final class CodelistIndexCache {
   JsonNode obtain(String digest,java.util.function.Supplier<JsonNode> missing){
     try{return artifact(digest);}
     catch(Unavailable absent){
-      check((enabled || v2Enabled) && !Files.isSymbolicLink(directory));
+      check((enabled || v2Enabled || v3Enabled) && !Files.isSymbolicLink(directory));
       if(!Files.notExists(directory.resolve(digest.substring(7)+".json"),LinkOption.NOFOLLOW_LINKS))throw absent;
       var value=missing.get();
       check(hash(value).equals(digest));
@@ -90,7 +99,7 @@ final class CodelistIndexCache {
   }
 
   synchronized void install(String digest,JsonNode data){
-    check((enabled || v2Enabled) && directory!=null && hash(data).equals(digest) && !Files.isSymbolicLink(directory));
+    check((enabled || v2Enabled || v3Enabled) && directory!=null && hash(data).equals(digest) && !Files.isSymbolicLink(directory));
     var file=directory.resolve(digest.substring(7)+".json");
     if(Files.exists(file,LinkOption.NOFOLLOW_LINKS)){artifact(digest);return;}
     try{

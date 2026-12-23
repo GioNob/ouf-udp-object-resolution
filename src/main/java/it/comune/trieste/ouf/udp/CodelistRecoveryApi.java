@@ -18,7 +18,7 @@ final class CodelistRecoveryApi {
     var rule=published.get("rule");
     var proof=read((String)row.get("proof_json"));
     boolean v2=CodelistV2.leaf(leaf);
-    check(v2==CodelistV2.value(proof));
+    check(v2==CodelistV2.value(proof) && CodelistV2.v3Leaf(leaf)==CodelistV2.third(proof));
     var request=JSON.createObjectNode().put("contract","ouf.codelist.recovery.v1")
         .put("eventType","RECHECK_REQUESTED").put("operationId",UUID.randomUUID().toString())
         .put("eventId",UUID.randomUUID().toString()).put("createdAt",now.toString())

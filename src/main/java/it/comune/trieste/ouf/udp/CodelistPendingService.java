@@ -85,7 +85,7 @@ final class CodelistPendingService {
       String iri=str(target,"propertyIri");
       var canonical=p.path("canonicalPayload").get(iri);
       if(v2){
-        if(missing(LotOccurrence.value(raw,str(leaf,"field"),indices,csv))){
+        if(!CodelistV2.v3Leaf(leaf) && missing(LotOccurrence.value(raw,str(leaf,"field"),indices,csv))){
           check(canonical==null);
           if(!proofs.has(iri))continue;
         }

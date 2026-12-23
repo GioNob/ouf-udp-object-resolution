@@ -25,7 +25,7 @@ public class PublishedRuntimeConfiguration {
   private URI codelistGateway;
 
   @org.springframework.beans.factory.annotation.Autowired
-  void configureCodelistGateway(@Value("#{${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false}}") boolean enabled,
+  void configureCodelistGateway(@Value("#{${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false} or ${ouf.udp.codelist-v3-enabled:false}}") boolean enabled,
       @Value("${ouf.udp.codelist-gateway-url:}") String url){
     if(enabled)codelistGateway=parseGateway(url,"ouf.udp.codelist-gateway-url");
   }
@@ -335,6 +335,7 @@ public class PublishedRuntimeConfiguration {
     boolean controlled=exchangeEnabled(pinned) && CodelistValueVerifier.present(pinned);
     if(controlled){
       JsonNode nativeBundle=json.valueToTree(historical);
+      if(CodelistV2.bundle(pinned))LotContract.check(CodelistV2.profile(pinned).equals(nativeBundle.at("/extensions/0").textValue()));
       LotCompatibility.negotiated(nativeBundle,true,CodelistV2.bundle(pinned));
       // Shared CSV mappings have already passed verifyPublication, including source order.
       boolean shared=CsvColumnAccess.enabled(pinned) && CsvColumnAccess.repeated(pinned);

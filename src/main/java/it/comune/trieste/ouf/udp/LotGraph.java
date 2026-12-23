@@ -70,6 +70,32 @@ final class LotGraph {
   private final Map<String,Long> unresolved=new HashMap<>();
   private final Map<String,Set<String>> residuals=new HashMap<>();
   private final Map<String,Map<String,Long>> observations=new HashMap<>();
+  private boolean alignMissing;
+  private final Map<String,Long> missingCells=new HashMap<>();
+  private final Map<String,Map<String,String>> classes=new HashMap<>();
+  private final Map<String,Map<String,Long>> frequencies=new HashMap<>();
+
+  private void observeClass(String field,String bucket,String kind){
+    var prior=classes.computeIfAbsent(field,k->new HashMap<>()).putIfAbsent(bucket,kind);
+    check(prior==null || prior.equals(kind));
+    frequencies.computeIfAbsent(field,k->new HashMap<>()).merge(kind,1L,Long::sum);
+  }
+
+  private void verifyClasses(String field,JsonNode metric){
+    var tuples=classes.getOrDefault(field,Map.of());
+    var rows=frequencies.getOrDefault(field,Map.of());
+    var summary=metric.path("summary");
+    for(String kind:List.of("positive","negative","doubt","missing")){
+      check(summary.path("rows").path(kind).asLong(-1)==rows.getOrDefault(kind,0L));
+      check(summary.path("distinct").path(kind).asLong(-1)==tuples.values().stream().filter(kind::equals).count());
+    }
+    LotContract.verifySummary(metric,warnings.getOrDefault(List.of(field,"DOUBT"),0L));
+    long declared=0;
+    for(var anomaly:event.path("anomalies"))
+      if(field.equals(str(anomaly,"field")) && "DOUBT".equals(str(anomaly,"code")))declared+=anomaly.path("count").asLong();
+    check(declared==rows.getOrDefault("doubt",0L));
+  }
+
   private final Map<String,Long> representedValues=new HashMap<>();
   private final Set<List<String>> edges=new LinkedHashSet<>();
   private final List<Object> suspendedEdges=new ArrayList<>();
@@ -417,8 +443,17 @@ final class LotGraph {
       boolean typeMatches=!csv || missing || "string".equals(csvColumns.path(field).path("type").asText("string"));
       if(csv && !CodelistValueVerifier.controlled(leaf))observedCsv(c,leaf,original,value,typeMatches);
       if(CodelistValueVerifier.controlled(leaf)){
-        if(missing){check(value==null);continue;}
         var proof=CodelistPendingService.single(c.payload().path("codeResolutions").path(iri));
+        boolean third=CodelistV2.v3Leaf(leaf);
+        if(missing && !third || v2 && (third || alignMissing) && "FIELD_MISSING".equals(proof.path("reason").textValue())){
+          check(value==null);
+          if(v2)missingCells.merge(field,1L,Long::sum);
+          if(third){
+            var tuple=CodelistV2.originals(CodelistPendingService.originals(leaf,c.record(),indices,csv,proof));
+            observeClass(field,hash(tuple),"missing");
+          }else if(v2 && !missing && !field.equals(proof.path("failedField").textValue()))warning(field,"REQUIRED");
+          continue;
+        }
         Object key=v2?CodelistV2.originals(CodelistPendingService.originals(leaf,c.record(),indices,csv,proof)):original;
         String bucket=hash(key);
         if(v2){
@@ -429,18 +464,31 @@ final class LotGraph {
               unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
           }
         }
-        states.put(iri,str(proof,"status").toLowerCase(Locale.ROOT));
-        if("unresolved".equalsIgnoreCase(str(proof,"status"))){
-          check(value==null);
-          unresolved.merge(field,1L,Long::sum);
-          pendingOccurrences++;
-          pendingCodes.add(hash(List.of(field,iri,key)));
-          unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
-          if(Set.of("AMBIGUOUS_CODE","NORMALIZATION_COLLISION","AMBIGUOUS").contains(str(proof,"reason"))){
-            ambiguousRows.merge(field,1L,Long::sum);
-            ambiguousCodes.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
+        if(third){
+          String kind=str(proof,"class");
+          observeClass(field,bucket,kind.toLowerCase(Locale.ROOT));
+          states.put(iri,"POSITIVE".equals(kind)?"resolved":"unresolved");
+          if("DOUBT".equals(kind)){
+            warning(field,"DOUBT");
+            pendingOccurrences++;
+            pendingCodes.add(hash(List.of(field,iri,key)));
           }
-        }else check(proof.path("iri").equals(value));
+          if(value==null)continue;
+          check("POSITIVE".equals(kind) && proof.path("iri").equals(value));
+        }else{
+          states.put(iri,str(proof,"status").toLowerCase(Locale.ROOT));
+          if("unresolved".equalsIgnoreCase(str(proof,"status"))){
+            check(value==null);
+            unresolved.merge(field,1L,Long::sum);
+            pendingOccurrences++;
+            pendingCodes.add(hash(List.of(field,iri,key)));
+            unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
+            if(Set.of("AMBIGUOUS_CODE","NORMALIZATION_COLLISION","AMBIGUOUS").contains(str(proof,"reason"))){
+              ambiguousRows.merge(field,1L,Long::sum);
+              ambiguousCodes.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
+            }
+          }else check(proof.path("iri").equals(value));
+        }
       }else if(!typeMatches){
         check(value==null && !"VALUE_MAP_V1".equals(reader));
         if("VALUE_MAP_V2".equals(reader))unresolved.merge(field,1L,Long::sum);
@@ -633,6 +681,13 @@ final class LotGraph {
   }
 
   ObjectNode build(List<Contribution> input){
+    return build(input,Map.of(),false);
+  }
+
+  ObjectNode build(List<Contribution> input,Map<String,CodelistValueVerifier> readers,boolean v3Enabled){
+    alignMissing=v3Enabled;
+    if(CodelistV2.V3.equals(CodelistV2.profile(bundle)))
+      for(var row:input)CodelistPendingService.verify(bundle,row.payload(),row.record(),readers);
     check("COMPLETE".equals(str(event,"status")) && event.get("handoffCount").longValue()==input.size());
     check("FULL_SNAPSHOT".equals(str(bundle,"changeRepresentationProfile")));
     var seen=new HashSet<String>();
@@ -766,7 +821,12 @@ final class LotGraph {
       var leaf=fields.get(f);
       if(CodelistValueVerifier.controlled(leaf)){
         var tuples=observations.getOrDefault(f,Map.of());
+        if(CodelistV2.v3Leaf(leaf)){
+          verifyClasses(f,metric);
+          continue;
+        }
         if(CodelistV2.leaf(leaf)){
+          if(alignMissing)check(metric.path("missing").asLong(-1)==missingCells.getOrDefault(f,0L));
           check(metric.path("observations").asLong(-1)==tuples.values().stream().mapToLong(Long::longValue).sum()
               && metric.at("/coverage/matched").asLong(-1)==tuples.size()-unmatchedValues.getOrDefault(f,Set.of()).size());
         }

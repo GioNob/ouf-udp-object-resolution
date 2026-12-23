@@ -21,6 +21,7 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class HandoffIntakeService {
   @Value("${ouf.udp.codelist-v2-enabled:false}") private boolean codelistV2;
+  @Value("${ouf.udp.codelist-v3-enabled:false}") private boolean codelistV3;
   @Value("${ouf.udp.execution.enabled:false}") private boolean executionEnabled;
   @Value("${ouf.udp.deferred-visibility.enabled:false}") private boolean deferred;
   @Value("${ouf.udp.property-provenance.enabled:false}") private boolean apiProvenanceEnabled;
@@ -42,7 +43,8 @@ public class HandoffIntakeService {
   private Receipt acceptValidatedRoute(Map<String,Object> payload,boolean rowV1){
     if(payload.containsKey("codeResolutions") && (!executionEnabled || !deferred || !payload.containsKey("apiObservation")))
       throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_CODELIST_PROFILE_REQUIRED");
-    if(payload.containsKey("codeResolutions") && !codelistV2 && CodelistV2Profiles.handoff(json.valueToTree(payload)))
+    if(payload.containsKey("codeResolutions") && CodelistV2Profiles.handoff(json.valueToTree(payload))
+        && !(CodelistV2Profiles.thirdHandoff(json.valueToTree(payload))?codelistV3:codelistV2))
       throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,CodelistV2.UNSUPPORTED);
     validateShape(payload);
     boolean api=payload.containsKey("apiObservation");

@@ -13,6 +13,7 @@ final class CodelistPendingRepository {
   private final JdbcClient db;
   private final String secret;
   private final int limit;
+  @Value("${ouf.udp.codelist-v3-enabled:false}") boolean v3Enabled;
   CodelistPendingRepository(JdbcClient db,@Value("${ouf.udp.codelist-identity-key:}") String secret,
       @Value("${ouf.udp.codelist-pending-limit:100000}") int limit){
     this.db=db;
@@ -98,7 +99,7 @@ final class CodelistPendingRepository {
             v2?CodelistPendingService.originals(leaf,item.record(),indices,csv,proof):
             CodelistPendingService.input(leaf,item.record(),indices,csv,p);
         var originals=v2?CodelistV2.originals(context):null;
-        if(v2 && CodelistPendingService.missing(originals.getOrDefault(field,JSON.nullNode())))continue;
+        if(v2 && !CodelistV2.third(proof) && CodelistPendingService.missing(originals.getOrDefault(field,JSON.nullNode())))continue;
         var row=batch.addObject().put("urban_id",item.urban().toString()).put("source_revision",revision)
             .put("handoff_id",item.handoff()).put("field",field).put("iri",iri).put("family",family);
         row.set("path",path);
@@ -112,7 +113,8 @@ final class CodelistPendingRepository {
         }
         row.set("proof",proof);
         row.put("observation_key",protect(List.of(tenant,source,unit,item.urban().toString(),revision,iri,path,v2?originals:context)));
-        if("unresolved".equalsIgnoreCase(str(proof,"status"))){
+        boolean unresolved=CodelistV2.third(proof)?!proof.has("iri"):"unresolved".equalsIgnoreCase(str(proof,"status"));
+        if(unresolved && !(v2 && (v3Enabled || CodelistV2.third(proof)) && "FIELD_MISSING".equals(proof.path("reason").textValue()))){
           row.put("code_key",protect(List.of(tenant,source,unit,field,iri,family,v2?originals:proof.get("original"))));
         }
       }
@@ -133,13 +135,14 @@ final class CodelistPendingRepository {
     String filter=" from ouf_udp.codelist_property_state s where s.code_key is not null and "+
         (visible==null?"s.handoff_id=:key":"s.visible_hash=:key");
     String key=visible==null?items.getFirst().handoff():visible;
-    db.sql("insert into ouf_udp.codelist_pending(code_key) select distinct s.code_key"+filter+" on conflict do nothing")
+    db.sql("insert into ouf_udp.codelist_pending(code_key) select distinct s.code_key"+filter+
+        " and s.proof->>'class' is distinct from 'NEGATIVE' on conflict do nothing")
         .param("key",key).update();
     db.sql("""
         insert into ouf_udp.codelist_pending_occurrence as o(pending_id,observation_key,property_id,reason,checked_hash)
-        select p.id,s.observation_key,s.id,s.proof->>'reason',s.proof->>'ruleHash'
-        from (select * %s) s join ouf_udp.codelist_pending p using(code_key)
-        on conflict(observation_key) do update set property_id=excluded.property_id,version=o.version+1,
+        select case when s.proof->>'class'='NEGATIVE' then null else p.id end,s.observation_key,s.id,s.proof->>'reason',s.proof->>'ruleHash'
+        from (select * %s) s left join ouf_udp.codelist_pending p using(code_key)
+        on conflict(observation_key) do update set property_id=excluded.property_id,pending_id=excluded.pending_id,latest_proof=null,version=o.version+1,
           status='OPEN',reason=excluded.reason,checked_hash=excluded.checked_hash
         where o.property_id<>excluded.property_id and o.status='SUPERSEDED'
         """.formatted(filter)).param("key",key).update();
@@ -149,7 +152,7 @@ final class CodelistPendingRepository {
   void checkCapacity(String tenant,String source,int incoming){
     long count=db.sql("""
         select count(*) from ouf_udp.codelist_pending_occurrence o join ouf_udp.codelist_property_state s on s.id=o.property_id
-        where s.tenant_id=:t and s.source_id=:s and o.status='OPEN'
+        where s.tenant_id=:t and s.source_id=:s and o.status='OPEN' and o.pending_id is not null
         """).param("t",tenant).param("s",source).query(Long.class).single();
     if(!admits(count,incoming,limit))throw new org.springframework.web.server.ResponseStatusException(
         org.springframework.http.HttpStatus.INSUFFICIENT_STORAGE,"UDP_CODELIST_CAPACITY");

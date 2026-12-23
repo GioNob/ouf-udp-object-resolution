@@ -25,7 +25,10 @@ enum CodelistExchange {
 
   static void validate(String schema,JsonNode body){VALIDATOR.validateFragment(SCHEMA,schema,body);}
   static void validateV2(String schema,JsonNode body){
-    VALIDATOR.validateFragment(CodelistV2Profiles.profile("exchange",SCHEMA),schema,body);
+    VALIDATOR.validateFragment(CodelistV2Profiles.profile("exchange",SCHEMA,third(body)),schema,body);
+  }
+  private static boolean third(JsonNode body){
+    return CodelistV2.third(body) || CodelistV2.V3.equals(CodelistV2.profile(body.path("mapping")));
   }
   private boolean v2(JsonNode request){
     return request!=null && (this==CHECK_U?CodelistV2.bundle(request.path("mapping")):CodelistV2.extension(request));
@@ -51,7 +54,7 @@ enum CodelistExchange {
       }
     }
     if(choice){
-      var schema=(ObjectNode)(v2?CodelistV2Profiles.profile("exchange",SCHEMA):SCHEMA).deepCopy();
+      var schema=(ObjectNode)(v2?CodelistV2Profiles.profile("exchange",SCHEMA,third(body)):SCHEMA).deepCopy();
       var defs=(ObjectNode)schema.get("$defs");
       defs.set("bundle",CsvColumnAccess.choiceSchema(defs.get("bundle")));
       var proof=(ObjectNode)defs.at("/proof/properties");
@@ -99,10 +102,12 @@ enum CodelistExchange {
   void response(JsonNode body,JsonNode answer){
     if(v2(body)){
       if(this==CHECK_U){
+        check(third(body)==third(answer));
         validateV2("checkUDP",answer);
         same(body.get("mapping"),answer,"bundleHash","configRevision","configurationHash");
       }else{
         if(this==MANIFEST_U || this==PAGE_U){
+          check(third(body)==third(answer));
           if(this==MANIFEST_U){
             CodelistV2Index.manifest(answer);
             CodelistV2Index.integrity(body.get("indexHash").equals(answer.get("indexHash")),"CODELIST_INDEX_HASH");
@@ -119,6 +124,7 @@ enum CodelistExchange {
           var kind=str(body,"kind");
           check(("ARTIFACT_U_"+kind).equals(name()) && !"localMap".equals(kind));
           if("evidence".equals(kind))CodelistV2.evidenceLimit(content);
+          if("receipt".equals(kind))check(third(body)==third(content));
           CodelistV2.schema(kind,content);
           check(str(answer,"digest").matches("sha256:[a-f0-9]{64}"));
           CodelistV2Index.integrity(body.get("digest").equals(answer.get("digest"))

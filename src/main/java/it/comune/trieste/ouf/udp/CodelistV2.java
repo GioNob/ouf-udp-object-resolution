@@ -10,12 +10,28 @@ import java.util.*;
 
 /** Independent interpreter. Inputs and evidence never leave the provenance boundary. */
 final class CodelistV2 {
-  static final String V1="ouf.codelist.v1",V2="ouf.codelist.v2";
+  static final String V1="ouf.codelist.v1",V2="ouf.codelist.v2",V3="ouf.codelist.v3";
   static final String UNSUPPORTED="CODELIST_VERSION_UNSUPPORTED";
   private static final FrozenContractValidator VALIDATOR=new FrozenContractValidator(JSON);
-  static final JsonNode SCHEMA=loadSchema();
-  private static JsonNode loadSchema(){
-    try(var stream=CodelistV2.class.getResourceAsStream("/contracts/ouf.codelist.v2/ouf.codelist.v2.schema.json")){
+  static final JsonNode SCHEMA=loadSchema(V2);
+  static final class Third {
+    static final JsonNode SCHEMA=loadSchema(V3);
+  }
+  static boolean third(JsonNode doc){
+    return doc.path("contract").asText().endsWith(".v3") || V3.equals(doc.at("/extensions/0").textValue());
+  }
+  static boolean v3Leaf(JsonNode leaf){return "ouf.codelist.rule.v3".equals(leaf.at("/codelist/contract").textValue());}
+  static String profile(JsonNode bundle){
+    String selected=null;
+    for(var leaf:bundle.path("include"))if(CodelistValueVerifier.controlled(leaf)){
+      String current=v3Leaf(leaf)?V3:leaf(leaf)?V2:V1;
+      require(selected==null || selected.equals(current),UNSUPPORTED);
+      selected=current;
+    }
+    return selected==null?V1:selected;
+  }
+  private static JsonNode loadSchema(String profile){
+    try(var stream=CodelistV2.class.getResourceAsStream("/contracts/"+profile+"/"+profile+".schema.json")){
       return JSON.readTree(Objects.requireNonNull(stream));
     }catch(java.io.IOException e){throw invalid();}
   }
@@ -27,7 +43,7 @@ final class CodelistV2 {
     if(!valid)throw new IllegalArgumentException(reason);
   }
   static void schema(String kind,JsonNode value){
-    try{VALIDATOR.validateFragment(SCHEMA,kind,value);}
+    try{VALIDATOR.validateFragment(third(value)?Third.SCHEMA:SCHEMA,kind,value);}
     catch(FrozenContractValidator.ContractViolation bad){throw new IllegalArgumentException("SCHEMA");}
   }
   static void negotiate(JsonNode message,String stage,String pinned,boolean supportsV2){
@@ -36,17 +52,12 @@ final class CodelistV2 {
     require(Objects.equals(stage,message.path("stage").textValue()) && Objects.equals(pinned,message.at("/extensions/0").textValue())
         && (supportsV2 || V1.equals(pinned)),UNSUPPORTED);
   }
-  static boolean leaf(JsonNode leaf){return "ouf.codelist.rule.v2".equals(leaf.at("/codelist/contract").textValue());}
+  static boolean leaf(JsonNode leaf){return v3Leaf(leaf) || "ouf.codelist.rule.v2".equals(leaf.at("/codelist/contract").textValue());}
   static boolean bundle(JsonNode bundle){
-    boolean v1=false,v2=false;
-    for(var leaf:bundle.path("include"))if(CodelistValueVerifier.controlled(leaf)){
-      if(leaf(leaf))v2=true;else v1=true;
-    }
-    require(!v1 || !v2,UNSUPPORTED);
-    return v2;
+    return !V1.equals(profile(bundle));
   }
-  static boolean extension(JsonNode message){return V2.equals(message.at("/extensions/0").textValue());}
-  static boolean value(JsonNode proof){return "ouf.codelist.value.v2".equals(proof.path("contract").textValue());}
+  static boolean extension(JsonNode message){return third(message) || V2.equals(message.at("/extensions/0").textValue());}
+  static boolean value(JsonNode proof){return "ouf.codelist.value.v3".equals(proof.path("contract").textValue()) || "ouf.codelist.value.v2".equals(proof.path("contract").textValue());}
 
   private final JsonNode rule,validity;
   private final ObjectNode header=JSON.createObjectNode().put("contract","ouf.codelist.value.v2");
@@ -54,6 +65,7 @@ final class CodelistV2 {
   private final Set<String> optional=new HashSet<>();
   private final Set<String> inputs=new HashSet<>();
   final CodelistV2Index index;
+  final CodelistV3 engine;
 
   private record Route(int number,String criterion,JsonNode config,Set<String> placeholders){
     boolean accepts(JsonNode term){
@@ -68,6 +80,7 @@ final class CodelistV2 {
   private final JsonNode published;
   CodelistV2(JsonNode published,CodelistV2Index index){
     schema("published",published);
+    check(third(published)==third(index.manifest));
     this.published=published.deepCopy();
     this.index=index;
     rule=this.published.get("rule");
@@ -99,6 +112,8 @@ final class CodelistV2 {
     deps.add(main);
     for(var dep:rule.get("dependsOn"))check(deps.add(dep.textValue()));
     check(deps.equals(inputs));
+    engine=third(published)?new CodelistV3(rule,index.concepts(),optional):null;
+    if(engine!=null)header.put("contract","ouf.codelist.value.v3");
     if(rule.has("identityPolicy")){
       var authority=str(rule.get("identityPolicy"),"authority");
       check(authority.equals(origin(authority)));
@@ -137,6 +152,11 @@ final class CodelistV2 {
     String day=dateField==null?validity.path("date").asText(validity.path("observedDate").textValue())
         :values.getOrDefault(dateField,JSON.nullNode()).textValue();
     out.putNull("referenceDate");
+    if(engine!=null){
+      engine.resolve(out,values,day);
+      if(out.has("iri") && rule.has("identityPolicy"))identity(out,rule.get("identityPolicy"),index.concept(str(out,"iri")).data());
+      return out;
+    }
     if(day==null || day.isEmpty())return unresolved(out,"REFERENCE_DATE_MISSING",dateField);
     if(!date(day))return unresolved(out,"REFERENCE_DATE_INVALID",dateField);
     out.put("referenceDate",day);
@@ -201,7 +221,7 @@ final class CodelistV2 {
   void verify(JsonNode input,JsonNode proof,JsonNode canonical){
     schema("value",proof);
     var actual=resolve(input);
-    if("RESOLVED".equals(str(proof,"status")))check(actual.equals(proof) && proof.get("iri").equals(canonical));
+    if(actual.has("iri"))check(actual.equals(proof) && proof.get("iri").equals(canonical));
     else{
       check(canonical==null && actual.equals(proof));
     }
@@ -220,6 +240,7 @@ final class CodelistV2 {
     schema("evidence",evidence);
     require(hash(receipt).equals(published.at("/verification/receiptHash").textValue()),"CODELIST_RECEIPT_HASH");
     require(hash(evidence).equals(str(receipt,"evidenceHash")),"CODELIST_EVIDENCE");
+    check(third(receipt)==(engine!=null));
     same(receipt,published.get("verification"),"assessmentRef");
     same(receipt,rule,"field","indexHash","generation");
     same(receipt,published,"ruleHash");
@@ -237,19 +258,20 @@ final class CodelistV2 {
       distinct.add(result,1);
       rows.add(result,observation.get("frequency").longValue());
     }
-    rows.verify(receipt.get("rows"));
-    distinct.verify(receipt.get("distinct"));
+    rows.verify(receipt.get("rows"),engine!=null);
+    distinct.verify(receipt.get("distinct"),engine!=null);
     String status=rows.matched==0?"INCOMPATIBLE":rows.unmatched==0?"VERIFIED":"VERIFIED_PARTIAL";
     check(status.equals(str(receipt,"status")) && rows.matched>0);
   }
   private static final class Counts {
-    long total,matched,unmatched,missing,ambiguous,conflicting,outside;
+    long total,matched,unmatched,missing,ambiguous,conflicting,outside,doubt;
     void add(JsonNode outcome,long n){
       total=Math.addExact(total,n);
       if(outcome.has("iri"))matched+=n;
       else if("FIELD_MISSING".equals(str(outcome,"reason")))missing+=n;
       else{
         unmatched+=n;
+        if("DOUBT".equals(outcome.path("class").textValue()))doubt+=n;
         switch(str(outcome,"reason")){
           case "AMBIGUOUS"->ambiguous+=n;
           case "CONFLICTING_EVIDENCE"->conflicting+=n;
@@ -257,7 +279,13 @@ final class CodelistV2 {
         }
       }
     }
-    void verify(JsonNode expected){
+    void verify(JsonNode expected,boolean third){
+      if(third){
+        check(expected.get("total").longValue()==total && expected.get("positive").longValue()==matched
+            && expected.get("negative").longValue()==unmatched-doubt && expected.get("doubt").longValue()==doubt
+            && expected.get("missing").longValue()==missing);
+        return;
+      }
       check(expected.get("total").longValue()==total && expected.get("matched").longValue()==matched
           && expected.get("unmatched").longValue()==unmatched && expected.get("missing").longValue()==missing
           && expected.get("ambiguous").longValue()==ambiguous && expected.get("conflicting").longValue()==conflicting

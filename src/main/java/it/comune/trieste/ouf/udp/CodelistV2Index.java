@@ -88,6 +88,7 @@ final class CodelistV2Index {
     String prior="";
     int number=0,empty=0,invalid=0,multiple=0;
     for(var page:pages){
+      check(third(page)==third(manifest));
       page(manifest.get("pages").get(number++),page);
       same(manifest,page,"indexRef","revisionId","generation");
       for(var entry:page.get("concepts")){
@@ -108,6 +109,7 @@ final class CodelistV2Index {
         if(positive>1)multiple++;
         var concept=new Concept(c,positive==1 && !bad?period:null);
         concepts.put(iri,concept);
+        if(third(manifest))continue;
         add(concept,"NOTATION","notations");
         add(concept,"IDENTIFIER","identifiers");
         add(concept,"LABEL","labels");
@@ -127,6 +129,7 @@ final class CodelistV2Index {
   List<Hit> hits(String criterion,String normalized){
     return keys.getOrDefault(new Key(criterion,normalized),List.of());
   }
+  Collection<Concept> concepts(){return concepts.values();}
   Concept concept(String iri){return concepts.get(iri);}
   Map<String,String> preferred(String iri){
     var concept=concepts.get(iri);

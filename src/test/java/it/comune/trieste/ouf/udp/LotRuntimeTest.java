@@ -607,8 +607,21 @@ class LotRuntimeTest {
   }
 
   @Test void v2PendingResolvesOnceUnderCurrentTargetWithoutV1Recheck()throws Exception{
-    var vector=CodelistV2Test.vector("01-lexical");
-    var reader=new CodelistValueVerifier(CodelistV2Test.reader(vector));
+    resolvesAfterPublication("UNRESOLVED");
+  }
+
+  @Test void v3NegativeRechecksWithoutPendingGroup()throws Exception{
+    resolvesAfterPublication("NEGATIVE");
+  }
+
+  @Test void v3DoubtResolvesOnceAfterPublication()throws Exception{
+    resolvesAfterPublication("DOUBT");
+  }
+
+  private void resolvesAfterPublication(String kind)throws Exception{
+    boolean third=!"UNRESOLVED".equals(kind);
+    var vector=third?CodelistV3Test.vector("01-lexical"):CodelistV2Test.vector("01-lexical");
+    var reader=new CodelistValueVerifier(third?CodelistV3Test.reader(vector):CodelistV2Test.reader(vector));
     var fixture=CodelistV2FlowTest.candidate(vector);
     var rule=vector.at("/published/rule");
     ObjectNode request=CodelistValueVerifierTest.vector("13-").get("request").deepCopy();
@@ -619,16 +632,26 @@ class LotRuntimeTest {
     target.set("ruleHash",vector.at("/published/ruleHash"));
     ObjectNode prior=vector.at("/cases/0/expected").deepCopy();
     prior.remove("iri");
-    prior.put("status","UNRESOLVED").put("reason","NOT_FOUND").put("ruleHash",hash("prior")).putArray("routesUsed");
+    prior.put("ruleHash",hash("prior")).putArray("routesUsed");
+    if(third){
+      prior.put("class",kind).put("reason","NONE");
+      if("DOUBT".equals(kind))prior.put("reason","HOMONYM").putArray("alternatives").add("urn:first").add("urn:second");
+    }else prior.put("status","UNRESOLVED").put("reason","NOT_FOUND");
     request.set("origin",prior);
     suspended(request,fixture,s->{
+      boolean negative="NEGATIVE".equals(kind);
+      if(negative)db.sql("update ouf_udp.codelist_pending_occurrence set pending_id=null").update();
+      assertThat(count("codelist_current")).isEqualTo(negative?0:1);
+      assertThat(count("codelist_target")).isOne();
+      assertThat(count("codelist_projection")).isZero();
       var verified=mock(LotContract.class);
       verified.codes=mock(CodelistIndexCache.class);
       when(verified.codes.load(any(),any(),any())).thenReturn(reader);
       for(int restart=0;restart<2;restart++){
         var outbox=new CodelistRecoveryOutbox(db,tx,owner,verified,materializer,CodelistExchange.RECHECK.path());
         outbox.v1Enabled=false;
-        outbox.v2Enabled=true;
+        outbox.v2Enabled=!third;
+        outbox.v3Enabled=third;
         outbox.tick();
       }
       verify(owner,never()).codelist(any(),any());
@@ -638,8 +661,8 @@ class LotRuntimeTest {
           join ouf_udp.codelist_projection p using(effect_key)
           join ouf_udp.codelist_pending_occurrence o on o.id=r.occurrence_id
           where r.state='RESOLVED' and o.status='RESOLVED' and o.version=2
-            and e.receipt#>>'{value,contract}'='ouf.codelist.value.v2' and p.concept=e.receipt#>>'{value,iri}'
-          """).query(Integer.class).single()).isOne();
+            and e.receipt#>>'{value,contract}'=:profile and p.concept=e.receipt#>>'{value,iri}'
+          """).param("profile",str(prior,"contract")).query(Integer.class).single()).isOne();
     });
   }
 

@@ -17,11 +17,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
 @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression(
-    "${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false}")
+    "${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false} or ${ouf.udp.codelist-v3-enabled:false}")
 @ConditionalOnProperty(name={"ouf.udp.codelist-recovery-enabled","ouf.udp.deferred-visibility.enabled",
     "ouf.udp.execution.enabled"},havingValue="true")
 final class CodelistRecoveryOutbox {
   boolean v1Enabled=true;
+  @Value("${ouf.udp.codelist-v3-enabled:false}") boolean v3Enabled;
   @Value("${ouf.udp.codelist-v2-enabled:false}") boolean v2Enabled;
   private final JdbcClient db;
   private final TransactionTemplate tx;
@@ -178,7 +179,8 @@ final class CodelistRecoveryOutbox {
   static JsonNode inputs(JsonNode leaf,JsonNode context,boolean csv){
     var values=CodelistV2.originals(context.required("originals"));
     String field=str(leaf,"field");
-    check(!CodelistPendingService.missing(values.getOrDefault(field,JSON.nullNode())));
+    check(CodelistV2.v3Leaf(leaf)?values.containsKey(field):
+        !CodelistPendingService.missing(values.getOrDefault(field,JSON.nullNode())));
     var input=JSON.createArrayNode();
     input.addObject().put("field",field).set("original",values.get(field));
     for(var dep:leaf.at("/codelist/rule/dependsOn")){
@@ -268,12 +270,16 @@ final class CodelistRecoveryOutbox {
             or exists(select from ouf_udp.codelist_target t where t.occurrence_id=o.id and t.target_ref<>r.target_ref))
         """).update();
     var rows=db.sql("""
-        select t.tenant_id,t.source_id,t.occurrence_id,t.pending_id,t.source_revision,t.version,t.original_ref,
+        select t.tenant_id,t.source_id,t.occurrence_id,coalesce(t.pending_id,t.occurrence_id) pending_id,t.source_revision,t.version,t.original_ref,
           t.bundle_ref,t.target_ref,t.target_leaf::text leaf_json,t.proof::text proof_json,t.target_bundle->>'generation' generation
         from ouf_udp.codelist_target t where
-          ((:v2 and t.proof->>'contract'='ouf.codelist.value.v2'
+          ((:v3 and t.proof->>'contract'='ouf.codelist.value.v3'
+            and t.target_leaf#>>'{codelist,contract}'='ouf.codelist.rule.v3')
+          or (:v2 and t.proof->>'contract'='ouf.codelist.value.v2'
             and t.target_leaf#>>'{codelist,contract}'='ouf.codelist.rule.v2')
-          or (:v1 and t.proof->>'contract' is distinct from 'ouf.codelist.value.v2'
+          or (:v1 and t.proof->>'contract' is distinct from 'ouf.codelist.value.v3'
+            and t.target_leaf#>>'{codelist,contract}' is distinct from 'ouf.codelist.rule.v3'
+            and t.proof->>'contract' is distinct from 'ouf.codelist.value.v2'
             and t.target_leaf#>>'{codelist,contract}' is distinct from 'ouf.codelist.rule.v2')) and not exists(
           select from ouf_udp.codelist_recovery_operation r
           left join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
@@ -285,7 +291,7 @@ final class CodelistRecoveryOutbox {
             or b.request#>>'{target,ruleHash}'=t.target_leaf#>>'{codelist,ruleHash}'
             or r.state in ('READY','RUNNING','PROBE','PROBING')))
         order by t.opened_at,t.occurrence_id limit 16
-        """).param("v2",v2Enabled).param("v1",v1Enabled).query().listOfRows();
+        """).param("v3",v3Enabled).param("v2",v2Enabled).param("v1",v1Enabled).query().listOfRows();
     for(var row:rows){
       JsonNode request;
       try{request=CodelistRecoveryApi.request(row,store.now());}
@@ -342,9 +348,10 @@ final class CodelistRecoveryOutbox {
         join ouf_udp.codelist_target t on t.occurrence_id=r.occurrence_id and t.version=r.expected_version
           and t.target_ref=r.target_ref
         where r.state in ('READY','RUNNING','PROBE','PROBING') and r.due<=clock_timestamp()
-          and case when t.target_leaf#>>'{codelist,contract}'='ouf.codelist.rule.v2' then :v2 else :v1 end
+          and case t.target_leaf#>>'{codelist,contract}' when 'ouf.codelist.rule.v3' then :v3
+            when 'ouf.codelist.rule.v2' then :v2 else :v1 end
         order by r.due,r.id limit 1 for update of r skip locked
-        """).param("v2",v2Enabled).param("v1",v1Enabled).query().listOfRows();
+        """).param("v3",v3Enabled).param("v2",v2Enabled).param("v1",v1Enabled).query().listOfRows();
     if(rows.isEmpty())return null;
     var row=rows.getFirst();
     UUID id=(UUID)row.get("id");
