@@ -155,7 +155,7 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
         owner.require(route.capability, new ResourceContext("capability", null, tenant, null, Map.of()));
       }
     }catch(Exception e){res.sendError(403,"INVALID_UDP_SEARCH_RECEIPT_OR_POLICY");return;}
-    if(route==Route.SEARCH)wrapped.setAttribute(VERIFIED_BODY,body);
+    if(route==Route.SEARCH || route==Route.RELATED)wrapped.setAttribute(VERIFIED_BODY,body);
     wrapped.setAttribute(VERIFIED_RECEIPT, route.path);
     chain.doFilter(wrapped,res);
   }

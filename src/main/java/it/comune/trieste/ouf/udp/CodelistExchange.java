@@ -32,7 +32,14 @@ enum CodelistExchange {
   byte[] request(JsonNode body){
     byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     check(bytes.length<=limit(false));
-    if(this!=RECHECK)validate(str(route(),"request"),body);
+    if(this==CHECK_U && body.path("mapping").has(CsvColumnAccess.CHOICE)){
+      ObjectNode schema=SCHEMA.deepCopy();
+      var defs=(ObjectNode)schema.get("$defs");
+      defs.set("bundle",CsvColumnAccess.choiceSchema(defs.get("bundle")));
+      var proof=(ObjectNode)defs.at("/proof/properties");
+      proof.set("thsApproval",CsvColumnAccess.choiceSchema(proof.get("thsApproval")));
+      VALIDATOR.validateFragment(schema,str(route(),"request"),body);
+    }else if(this!=RECHECK)validate(str(route(),"request"),body);
     switch(this){
       case RECHECK -> CodelistRecoveryApi.validate(body);
       case PROBE_RECHECK,PROBE_READ,READ -> CodelistRecoveryApi.validate(body.get("request"));

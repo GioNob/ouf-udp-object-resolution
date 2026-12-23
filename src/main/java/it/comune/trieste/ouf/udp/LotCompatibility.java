@@ -50,7 +50,11 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   String csvPartitionKey="part-0";
 
   static void plan(JsonNode b){
-    if(CsvColumnAccess.enabled(b))CsvColumnAccess.classification(b);
+    plan(b,false);
+  }
+
+  static void plan(JsonNode b,boolean linksChoice){
+    if(CsvColumnAccess.enabled(b))CsvColumnAccess.classification(b,linksChoice);
     boolean csv="CSV".equals(str(b.get("source"),"mode"));
     var nodes=index(b.get("nodes"),"id");
     var fields=index(b.get("include"),"field");
@@ -191,17 +195,31 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   }
 
   static void decisions(JsonNode b,JsonNode proof){
+    boolean choice=CsvColumnAccess.choice(b);
+    var approval=proof.path("thsApproval");
+    if(choice!=approval.has(CsvColumnAccess.CHOICE) || choice && !approval.path(CsvColumnAccess.CHOICE).booleanValue())
+      throw CsvColumnAccess.confirmation();
+    try{
+      verifyDecisions(b,proof,choice);
+    }catch(IllegalArgumentException invalid){
+      if(choice)throw CsvColumnAccess.confirmation();
+      throw invalid;
+    }
+  }
+
+  private static void verifyDecisions(JsonNode b,JsonNode proof,boolean choice){
     var nativeDecision=proof.path("nativeDecision");
     exact(nativeDecision,"decisionId","decision","challengeId","onboardingVersionId","configRevision","configurationHash");
     String id=uuid(nativeDecision,"decisionId");
     uuid(nativeDecision,"challengeId");
     check("APPROVE".equals(str(nativeDecision,"decision")));
     for(String key:List.of("onboardingVersionId","configRevision","configurationHash"))
-      check(b.get(key).equals(nativeDecision.get(key)));
+      check(b.path(key).equals(nativeDecision.get(key)));
 
     var ths=proof.path("thsApproval");
     if("CSV".equals(b.at("/source/mode").asText())){
-      exact(ths,"channel","decisionId","configurationHash","receiptRef");
+      if(choice)exact(ths,"channel","decisionId","configurationHash","receiptRef",CsvColumnAccess.CHOICE);
+      else exact(ths,"channel","decisionId","configurationHash","receiptRef");
       check(id.equals(str(ths,"decisionId")) && b.get("configurationHash").equals(ths.get("configurationHash")));
     }else{
       // The API approval pins the reviewed card, independently of the native decision.
@@ -235,6 +253,14 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     }else exact(candidate,"publication","mapping","evidence");
     var b=candidate.get("mapping");
     var proof=candidate.get("evidence");
+    if(b.has(CsvColumnAccess.CHOICE) || proof.path("thsApproval").has(CsvColumnAccess.CHOICE)){
+      contract.checkChoice(b);
+      decisions(b,proof);
+      for(String key:List.of("onboardingVersionId","configRevision","configurationHash","bundleHash"))
+        if(!b.path(key).equals(proof.get(key)))throw CsvColumnAccess.confirmation();
+      if(!b.at("/model/revision").equals(proof.at("/model/revision"))
+          || !b.at("/model/binding").equals(proof.at("/model/result/binding")))throw CsvColumnAccess.confirmation();
+    }
     // RowPublication.check adds attestations only after both preflights.
     exact(negotiated(proof,CodelistValueVerifier.present(b)),"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
         "generation","authorityPolicyRef","changeRepresentationProfile","sourceSchemaRef","model","manifest",
@@ -276,7 +302,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         && hash(model.get("source")).equals(result.at("/binding/profileHash").textValue())
         && hash(model.get("plan")).equals(result.at("/binding/planHash").textValue())
         && hash(result.get("rules")).equals(result.at("/approval/rulesHash").textValue()));
-    decisions(b,proof);
+    if(!b.has(CsvColumnAccess.CHOICE))decisions(b,proof);
     check(model.at("/plan/leaves").isArray());
     projection(b,model);
     if(CsvLocalKey.present(b)){
@@ -361,6 +387,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     String source=str(scope,"sourceId"),ref=str(scope,"bundleRef");
     String tenant=auth.require(request,CHECK,source,null);
     if(!tenant.equals(str(scope,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    contract.checkChoice(b);
     boolean controlled=CodelistValueVerifier.present(b) && contract.codes!=null && contract.codes.enabled;
     if(controlled){
       auth.admitCodelist(request,CodelistExchange.CHECK_U);
@@ -414,6 +441,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       }
     }
     if(owner)caps.put("sourceBinding","OWNER");
+    if(CsvColumnAccess.choice(b))caps.put("evidenceHash",evidenceHash);
     if(CsvLocalKey.present(b)){
       var refs=candidate.at("/publication/extractionProfile/runtime/execution/mappingRefs");
       check(refs.isArray() && !csvPartitionKey.isBlank());
@@ -586,6 +614,14 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           and not exists(select from ouf_udp.lot_installation i where i.attestation_ref=a.attestation_ref)
           and not (%s or %s)
         """.formatted(revoked,conflict)).param("reasons",LotRetry.RESUMABLE).update();
+    // A long Retry-After can cross the reporting threshold before the next attempt.
+    // Mark the same job once, without changing its due time or starting another session.
+    if(contract.linksChoice)db.sql("""
+        update ouf_udp.lot_install_job j set issue_opened_at=clock_timestamp()
+        from ouf_udp.lot_install_request r where r.attestation_ref=j.attestation_ref
+          and r.mapping->'openLinksV1'='true'::jsonb and j.state='READY' and j.issue_opened_at is null
+          and j.retry_since<=clock_timestamp()-interval '24 hours'
+        """).update();
     var work=db.sql("""
         with pending as (
           select j.attestation_ref,a.expires_at<=clock_timestamp() as expired,r.mapping,r.attestations,r.candidate_hash,a.publication_hash,a.bundle_hash,
@@ -601,7 +637,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         )
         update ouf_udp.lot_install_job j set attempts=attempts+1,due=clock_timestamp()+interval '5 minutes'
         from pending p where p.attestation_ref=j.attestation_ref
-        returning j.attestation_ref,j.attempts,p.expired,p.mapping::text,p.attestations::text,p.candidate_hash,
+        returning j.attestation_ref,j.attempts,j.issue_opened_at,p.expired,p.mapping::text,p.attestations::text,p.candidate_hash,
           p.publication_hash,p.bundle_hash,p.expected_hash,p.binding,p.evidence_hash
         """).query().listOfRows();
     if(work.isEmpty())return;
@@ -615,7 +651,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     }catch(RuntimeException failure){
       var verdict=LotRetry.of(failure);
       boolean retry=verdict.temporary();
-      var due=retry?LotRetry.next(attempt,failure):OffsetDateTime.now();
+      int backoff=row.get("issue_opened_at")==null?attempt:Math.max(5,attempt);
+      var due=retry?LotRetry.next(backoff,failure):OffsetDateTime.now();
       int changed=db.sql("""
           update ouf_udp.lot_install_job j set due=:due,reason=:reason,
             state=case when :retry then 'READY' else 'HELD' end,
@@ -659,22 +696,22 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         .equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
     boolean owner="OWNER".equals(request.get("binding"));
     check(owner || !CsvColumnAccess.enabled(b));
-    boolean local=CsvLocalKey.present(b);
+    boolean verifyOwner=CsvLocalKey.present(b) || CsvColumnAccess.choice(b);
     if(CodelistValueVerifier.present(b)){
       contract.publication(b);
       codelistRecovery.prepare(b,(UUID)request.get("attestation_ref"));
     }
-    if(local){
+    if(verifyOwner){
       contract.verifyStoredMapping(b);
       check(owner && request.get("evidence_hash") instanceof String digest && digest.matches("sha256:[0-9a-f]{64}"));
     }
     // The CHECK lease may have expired while INSTALL was queued. Reuse its exact immutable pins.
-    long until=local?ownerClient.candidate(scope,(String)request.get("candidate_hash"),(String)request.get("evidence_hash")):0;
+    long until=verifyOwner?ownerClient.candidate(scope,(String)request.get("candidate_hash"),(String)request.get("evidence_hash")):0;
     var live=owner?publications.csvPublication(b):publications.lotPublication(b);
     installPins(b,live,(String)request.get("publication_hash"));
     var renewal=expired?LotRecheck.resolve(db,publications,b,"INSTALL",hash(live.bundle())):null;
     tx.executeWithoutResult(status->{
-      if(local){
+      if(verifyOwner){
         ownerClient.checkExpiry(until);
         RuntimeIntakeAuthorization.beforeCommit(()->ownerClient.checkExpiry(until));
       }

@@ -69,6 +69,12 @@ public class GovernedServingService {
     return lots.published(selector,auth);
   }
 
+  @Transactional(isolation=Isolation.READ_COMMITTED,readOnly=true,timeout=10)
+  public com.fasterxml.jackson.databind.JsonNode publishedV2(com.fasterxml.jackson.databind.JsonNode selector,ServingAuthorizationContext auth){
+    if(lots==null)throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    return lots.publishedV2(selector,auth);
+  }
+
   private SearchPage searchPage(String type,int requested,String cursor,String publicationRef,
                                 ServingAuthorizationContext auth,boolean includeLots){
     String capability="urban.object.search";

@@ -460,6 +460,128 @@ class CsvColumnAccessTest {
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+      "false,false,false","false,false,true","false,true,false","false,true,true",
+      "true,false,false","true,false,true","true,true,false","true,true,true"})
+  void linkChoiceMatrix(boolean key,boolean child,boolean choice) throws Exception {
+    var opened=new HashSet<String>();
+    if(key)opened.add("sigla");
+    if(child)opened.add("titolo");
+    csv=new CsvLotFixture(runtime,"partition",false,opened);
+    var b=csv.mapping;
+    var evidence=csv.candidate.get("evidence");
+    if(choice){
+      b.put("openLinksV1",true);
+      ((ObjectNode)evidence.get("thsApproval")).put("openLinksV1",true);
+    }
+    ((ObjectNode)b.at("/include/1/target")).put("node","child");
+    b.withArray("nodes").addObject().put("id","child").put("parent","record").putArray("path")
+        .addObject().put("propertyIri","urn:related").put("direction","INVERSE").putArray("key");
+    var pub=(ObjectNode)csv.candidate.get("publication");
+    String expected=key && child && choice?"OPEN":"RESTRICTED";
+    var policy=pub.withArray("dataAccessPolicies").addObject()
+        .put("scope","RELATIONSHIP").put("target","urn:related").put("label",expected);
+    assertThat(CsvColumnAccess.classification(b).at("/relations/urn:related/label").asText()).isEqualTo(expected);
+    LotCompatibility.decisions(b,evidence);
+    CsvColumnAccess.verifyPublication(b,pub);
+    policy.put("label",expected.equals("OPEN")?"RESTRICTED":"OPEN");
+    assertThatThrownBy(()->CsvColumnAccess.verifyPublication(b,pub)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void choiceBoundToApprovedCandidateAndClosedHandoff() throws Exception {
+    for(boolean choice:List.of(false,true)){
+      var linked=CsvLotFixture.linked(runtime,"partition",choice);
+      var candidate=linked.candidate;
+      var b=linked.mapping;
+      runtime.contract.linksChoice=false;
+      if(choice)assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate,runtime.contract))
+          .hasMessage("CSV_LINK_APPROVAL_INVALID");
+      else LotCompatibility.verifyCandidate(candidate,runtime.contract);
+      runtime.contract.linksChoice=true;
+      LotCompatibility.verifyCandidate(candidate,runtime.contract);
+      var evidence=(ObjectNode)candidate.get("evidence");
+      var approval=(ObjectNode)evidence.get("thsApproval");
+      for(var bad:List.of(approval.deepCopy().putNull("openLinksV1"),approval.deepCopy().put("openLinksV1",false),
+          approval.deepCopy().put("openLinksV1","true"),approval.deepCopy().put("configurationHash",hash("changed")))){
+        var copy=evidence.deepCopy();
+        copy.set("thsApproval",bad);
+        assertThatThrownBy(()->LotCompatibility.decisions(b,copy)).isInstanceOf(IllegalArgumentException.class);
+      }
+      var wrong=evidence.deepCopy();
+      ((ObjectNode)wrong.get("nativeDecision")).put("configRevision",999);
+      assertThatThrownBy(()->LotCompatibility.decisions(b,wrong)).isInstanceOf(IllegalArgumentException.class);
+      if(choice)approval.remove("openLinksV1");else approval.put("openLinksV1",true);
+      assertThatThrownBy(()->LotCompatibility.verifyCandidate(candidate,runtime.contract)).hasMessage("CSV_LINK_APPROVAL_INVALID");
+      assertThat(CsvColumnAccess.rawAllowed(b,"OPEN")).isFalse();
+      assertThat(CsvColumnAccess.rawAllowed(b,"RESTRICTED")).isTrue();
+    }
+  }
+
+  @Test void schemaExtensionsKeepPinnedCopiesClosed() throws Exception {
+    var validator=new FrozenContractValidator(JSON);
+    var candidate=(ObjectNode)CodelistExchangeTest.vectors().at("/CHECK_U/request/body");
+    var controlled=(ObjectNode)candidate.get("mapping");
+    var local=(ObjectNode)CsvLocalKeyTest.vector(1).at("/revision1/mapping");
+    var localSchema=decode(CsvLocalKeyTest.bytes("/contracts/deferred/ouf.mapping-bundle.v1.csv-key-128.schema.json"));
+    for(var b:List.of(local,controlled)){
+      var schema=b==local?localSchema:CodelistValueVerifier.schema("mapping-bundle.v1.codelist-v1");
+      b.put("openLinksV1",true);
+      b.put("bundleHash",unsigned(b,"bundleHash"));
+      validator.validateDocument(CsvColumnAccess.choiceSchema(schema),b);
+      assertThatThrownBy(()->validator.validateDocument(schema,b)).isInstanceOf(FrozenContractValidator.ContractViolation.class);
+      var invalid=b.deepCopy().put("openLinksV1",false);
+      assertThatThrownBy(()->validator.validateDocument(CsvColumnAccess.choiceSchema(schema),invalid))
+          .isInstanceOf(FrozenContractValidator.ContractViolation.class);
+    }
+    ((ObjectNode)candidate.get("evidence")).set("bundleHash",controlled.get("bundleHash"));
+    ((ObjectNode)candidate.at("/evidence/thsApproval")).put("openLinksV1",true);
+    assertThat(decode(CodelistExchange.CHECK_U.request(candidate))).isEqualTo(candidate);
+  }
+
+  @Test void linkedProjectionPreservesCanonicalHandoffsAndRejectsChangedLabels() throws Exception {
+    for(boolean choice:List.of(false,true)){
+      csv=CsvLotFixture.linked(runtime,"partition",choice);
+      runtime.contract.linksChoice=choice;
+      prepare();
+      var items=new ArrayList<LotGraph.Contribution>();
+      for(var envelope:csv.deliveries){
+        var p=(ObjectNode)envelope.get("payload");
+        LotContract.payload(csv.mapping,p);
+        assertThat(p.get("dataAccessLabels").size()).isEqualTo(choice?1:2);
+        var bad=p.deepCopy();
+        var labels=bad.withArray("dataAccessLabels");
+        if(choice)labels.addObject().put("labelId","RESTRICTED");else labels.remove(1);
+        assertThatThrownBy(()->LotContract.payload(csv.mapping,bad)).hasMessage("UDP_LOT_INVALID");
+        items.add(new LotGraph.Contribution(UUID.randomUUID(),p,csv.rows.get(p.at("/lotOccurrence/ordinal").asInt())));
+      }
+      var graph=new LotGraph(csv.mapping,csv.outcome).build(items);
+      assertThat(graph.path("edges").size()).isEqualTo(2);
+      assertThat(graph.path("objects").size()).isEqualTo(4);
+    }
+  }
+
+  @Test void sharedIriInheritsEveryPathsRestrictions() throws Exception {
+    var b=CsvLotFixture.linked(runtime,"partition",true).mapping;
+    var other=((ObjectNode)b.at("/nodes/0")).deepCopy().put("id","second");
+    ((ObjectNode)other.at("/path/0")).withArray("key").add("sigla");
+    b.withArray("nodes").add(other);
+    var leaf=((ObjectNode)b.at("/include/1")).deepCopy().put("field","second");
+    ((ObjectNode)leaf.get("target")).put("node","second").put("propertyIri","urn:other");
+    b.withArray("include").add(leaf);
+    for(boolean open:List.of(false,true)){
+      CsvLotFixture.classify(leaf,open);
+      var rule=CsvColumnAccess.classification(b).at("/relations/urn:related");
+      assertThat(rule.get("label").asText()).isEqualTo(open?"OPEN":"RESTRICTED");
+      assertThat(rule.at("/source/0").asText()).isEqualTo(CODE);
+    }
+    var key=(ObjectNode)b.at("/include/0");
+    CsvLotFixture.classify(key,false);
+    ((ObjectNode)key.get("target")).put("role","LOCAL_KEY").remove("propertyIri");
+    ((ObjectNode)other.at("/path/0")).putArray("key");
+    assertThat(CsvColumnAccess.classification(b).at("/relations/urn:related/label").asText()).isEqualTo("RESTRICTED");
+  }
+
   @Test void relationshipRequiresRestrictedGrantAndKeyInputAtBothEnds(){
     var hop=csv.mapping.withArray("nodes").addObject().putArray("path").addObject()
         .put("propertyIri","urn:related").put("direction","FORWARD");

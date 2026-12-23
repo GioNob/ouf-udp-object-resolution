@@ -46,7 +46,7 @@ class LotDatabaseRecoveryTest {
           yield worker::tick;
         }
         case LotCompatibility -> {
-          var worker=new LotCompatibility(null,null,null,jdbc,null);
+          var worker=new LotCompatibility(null,mock(LotContract.class),null,jdbc,null);
           worker.worker.nanos=nanos::get;
           yield worker::installNext;
         }
@@ -151,7 +151,7 @@ class LotDatabaseRecoveryTest {
         "mapping","{}","expected_hash","expected","candidate_hash","changed");
     when(results.listOfRows()).thenReturn(List.of(invalid)).thenReturn(List.of());
     when(sql.update()).thenReturn(0).thenThrow(failure).thenReturn(0);
-    var worker=new LotCompatibility(null,null,null,db,null);
+    var worker=new LotCompatibility(null,mock(LotContract.class),null,db,null);
     var nanos=new java.util.concurrent.atomic.AtomicLong();
     worker.worker.nanos=nanos::get;
     worker.installNext();
@@ -235,7 +235,7 @@ class LotDatabaseRecoveryTest {
       tx=mock(TransactionTemplate.class);
       doThrow(failure).when(tx).executeWithoutResult(any());
     }
-    var gate=new LotCompatibility(null,null,runtime.owner,db,tx);
+    var gate=new LotCompatibility(null,mock(LotContract.class),runtime.owner,db,tx);
     var start=OffsetDateTime.now();
     gate.installNext();
     if(failure instanceof CannotCreateTransactionException)verify(source).getConnection();
@@ -274,7 +274,7 @@ class LotDatabaseRecoveryTest {
     doThrow(failure).when(auth).admitIngestion(any(),anyString());
     doThrow(failure).when(auth).admitPeriodic(any(),anyString(),anyString());
     when(auth.ownerBound(any())).thenThrow(failure);
-    var gate=new LotCompatibility(auth,null,null,db,null);
+    var gate=new LotCompatibility(auth,mock(LotContract.class),null,db,null);
     gate.head=mock(LotHead.class);
     var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
         gate,new LotControl(auth,null,db,null),new LotHeadApi(auth,gate.head),

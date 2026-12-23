@@ -218,6 +218,9 @@ final class LotPromotion {
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
     for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
     JsonNode policies=JSON.valueToTree(profiles.bundle().get("dataAccessPolicies"));
+    // Freeze the exact classification checked for every delivery into the promoted generation.
+    var columnAccess=classified?CsvColumnAccess.classification(b):null;
+    var expectedLabels=LotContract.expectedLabels(b,columnAccess);
     var handoffLabels=classified?CsvColumnAccess.handoffLabels(policies,b):null;
     var edgeLabels=new HashSet<String>();
     if(!classified)for(var node:b.get("nodes"))for(var hop:node.get("path")){
@@ -244,7 +247,7 @@ final class LotPromotion {
       if(CsvLocalKey.present(b))contract.storedItem(item);
       check(hash(p).equals(str(item,"payloadHash")));
       manifest.add(item);
-      LotContract.payload(b,p);
+      LotContract.payload(b,p,expectedLabels);
       if(classified)check(handoffLabels.equals(p.get("dataAccessLabels")));
       else check(index(p.get("dataAccessLabels"),"labelId").keySet().containsAll(edgeLabels));
       PublishedRuntimeConfiguration.verifyExecutionRefs(profiles.bundle(),map(p.get("contractRefs")));
@@ -293,7 +296,7 @@ final class LotPromotion {
     for(var row:external)graph.available((String)row.get("key"),UUID.fromString((String)row.get("urban")),(String)row.get("visible_hash"));
     graph.prepareIdentities(items);
     var document=graph.build(items);
-    if(classified)document.set("columnAccess",CsvColumnAccess.classification(b));
+    if(classified)document.set("columnAccess",columnAccess);
     for(var object:document.get("objects")){
       var entries=object.get("properties").fields();
       while(entries.hasNext()){

@@ -756,6 +756,80 @@ class LotHeadPostgresTest extends LotPostgresContext {
     return query;
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void linkChoiceSurvivesInstallationHandoffPromotionAndRevocation(boolean choice) throws Exception {
+    fixture.contract.linksChoice=choice;
+    var csv=installOwner(CsvLotFixture.linked(fixture,head.partitionKey,choice),configureOwner());
+    assertThat(csv.deliveries).hasSize(4);
+    for(var d:csv.deliveries)assertThat(d.at("/payload/dataAccessLabels").size()).isEqualTo(choice?1:2);
+    completeOwner(csv);
+    fixture.worker.tick();
+    var lots=new LotServing(db);
+    lots.linksChoice=true;
+    var request=publishedQuery(csv).put("contract",CsvLinks.CONTRACT).put("pageSize",1);
+    var caps=Set.of("urban.object.search","urban.object.read","urban.relationship.read","urban.object.related_search");
+    var reader=new ServingAuthorizationContext("HUMAN","reader",TENANT,caps,Set.of("OPEN"),"d","r");
+    var granted=new ServingAuthorizationContext("HUMAN","reader",TENANT,caps,Set.of("OPEN","RESTRICTED"),"d","r");
+    var page=lots.publishedV2(request,reader);
+    assertThat(page.get("count").asInt()).isEqualTo(2);
+    assertThat(page.get("linksRestricted").booleanValue()).isEqualTo(!choice);
+    assertThat(page.at("/items/0/groups").size()).isEqualTo(choice?1:0);
+    assertThat(lots.relatedCount(csv.search,reader).path("count").asInt()).isEqualTo(choice?2:0);
+    assertThat(lots.relatedCount(csv.search,granted).path("count").asInt()).isEqualTo(2);
+    var full=lots.publishedV2(request,granted);
+    assertThat(full.at("/items/0/groups/0/objects/0/properties/0/node").textValue()).isEqualTo("linked");
+    assertThat(csv.decide("ONBOARDING",2,true)).isEqualTo(200);
+    request.put("cursor",full.get("nextCursor").asText());
+    assertThatThrownBy(()->lots.publishedV2(request,granted)).hasMessageContaining("404");
+    assertThatThrownBy(()->lots.relatedCount(csv.search,granted)).hasMessageContaining("404");
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void linkChoiceOwnerOutageResumesOnceUnlessWithdrawn(boolean withdraw) throws Exception {
+    fixture.contract.linksChoice=true;
+    var client=configureOwner();
+    var csv=CsvLotFixture.linked(fixture,head.partitionKey,true);
+    csv.checkAndGrant();
+    var profile=fixture.owner.lotPublication(csv.mapping);
+    when(fixture.owner.csvPublication(csv.mapping)).thenReturn(profile);
+    csv.enqueue();
+    var ref=UUID.fromString(str(csv.proof,"attestationRef"));
+    var unavailable=mock(CsvOwnerClient.class);
+    when(unavailable.candidate(any(),anyString(),anyString())).thenThrow(PublicationAccessFailure.network());
+    fixture.gate.ownerClient=unavailable;
+    fixture.gate.installNext();
+    db.sql("""
+        update ouf_udp.lot_install_job set attempts=127,retry_since=clock_timestamp()-interval '30 hours',
+          due=clock_timestamp()-interval '1 second' where attestation_ref=:ref and state='READY'
+        """).param("ref",ref).update();
+    fixture.gate.installNext();
+    assertThat(db.sql("""
+        select state='READY' and attempts=128 and retry_since<clock_timestamp()-interval '24 hours'
+          and due>clock_timestamp()+interval '14 minutes' from ouf_udp.lot_install_job where attestation_ref=:ref
+        """).param("ref",ref).query(Boolean.class).single()).isTrue();
+    var opened=db.sql("select issue_opened_at from ouf_udp.lot_install_job where attestation_ref=:ref")
+        .param("ref",ref).query(OffsetDateTime.class).single();
+    assertThat(opened).isNotNull();
+    var restarted=new LotCompatibility(fixture.authorization,fixture.contract,fixture.owner,db,tx);
+    restarted.ownerClient=client;
+    restarted.head=head;
+    restarted.installNext();
+    if(withdraw)assertThat(csv.decide("AUTHORIZATION",2,true)).isEqualTo(200);
+    db.sql("update ouf_udp.lot_install_job set due=clock_timestamp()-interval '1 second' where attestation_ref=:ref")
+        .param("ref",ref).update();
+    restarted.installNext();
+    restarted.installNext();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_installation where attestation_ref=:ref")
+        .param("ref",ref).query(Integer.class).single()).isEqualTo(withdraw?0:1);
+    assertThat(db.sql("""
+        select issue_opened_at=:opened and (issue_resolved_at is null)=:withdraw
+        from ouf_udp.lot_install_job where attestation_ref=:ref
+        """).param("ref",ref).param("opened",opened).param("withdraw",withdraw).query(Boolean.class).single()).isTrue();
+    verify(fixture.owner,times(withdraw?1:2)).ownerRead(eq("lot-candidates"),any());
+  }
+
   @Test void publishedDataRestrictsColumnsAgainAfterFirstPageAndWithdrawal() throws Exception {
     var csv=ownerCsv(false,Set.of("titolo"));
     completeOwner(csv);

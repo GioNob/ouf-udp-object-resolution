@@ -52,7 +52,7 @@ public class ServingApi {
         ?service.search(type,pageSize,cursor,publicationRef,auth)
         :service.search(type,pageSize,cursor,auth);
   }
-  private static boolean csvSelector(JsonNode body){
+  static boolean csvSelector(JsonNode body){
     if(!body.isObject() || body.size()!=5 || !body.path("limit").isIntegralNumber()
         || !body.path("limit").canConvertToInt() || body.path("limit").intValue()!=1)return false;
     return csvIdentity(body);
@@ -74,6 +74,7 @@ public class ServingApi {
   @ConditionalOnProperty(name="ouf.udp.published-data.enabled",havingValue="true")
   static class Published implements CsvOwnerFailures.DatabaseHandler {
     private final GovernedServingService service;
+    @org.springframework.beans.factory.annotation.Value("${ouf.udp.links-choice:false}") boolean linksChoice;
     Published(GovernedServingService service){this.service=service;}
 
     @PostMapping("/api/udp/v1/objects/published")
@@ -85,20 +86,21 @@ public class ServingApi {
         byte[] bytes=request.getInputStream().readNBytes(4097);
         if(bytes.length>4096)return invalid();
         body=LotContract.decode(bytes);
+        boolean v2=linksChoice && CsvLinks.CONTRACT.equals(body.path("contract").textValue());
         if(!body.isObject() || !csvIdentity(body)
-            || body.size()!=4+(body.has("pageSize")?1:0)+(body.has("cursor")?1:0))return invalid();
+            || body.size()!=4+(v2?1:0)+(body.has("pageSize")?1:0)+(body.has("cursor")?1:0))return invalid();
         var size=body.path("pageSize");
         if(body.has("pageSize") && (!size.isIntegralNumber() || !size.canConvertToInt()
             || size.intValue()<1 || size.intValue()>100))return invalid();
         if(body.has("cursor") && (!body.get("cursor").isTextual()
-            || !body.get("cursor").textValue().matches("[A-Za-z0-9_-]{107}")))return invalid();
+            || !body.get("cursor").textValue().matches(v2?"(?:[A-Za-z0-9_-]{107}|[A-Za-z0-9_-]{172})":"[A-Za-z0-9_-]{107}")))return invalid();
       }catch(IllegalArgumentException malformed){return invalid();}
       try{
         var auth=context(request);
         if(!"HUMAN".equals(auth.principalType()))return forbidden();
         auth.owner().require("urban.object.search",new it.comune.trieste.ouf.authorization.ResourceContext(
             "capability",null,auth.tenantId(),null,Map.of()));
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.published(body,auth));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(body.has("contract")?service.publishedV2(body,auth):service.published(body,auth));
       }catch(SecurityException denied){return forbidden();}
       catch(ResponseStatusException error){
         return switch(error.getStatusCode().value()){

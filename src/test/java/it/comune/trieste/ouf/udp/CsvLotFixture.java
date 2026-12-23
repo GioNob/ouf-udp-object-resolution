@@ -65,6 +65,14 @@ final class CsvLotFixture {
   }
 
   private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples) throws Exception {
+    this(runtime,partition,count,opened,samples,null);
+  }
+
+  static CsvLotFixture linked(LotRuntimeTest runtime,String partition,boolean choice) throws Exception {
+    return new CsvLotFixture(runtime,partition,0,Set.of("sigla","titolo"),null,choice);
+  }
+
+  private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples,Boolean links) throws Exception {
     this.runtime=runtime;
     practice=UUID.randomUUID().toString();
     columns=opened!=null;
@@ -111,6 +119,19 @@ final class CsvLotFixture {
       }
       ((ObjectNode)model.get("plan")).set("leaves",mapping.get("include").deepCopy());
     }
+    if(links!=null){
+      var node=mapping.withArray("nodes").addObject().put("id","linked").put("parent","record").put("portion","")
+          .put("reason","Object linked by occurrence.");
+      node.putArray("evidenceRefs").add("file");
+      node.putArray("path").addObject().put("propertyIri","urn:related").put("classIri","urn:linked")
+          .put("direction","INVERSE").put("optionalKey",false).putArray("key");
+      mapping.withArray("projections").addObject().put("typeCode","LINKED").put("node","linked").put("step",1)
+          .put("classIri","urn:linked").put("resolutionStrategy","OCCURRENCE").put("onNoMatch","NONE");
+      ((ObjectNode)mapping.at("/include/1/target")).put("node","linked");
+      ((ObjectNode)model.at("/plan/leaves/1/target")).put("node","linked");
+      ((ObjectNode)model.get("plan")).set("nodes",mapping.get("nodes").deepCopy());
+      if(links)mapping.put("openLinksV1",true);
+    }
     ((ObjectNode)model.at("/result/binding")).put("planHash",hash(model.get("plan")));
     ObjectNode source=(ObjectNode)model.get("source");
     if(count>0){
@@ -156,6 +177,8 @@ final class CsvLotFixture {
       policies.addObject().put("scope","PROPERTY").put("target",iri).put("label",label);
       mappings.addObject().put("sourceField",field).put("targetPropertyIri",iri).set("transform",leaf.get("reader"));
     }
+    if(links!=null)policies.addObject().put("scope","RELATIONSHIP").put("target","urn:related")
+        .put("label",links?"OPEN":"RESTRICTED");
     String checksum=PublishedRuntimeConfiguration.canonicalPublicationHash(JSON,LotIntake.map(publication));
     publication.put("checksum",checksum);
     ref=str(publication,"bundleId")+":"+str(publication,"bundleVersion")+":"+checksum;
@@ -173,6 +196,7 @@ final class CsvLotFixture {
     for(String field:List.of("onboardingVersionId","configurationHash","configRevision"))nativeDecision.set(field,mapping.get(field));
     evidence.putObject("thsApproval").put("channel","THS").put("decisionId",decision).put("receiptRef",receipt)
         .set("configurationHash",mapping.get("configurationHash"));
+    if(Boolean.TRUE.equals(links))((ObjectNode)evidence.get("thsApproval")).put("openLinksV1",true);
     var profile=new PublishedRuntimeConfiguration.Profiles(LotIntake.map(publication),null,
         PublishedRuntimeConfiguration.materialization(JSON,LotIntake.map(materialization),Map.of(),new PublishedValueTypes()),null);
     // Exact equality for both inputs. Any extra property fails the stub.
@@ -308,10 +332,13 @@ final class CsvLotFixture {
     ObjectNode refs=candidate.at("/publication/extractionProfile/runtime/execution").deepCopy();
     refs.retain("sourceSchemaRef","adapterProfileRef","semanticPublicationSetRef","authorityPolicyRef","mappingRefs");
     refs.put("bundleRef",ref);
-    for(var row:rows){
+    for(int ordinal=0;ordinal<rows.size();ordinal++)for(var projection:mapping.get("projections")){
+      var row=rows.get(ordinal);
+      String node=str(projection,"node"),type=str(projection,"typeCode");
+      int step=projection.get("step").intValue();
       var values=JSON.createObjectNode();
       for(var leaf:mapping.get("include")){
-        if(CsvLocalKey.technical(leaf))continue;
+        if(CsvLocalKey.technical(leaf) || !node.equals(leaf.at("/target/node").textValue()))continue;
         String iri=str(leaf.get("target"),"propertyIri");
         var value=expected.has(iri)?expected.get(iri):row.get(str(leaf,"field"));
         if(str(leaf,"reader").startsWith("DECIMAL_"))values.putObject(iri).set("decimal",value);
@@ -328,11 +355,11 @@ final class CsvLotFixture {
       for(var policy:candidate.at("/publication/dataAccessPolicies"))
         if(seen.add(str(policy,"label")))labels.addObject().set("labelId",policy.get("label"));
       if(CsvLocalKey.present(mapping) && seen.add("RESTRICTED"))labels.addObject().put("labelId","RESTRICTED");
-      var pos=payload.putObject("lotOccurrence").put("ordinal",manifest.size()).put("node","record").put("step",0);
+      var pos=payload.putObject("lotOccurrence").put("ordinal",ordinal).put("node",node).put("step",step);
       pos.putArray("indices");
       pos.set("group",mapping.at("/groups/0/id"));
       String rowRef=hash(List.of(lot,asset.get("unitProfileRef"),pos.get("group"),pos.get("ordinal")));
-      String key=hash(List.of(rowRef,"record",0,List.of()));
+      String key=hash(List.of(rowRef,node,step,List.of()));
       payload.putObject("sourceIdentity").put("sourceId",SOURCE).put("typeCode",type).put("sourceObjectId",key);
       for(String kind:List.of("handoff","lineage","ingestion"))
         payload.put(kind+"Id",UUID.nameUUIDFromBytes(JSON.writeValueAsBytes(List.of(key,kind))).toString());

@@ -21,7 +21,15 @@ final class LotContract {
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistIndexCache codes;
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.links-choice:false}")
+  boolean linksChoice;
+
+  void checkChoice(JsonNode b){
+    if(CsvColumnAccess.choice(b) && !linksChoice)throw CsvColumnAccess.confirmation();
+  }
+
   void publication(JsonNode b){
+    checkChoice(b);
     if(!CodelistValueVerifier.present(b))return;
     check(codes!=null && codes.enabled && pending!=null);
     pending.protect(b.get("scope"));
@@ -180,21 +188,26 @@ final class LotContract {
 
   void binding(JsonNode b,JsonNode lot){binding(b,lot,null);}
 
+  private static JsonNode mappingSchema(JsonNode schema,JsonNode b){
+    return b.has(CsvColumnAccess.CHOICE)?CsvColumnAccess.choiceSchema(schema):schema;
+  }
+
   private void binding(JsonNode b,JsonNode lot,CodelistProgress progress){
+    checkChoice(b);
     boolean controlled=CodelistValueVerifier.present(b);
     if(controlled){
       check(codes!=null && (!CsvLocalKey.present(b) || localBundle!=null));
-      validator.validateDocument(CodelistValueVerifier.schema("mapping-bundle.v1.codelist-v1"),b);
+      validator.validateDocument(mappingSchema(CodelistValueVerifier.schema("mapping-bundle.v1.codelist-v1"),b),b);
     }
     boolean local=localBundle!=null && CsvLocalKey.present(b);
     if(local){
-      try{if(!controlled)validator.validateDocument(localBundle,b);}
+      try{if(!controlled)validator.validateDocument(mappingSchema(localBundle,b),b);}
       catch(FrozenContractValidator.ContractViolation invalid){throw new IllegalArgumentException(CsvLocalKey.INVALID);}
       CsvLocalKey.require("ouf.row-model.v2".equals(b.at("/model/contract").textValue())
           && "CSV".equals(b.at("/source/mode").textValue())
           && "table:0".equals(b.at("/source/unitProfileRef/unitRef").textValue()),CsvLocalKey.INVALID);
       CsvLocalKey.usage(b,b.get("include"));
-    }else if(!controlled)validator.validateLocal(bundle,b);
+    }else if(!controlled)validator.validateLocal(mappingSchema(bundle,b),b);
     check(unsigned(b,"bundleHash").equals(str(b,"bundleHash")) && b.get("bundleHash").equals(lot.get("bundleHash"))
         && b.get("scope").equals(lot.get("scope")) && b.at("/model/revision").equals(lot.get("revision"))
         && b.at("/model/approval/basisHash").equals(b.at("/model/binding/basisHash")));
@@ -289,7 +302,7 @@ final class LotContract {
       if("record:0".equals(key))check(p.get("typeCode").equals(lot.at("/scope/typeCode")));
     }
     check(expected.isEmpty());
-    LotCompatibility.plan(b);
+    LotCompatibility.plan(b,linksChoice);
     var required=new HashSet<>(Set.of("KEY_COMPLETENESS_UNIQUENESS","VALUE_COVERAGE","INSTANCE_CARDINALITY","GRAPH_RECONCILIATION"));
     var obligations=new HashSet<String>();
     for(var rule:b.get("obligations")){
@@ -331,7 +344,19 @@ final class LotContract {
         "codeResolutions",p.get("codeResolutions")):p.get("canonicalPayload"));
   }
 
+  static Set<String> expectedLabels(JsonNode b,JsonNode access){
+    var expected=new HashSet<String>();
+    for(var leaf:b.get("include"))expected.add(str(leaf,"dataAccessLabel"));
+    if(access!=null)for(var relation:access.get("relations"))expected.add(str(relation,"label"));
+    return expected;
+  }
+
   static void payload(JsonNode b,JsonNode p){
+    var access=CsvColumnAccess.enabled(b) && !b.path("nodes").isEmpty()?CsvColumnAccess.classification(b):null;
+    payload(b,p,expectedLabels(b,access));
+  }
+
+  static void payload(JsonNode b,JsonNode p,Set<String> expected){
     check(!p.has("codeResolutions") || CodelistValueVerifier.present(b));
     if(CsvLocalKey.present(b)){
       // §4.8 narrows the generic handoff. Occurrence and canonical properties are closed by parse and the graph.
@@ -364,12 +389,8 @@ final class LotContract {
         && index(b.get("projections"),"typeCode").containsKey(str(p.get("sourceIdentity"),"typeCode")));
     var labels=new HashSet<String>();
     for(var label:p.path("dataAccessLabels"))check(labels.add(str(label,"labelId")));
-    var expected=new HashSet<String>();
-    for(var leaf:b.get("include"))expected.add(str(leaf,"dataAccessLabel"));
-    if(CsvColumnAccess.enabled(b)){
-      if(!b.path("nodes").isEmpty())expected.add(CsvColumnAccess.RESTRICTED);
-      check(expected.equals(labels));
-    }else check(labels.containsAll(expected) && Set.of("OPEN","ANONYMOUS").containsAll(labels));
+    if(CsvColumnAccess.enabled(b))check(expected.equals(labels));
+    else check(labels.containsAll(expected) && Set.of("OPEN","ANONYMOUS").containsAll(labels));
   }
 
   static void report(JsonNode b,JsonNode x){

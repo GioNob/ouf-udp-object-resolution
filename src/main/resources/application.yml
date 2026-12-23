@@ -88,6 +88,7 @@ ouf.udp.publication-recovery:
 ouf.udp.onboarding-workload: ${OUF_UDP_ONBOARDING_WORKLOAD:}
 ouf.udp.authorization-workload: ${OUF_UDP_AUTHORIZATION_WORKLOAD:}
 ouf.udp.ingestion-workload: ${OUF_UDP_INGESTION_WORKLOAD:}
+ouf.udp.links-choice: ${OUF_UDP_LINKS_CHOICE:false}
 ouf.udp.deferred-visibility.enabled: ${OUF_UDP_DEFERRED_VISIBILITY_ENABLED:false}
 ouf.udp.schema-change.enabled: ${OUF_UDP_SCHEMA_CHANGE_ENABLED:false}
 ouf.udp.property-provenance.enabled: ${OUF_UDP_PROPERTY_PROVENANCE_ENABLED:false}
