@@ -94,6 +94,143 @@ final class LotServing {
   }
 
   CsvReceipt csvReceipt(JsonNode selector,ServingAuthorizationContext auth){
+    return scan(selector,auth,null);
+  }
+
+  record Column(String propertyIri){}
+  record Item(UUID id,Map<String,JsonNode> values){}
+  record PublishedPage(String contract,String publicationRef,String visibleHash,int count,
+                       List<Column> columns,List<Item> items,
+                       @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)
+                       String nextCursor){}
+  private static final String CONTRACT="ouf.published-data.v1";
+  private static final int PAGE_BYTES=3*1024*1024;
+  static final String ROW_TOO_LARGE="PUBLISHED_DATA_ROW_TOO_LARGE";
+
+  private static int jsonBytes(Object value){
+    try{return JSON.writeValueAsBytes(value).length;}
+    catch(com.fasterxml.jackson.core.JsonProcessingException failure){throw new IllegalStateException(failure);}
+  }
+
+  PublishedPage published(JsonNode selector,ServingAuthorizationContext auth){
+    auth.require("urban.object.search");
+    if(!"HUMAN".equals(auth.principalType()))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    var page=new PublishedRows(selector,auth);
+    CsvReceipt receipt;
+    try{
+      receipt=scan(selector,auth,page);
+    }catch(ResponseStatusException failure){
+      // Replacement can remove the original selector. Withdrawal alone is never a conflict.
+      if(failure.getStatusCode().value()==404 && page.after!=null && db.sql("""
+          select exists(select from ouf_udp.lot_generation old
+            join ouf_udp.lot_current head on head.partition_id=old.partition_id and head.seq>old.seq
+            join ouf_udp.lot_candidate c on c.id=old.candidate_id
+            join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
+            where old.visible_hash=:hash and head.tenant_id=:tenant and head.source_id=:source
+              and p.bundle_ref=:ref and p.bundle->>'onboardingVersionId'=:practice
+              and p.bundle#>>'{scope,typeCode}'=:type and not p.revoked)
+          """).param("hash",page.previousHash).param("tenant",auth.tenantId()).param("source",str(selector,"sourceId"))
+          .param("ref",str(selector,"publicationRef")).param("practice",str(selector,"practiceRef"))
+          .param("type",str(selector,"canonicalType")).query(Boolean.class).single())throw changed();
+      throw failure;
+    }
+    if(page.previousHash!=null && !page.previousHash.equals(receipt.visibleHash()))throw changed();
+    return page.finish(receipt);
+  }
+
+  private static ResponseStatusException changed(){
+    return new ResponseStatusException(HttpStatus.CONFLICT,"PUBLISHED_DATA_CHANGED");
+  }
+
+  private final class PublishedRows {
+    final SortedSet<String> columns=new TreeSet<>();
+    final List<Item> items=new ArrayList<>();
+    final List<Integer> prefixBytes=new ArrayList<>();
+    final int size;
+    final String binding,tenant;
+    UUID after;
+    String previousHash;
+    boolean more;
+    JsonNode concepts;
+
+    PublishedRows(JsonNode selector,ServingAuthorizationContext auth){
+      tenant=auth.tenantId();
+      size=Math.min(50,selector.path("pageSize").asInt(50));
+      binding=hash(List.of(CONTRACT,tenant,auth.subject(),str(selector,"sourceId"),str(selector,"canonicalType"),
+          str(selector,"publicationRef"),str(selector,"practiceRef")));
+      if(selector.has("cursor")){
+        String token=str(selector,"cursor");
+        try{
+          if(token.length()!=107)throw invalid();
+          var buffer=java.nio.ByteBuffer.wrap(Base64.getUrlDecoder().decode(token));
+          after=new UUID(buffer.getLong(),buffer.getLong());
+          byte[] digest=new byte[32];
+          buffer.get(digest);
+          previousHash="sha256:"+HexFormat.of().formatHex(digest);
+          if(!encode(previousHash,after).equals(token))throw invalid();
+        }catch(IllegalArgumentException malformed){
+          throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
+        }
+      }
+    }
+
+    // A continuation is only a seek position. Its checksum confers no authority.
+    String encode(String visible,UUID id){
+      var hex=HexFormat.of();
+      var buffer=java.nio.ByteBuffer.allocate(80).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits())
+          .put(hex.parseHex(visible.substring(7))).put(hex.parseHex(hash(List.of(binding,visible,id.toString())).substring(7)));
+      return Base64.getUrlEncoder().withoutPadding().encodeToString(buffer.array());
+    }
+
+    void add(UUID id,Map<String,JsonNode> values,String visible){
+      columns.addAll(values.keySet());
+      // PostgreSQL uuid order is unsigned, unlike UUID.compareTo.
+      if(after!=null && id.toString().compareTo(after.toString())<=0)return;
+      if(more || items.size()==size){more=true;return;}
+      values.replaceAll((key,value)->scalar(value,visible));
+      var item=new Item(id,values);
+      int bytes=(items.isEmpty()?0:prefixBytes.getLast()+1)+jsonBytes(item);
+      if(bytes>PAGE_BYTES){more=true;return;}
+      items.add(item);
+      prefixBytes.add(bytes);
+    }
+
+    PublishedPage finish(CsvReceipt receipt){
+      // Only the full scan knows the readable columns and count. The empty array
+      // already includes both brackets, so add just the items and their commas.
+      var headers=columns.stream().map(Column::new).toList();
+      while(!items.isEmpty()){
+        String next=more?encode(receipt.visibleHash(),items.getLast().id()):null;
+        var envelope=new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),
+            receipt.count(),headers,List.of(),next);
+        if(jsonBytes(envelope)+prefixBytes.getLast()<=PAGE_BYTES)
+          return new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),
+              receipt.count(),headers,items,next);
+        items.removeLast();
+        prefixBytes.removeLast();
+        more=true;
+      }
+      if(more)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,ROW_TOO_LARGE);
+      return new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),receipt.count(),headers,items,null);
+    }
+
+    JsonNode scalar(JsonNode value,String visible){
+      if(value.has("localConcept")){
+        if(concepts==null)concepts=stored(db.sql("""
+            select (document->'nativeLists')::text from ouf_udp.lot_current
+            where tenant_id=:tenant and visible_hash=:hash
+            """).param("tenant",tenant).param("hash",visible).query(String.class).optional().orElseThrow(LotServing::invisible));
+        value=concepts.path(value.get("localConcept").asText()).path("notation");
+      }
+      if(value.has("geoJson"))value=value.path("geoJson").path("coordinates");
+      if(value.isArray()){
+        for(var element:value)if(!element.isValueNode())throw invisible();
+      }else if(!value.isValueNode())throw invisible();
+      return value;
+    }
+  }
+
+  private CsvReceipt scan(JsonNode selector,ServingAuthorizationContext auth,PublishedRows page){
     String capability="urban.object.search";
     auth.require(capability);
     if(!"HUMAN".equals(auth.principalType()))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
@@ -111,8 +248,19 @@ final class LotServing {
     int count=0;
     for(var row:rows){
       var body=stored((String)row.get("lot_body"));
+      var values=page==null?null:new LinkedHashMap<String,JsonNode>();
       if(body.has("columnAccess")){
-        if(anyReadable(row,body,auth,capability))count++;
+        if(page==null){
+          if(anyReadable(row,body,auth,capability))count++;
+        }else{
+          body.path("properties").fields().forEachRemaining(entry->{
+            if(readable(row,body,auth,capability,entry.getKey()))values.put(entry.getKey(),entry.getValue());
+          });
+          if(!values.isEmpty()){
+            page.add((UUID)row.get("urban_object_id"),values,pinned.visibleHash());
+            count++;
+          }
+        }
         continue;
       }
       var labels=body.path("labels");
@@ -127,11 +275,19 @@ final class LotServing {
         if(!allowed(row,labels,auth,capability,"object",id,scope))continue;
         if(entry.getValue().has("geoJson") && !allowed(row,labels,auth,"urban.geometry.read","object",id,scope))continue;
         readable=true;
-        break;
+        if(page==null)break;
+        values.put(entry.getKey(),entry.getValue());
       }
-      if(readable && allowed(row,labels,auth,capability,"object",id,type))count++;
+      if(readable && allowed(row,labels,auth,capability,"object",id,type)){
+        if(page!=null)page.add((UUID)id,values,pinned.visibleHash());
+        count++;
+      }
     }
-    if(count==0 || !pinned.equals(generation(selector,auth.tenantId())))throw invisible();
+    if(count==0)throw invisible();
+    if(!pinned.equals(generation(selector,auth.tenantId()))){
+      if(page!=null)throw changed();
+      throw invisible();
+    }
     return new CsvReceipt(str(selector,"publicationRef"),pinned.lotId(),pinned.sequence(),pinned.visibleHash(),count,"VISIBLE");
   }
 
@@ -172,18 +328,28 @@ final class LotServing {
                                   String capability,String property){
     var access=body.path("columnAccess");
     var pending=new ArrayDeque<String>();
-    pending.add(property);
+    boolean scoped=access.has("byNode");
+    String start=property;
+    if(scoped){
+      String node=access.path("nodesByType").path(body.path("typeCode").asText()).textValue();
+      if(node==null)return false;
+      start=access.path("byNode").path(node).path(property).textValue();
+      if(start==null || !property.equals(access.path("properties").path(start).textValue()))return false;
+    }
+    pending.add(start);
     var seen=new HashSet<String>();
     while(!pending.isEmpty()){
-      String iri=pending.remove();
-      if(!seen.add(iri))continue;
-      var deps=access.path("inputs").path(iri);
+      String field=pending.remove();
+      if(!seen.add(field))continue;
+      String iri=scoped?access.path("properties").path(field).textValue():field;
+      if(iri==null)return false;
+      var deps=access.path("inputs").path(field);
       String label=access.path("labels").path(iri).asText("");
       if(!deps.isArray() || !Set.of("OPEN","RESTRICTED").contains(label))return false;
       Object id=row.get("urban_object_id");
       String type=row.get("canonical_type").toString(),revision=row.get("current_revision_id").toString();
-      if(!property.equals(iri)){
-        var ref=body.path("inputRefs").path(iri);
+      if(!start.equals(field)){
+        var ref=body.path("inputRefs").path(field);
         type=ref.path("canonicalType").textValue();
         revision=ref.path("revisionId").textValue();
         String object=ref.path("objectId").textValue();

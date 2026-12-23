@@ -10,6 +10,11 @@ final class CsvOwnerFailures {
   // Spring searches local handlers (including nested causes) before advice.
   // Resolve the database exception before a nested validation or authorization error.
   interface DatabaseHandler {
+    @ExceptionHandler(CsvColumnAccess.Conflict.class)
+    default ResponseEntity<?> propertyConflict(CsvColumnAccess.Conflict failure){
+      return ResponseEntity.unprocessableEntity().body(java.util.Map.of("code",failure.getMessage(),"reason",failure.reason));
+    }
+
     @ExceptionHandler({org.springframework.dao.DataAccessException.class,
         org.springframework.transaction.TransactionException.class,java.sql.SQLException.class})
     default ResponseEntity<Void> databaseFailure(Exception failure){

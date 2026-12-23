@@ -138,6 +138,11 @@ class ObjectSearchReceiptFilterTest {
         .put("state","VISIBLE").put("visibleHash",visible);
     expected.set("publicationRef",selector.get("publicationRef"));
     assertThat(json.readTree(response.getContentAsByteArray())).isEqualTo(expected);
+    // Frozen wire format of the aggregate route with the THS controller absent.
+    var original=json.createObjectNode();
+    original.set("publicationRef",selector.get("publicationRef"));
+    original.put("lotId",lot).put("sequenceNo",2).put("visibleHash",visible).put("count",1).put("state","VISIBLE");
+    assertThat(response.getContentAsByteArray()).isEqualTo(json.writeValueAsBytes(original));
     verify(mapped,times(2)).list();
     // A concurrent promotion between the two SELECTs invalidates the first receipt.
     String next=UUID.randomUUID().toString(),nextHash=LotContract.hash("successor");

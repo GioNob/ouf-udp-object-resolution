@@ -36,6 +36,7 @@ final class LotGraph {
   private final Map<String,String> dependencies=new TreeMap<>();
   private final Set<String> missingLists=new HashSet<>();
   private final boolean csv;
+  private final boolean scopedInputs;
   private final CsvLocalKey.Index local;
   private final Map<String,JsonNode> csvReviews;
   private final Map<String,NativeReview> nativeReviews=new HashMap<>();
@@ -91,6 +92,7 @@ final class LotGraph {
     this.event=event;
     projections=index(bundle.get("projections"),"typeCode");
     fields=index(bundle.get("include"),"field");
+    scopedInputs=csv && CsvColumnAccess.enabled(bundle) && CsvColumnAccess.repeated(bundle);
     maps=index(bundle.get("valueMaps"),"valueMapRef");
     nodes=index(bundle.get("nodes"),"id");
     for(var p:projections.values())projectionTypes.put(str(p,"node")+":"+p.get("step"),str(p,"typeCode"));
@@ -609,7 +611,7 @@ final class LotGraph {
       if(source==null)continue;
       var object=(ObjectNode)objects.get(source.urban().toString());
       if(!object.has("revisionId"))object.put("revisionId",UUID.randomUUID().toString());
-      refs.putObject(str(target,"propertyIri")).put("objectId",source.urban().toString())
+      refs.putObject(scopedInputs?name:str(target,"propertyIri")).put("objectId",source.urban().toString())
           .put("canonicalType",str(object,"classIri")).put("revisionId",str(object,"revisionId"));
     }
     for(var c:row.values()){

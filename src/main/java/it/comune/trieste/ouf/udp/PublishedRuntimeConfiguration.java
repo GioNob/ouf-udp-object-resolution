@@ -153,7 +153,13 @@ public class PublishedRuntimeConfiguration {
     if(!(bundle.get("dataAccessPolicies") instanceof List<?> policies)||policies.isEmpty())throw invalid();
     for(Object p:policies){if(!(p instanceof Map<?,?> policy)||!Set.of("PROPERTY","RELATIONSHIP").contains(policy.get("scope")))throw invalid();labels.put(String.valueOf(policy.get("scope"))+":"+policy.get("target"),String.valueOf(policy.get("label")));}
     if(!(semantic.get("propertyMappings") instanceof List<?> mappings)||(mappings.isEmpty()&&compositions.isEmpty()))throw invalid();
-    var targets=new HashSet<String>();for(Object m:mappings){if(!(m instanceof Map<?,?> mapping))throw invalid();if(!targets.add(String.valueOf(mapping.get("targetPropertyIri"))))throw invalid();}
+    boolean shared=mappingBundle!=null && CsvColumnAccess.enabled(mappingBundle) && CsvColumnAccess.repeated(mappingBundle);
+    if(shared && !local)CsvColumnAccess.verifyPublication(mappingBundle,json.valueToTree(bundle));
+    var targets=new HashSet<String>();
+    for(Object m:mappings){
+      if(!(m instanceof Map<?,?> mapping))throw invalid();
+      if(!targets.add(String.valueOf(mapping.get("targetPropertyIri"))) && !shared)throw invalid();
+    }
     for(var entry:compositions.entrySet())if(!targets.add(entry.getKey()) ||
         !text(entry.getValue(),"dataAccessLabel").equals(labels.get("PROPERTY:"+entry.getKey())))throw invalid();
     for(var property:materialization.properties())if(!targets.remove(property.propertyIri())||!property.sourceField().equals(property.propertyIri())||!property.accessLabel().equals(labels.get("PROPERTY:"+property.propertyIri())))throw invalid();
@@ -330,10 +336,13 @@ public class PublishedRuntimeConfiguration {
     if(controlled){
       JsonNode nativeBundle=json.valueToTree(historical);
       LotCompatibility.negotiated(nativeBundle,true);
+      // Shared CSV mappings have already passed verifyPublication, including source order.
+      boolean shared=CsvColumnAccess.enabled(pinned) && CsvColumnAccess.repeated(pinned);
       for(var leaf:pinned.get("include"))if(CodelistValueVerifier.controlled(leaf)){
         int matches=0;
         for(var property:nativeBundle.at("/semanticMapping/propertyMappings")){
           if(!leaf.at("/target/propertyIri").equals(property.get("targetPropertyIri")))continue;
+          if(shared && !leaf.get("field").equals(property.get("sourceField")))continue;
           if(!leaf.get("field").equals(property.get("sourceField")) || !leaf.get("reader").equals(property.get("transform"))
               || !leaf.get("valueMapRef").equals(property.get("valueMapRef")))throw invalid();
           matches++;
@@ -464,7 +473,7 @@ public class PublishedRuntimeConfiguration {
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
     GatewayReadPacing.beforeSend();
     var pending=http.sendAsync(request,info->codes!=null && (info.statusCode()==200 || info.statusCode()==202)
-        ? new LimitedResponse(codes.limit(true)) : csv || info.statusCode()==200
+        ? new LimitedResponse(codes.limit(true)) : info.statusCode()==200 || (csv && info.statusCode()/100!=5)
         ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
     HttpResponse<byte[]> response;

@@ -159,7 +159,13 @@ public class RuntimeIntakeAuthorization {
   }
   public void admit(HttpServletRequest request,String capability){
     try{var owner=OwnerAuthorization.bind(request);ownerIdentity(request,capability,owner.principal());if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE||!owner.candidates().contains(capability))throw new SecurityException();}
-    catch(SecurityException failure){throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");}
+    catch(SecurityException failure){throw authorizationFailure(request,failure);}
+  }
+
+  private ResponseStatusException authorizationFailure(HttpServletRequest request,SecurityException failure){
+    if(("NO_POLICY_BUNDLE".equals(failure.getMessage()) || "STALE_POLICY_BUNDLE".equals(failure.getMessage()))
+        && ownerBound(request))throw PublicationAccessFailure.network();
+    return denied();
   }
   static void beforeCommit(Runnable check){
     org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
@@ -175,6 +181,7 @@ public class RuntimeIntakeAuthorization {
     // ServletAuthorization intentionally pins a request snapshot. Fail closed on policy drift,
     // allowing a refresh of the very same immutable version.
     var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+    if(engine==null)throw PublicationAccessFailure.network();
     var active=engine.currentSnapshot().bundle();
     if(!owner.decisionRef().equals(active.bundleId()+":"+active.version()) || !bearer.validAt(java.time.Instant.now()))
       throw denied();
@@ -225,6 +232,6 @@ public class RuntimeIntakeAuthorization {
       if(rule)requireExecutionRule(request,client,capability);
       if(bound)currentIdentity(request,owner);
       return tenant;
-    }catch(SecurityException failure){throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");}
+    }catch(SecurityException failure){throw authorizationFailure(request,failure);}
   }
 }

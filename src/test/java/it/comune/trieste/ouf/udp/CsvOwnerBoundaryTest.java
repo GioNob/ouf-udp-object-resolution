@@ -50,6 +50,17 @@ class CsvOwnerBoundaryTest {
 
   @AfterEach void clear(){SecurityContextHolder.clearContext();}
 
+  @Test void missingPolicyPausesOnlyAuthenticatedOwnerUntilFreshProof() throws Exception {
+    var request=ownerRequest();
+    var context=request.getServletContext();
+    var runtime=context.getAttribute(ServletAuthorization.RUNTIME);
+    context.removeAttribute(ServletAuthorization.RUNTIME);
+    assertThatThrownBy(()->auth.admit(request,"datalake.write")).isInstanceOf(PublicationAccessFailure.class);
+    assertThatThrownBy(()->auth.require(request,"datalake.write","roads",null)).isInstanceOf(PublicationAccessFailure.class);
+    context.setAttribute(ServletAuthorization.RUNTIME,runtime);
+    auth.admit(request,"datalake.write");
+  }
+
   private void bearer(MockHttpServletRequest request,Instant expires){
     var jwt=Jwt.withTokenValue("fixture").header("alg","RS256").expiresAt(expires).build();
     SecurityContextHolder.getContext().setAuthentication(new UdpIamSecurityConfiguration.TrustedJwtToken(

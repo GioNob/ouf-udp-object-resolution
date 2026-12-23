@@ -23,6 +23,138 @@ class CsvColumnAccessTest {
     csv=new CsvLotFixture(runtime,"partition",false,Set.of("titolo"));
   }
 
+  @Test void approvedClassificationBytes() throws Exception {
+    String mixed="""
+        {"labels":{"urn:fixture:prisma:sigla":"RESTRICTED","urn:fixture:prisma:titolo":"OPEN"},"inputs":{"urn:fixture:prisma:sigla":[],"urn:fixture:prisma:titolo":[]},"geometries":{},"relations":{}}""";
+    String local="""
+        {"labels":{"urn:fixture:prisma:titolo":"RESTRICTED"},"inputs":{"urn:fixture:prisma:titolo":[]},"geometries":{},"relations":{}}""";
+    assertThat(JSON.writeValueAsBytes(CsvColumnAccess.classification(csv.mapping))).isEqualTo(mixed.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    for(int n:List.of(1,2)){
+      var b=CsvLocalKeyTest.vector(n).at("/revision1/mapping");
+      assertThat(JSON.writeValueAsBytes(CsvColumnAccess.classification(b))).isEqualTo(local.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+  }
+
+  @Test void localKeyKeepsBothSourceMappingsAndOneRule() throws Exception {
+    var v=CsvLocalKeyTest.vector(1);
+    var b=(ObjectNode)v.at("/revision1/mapping");
+    var pub=(ObjectNode)v.at("/revision1/configuration");
+    ObjectNode extra=b.at("/include/1").deepCopy();
+    ((ObjectNode)extra.get("target")).put("node","hall");
+    b.withArray("include").add(extra.put("field","hallTitle"));
+    var mappings=pub.withArray("/semanticMapping/propertyMappings");
+    mappings.add(((ObjectNode)mappings.get(0)).deepCopy().put("sourceField","hallTitle"));
+    ((ObjectNode)pub.at("/extractionProfile/projection")).withArray(str(b.get("scope"),"typeCode")).add("hallTitle");
+    CsvLocalKey.publication(b,pub);
+    var group=b.at("/groups/0");
+    assertThat(CsvLocalKey.digest(b.get("scope"),group,CsvLocalKey.tuple(v.at("/rawRows/0"),group)))
+        .isEqualTo(v.at("/expected/local/0").textValue());
+    mappings.remove(1);
+    assertThatThrownBy(()->CsvLocalKey.publication(b,pub)).hasMessage("CSV_PROPERTY_MATERIALIZATION_CONFLICT");
+  }
+
+  @Test void publishedProfileBindsEveryColumnToItsOwnMapping() throws Exception {
+    var revision=CsvLocalKeyTest.vector(3).get("revision1");
+    var b=(ObjectNode)revision.get("mapping");
+    var pub=(ObjectNode)revision.get("configuration");
+    ObjectNode extra=b.at("/include/1").deepCopy();
+    ((ObjectNode)extra.get("target")).put("node","venue");
+    b.withArray("include").add(extra.put("field","venueName"));
+    var mappings=pub.withArray("/semanticMapping/propertyMappings");
+    mappings.add(((ObjectNode)mappings.get(1)).deepCopy().put("sourceField","venueName"));
+    var scope=(ObjectNode)b.get("scope");
+    ((ObjectNode)pub.at("/extractionProfile/projection")).withArray(str(scope,"typeCode")).add("venueName");
+    pub.put("checksum",unsigned(pub,"checksum"));
+    scope.put("bundleRef",str(pub,"bundleId")+":"+str(pub,"bundleVersion")+":"+str(pub,"checksum"));
+    b.put("bundleHash",unsigned(b,"bundleHash"));
+    var resolver=CsvLocalKeyTest.resolver(pub,str(scope,"tenant"));
+    var profile=resolver.lotCandidate(b,pub);
+    assertThat(profile.materialization().properties()).hasSize(2);
+    LotCompatibility.nativePins(b,profile);
+    var rules=pub.withArray("/extractionProfile/runtime/udp/materialization/properties");
+    var duplicate=((ObjectNode)rules.get(1)).deepCopy();
+    rules.add(duplicate);
+    duplicate.put("accessLabel","OPEN");
+    assertThatThrownBy(()->CsvColumnAccess.verifyPublication(b,pub)).hasMessage("CSV_PROPERTY_ACCESS_CONFLICT");
+    duplicate.put("datatype",CanonicalValueType.XSD+"integer");
+    assertThatThrownBy(()->CsvColumnAccess.verifyPublication(b,pub)).hasMessage("CSV_PROPERTY_DATATYPE_CONFLICT");
+  }
+
+  @Test void sharedConceptChecksEachSourceAndKeepsOneSkosRule() throws Exception {
+    var candidate=CodelistExchangeTest.vectors().at("/CHECK_U/request/body");
+    var b=(ObjectNode)candidate.get("mapping");
+    var pub=(ObjectNode)candidate.get("publication");
+    for(var leaf:b.get("include"))((ObjectNode)leaf).put("policyRef","urn:ouf:csv:access:v1")
+        .put("accessReason","Apertura esplicita in THS.");
+    ObjectNode extra=b.at("/include/1").deepCopy();
+    extra.put("field","venueTitle");
+    ((ObjectNode)extra.get("target")).put("node","venue");
+    var rule=(ObjectNode)extra.at("/codelist/rule");
+    rule.put("field","venueTitle").put("node","venue");
+    ((ObjectNode)extra.get("codelist")).put("ruleHash",hash(rule));
+    b.withArray("include").add(extra);
+    var mappings=pub.withArray("/semanticMapping/propertyMappings");
+    ObjectNode source=mappings.get(1).deepCopy();
+    mappings.add(source.put("sourceField","venueTitle"));
+    CsvColumnAccess.verifyPublication(b,pub);
+    var resolver=CsvLocalKeyTest.resolver(pub,str(b.get("scope"),"tenant"));
+    resolver.lotContract=runtime.contract;
+    runtime.contract.codes=new CodelistIndexCache("",true);
+    Runnable pins=()->org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+        resolver,"verifyLotPins",b,LotIntake.map(pub));
+    pins.run();
+    source.put("valueMapRef","urn:wrong");
+    assertThatThrownBy(pins::run).isInstanceOf(IllegalArgumentException.class);
+    rule.put("unmatchedPolicy","REJECT");
+    assertThatThrownBy(()->CsvColumnAccess.classification(b)).hasMessage("CSV_PROPERTY_MATERIALIZATION_CONFLICT");
+  }
+
+  @Test void repeatedPropertyConflictsAreDistinct(){
+    var other=csv.mapping.at("/include/1").deepCopy();
+    var leaf=(ObjectNode)other;
+    leaf.put("field","artist");
+    ((ObjectNode)leaf.get("target")).put("node","artist");
+    csv.mapping.withArray("include").add(leaf);
+    String reader=str(leaf,"reader");
+    leaf.put("reader","INTEGER_V1");
+    assertThatThrownBy(()->CsvColumnAccess.classification(csv.mapping)).hasMessage("CSV_PROPERTY_DATATYPE_CONFLICT");
+    leaf.put("reader",reader.equals("IDENTITY")?"TEXT_NFC_TRIM_V1":"IDENTITY");
+    assertThatThrownBy(()->CsvColumnAccess.classification(csv.mapping)).hasMessage("CSV_PROPERTY_MATERIALIZATION_CONFLICT");
+    leaf.put("reader",reader).put("dataAccessLabel","RESTRICTED").put("accessReason","Riservata per difetto.");
+    assertThatThrownBy(()->CsvColumnAccess.classification(csv.mapping)).hasMessage("CSV_PROPERTY_ACCESS_CONFLICT");
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"exhibit,artist,urn:art:caption","route,station,urn:rail:designation"})
+  void scopedGrantCannotReadOtherObject(String parent,String child,String iri) throws Exception {
+    csv=new CsvLotFixture(runtime,"partition",false,Set.of());
+    var root=(ObjectNode)csv.mapping.at("/include/1");
+    root.put("field",parent);
+    ((ObjectNode)root.get("target")).put("propertyIri",iri);
+    var second=root.deepCopy().put("field",child);
+    ((ObjectNode)second.get("target")).put("node",child);
+    csv.mapping.withArray("include").add(second);
+    csv.mapping.withArray("nodes").addObject().put("id",child).putArray("path");
+    csv.mapping.withArray("projections").addObject().put("node",child).put("typeCode","B").put("step",0);
+    var access=CsvColumnAccess.classification(csv.mapping);
+    assertThat(access.get("labels").size()).isEqualTo(2);
+    var body=JSON.createObjectNode().put("typeCode",csv.type).put("lineageId","l").put("handoffId","h");
+    body.set("columnAccess",access);
+    body.putObject("properties").put(iri,"first");
+    body.putObject("datatypes").put(iri,"string");
+    var a=row(body);
+    body.put("typeCode","B").withObject("/properties").put(iri,"secret");
+    var b=row(body);
+    var auth=mock(ServingAuthorizationContext.class);
+    when(auth.principalType()).thenReturn("HUMAN");
+    when(auth.tenantId()).thenReturn("tenant");
+    when(auth.permits(anyString(),eq("object"),eq(a.get("urban_object_id")),eq("RESTRICTED"),anyMap())).thenReturn(true);
+    var serving=new LotServing(database());
+    assertThat(serving.project(a,"urban.object.read",auth).get("properties")).isEqualTo(Map.of(iri,"first"));
+    assertThat(serving.project(b,"urban.object.read",auth)).isNull();
+    assertThatThrownBy(()->serving.lineage(b,null,auth)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+  }
+
   static void swap(JsonNode publication){
     var policies=publication.get("dataAccessPolicies");
     var before=CsvColumnAccess.handoffLabels(policies);
@@ -202,15 +334,23 @@ class CsvColumnAccessTest {
         "canonical_type","module","urban_object_id",UUID.randomUUID(),"current_revision_id",UUID.randomUUID(),"revision",1));
   }
 
-  @Test void denyOnRootRevisionAlsoHidesChildJoin() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void denyOnRootRevisionAlsoHidesChildJoin(boolean shared) throws Exception {
     csv=new CsvLotFixture(runtime,"partition",false,Set.of());
     prepare();
     var title=(ObjectNode)csv.mapping.at("/include/1");
     ((ObjectNode)title.get("target")).put("node","child");
     title.withArray("dependsOn").add("sigla");
+    if(shared){
+      ObjectNode second=csv.mapping.at("/include/0").deepCopy();
+      ((ObjectNode)second.get("target")).put("node","child").put("role","PROPERTY");
+      csv.mapping.withArray("include").add(second.put("field","other"));
+      title.withArray("dependsOn").add("other");
+    }
     var join=title.putObject("constructor").put("constructorId","TEXT_JOIN_V1");
     join.putObject("params").put("separator"," ");
-    for(String field:List.of("sigla","titolo"))
+    for(String field:shared?List.of("sigla","titolo","other"):List.of("sigla","titolo"))
       join.withArray("inputs").addObject().put("role","part").put("fieldName",field).put("reader","IDENTITY");
     csv.mapping.withArray("nodes").addObject().put("id","child").put("parent","record").putArray("path")
         .addObject().put("propertyIri","urn:child").put("direction","FORWARD").putArray("key");
@@ -223,7 +363,11 @@ class CsvColumnAccessTest {
       ((ObjectNode)child.get("sourceIdentity")).put("typeCode","CHILD");
       ((ObjectNode)child.get("lotOccurrence")).put("node","child").put("step",1);
       var values=(ObjectNode)root.get("canonicalPayload");
-      child.putObject("canonicalPayload").put(TITLE,str(values,CODE)+" "+values.remove(TITLE).asText());
+      var props=child.putObject("canonicalPayload").put(TITLE,str(values,CODE)+" "+values.remove(TITLE).asText()+(shared?" B":""));
+      if(shared){
+        ((ObjectNode)csv.rows.get(i)).put("other","B");
+        props.put(CODE,"B");
+      }
       items.add(new LotGraph.Contribution(UUID.randomUUID(),root,csv.rows.get(i)));
       items.add(new LotGraph.Contribution(UUID.randomUUID(),child,csv.rows.get(i)));
     }
@@ -236,7 +380,7 @@ class CsvColumnAccessTest {
       var row=row(body);
       row.put("urban_object_id",item.urban());
       row.put("canonical_type",str(body,"classIri"));
-      if(item.type().equals(csv.type))row.put("current_revision_id",UUID.fromString(str(body,"revisionId")));
+      if(body.has("revisionId"))row.put("current_revision_id",UUID.fromString(str(body,"revisionId")));
       rows.add(row);
     }
     var root=rows.getFirst();
@@ -259,16 +403,19 @@ class CsvColumnAccessTest {
       when(owner.decide(eq(cap),any())).thenAnswer(call->AuthorizationPolicy.evaluate(bundle,principal,call.getArgument(1),cap,"QUERY",now));
       var auth=new ServingAuthorizationContext("HUMAN","reader","tenant",Set.of(cap),Set.of(),"d","r",owner);
       if(constraint==allow){
-        assertThat(serving.project(child,cap,auth).get("properties")).isEqualTo(Map.of(TITLE,"M01 Luce"));
+        assertThat(serving.project(child,cap,auth).get("properties")).isEqualTo(
+            shared?Map.of(TITLE,"M01 Luce B",CODE,"B"):Map.of(TITLE,"M01 Luce"));
         var unproven=new HashMap<>(child);
         var stored=(ObjectNode)read(child.get("lot_body").toString());
         stored.remove("inputRefs");
         unproven.put("lot_body",stored.toString());
-        assertThat(serving.project(unproven,cap,auth)).isNull();
+        if(shared)assertThat(serving.project(unproven,cap,auth).get("properties")).isEqualTo(Map.of(CODE,"B"));
+        else assertThat(serving.project(unproven,cap,auth)).isNull();
       }else{
         assertThat(serving.project(root,cap,auth)).isNull();
         assertThat(serving.project(rows.get(3),cap,auth)).isNotNull();
-        assertThat(serving.project(child,cap,auth)).isNull();
+        if(shared)assertThat(serving.project(child,cap,auth).get("properties")).isEqualTo(Map.of(CODE,"B"));
+        else assertThat(serving.project(child,cap,auth)).isNull();
       }
     }
   }

@@ -54,6 +54,13 @@ class CsvOwnerTransportTest {
     limit.put("sourceId","s".repeat(2+padding));
     assertThatThrownBy(()->gateway.ownerRead("lot-runs",limit)).isInstanceOf(PublicationAccessFailure.class);
     verify(http,times(3)).sendAsync(any(),any());
+    for(int status=500;status<600;status++){
+      when(reply.statusCode()).thenReturn(status);
+      assertThatThrownBy(()->gateway.ownerRead("lot-runs",query)).as("HTTP %s",status)
+          .isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isTrue());
+    }
+    when(reply.statusCode()).thenReturn(200);
+    assertThat(gateway.ownerRead("lot-runs",query)).containsExactly(1);
     when(reply.statusCode()).thenReturn(403);
     assertThatThrownBy(()->gateway.ownerRead("lot-runs",query)).isInstanceOfSatisfying(PublicationAccessFailure.class,
         e->assertThat(e.retryable()).isFalse());

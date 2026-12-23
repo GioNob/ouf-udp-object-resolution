@@ -123,26 +123,20 @@ final class CsvLocalKey {
           && "MANAGED".equals(pub.at("/source/acquisitionMode").textValue())
           && b.at("/scope/sourceId").equals(pub.at("/source/sourceId"))
           && pub.at("/sourceObjectIdentityPolicy/sourceFields").equals(JSON.valueToTree(List.of("$managedRowOrdinal"))),PINS);
-      var mappings=pub.at("/semanticMapping/propertyMappings");
-      require(mappings.isArray() && mappings.size()==labels.size() && properties.size()==labels.size(),MATERIALIZED);
-      int i=0;
-      for(var leaf:b.get("include")){
-        if(technical(leaf))continue;
-        var mapping=mappings.get(i++);
-        require(leaf.get("field").equals(mapping.get("sourceField"))
-            && leaf.at("/target/propertyIri").equals(mapping.get("targetPropertyIri"))
-            && leaf.get("reader").equals(mapping.get("transform")),MATERIALIZED);
+      if(!CsvColumnAccess.repeated(b)){
+        require(CsvColumnAccess.sourcesMatch(b,pub) && properties.size()==labels.size(),MATERIALIZED);
+        for(var rule:pub.path("dataAccessPolicies"))
+          if("PROPERTY".equals(rule.path("scope").textValue()))require(labels.has(str(rule,"target")),MATERIALIZED);
+        for(var rule:properties)require(labels.has(str(rule,"propertyIri"))
+            && rule.get("propertyIri").equals(rule.get("sourceField")),MATERIALIZED);
       }
-      for(var rule:pub.path("dataAccessPolicies"))
-        if("PROPERTY".equals(rule.path("scope").textValue()))require(labels.has(str(rule,"target")),MATERIALIZED);
-      for(var rule:properties)require(labels.has(str(rule,"propertyIri"))
-          && rule.get("propertyIri").equals(rule.get("sourceField")),MATERIALIZED);
     }
     var projection=JSON.createObjectNode();
     var ordered=projection.putArray(str(b.get("scope"),"typeCode"));
     for(var leaf:b.get("include"))ordered.add(str(leaf,"field"));
     require(projection.equals(extraction.get("projection")),PINS);
     try{CsvColumnAccess.verifyPublication(b,pub);}
+    catch(CsvColumnAccess.Conflict conflict){throw conflict;}
     catch(IllegalArgumentException invalid){throw new IllegalArgumentException(PINS);}
     if(udp.has("spatial")){
       var geometry=udp.at("/spatial/geometry");

@@ -6,6 +6,9 @@ import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -52,6 +55,10 @@ public class ServingApi {
   private static boolean csvSelector(JsonNode body){
     if(!body.isObject() || body.size()!=5 || !body.path("limit").isIntegralNumber()
         || !body.path("limit").canConvertToInt() || body.path("limit").intValue()!=1)return false;
+    return csvIdentity(body);
+  }
+
+  private static boolean csvIdentity(JsonNode body){
     for(String key:List.of("sourceId","canonicalType","publicationRef","practiceRef"))
       if(!reference(body.path(key)))return false;
     return PUBLICATION_REF.matcher(body.get("publicationRef").textValue()).matches()
@@ -60,6 +67,56 @@ public class ServingApi {
 
   private static boolean reference(JsonNode value){
     return value.isTextual()&&value.asText().matches("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}");
+  }
+
+  // Keep the mapping itself absent when disabled, including MVC method negotiation.
+  @RestController
+  @ConditionalOnProperty(name="ouf.udp.published-data.enabled",havingValue="true")
+  static class Published implements CsvOwnerFailures.DatabaseHandler {
+    private final GovernedServingService service;
+    Published(GovernedServingService service){this.service=service;}
+
+    @PostMapping("/api/udp/v1/objects/published")
+    ResponseEntity<?> published(HttpServletRequest request) throws java.io.IOException {
+      JsonNode body;
+      try{
+        if(request.getQueryString()!=null || request.getContentType()==null
+            || !"application/json".equalsIgnoreCase(request.getContentType().split(";",2)[0].trim()))return invalid();
+        byte[] bytes=request.getInputStream().readNBytes(4097);
+        if(bytes.length>4096)return invalid();
+        body=LotContract.decode(bytes);
+        if(!body.isObject() || !csvIdentity(body)
+            || body.size()!=4+(body.has("pageSize")?1:0)+(body.has("cursor")?1:0))return invalid();
+        var size=body.path("pageSize");
+        if(body.has("pageSize") && (!size.isIntegralNumber() || !size.canConvertToInt()
+            || size.intValue()<1 || size.intValue()>100))return invalid();
+        if(body.has("cursor") && (!body.get("cursor").isTextual()
+            || !body.get("cursor").textValue().matches("[A-Za-z0-9_-]{107}")))return invalid();
+      }catch(IllegalArgumentException malformed){return invalid();}
+      try{
+        var auth=context(request);
+        if(!"HUMAN".equals(auth.principalType()))return forbidden();
+        auth.owner().require("urban.object.search",new it.comune.trieste.ouf.authorization.ResourceContext(
+            "capability",null,auth.tenantId(),null,Map.of()));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.published(body,auth));
+      }catch(SecurityException denied){return forbidden();}
+      catch(ResponseStatusException error){
+        return switch(error.getStatusCode().value()){
+          case 400 -> invalid();
+          case 403 -> forbidden();
+          case 404 -> problem(404,"CSV_GENERATION_NOT_VISIBLE");
+          case 409 -> problem(409,"PUBLISHED_DATA_CHANGED");
+          case 422 -> problem(422,LotServing.ROW_TOO_LARGE);
+          default -> throw error;
+        };
+      }
+    }
+
+    private static ResponseEntity<?> invalid(){return problem(400,"UDP_INVALID_SEARCH_REQUEST");}
+    private static ResponseEntity<?> forbidden(){return ResponseEntity.status(403).cacheControl(CacheControl.noStore()).build();}
+    private static ResponseEntity<?> problem(int status,String code){
+      return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).body(Map.of("code",code));
+    }
   }
   @GetMapping("/objects/{id}/relationships") GovernedServingService.Page<Map<String,Object>> relationships(@PathVariable UUID id,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,@RequestParam(defaultValue="OUTBOUND") String direction,HttpServletRequest r){return service.relationships(id,pageSize,cursor,direction,context(r));}
   @GetMapping("/objects/{id}/lineage") List<Map<String,Object>> lineage(@PathVariable UUID id,HttpServletRequest r){return service.lineage(id,null,context(r));}
