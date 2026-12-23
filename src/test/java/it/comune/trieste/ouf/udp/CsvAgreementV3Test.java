@@ -77,7 +77,7 @@ class CsvAgreementV3Test {
     contract.codes=new CodelistIndexCache(directory.toString(),false);
     contract.codes.v3Enabled=true;
     contract.codes.configureV2(false,1000000);
-    contract.pending=new CodelistPendingRepository(null,Base64.getEncoder().encodeToString(new byte[32]),100);
+    contract.pending=new CodelistPendingRepository(null,Base64.getEncoder().encodeToString(new byte[32]));
     return contract;
   }
 

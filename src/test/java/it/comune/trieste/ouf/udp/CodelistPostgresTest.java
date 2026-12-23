@@ -44,7 +44,7 @@ class CodelistPostgresTest extends LotPostgresContext {
       p.putObject("lotOccurrence").put("node","record").put("group","g").put("step",0).put("ordinal",i).putArray("indices");
       items.add(new LotGraph.Contribution(UUID.randomUUID(),p,raw));
     }
-    var repo=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]),5000);
+    var repo=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]));
     repo.promote(b,ref,ref,items);
     repo.promote(b,ref,ref,items);
     var counts=db.sql("""

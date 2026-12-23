@@ -47,7 +47,7 @@ final class CodelistRecoveryOutbox {
       LotContract contract,CanonicalMaterializer materializer,String path){
     this.db=db;this.tx=tx;this.owner=owner;this.contract=contract;this.path=path;
     this.store=new CodelistRecoveryStore(db);
-    this.application=new CodelistRecoveryApplication(db,materializer);
+    this.application=new CodelistRecoveryApplication(db,materializer,contract);
     check(CodelistExchange.RECHECK.path().equals(path));
   }
 

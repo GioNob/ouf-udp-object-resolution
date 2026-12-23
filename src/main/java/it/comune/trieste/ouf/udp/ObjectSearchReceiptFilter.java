@@ -30,13 +30,17 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
   static final String HEADER = "X-OUF-UDP-Search-Receipt";
   static final String ACQUISITION_PATH = "/api/udp/v1/operations/acquisition";
   static final String ACQUISITION_HEADER = "X-OUF-UDP-Acquisition-Receipt";
+  static final String DOUBTS_PATH = "/api/udp/v1/operations/codelist-doubts";
+  static final String DOUBTS_HEADER = "X-OUF-UDP-Codelist-Doubts-Receipt";
   private static final String VERIFIED_RECEIPT = ObjectSearchReceiptFilter.class.getName() + ".verifiedReceipt";
 
   private enum Route {
     SEARCH(PATH, "urban.object.search"),
     RELATED(RELATED_PATH, "urban.object.related_search"),
     ACQUISITION(ACQUISITION_PATH, "urban.acquisition.read", ACQUISITION_HEADER,
-        "udp-acquisition-owner", "ouf-udp-acquisition-owner-v1.", AcquisitionEvidenceService.CAPABILITIES);
+        "udp-acquisition-owner", "ouf-udp-acquisition-owner-v1.", AcquisitionEvidenceService.CAPABILITIES),
+    DOUBTS(DOUBTS_PATH, CodelistDoubts.COUNT, DOUBTS_HEADER,
+        "udp-codelist-doubts-owner", "ouf-udp-codelist-doubts-owner-v1.", Set.of(CodelistDoubts.COUNT));
 
     final String path, capability, header, purpose, domain;
     final Set<String> requiredScopes;
@@ -93,8 +97,9 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
       return;
     }
     if(!"POST".equals(req.getMethod())){res.sendError(405);return;}
-    boolean acquisition = route == Route.ACQUISITION;
-    if(acquisition&&(req.getQueryString()!=null||req.getContentType()==null||!req.getContentType().split(";",2)[0].trim().equalsIgnoreCase("application/json"))){res.sendError(400);return;}
+    // Both decide each source and column in their service, so admission asks only that the permission exists.
+    boolean strict = route == Route.ACQUISITION || route == Route.DOUBTS;
+    if(strict&&(req.getQueryString()!=null||req.getContentType()==null||!req.getContentType().split(";",2)[0].trim().equalsIgnoreCase("application/json"))){res.sendError(400);return;}
     String tenant=env.getProperty("ouf.udp.search.tenant-id","");
     String issuer=env.getProperty("ouf.udp.search.issuer","");
     String audience=env.getProperty("ouf.udp.search.audience","");
@@ -113,13 +118,13 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
     try{
       String signed=req.getHeader(route.header);
       if(signed==null||signed.length()>16384)throw new SecurityException();
-      if(acquisition){var headers=req.getHeaders(route.header);if(headers==null||!headers.hasMoreElements())throw new SecurityException();headers.nextElement();if(headers.hasMoreElements()||req.getHeader("Authorization")!=null)throw new SecurityException();}
+      if(strict){var headers=req.getHeaders(route.header);if(headers==null||!headers.hasMoreElements())throw new SecurityException();headers.nextElement();if(headers.hasMoreElements()||req.getHeader("Authorization")!=null)throw new SecurityException();}
       String[] parts=signed.split("\\.",-1);
       if(parts.length!=2||!parts[0].matches("[A-Za-z0-9_-]+")||!parts[1].matches("[A-Za-z0-9_-]+"))throw new SecurityException();
       Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(key,"HmacSHA256"));
       if(!MessageDigest.isEqual(mac.doFinal((route.domain+parts[0]).getBytes(StandardCharsets.US_ASCII)),Base64.getUrlDecoder().decode(parts[1])))throw new SecurityException();
       JsonNode receipt=json.readTree(Base64.getUrlDecoder().decode(parts[0]));
-      if(acquisition){
+      if(strict){
         var known=Set.of("v","purpose","method","path","bodyHash","capability","iat","exp","issuer","audience","workload","subject","tenant","client","acr","roles","scope","requestHash","correlationId");
         for(var names=receipt.fieldNames();names.hasNext();)if(!known.contains(names.next()))throw new SecurityException();
         var encoder=Base64.getUrlEncoder().withoutPadding();for(String part:parts)if(!encoder.encodeToString(Base64.getUrlDecoder().decode(part)).equals(part))throw new SecurityException();
@@ -149,7 +154,7 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
       wrapped.setAttribute("ouf.correlationId",correlation);
       // Per-object and property decisions run in the route's service after admission.
       var owner = OwnerAuthorization.bind(wrapped);
-      if (acquisition) {
+      if (strict) {
         if (!owner.candidates().containsAll(route.requiredScopes)) throw new SecurityException();
       } else {
         owner.require(route.capability, new ResourceContext("capability", null, tenant, null, Map.of()));

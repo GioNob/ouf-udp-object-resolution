@@ -64,7 +64,7 @@ class CodelistExchangePostgresTest extends LotPostgresContext {
     when(auth.require(any(),eq(CHECK_U.scope()),eq(source),isNull())).thenReturn(str(b.get("scope"),"tenant"));
     var contract=new LotContract(new FrozenContractValidator(JSON));
     contract.codes=new CodelistIndexCache(directory.toString(),true);
-    contract.pending=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]),100);
+    contract.pending=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]));
     var client=mock(PublishedRuntimeConfiguration.class);
     var rules=new ArrayList<UdpPorts.PropertyRule>();
     for(var leaf:b.get("include")){

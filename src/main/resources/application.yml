@@ -23,6 +23,7 @@ spring.lifecycle.timeout-per-shutdown-phase: ${OUF_UDP_SHUTDOWN_TIMEOUT:45s}
 ouf.udp.codelist-gateway-url: ${OUF_UDP_CODELIST_GATEWAY_URL:}
 ouf.udp.codelist-v2-enabled: ${OUF_UDP_CODELIST_V2_ENABLED:false}
 ouf.udp.codelist-v3-enabled: ${OUF_UDP_CODELIST_V3_ENABLED:false}
+ouf.udp.codelist-doubts.enabled: ${OUF_UDP_CODELIST_DOUBTS_ENABLED:false}
 ouf.udp.codelist-v2-cache-bytes: ${OUF_UDP_CODELIST_V2_CACHE_BYTES:134217728}
 ouf.udp.codelist-v1-enabled: ${OUF_UDP_CODELIST_V1_ENABLED:false}
 ouf.udp.codelist-recovery-enabled: ${OUF_UDP_CODELIST_RECOVERY_ENABLED:false}

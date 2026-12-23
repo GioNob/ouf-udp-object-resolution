@@ -45,8 +45,8 @@ class CodelistRecoveryRuntimeTest {
     assertFalse(stale.get("completion").has("value"));
   }
 
-  @Test void groupingScopeAndAdmission()throws Exception{
-    var repo=new CodelistPendingRepository(null,Base64.getEncoder().encodeToString(new byte[32]),5100);
+  @Test void groupingScope()throws Exception{
+    var repo=new CodelistPendingRepository(null,Base64.getEncoder().encodeToString(new byte[32]));
     var groups=new HashSet<String>();
     var occurrences=new HashSet<String>();
     var capacity=vector("18-").get("capacity");
@@ -57,6 +57,5 @@ class CodelistRecoveryRuntimeTest {
     assertEquals(1,groups.size());
     assertEquals(5000,occurrences.size());
     assertFalse(groups.contains(repo.protect(List.of("b","source","unit","field","property","family","code"))));
-    assertFalse(CodelistPendingRepository.admits(5000,capacity.path("incoming").asInt(),capacity.path("limit").asInt()));
   }
 }

@@ -11,8 +11,9 @@ import it.comune.trieste.ouf.udp.CodelistRecoveryOutbox.Claim;
 final class CodelistRecoveryApplication {
   private final JdbcClient db;
   private final CanonicalMaterializer materializer;
-  CodelistRecoveryApplication(JdbcClient db,CanonicalMaterializer materializer){
-    this.db=db;this.materializer=materializer;
+  private final LotContract contract;
+  CodelistRecoveryApplication(JdbcClient db,CanonicalMaterializer materializer,LotContract contract){
+    this.db=db;this.materializer=materializer;this.contract=contract;
   }
 
   void probe(Claim work){current(work,true);}
@@ -90,16 +91,16 @@ final class CodelistRecoveryApplication {
     boolean doubt=third && "DOUBT".equals(value.path("class").asText());
     boolean missing=CodelistV2.fieldMissing(value);
     boolean pendingV2=!third && CodelistV2.value(value) && !missing && !value.has("iri");
-    if(doubt)db.sql("""
-        insert into ouf_udp.codelist_pending(code_key)
-        select s.code_key from ouf_udp.codelist_property_state s
-        join ouf_udp.codelist_pending_occurrence o on s.id=o.property_id where o.id=:o
-        on conflict do nothing
-        """).param("o",row.get("occurrence_id")).update();
+    // Other entries offered for the same value are another question.
+    String question=doubt?question(work,row.get("occurrence_id"),value):null;
+    if(doubt)db.sql("insert into ouf_udp.codelist_pending(code_key) values(:q) on conflict do nothing")
+        .param("q",question).update();
     check(db.sql("""
         update ouf_udp.codelist_pending_occurrence o set version=version+1,status=:status,
           latest_proof=cast(:proof as jsonb),
-          pending_id=case when :doubt or (:pendingV2 and o.pending_id is null)
+          question_version=case when :doubt then 2 else question_version end,
+          pending_id=case when :doubt then (select p.id from ouf_udp.codelist_pending p where p.code_key=:question)
+            when :pendingV2 and o.pending_id is null
             then (select p.id from ouf_udp.codelist_property_state s
             join ouf_udp.codelist_pending p using(code_key) where s.id=o.property_id)
             when :clearGroup then null
@@ -107,7 +108,7 @@ final class CodelistRecoveryApplication {
           checked_hash=:hash,reason=coalesce(:reason,reason) where id=:o and version=:v and status='OPEN'
         """).param("o",row.get("occurrence_id")).param("v",row.get("version"))
         .param("clearGroup",third || missing).param("pendingV2",pendingV2)
-        .param("doubt",doubt).param("proof",third?value.toString():null,java.sql.Types.VARCHAR)
+        .param("doubt",doubt).param("question",question,java.sql.Types.VARCHAR).param("proof",third?value.toString():null,java.sql.Types.VARCHAR)
         .param("status",Set.of("STILL_UNRESOLVED","STALE_TARGET").contains(result)?"OPEN":result)
         .param("hash",request.at("/target/ruleHash").asText())
         .param("reason",response.at("/value/reason").textValue(),java.sql.Types.VARCHAR).update()==1);
@@ -115,5 +116,15 @@ final class CodelistRecoveryApplication {
         .param("id",work.id()).param("r",response.toString()).update()==1);
     new CodelistRecoveryStore(db).complete(work.ticket(),result);
     return response;
+  }
+
+  private String question(Claim work,Object occurrence,JsonNode proof){
+    var s=db.sql("""
+        select s.tenant_id,s.source_id,s.unit_ref,s.field,s.iri,s.family,s.context::text context
+        from ouf_udp.codelist_property_state s join ouf_udp.codelist_pending_occurrence o on s.id=o.property_id where o.id=:o
+        """).param("o",occurrence).query().singleRow();
+    return contract.pending.question((String)s.get("tenant_id"),(String)s.get("source_id"),(String)s.get("unit_ref"),
+        (String)s.get("field"),(String)s.get("iri"),(String)s.get("family"),work.leaf().at("/codelist/rule"),
+        CodelistV2.originals(read((String)s.get("context")).required("originals")),proof);
   }
 }

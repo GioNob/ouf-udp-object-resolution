@@ -12,12 +12,9 @@ import org.springframework.stereotype.Component;
 final class CodelistPendingRepository {
   private final JdbcClient db;
   private final String secret;
-  private final int limit;
-  CodelistPendingRepository(JdbcClient db,@Value("${ouf.udp.codelist-identity-key:}") String secret,
-      @Value("${ouf.udp.codelist-pending-limit:100000}") int limit){
+  CodelistPendingRepository(JdbcClient db,@Value("${ouf.udp.codelist-identity-key:}") String secret){
     this.db=db;
     this.secret=secret;
-    this.limit=limit;
   }
 
   String protect(Object identity){
@@ -71,9 +68,6 @@ final class CodelistPendingRepository {
     var id=p.get("sourceIdentity");
     return JSON.valueToTree(List.of(str(id,"typeCode"),str(id,"sourceObjectId")));
   }
-  static boolean admits(long occupied,long incoming,long limit){
-    return occupied>=0 && incoming>=0 && occupied<=limit && incoming<=limit-occupied;
-  }
 
   static String family(JsonNode bundle,JsonNode leaf){
     var rule=leaf.at("/codelist/rule");
@@ -89,12 +83,29 @@ final class CodelistPendingRepository {
         rule.get("target"),str(rule,"field"),routes));
   }
 
+  static boolean doubt(JsonNode proof){
+    return CodelistV2.third(proof) && "DOUBT".equals(proof.path("class").asText());
+  }
+
+  /** What a person is asked: the value, the other columns the rule compares and the entries offered. Never the date. */
+  String question(String tenant,String source,String unit,String field,String iri,String family,JsonNode rule,
+      Map<String,JsonNode> originals,JsonNode proof){
+    var cells=new TreeMap<String,JsonNode>();
+    cells.put(field,originals.getOrDefault(field,JSON.nullNode()));
+    for(var route:rule.get("routes"))
+      cells.put(str(route,"field"),originals.getOrDefault(str(route,"field"),JSON.nullNode()));
+    var offered=new TreeSet<String>();
+    for(var entry:proof.path("alternatives"))offered.add(entry.textValue());
+    return protect(List.of(tenant,source,unit,field,iri,family,cells,offered));
+  }
+
   private void save(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items){
     var scope=b.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId"),unit=str(b.at("/source/unitProfileRef"),"unitRef");
     var fields=index(b.get("include"),"field");
     var batch=JSON.createArrayNode();
     boolean csv="CSV".equals(b.at("/source/mode").asText());
+    var rows=new RowKeys(b,csv,visible!=null,items);
     for(var item:items){
       var p=item.payload();
       if(!p.has("codeResolutions"))continue;
@@ -115,6 +126,8 @@ final class CodelistPendingRepository {
         if(v2 && !CodelistV2.third(proof) && CodelistPendingService.missing(originals.getOrDefault(field,JSON.nullNode())))continue;
         var row=batch.addObject().put("urban_id",item.urban().toString()).put("source_revision",revision)
             .put("handoff_id",item.handoff()).put("field",field).put("iri",iri).put("family",family);
+        String same=rows.of(item);
+        if(same!=null)row.put("row_key",protect(List.of(tenant,source,unit,same)));
         row.set("path",path);
         row.set("context",context);
         if(v2){
@@ -128,7 +141,9 @@ final class CodelistPendingRepository {
         row.put("observation_key",protect(List.of(tenant,source,unit,item.urban().toString(),revision,iri,path,v2?originals:context)));
         boolean unresolved=CodelistV2.third(proof)?!proof.has("iri"):"unresolved".equalsIgnoreCase(str(proof,"status"));
         if(unresolved && !CodelistV2.fieldMissing(proof)){
-          row.put("code_key",protect(List.of(tenant,source,unit,field,iri,family,v2?originals:proof.get("original"))));
+          row.put("code_key",CodelistV2.third(proof)?
+              question(tenant,source,unit,field,iri,family,leaf.at("/codelist/rule"),originals,proof):
+              protect(List.of(tenant,source,unit,field,iri,family,v2?originals:proof.get("original"))));
         }
       }
     }
@@ -137,10 +152,10 @@ final class CodelistPendingRepository {
         .param("k","codelist:"+hash(List.of(tenant,source))).query().singleRow();
     db.sql("""
         insert into ouf_udp.codelist_property_state(tenant_id,source_id,unit_ref,bundle_ref,partition_id,visible_hash,
-          urban_id,source_revision,handoff_id,field,iri,family,path,context,proof,observation_key,code_key)
+          urban_id,source_revision,handoff_id,field,iri,family,path,context,proof,observation_key,code_key,row_key)
         select :t,:s,:unit,:ref,:partition,:visible,x.* from jsonb_to_recordset(cast(:batch as jsonb)) as x(
           urban_id uuid,source_revision text,handoff_id text,field text,iri text,family text,path jsonb,
-          context jsonb,proof jsonb,observation_key text,code_key text)
+          context jsonb,proof jsonb,observation_key text,code_key text,row_key text)
         on conflict(handoff_id,iri) do nothing
         """).param("t",tenant).param("s",source).param("unit",unit).param("ref",str(scope,"bundleRef"))
         .param("partition",partition,java.sql.Types.VARCHAR).param("visible",visible,java.sql.Types.VARCHAR)
@@ -152,22 +167,81 @@ final class CodelistPendingRepository {
         " and s.proof->>'class' is distinct from 'NEGATIVE' on conflict do nothing")
         .param("key",key).update();
     db.sql("""
-        insert into ouf_udp.codelist_pending_occurrence as o(pending_id,observation_key,property_id,reason,checked_hash)
-        select case when s.proof->>'class'='NEGATIVE' then null else p.id end,s.observation_key,s.id,s.proof->>'reason',s.proof->>'ruleHash'
+        insert into ouf_udp.codelist_pending_occurrence as o(pending_id,observation_key,property_id,reason,checked_hash,question_version)
+        select case when s.proof->>'class'='NEGATIVE' then null else p.id end,s.observation_key,s.id,s.proof->>'reason',s.proof->>'ruleHash',2
         from (select * %s) s left join ouf_udp.codelist_pending p using(code_key)
         on conflict(observation_key) do update set property_id=excluded.property_id,pending_id=excluded.pending_id,latest_proof=null,version=o.version+1,
-          status='OPEN',reason=excluded.reason,checked_hash=excluded.checked_hash
+          status='OPEN',reason=excluded.reason,checked_hash=excluded.checked_hash,
+          question_version=excluded.question_version
         where o.property_id<>excluded.property_id and o.status='SUPERSEDED'
         """.formatted(filter)).param("key",key).update();
-    checkCapacity(tenant,source,0);
+    keepChoices(tenant,source,filter,key);
   }
 
-  void checkCapacity(String tenant,String source,int incoming){
-    long count=db.sql("""
-        select count(*) from ouf_udp.codelist_pending_occurrence o join ouf_udp.codelist_property_state s on s.id=o.property_id
-        where s.tenant_id=:t and s.source_id=:s and o.status='OPEN' and o.pending_id is not null
-        """).param("t",tenant).param("s",source).query(Long.class).single();
-    if(!admits(count,incoming,limit))throw new org.springframework.web.server.ResponseStatusException(
-        org.springframework.http.HttpStatus.INSUFFICIENT_STORAGE,"UDP_CODELIST_CAPACITY");
+  /**
+   * D-190: the same source row keeps the choice while value, context and entries offered do not change.
+   * Only the preceding load of that row counts. Any other row with the same value asks again.
+   */
+  private void keepChoices(String tenant,String source,String filter,String key){
+    if(!db.sql("select exists(select from ouf_udp.codelist_decision where tenant_id=:t and source_id=:s)")
+        .param("t",tenant).param("s",source).query(Boolean.class).single())return;
+    db.sql("""
+        with kept as (
+          update ouf_udp.codelist_pending_occurrence o set decision_id=a.decision_id
+          from (select * %s) s cross join lateral (
+            select b.id from ouf_udp.codelist_property_state b
+            where b.row_key=s.row_key and b.iri=s.iri and b.position<s.position order by b.position desc limit 1) prior
+          join ouf_udp.codelist_pending_occurrence q on q.property_id=prior.id
+          join ouf_udp.codelist_answer a on a.occurrence_id=q.id
+          where o.property_id=s.id and o.status='OPEN' and o.decision_id is null
+            and q.pending_id=o.pending_id and a.decision_id is not null
+          returning a.decision_id)
+        insert into ouf_udp.codelist_decision_work(decision_id)
+        select distinct d.id from kept join ouf_udp.codelist_decision d on d.id=kept.decision_id where d.iri is not null
+        on conflict(decision_id) do update set due=clock_timestamp()
+        """.formatted(filter)).param("key",key).update();
+  }
+
+  /**
+   * The row as the source knows it: its record in an API, the declared key of a file, otherwise the whole content.
+   * Positions in a file are not an identity. Equal rows without a key are told apart only by their number.
+   */
+  private final class RowKeys {
+    private final JsonNode bundle;
+    private final boolean csv;
+    private final Map<String,String> records=new HashMap<>();
+    RowKeys(JsonNode bundle,boolean csv,boolean lot,List<LotGraph.Contribution> items){
+      this.bundle=bundle;this.csv=csv;
+      if(!csv && lot)db.sql("""
+          select handoff_id,root_id from ouf_udp.lot_delivery
+          where handoff_id in (select jsonb_array_elements_text(cast(:h as jsonb)))
+          """).param("h",JSON.valueToTree(items.stream().map(LotGraph.Contribution::handoff).toList()).toString())
+          .query((r,i)->records.put(r.getString(1),r.getString(2))).list();
+      if(csv){
+        var ordinals=new TreeMap<Long,JsonNode>();
+        for(var item:items)if(item.payload().has("codeResolutions"))ordinals.put(item.position().ordinal(),item.record());
+        var equal=new HashMap<String,Integer>();
+        ordinals.forEach((ordinal,record)->{
+          var key=key(record);
+          String content=hash(key==null?List.of("CONTENT",record):List.of("KEY",key));
+          records.put(ordinal.toString(),hash(List.of(content,equal.merge(content,1,Integer::sum))));
+        });
+      }
+    }
+    private JsonNode key(JsonNode record){
+      if(bundle.path("groups").isEmpty())return null;
+      var group=LotGraph.group(bundle,record);
+      if(group.path("key").isEmpty())return null;
+      var cells=JSON.createArrayNode().add(group.get("id"));
+      for(var field:group.get("key"))cells.add(record.path(field.textValue()));
+      return cells;
+    }
+    String of(LotGraph.Contribution item){
+      var p=item.payload();
+      if(!p.has("lotOccurrence"))return hash(sourcePath(p));
+      var at=item.position();
+      String record=records.get(csv?Long.toString(at.ordinal()):item.handoff());
+      return record==null?null:hash(List.of(record,at.node(),at.step(),at.indices()));
+    }
   }
 }

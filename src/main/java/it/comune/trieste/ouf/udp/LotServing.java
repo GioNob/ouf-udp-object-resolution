@@ -451,8 +451,7 @@ final class LotServing {
         // Recovery overlays the canonical IRI without rewriting the original status.
         if("unresolved".equals(body.get("conceptStatus").path(property).asText())){
           var target=db.sql("""
-              select r.target_ref from ouf_udp.codelist_authorized_projection p
-              join ouf_udp.codelist_recovery_operation r using(effect_key)
+              select p.target_ref from ouf_udp.codelist_authorized_projection p
               where p.visible_hash=:h and p.urban_object_id=:u and p.iri=:iri and p.concept=:value
               """).param("h",row.get("visible_hash")).param("u",id).param("iri",property)
               .param("value",entry.getValue()).query(String.class).optional();

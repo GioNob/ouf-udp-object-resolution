@@ -377,7 +377,7 @@ class CodelistV2FlowTest {
     evidence.set("bundleHash",b.get("bundleHash"));
     var contract=new LotContract(new FrozenContractValidator(JSON));
     contract.codes=new CodelistIndexCache(directory.toString(),true);
-    contract.pending=new CodelistPendingRepository(null,Base64.getEncoder().encodeToString(new byte[32]),100);
+    contract.pending=new CodelistPendingRepository(null,Base64.getEncoder().encodeToString(new byte[32]));
     var source=new Source(v);
     assertThrows(CodelistV2.Unsupported.class,()->LotCompatibility.verifyCandidate(c,contract,source));
     assertEquals(0,source.manifests);
