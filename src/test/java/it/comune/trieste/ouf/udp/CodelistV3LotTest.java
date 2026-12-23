@@ -60,10 +60,41 @@ class CodelistV3LotTest {
     assertEquals(3,omitted);
   }
 
+  /** Written by Semantic: cells beyond the search limits beside ordinary ones, with every expected value. */
+  @Test void longCellsHaveTheSameOutcomeAsInTheOtherModules()throws Exception{
+    try(var file=getClass().getResourceAsStream("/codelist-v3-long-cells.json")){
+      var sample=decode(file.readAllBytes());
+      var reader=CodelistV3Test.reader(sample);
+      for(var c:sample.get("cases")){
+        var value=reader.resolve(c.get("input"));
+        assertEquals(c.get("expected"),decode(JSON.writeValueAsBytes(value)));
+      }
+      assertEquals(13,sample.get("cases").size());
+    }
+  }
+
   @Test void evidenceVisitsAdjacentDatesTogether()throws Exception{
     try(var file=getClass().getResourceAsStream("/codelist-v3-lot/dated-evidence.json")){
       var reader=CodelistV3Test.reader(decode(file.readAllBytes()));
-      assertTrue(reader.engine.builds<=60,"builds "+reader.engine.builds);
+      assertTrue(reader.engine.index.builds()<=60,"builds "+reader.engine.index.builds());
+    }
+  }
+
+  /** Rows come in the order of the source: the same few intervals return again and again. */
+  @Test void rowsWithScatteredDatesShareTheirInterval()throws Exception{
+    try(var file=getClass().getResourceAsStream("/codelist-v3-lot/dated-evidence.json")){
+      var f=decode(file.readAllBytes());
+      var reader=CodelistV3Test.reader(f);
+      int before=reader.engine.index.builds(),row=0;
+      var days=List.of("2001-01-02","2001-05-02","2001-01-12","2001-06-02","2001-03-02","2001-07-02");
+      for(var o:f.at("/evidence/observations")){
+        var input=o.required("input").deepCopy();
+        ((ObjectNode)input.get(0)).put("original","riga "+row);
+        ((ObjectNode)input.get(1)).put("original",days.get(row++%days.size()));
+        reader.resolve(input);
+      }
+      assertEquals(300,row);
+      assertTrue(reader.engine.index.builds()-before<=6,"builds "+(reader.engine.index.builds()-before));
     }
   }
 }

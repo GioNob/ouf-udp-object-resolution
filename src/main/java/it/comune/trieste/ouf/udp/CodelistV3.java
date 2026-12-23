@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.LocalDate;
 import java.util.*;
-import ouf.codelist.bounds.CellBounds;
+import ouf.codelist.bounds.CellIndex;
 import ouf.codelist.v3.*;
 import ouf.codelist.v3.Projection.*;
 
@@ -49,34 +49,25 @@ final class CodelistV3 {
         list(c.get("notations")),ids,labels,list(c.path("parents")),time);
   }
 
-  private final List<RowIndex.Concept> concepts;
-  private final List<RowIndex.Route> routes;
-  private final RowIndex.Period range;
-  private final Set<String> optional;
-  private final String primary;
-  private RowIndex index;
-  private CellBounds bounds;
-  int builds;
+  final CellIndex index;
   private final Map<Map<String,JsonNode>,RowIndex.Outcome> decisions=new LinkedHashMap<>(128,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Map<String,JsonNode>,RowIndex.Outcome> e){return size()>100000;}
   };
 
   CodelistV3(JsonNode rule,Collection<CodelistV2Index.Concept> entries,Set<String> optional){
-    this.optional=Set.copyOf(optional);
-    primary=str(rule,"field");
     var validity=rule.get("validity");
-    range=period(validity);
     var filters=new ArrayList<Filter>();
     for (var r:rule.get("routes")) {
       String field=r.get("field").asText();
       var route=new RowIndex.Route(field,RowIndex.Criterion.valueOf(r.get("criterion").asText()),list(r.get("placeholders")));
       filters.add(new Filter(route,type(r.path("identifierType")),list(r.at("/labelPolicy/languages")),list(r.at("/labelPolicy/kinds"))));
     }
-    routes=filters.stream().map(Filter::route).toList();
+    var routes=filters.stream().map(Filter::route).toList();
     var t=rule.get("target");
     var target=new Target(t.get("rangeIri").asText(),t.get("branchIri").textValue(),t.get("level").textValue());
     boolean required=validity.get("requireInterval").asBoolean();
-    concepts=Projection.project(target,filters,entries.stream().map(e->item(e,required)).toList());
+    var concepts=Projection.project(target,filters,entries.stream().map(e->item(e,required)).toList());
+    index=new CellIndex(TABLES,LISTS,str(rule,"field"),routes,Set.copyOf(optional),period(validity),concepts);
   }
 
   synchronized int cached(){return decisions.size();}
@@ -91,17 +82,7 @@ final class CodelistV3 {
       var day=LocalDate.parse(raw);
       var originals=new HashMap<String,String>();
       key.forEach((field,value)->originals.put(field,value.textValue()));
-      try{
-        if(index==null || !index.covers(day)){
-          builds++;
-          index=new RowIndex(TABLES,primary,routes,optional,range,concepts,day);
-        }
-        return index.resolve(originals,day);
-      }catch(IllegalArgumentException stop){
-        if(!CellBounds.limit(stop))throw stop;
-        if(bounds==null)bounds=new CellBounds(TABLES,LISTS,primary,routes,range,concepts);
-        return bounds.resolve(originals,day);
-      }
+      return index.resolve(originals,day);
     });
     var result=outcome.result();
     out.put("class",result.kind().name()).put("reason",result.reason().name());
