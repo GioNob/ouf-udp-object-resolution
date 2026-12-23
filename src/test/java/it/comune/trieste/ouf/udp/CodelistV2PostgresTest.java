@@ -233,7 +233,7 @@ class CodelistV2PostgresTest extends LotPostgresContext {
   private void checkPendingGroups(boolean third)throws Exception{
     var v=third?CodelistV3Test.vector("08-intersection"):vector("08-intersection");
     var reader=CodelistV2Test.reader(v);
-    var repo=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]),100);
+    var repo=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]));
     String partition=UUID.randomUUID().toString();
     db.sql("insert into ouf_udp.lot_partition(id) values(:p)").param("p",partition).update();
     var b=(ObjectNode)candidate(v).get("mapping");
@@ -302,7 +302,7 @@ class CodelistV2PostgresTest extends LotPostgresContext {
   @Test void immutableGenerationStoresPeriodAndSeparateStableTriple()throws Exception{
     var v=vector("10-time");
     var reader=CodelistV2Test.reader(v);
-    var repo=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]),100);
+    var repo=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]));
     String partition=UUID.randomUUID().toString();
     db.sql("insert into ouf_udp.lot_partition(id) values(:p)").param("p",partition).update();
     var b=(ObjectNode)candidate(v).get("mapping");

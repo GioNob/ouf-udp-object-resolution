@@ -12,12 +12,9 @@ import org.springframework.stereotype.Component;
 final class CodelistPendingRepository {
   private final JdbcClient db;
   private final String secret;
-  private final int limit;
-  CodelistPendingRepository(JdbcClient db,@Value("${ouf.udp.codelist-identity-key:}") String secret,
-      @Value("${ouf.udp.codelist-pending-limit:100000}") int limit){
+  CodelistPendingRepository(JdbcClient db,@Value("${ouf.udp.codelist-identity-key:}") String secret){
     this.db=db;
     this.secret=secret;
-    this.limit=limit;
   }
 
   String protect(Object identity){
@@ -70,9 +67,6 @@ final class CodelistPendingRepository {
   private static JsonNode sourcePath(JsonNode p){
     var id=p.get("sourceIdentity");
     return JSON.valueToTree(List.of(str(id,"typeCode"),str(id,"sourceObjectId")));
-  }
-  static boolean admits(long occupied,long incoming,long limit){
-    return occupied>=0 && incoming>=0 && occupied<=limit && incoming<=limit-occupied;
   }
 
   static String family(JsonNode bundle,JsonNode leaf){
@@ -159,15 +153,5 @@ final class CodelistPendingRepository {
           status='OPEN',reason=excluded.reason,checked_hash=excluded.checked_hash
         where o.property_id<>excluded.property_id and o.status='SUPERSEDED'
         """.formatted(filter)).param("key",key).update();
-    checkCapacity(tenant,source,0);
-  }
-
-  void checkCapacity(String tenant,String source,int incoming){
-    long count=db.sql("""
-        select count(*) from ouf_udp.codelist_pending_occurrence o join ouf_udp.codelist_property_state s on s.id=o.property_id
-        where s.tenant_id=:t and s.source_id=:s and o.status='OPEN' and o.pending_id is not null
-        """).param("t",tenant).param("s",source).query(Long.class).single();
-    if(!admits(count,incoming,limit))throw new org.springframework.web.server.ResponseStatusException(
-        org.springframework.http.HttpStatus.INSUFFICIENT_STORAGE,"UDP_CODELIST_CAPACITY");
   }
 }

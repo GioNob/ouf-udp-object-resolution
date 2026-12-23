@@ -166,10 +166,8 @@ final class CodelistJobRecovery {
           check(claim.integrityBaselineHash()==null || claim.integrityBaselineHash().equals(result.baselineHash()));
         }
         case "SEMANTIC_BATCH","SEMANTIC_GET" -> owner.probeReference(cause);
-        case "CHECK_CAPACITY" -> {
-          check(hash(ref).equals(cause.dependency()));
-          delta.probeCapacity(tenant,source);
-        }
+        // Jobs paused by the former limit restart at their next probe. Nothing raises this cause any more.
+        case "CHECK_CAPACITY" -> check(hash(ref).equals(cause.dependency()));
         case "READ_JOB" -> {
           check(hash(claim.handoffId()).equals(cause.dependency()));
           tx.executeWithoutResult(status->jobs.lockClaim(claim));
@@ -186,8 +184,6 @@ final class CodelistJobRecovery {
           || "UDP_RESOLUTION_LEASE_LOST".equals(failure.getMessage()))return;
       if(ticket==null)throw failure;
       if(progress!=null)stage=progress.stage();
-      if(failure instanceof org.springframework.web.server.ResponseStatusException status
-          && "UDP_CODELIST_CAPACITY".equals(status.getReason()))stage=new Cause(hash(ref),"CHECK_CAPACITY");
       finish(failure);
     }
     private void finish(RuntimeException failure){

@@ -338,7 +338,7 @@ class CodelistExchangeTest {
     var candidate=v.at("/CHECK_U/request/body");
     var contract=new LotContract(new FrozenContractValidator(JSON));
     contract.codes=new CodelistIndexCache(directory.toString(),true);
-    contract.pending=new CodelistPendingRepository(null,Base64.getEncoder().encodeToString(new byte[32]),100);
+    contract.pending=new CodelistPendingRepository(null,Base64.getEncoder().encodeToString(new byte[32]));
     var calls=new ArrayList<CodelistExchange>();
     CodelistArtifacts.Fetch fetch=(route,q,page)->{
       calls.add(route);

@@ -40,7 +40,7 @@ class CodelistFenceTest {
     when(sql.query(Boolean.class)).thenReturn(result);
     when(result.single()).thenReturn(false);
     var bundle=read("{\"scope\":{\"bundleRef\":\"ref\",\"tenant\":\"t\",\"sourceId\":\"s\"}}");
-    var pending=new CodelistPendingRepository(db,"",10);
+    var pending=new CodelistPendingRepository(db,"");
     var failure=assertThrows(PublicationAccessFailure.class,()->pending.delta(bundle,id,null,null));
     var actual=cause(new Cause(hash("handoff"),"READ_JOB"),failure);
     assertEquals(new Cause(hash(bundle),"CHECK_AUTHORITY"),actual);

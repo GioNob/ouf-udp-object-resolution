@@ -122,6 +122,28 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
         .param("j",claim.jobId()).query(String.class).single());
   }
 
+  @Test void jobPausedByTheFormerLimitRestartsWithoutReadingAnything(){
+    var ref=profile();
+    var claim=claim(ref);
+    var catalog=mock(HistoricalContractCatalog.class);
+    var owner=mock(PublishedRuntimeConfiguration.class);
+    var delta=mock(CodelistDelta.class);
+    when(owner.routeId(ref)).thenReturn(hash(ref));
+    var recovery=new CodelistJobRecovery(db,tx,jobs,catalog,owner,delta);
+    var store=new CodelistRecoveryStore(db);
+    var id=store.create("DELTA",ref,hash(ref));
+    db.sql("update ouf_udp.codelist_recovery_operation set handoff_id=:h where id=:id")
+        .param("id",id).param("h",ref).update();
+    age(id);
+    var capacity=new Cause(hash(ref),"CHECK_CAPACITY");
+    store.reserve(id,capacity);
+    due(id);
+    assertFalse(recovery.forClaim(claim,ref).begin());
+    verifyNoInteractions(delta);
+    assertEquals(READY,store.lock(id,capacity).retry().state());
+    assertEquals(2,store.lock(id,capacity).retry().number());
+  }
+
   @Test void restartCrashWrongResponseAndHistory(){
     var first=new CodelistRecoveryStore(db);
     var id=lastAttempt(first,profile());
@@ -266,7 +288,7 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
     db.sql("update ouf_udp.codelist_recovery_session set attempts=127 where operation_id=:id").param("id",id).update();
     var bundle=read(db.sql("select bundle::text from ouf_udp.lot_profile where bundle_ref=:r")
         .param("r",ref).query(String.class).single());
-    var failure=assertThrows(PublicationAccessFailure.class,()->new CodelistPendingRepository(db,"",1)
+    var failure=assertThrows(PublicationAccessFailure.class,()->new CodelistPendingRepository(db,"")
         .delta(bundle,UUID.randomUUID(),null,null));
     var job=new Cause(hash(ref),"READ_JOB");
     var paused=store.finish(store.reserve(id,job),CodelistRetry.cause(job,failure),failure);

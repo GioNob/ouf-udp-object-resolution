@@ -99,5 +99,4 @@ final class CodelistDelta {
   }
 
   void probeArtifact(String digest){contract.codes.probe(digest);}
-  void probeCapacity(String tenant,String source){pending.checkCapacity(tenant,source,1);}
 }
