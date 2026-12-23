@@ -39,6 +39,10 @@ final class CodelistPendingService {
 
   // The issuer can choose the order of originals, never the source of a cell.
   static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv,JsonNode proof){
+    return originals(leaf,raw,indices,csv,proof,true);
+  }
+
+  private static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv,JsonNode proof,boolean complete){
     var names=new LinkedHashSet<String>();
     names.add(str(leaf,"field"));
     for(var dep:leaf.at("/codelist/rule/dependsOn"))names.add(dep.textValue());
@@ -53,6 +57,7 @@ final class CodelistPendingService {
     for(var name:names){
       var cell=LotOccurrence.value(raw,name,indices,csv);
       check(cell.isMissingNode() || cell.isNull());
+      if(complete)result.addObject().put("field",name).putNull("original");
     }
     return result;
   }
@@ -89,7 +94,7 @@ final class CodelistPendingService {
         check(CodelistV2.value(proof) && target.equals(proof.get("target")));
         var reader=readers.get(str(leaf,"field"));
         check(reader!=null);
-        reader.verify(originals(leaf,raw,indices,csv,proof),proof,canonical);
+        reader.verify(originals(leaf,raw,indices,csv,proof,false),proof,canonical);
         continue;
       }
       var context=input(leaf,raw,indices,csv,p);

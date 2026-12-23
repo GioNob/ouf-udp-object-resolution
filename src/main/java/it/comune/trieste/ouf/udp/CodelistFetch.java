@@ -72,7 +72,7 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
           on conflict(id) do update set state='READY',started=clock_timestamp(),due=clock_timestamp(),
             session_no=f.session_no+1,attempts=0,response=null where f.state='INSTALLED'
               or (f.request#>>'{extensions,0}'='ouf.codelist.v2' and
-                (f.state='INVALID' or (f.state='VERIFIED' and jsonb_exists(f.response,'extensions'))))
+                ((f.state='INVALID' and f.page_pin->>'closedReason' is distinct from 'LIMIT') or (f.state='VERIFIED' and jsonb_exists(f.response,'extensions'))))
           """).param("id",id).param("route",route.name()).param("q",request.toString())
           .param("pin",page==null?null:page.toString(),java.sql.Types.VARCHAR).update();
       var selected=reserve(id);
@@ -133,6 +133,7 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
               r.getString("p")==null?null:read(r.getString("p")),retry,
               retry==null?read(r.getString("answer")):null);
         }).single();
+    if(work.page!=null && "LIMIT".equals(work.page.path("closedReason").asText()))throw new CodelistV2.Limit();
     if(work.cached!=null)return work;
     var prior=work.retry;
     check(prior.state()!=INVALID);
@@ -189,6 +190,14 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
           :retry.failed(clock.now(),retry.cause(),failure);
       tx.executeWithoutResult(status->{
         save(work,next,null,true);
+        if(failure instanceof CodelistV2.Limit && CodelistV2.extension(work.request)){
+          // Local pin metadata only. The key already binds scope, publication and digest.
+          db.sql("""
+              update ouf_udp.codelist_fetch set page_pin=page_pin || '{"closedReason":"LIMIT"}'::jsonb
+              where id=:id and state='INVALID' and fence=:f
+              """).param("id",work.id).param("f",work.fence+1).update();
+          org.slf4j.LoggerFactory.getLogger(getClass()).warn("UDP_CODELIST_VERSION_CLOSED reason=LIMIT");
+        }
         if(failure instanceof CodelistV2Index.Integrity)incident(work.id);
       });
       if(next.state()==INVALID){

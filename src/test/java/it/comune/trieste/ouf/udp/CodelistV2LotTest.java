@@ -83,14 +83,15 @@ class CodelistV2LotTest {
     String iri=str(rule.get("target"),"propertyIri");
     var rows=new ArrayList<LotGraph.Contribution>();
     String[][] inputs={{null,null},{"",null},{"007","2001-01-01"},{"007","2024-01-01"},
-        {"007","2024-01-02"},{"007","2024-01-01"},{"007",null},{" ", "2024-01-01"}};
+        {"007","2024-01-02"},{"007","2024-01-01"},{"007",null},{" ", "2024-01-01"},{"007",null}};
     for(var pair:inputs){
       var id=UUID.randomUUID();
       var raw=JSON.createObjectNode().put("code",pair[0]).put("when",pair[1]);
       var input=JSON.createArrayNode();
       var code=JSON.createObjectNode().put("field",field).put("original",pair[0]);
       var date=JSON.createObjectNode().put("field",day).put("original",pair[1]);
-      if(rows.size()==5)input.add(date).add(code);
+      if(rows.size()==8)input.add(code);
+      else if(rows.size()==5)input.add(date).add(code);
       else input.add(code).add(date);
       var proof=resolver.resolve(input);
       var p=JSON.createObjectNode().put("operation","UPSERT").put("lineageId",id.toString()).put("handoffId",id.toString());
@@ -103,14 +104,14 @@ class CodelistV2LotTest {
       if(pair[0]!=null)p.putObject("codeResolutions").set(iri,proof);
       rows.add(new LotGraph.Contribution(id,p,raw));
     }
-    var event=JSON.createObjectNode().put("status","COMPLETE").put("handoffCount",8).put("represented",8).put("rows",8);
+    var event=JSON.createObjectNode().put("status","COMPLETE").put("handoffCount",9).put("represented",9).put("rows",9);
     event.putObject("lot");
     event.putArray("reviews");
-    event.putArray("anomalies").addObject().put("field",field).put("code","UNRESOLVED_CODE").put("count",5);
-    event.putObject("pendingSummary").put("occurrences",5).put("codes",4);
-    var metric=event.putArray("measures").addObject().put("field",field).put("distinct",5).put("observations",6).put("missing",2);
+    event.putArray("anomalies").addObject().put("field",field).put("code","UNRESOLVED_CODE").put("count",6);
+    event.putObject("pendingSummary").put("occurrences",6).put("codes",4);
+    var metric=event.putArray("measures").addObject().put("field",field).put("distinct",5).put("observations",7).put("missing",2);
     metric.putArray("distribution");
-    metric.putObject("coverage").put("matchedRows",1).put("matched",1).put("unmatchedRows",5)
+    metric.putObject("coverage").put("matchedRows",1).put("matched",1).put("unmatchedRows",6)
         .put("unmatched",4).put("ambiguous",2).put("ambiguousRows",3);
     var readers=Map.of(field,new CodelistValueVerifier(resolver));
     for(var row:rows)CodelistPendingService.verify(b,row.payload(),row.record(),readers);

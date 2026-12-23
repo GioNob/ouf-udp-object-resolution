@@ -27,6 +27,52 @@ class CodelistV2PostgresTest extends LotPostgresContext {
     return worker;
   }
 
+  @Test void csvDependencyExpansionRequiresV2AndUnchangedPolicy()throws Exception{
+    // Run the migration's eligibility predicate against isolated origin and target leaves.
+    String sql;
+    try(var resource=getClass().getResourceAsStream("/db/lot/V61__codelist_v2_csv_dependencies.sql")){
+      sql=new String(Objects.requireNonNull(resource).readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
+    }
+    var predicate=sql.substring(sql.indexOf("and exists(select from jsonb_array_elements(origin.bundle"));
+    var query="""
+        select count(*) from (values ('code','{"contract":"ouf.codelist.value.v2"}'::jsonb)) s(field,proof)
+        cross join (values (cast(:origin as jsonb))) origin(bundle)
+        cross join (values (cast(:target as jsonb))) leaf(value)
+        where true
+        """+predicate;
+    var origin=(ObjectNode)candidate(vector("10-time")).get("mapping");
+    ((ObjectNode)origin.get("source")).put("mode","CSV");
+    var prior=(ObjectNode)origin.at("/include/0");
+    prior.put("dataAccessLabel","OPEN").put("policyRef","same");
+    var target=prior.deepCopy();
+    prior.putArray("dependsOn");
+    assertEquals(1,db.sql(query).param("origin",origin.toString()).param("target",target.toString()).query(Integer.class).single());
+    target.put("policyRef","other");
+    assertEquals(0,db.sql(query).param("origin",origin.toString()).param("target",target.toString()).query(Integer.class).single());
+    target.put("policyRef","same");
+    ((ObjectNode)target.get("codelist")).put("contract","ouf.codelist.rule.v1");
+    assertEquals(0,db.sql(query).param("origin",origin.toString()).param("target",target.toString()).query(Integer.class).single());
+  }
+
+  @Test void evidenceLimitSurvivesRestartAndNewPinCanFetch()throws Exception{
+    var v=vector("01-lexical");
+    var q=CodelistArtifacts.request(candidate(v).get("mapping"),"evidence",hash(v.get("evidence")));
+    q.putArray("extensions").add(CodelistV2.V2);
+    var scope=JSON.createObjectNode();
+    for(var k:List.of("tenant","sourceId","bundleRef"))scope.put(k,UUID.randomUUID().toString());
+    var owner=mock(PublishedRuntimeConfiguration.class);
+    var route=CodelistExchange.ARTIFACT_U_evidence;
+    var answer=new Source(v).get(route,q,null);
+    when(owner.codelist(route,q)).thenThrow(new CodelistV2.Limit()).thenReturn(answer);
+    assertThrows(CodelistV2.Limit.class,()->worker(owner).scoped(scope).get(route,q,null));
+    worker(owner).tick();
+    assertThrows(CodelistV2.Limit.class,()->worker(owner).scoped(scope).get(route,q,null));
+    verify(owner,times(1)).codelist(route,q);
+    scope.put("bundleRef",UUID.randomUUID().toString());
+    assertEquals(answer,worker(owner).scoped(scope).get(route,q,null));
+    verify(owner,times(2)).codelist(route,q);
+  }
+
   @Test void restartBackoffAndOneOpenIncidentUntilSuccess()throws Exception{
     var v=vector("01-lexical");
     var q=CodelistArtifacts.indexRequest(v.at("/published/rule"),-1);

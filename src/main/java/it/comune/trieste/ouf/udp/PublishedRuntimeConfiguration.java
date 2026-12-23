@@ -445,7 +445,7 @@ public class PublishedRuntimeConfiguration {
 
   JsonNode codelist(CodelistExchange route,JsonNode request){
     return secureLot(codelistGateway,()->{
-      var response=exchange(route.path(),route.request(request),null,route,route.limit(true,request));
+      var response=exchange(route.path(),route.request(request),null,route,route.limit(true,request),CodelistV2.extension(request));
       return route.receive(request,response.statusCode(),response.headers(),response.body(),GatewayReadPacing.now());
     });
   }
@@ -454,9 +454,9 @@ public class PublishedRuntimeConfiguration {
     return exchange(path,body,null);
   }
   private HttpResponse<byte[]> exchange(String path,byte[] body,String csvScope){
-    return exchange(path,body,csvScope,null,0);
+    return exchange(path,body,csvScope,null,0,false);
   }
-  private HttpResponse<byte[]> exchange(String path,byte[] body,String csvScope,CodelistExchange codes,int responseLimit){
+  private HttpResponse<byte[]> exchange(String path,byte[] body,String csvScope,CodelistExchange codes,int responseLimit,boolean v2){
     boolean csv=csvScope!=null;
     if(csv && !"https".equals(gateway.getScheme()))throw PublicationAccessFailure.invalid();
     boolean publication=path.startsWith("/api/onboarding/") || path.startsWith("/api/internal/v1/onboarding/");
@@ -473,7 +473,7 @@ public class PublishedRuntimeConfiguration {
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
     GatewayReadPacing.beforeSend();
     var pending=http.sendAsync(request,info->codes!=null && (info.statusCode()==200 || info.statusCode()==202)
-        ? new LimitedResponse(responseLimit) : info.statusCode()==200 || (csv && info.statusCode()/100!=5)
+        ? new LimitedResponse(responseLimit,v2 && info.statusCode()==200) : info.statusCode()==200 || (csv && info.statusCode()/100!=5)
         ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
     HttpResponse<byte[]> response;
@@ -484,6 +484,7 @@ public class PublishedRuntimeConfiguration {
       pending.cancel(true);Throwable cause=failure.getCause();
       for(Throwable item=cause;item!=null;item=item.getCause()){
         if(item instanceof javax.net.ssl.SSLException)throw PublicationAccessFailure.invalid();
+        if(item instanceof CodelistV2.Limit limit)throw limit;
         if(item instanceof PublicationAccessFailure classified)throw classified;
       }
       if(csv){
@@ -570,10 +571,12 @@ public class PublishedRuntimeConfiguration {
   }
   private static final class LimitedResponse implements HttpResponse.BodySubscriber<byte[]>{
     private final int limit;
-    LimitedResponse(int limit){this.limit=limit;}
+    private final boolean v2;
+    LimitedResponse(int limit){this(limit,false);}
+    LimitedResponse(int limit,boolean v2){this.limit=limit;this.v2=v2;}
     private final CompletableFuture<byte[]> result=new CompletableFuture<>();private final java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();private java.util.concurrent.Flow.Subscription subscription;
     public CompletionStage<byte[]> getBody(){return result;}public void onSubscribe(java.util.concurrent.Flow.Subscription s){subscription=s;s.request(1);}
-    public void onNext(List<java.nio.ByteBuffer> buffers){for(var b:buffers){if(b.remaining()>limit-bytes.size()){result.completeExceptionally(PublicationAccessFailure.invalid());subscription.cancel();return;}byte[] chunk=new byte[b.remaining()];b.get(chunk);bytes.writeBytes(chunk);}subscription.request(1);}
+    public void onNext(List<java.nio.ByteBuffer> buffers){for(var b:buffers){if(b.remaining()>limit-bytes.size()){result.completeExceptionally(v2?new CodelistV2.Limit():PublicationAccessFailure.invalid());subscription.cancel();return;}byte[] chunk=new byte[b.remaining()];b.get(chunk);bytes.writeBytes(chunk);}subscription.request(1);}
     public void onError(Throwable e){result.completeExceptionally(e);}public void onComplete(){result.complete(bytes.toByteArray());}
   }
 }

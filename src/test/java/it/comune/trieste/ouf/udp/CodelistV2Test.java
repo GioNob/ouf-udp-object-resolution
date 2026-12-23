@@ -200,9 +200,52 @@ class CodelistV2Test {
     assertTrue(reader.resolveV2(input).equals(v.at("/cases/0/expected")));
     ((ArrayNode)context.get("originals")).remove(1);
     assertNull(CodelistRecoveryOutbox.inputs(leaf,context,false));
-    assertEquals("REFERENCE_DATE_MISSING",str(reader.resolveV2(CodelistRecoveryOutbox.inputs(leaf,context,true)),"reason"));
+    assertNull(CodelistRecoveryOutbox.inputs(leaf,context,true));
     ((ObjectNode)request.get("target")).put("indexHash",hash("other"));
     assertThrows(IllegalArgumentException.class,()->CodelistRecoveryApi.bind(request,bundle,leaf));
+  }
+
+  @Test void currentUnresolvedRequiresCurrentRule()throws Exception{
+    var v=vector("10-time");
+    var r=reader(v);
+    for(var c:v.get("cases"))if("UNRESOLVED".equals(c.at("/expected/status").asText())){
+      ObjectNode proof=c.get("expected").deepCopy();
+      r.verify(c.get("input"),proof,null);
+      proof.put("ruleId","urn:fixture:rule:other");
+      assertThrows(IllegalArgumentException.class,()->r.verify(c.get("input"),proof,null));
+      proof.set("ruleId",c.at("/expected/ruleId"));
+      proof.put("ruleVersion",proof.path("ruleVersion").asInt()+1);
+      assertThrows(IllegalArgumentException.class,()->r.verify(c.get("input"),proof,null));
+      return;
+    }
+    fail();
+  }
+
+  @Test void omittedDependencyCountsAsNull()throws Exception{
+    var v=vector("10-time");
+    var leaf=CodelistV2FlowTest.candidate(v).at("/mapping/include/0");
+    ArrayNode input=v.at("/cases/0/input").deepCopy();
+    ((ObjectNode)input.get(1)).putNull("original");
+    var raw=JSON.createObjectNode();
+    for(var slot:input)raw.set(str(slot,"field"),slot.get("original"));
+    var proof=JSON.createObjectNode();
+    proof.putArray("originals").add(input.get(0));
+    assertEquals(input,CodelistPendingService.originals(leaf,raw,java.util.List.of(),true,proof));
+  }
+
+  @Test void oversizedEvidenceClosesVersion()throws Exception{
+    var v=vector("10-time");
+    var r=reader(v);
+    var observations=((ObjectNode)v.get("evidence")).putArray("observations");
+    for(int i=0;i<100000;i++)observations.addNull();
+    CodelistV2.evidenceLimit(v.get("evidence"));
+    observations.addNull();
+    var error=assertThrows(RuntimeException.class,()->r.verifyEvidence(v.get("receipt"),v.get("evidence")));
+    assertEquals("LIMIT",error.getMessage());
+    var now=java.time.Instant.EPOCH;
+    var cause=new CodelistRetry.Cause("read","ARTIFACT_U_evidence");
+    var running=new CodelistRetry(CodelistRetry.State.READY,1,now,0,0,0,now,cause).reserveV2(now);
+    assertEquals(CodelistRetry.State.INVALID,running.failedV2(now,cause,error).state());
   }
 
   @Test void v1OnlyReaderRefusesV2(){

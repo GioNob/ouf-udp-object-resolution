@@ -86,10 +86,12 @@ final class CodelistRecoveryOutbox {
       var descriptor=index(work.target.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"));
       var reader=contract.codes.load(work.target,leaf,descriptor);
       progress.before(raw(work));
-      var input=progress.get("context");
+      // Older CSV checkpoints could contain synthetic nulls.
+      String checkpoint=work.ticket.v2() && "CSV".equals(work.target.at("/source/mode").asText())?"verifiedCsvContext":"context";
+      var input=progress.get(checkpoint);
       if(input==null){
         input=context(work);
-        progress.done("context",input);
+        progress.done(checkpoint,input);
       }
       if(work.ticket.v2()){
         // V2 has no remote RECHECK contract. Resolve the protected occurrence under
@@ -181,10 +183,14 @@ final class CodelistRecoveryOutbox {
     input.addObject().put("field",field).set("original",values.get(field));
     for(var dep:leaf.at("/codelist/rule/dependsOn")){
       String name=dep.textValue();
-      if(!values.containsKey(name) && !csv)return null;
+      if(!values.containsKey(name))return null;
       input.addObject().put("field",name).set("original",values.get(name));
     }
     return input;
+  }
+
+  private Cause missingDependency(Claim work){
+    return new Cause(raw(work).dependency(),"CSV_DEPENDENCY_UNAVAILABLE");
   }
 
   private JsonNode context(Claim work){
@@ -198,20 +204,37 @@ final class CodelistRecoveryOutbox {
       if(!work.ticket.probe() && (complete || csv))return work.context;
     }
     var payload=db.sql("""
-        select coalesce(d.payload,h.payload_json)::text from ouf_udp.codelist_target t
+        select coalesce(d.payload,h.payload_json)::text, c.lot::text, origin.bundle::text
+        from ouf_udp.codelist_target t
         join ouf_udp.codelist_recovery_operation r on r.occurrence_id=t.occurrence_id
         left join ouf_udp.lot_readable_delivery d on t.visible_hash is not null and d.handoff_id=t.handoff_id
+        left join ouf_udp.lot_candidate c on c.id=d.candidate_id and c.bundle_ref=t.bundle_ref
+        left join ouf_udp.lot_profile origin on origin.bundle_ref=c.bundle_ref
         left join ouf_udp.handoff_intake h on t.visible_hash is null and h.handoff_id=t.handoff_id
         where r.id=:id and r.fence=:f and r.state in ('RUNNING','PROBING') and t.target_ref=r.target_ref
           and t.version=r.expected_version and r.lease_until>clock_timestamp()
-        """).param("id",work.id).param("f",work.fence).query(String.class).optional()
-        .orElseThrow(PublicationAccessFailure::network);
-    var p=read(payload);
+        """).param("id",work.id).param("f",work.fence).query((r,i)->new String[]{r.getString(1),r.getString(2),r.getString(3)})
+        .optional().orElse(null);
+    if(payload==null || payload[0]==null || csv && payload[1]==null)
+      throw csv?PublicationAccessFailure.network().at(missingDependency(work)):PublicationAccessFailure.network();
+    var p=read(payload[0]);
     check(p.path("rawObjectRef").equals(work.request.get("originalRef")));
     var lake=intake.sourceRaw(LotIntake.map(p),LotIntake.map(p.get("sourceIdentity")));
+    var origin=csv?read(payload[2]):null;
+    if(csv)check(CsvColumnAccess.rawAllowed(origin,lake.accessLabel()) && CsvColumnAccess.rawAllowed(work.target,lake.accessLabel()));
     if(work.ticket.probe())confirmProbe(work);
-    var raw=intake.lotRaw(lake);
-    check(ApiObservation.itemHash((ObjectNode)raw).equals(ApiObservation.parse(LotIntake.map(p)).hash()));
+    JsonNode raw;
+    try{raw=intake.lotRaw(lake);}
+    catch(RuntimeException failure){
+      if(csv && "UDP_LAKE_CHECKSUM_MISMATCH".equals(failure.getMessage()))
+        throw new CodelistV2Index.Integrity("UDP_LAKE_CHECKSUM_MISMATCH");
+      if(csv && failure instanceof PublicationAccessFailure remote)throw remote.at(missingDependency(work));
+      if(csv && CodelistRetry.temporary(failure))throw PublicationAccessFailure.network().at(missingDependency(work));
+      throw failure;
+    }
+    if(csv){
+      raw=LotOccurrence.verify(origin,read(payload[1]),p,raw,lake).properties();
+    }else check(ApiObservation.itemHash((ObjectNode)raw).equals(ApiObservation.parse(LotIntake.map(p)).hash()));
     var indices=p.has("lotOccurrence")?LotOccurrence.parse(p).indices():List.<Integer>of();
     if(work.ticket.v2()){
       var saved=CodelistV2.originals(work.context.required("originals"));
@@ -220,7 +243,8 @@ final class CodelistRecoveryOutbox {
       fields.add(str(work.leaf,"field"));
       for(var dep:work.leaf.at("/codelist/rule/dependsOn"))fields.add(dep.textValue());
       for(var field:fields){
-        var cell=LotOccurrence.value(raw.path("properties"),field,indices,false);
+        var cell=LotOccurrence.value(csv?raw:raw.path("properties"),field,indices,csv);
+        if(csv && cell.isMissingNode())throw PublicationAccessFailure.network().at(missingDependency(work));
         if(cell.isMissingNode())cell=JSON.nullNode();
         check(!saved.containsKey(field) || saved.get(field).equals(cell));
         input.addObject().put("field",field).set("original",cell);
@@ -255,7 +279,7 @@ final class CodelistRecoveryOutbox {
           left join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
           where r.occurrence_id=t.occurrence_id and not (r.state='STALE_TARGET'
             and r.expected_version=t.version and b.operation_id is not null and b.response is null
-            and not jsonb_exists(r.progress,'context')
+            and not jsonb_exists(r.progress,'context') and not jsonb_exists(r.progress,'verifiedCsvContext')
             and b.request#>>'{target,ruleHash}'=t.target_leaf#>>'{codelist,ruleHash}')
             and (r.target_ref=t.target_ref
             or b.request#>>'{target,ruleHash}'=t.target_leaf#>>'{codelist,ruleHash}'
@@ -282,7 +306,7 @@ final class CodelistRecoveryOutbox {
             select from ouf_udp.codelist_recovery_session s where s.operation_id=r.id
               and s.number=r.session_no and s.exhausted_at is not null) then 'PROBE' else 'READY' end,fence=fence+1
           where r.effect_key=:key and r.state='STALE_TARGET' and r.expected_version=:version
-            and not jsonb_exists(r.progress,'context')
+            and not jsonb_exists(r.progress,'context') and not jsonb_exists(r.progress,'verifiedCsvContext')
             and exists(select from ouf_udp.codelist_target t where t.occurrence_id=r.occurrence_id
               and t.version=r.expected_version and t.target_ref=:target)
             and not exists(select from ouf_udp.codelist_recovery_effect e where e.effect_key=r.effect_key)

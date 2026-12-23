@@ -419,7 +419,7 @@ final class LotGraph {
       if(CodelistValueVerifier.controlled(leaf)){
         if(missing){check(value==null);continue;}
         var proof=CodelistPendingService.single(c.payload().path("codeResolutions").path(iri));
-        Object key=v2?CodelistV2.originals(proof.required("originals")):original;
+        Object key=v2?CodelistV2.originals(CodelistPendingService.originals(leaf,c.record(),indices,csv,proof)):original;
         String bucket=hash(key);
         if(v2){
           observations.computeIfAbsent(field,k->new HashMap<>()).merge(bucket,1L,Long::sum);

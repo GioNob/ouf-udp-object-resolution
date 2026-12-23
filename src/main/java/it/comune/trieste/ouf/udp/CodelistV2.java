@@ -109,6 +109,7 @@ final class CodelistV2 {
     schema("input",input);
     var result=originals(input);
     check(inputs.containsAll(result.keySet()));
+    for(var name:inputs)result.putIfAbsent(name,JSON.nullNode());
     return result;
   }
 
@@ -202,14 +203,19 @@ final class CodelistV2 {
     var actual=resolve(input);
     if("RESOLVED".equals(str(proof,"status")))check(actual.equals(proof) && proof.get("iri").equals(canonical));
     else{
-      check(canonical==null && input.equals(proof.get("originals")));
-      if(rule.get("ruleVersion").equals(proof.get("ruleVersion")) && rule.get("ruleId").equals(proof.get("ruleId")))
-        check(actual.equals(proof));
+      check(canonical==null && actual.equals(proof));
     }
   }
 
+  static final class Limit extends IllegalArgumentException {
+    Limit(){super("LIMIT");}
+  }
+  static void evidenceLimit(JsonNode evidence){
+    if(evidence.path("observations").size()>100000)throw new Limit();
+  }
+
   void verifyEvidence(JsonNode receipt,JsonNode evidence){
-    check(evidence.path("observations").size()<=100000);
+    evidenceLimit(evidence);
     schema("receipt",receipt);
     schema("evidence",evidence);
     require(hash(receipt).equals(published.at("/verification/receiptHash").textValue()),"CODELIST_RECEIPT_HASH");

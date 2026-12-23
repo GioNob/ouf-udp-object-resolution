@@ -36,7 +36,7 @@ record CodelistRetry(State state,long number,Instant started,long attempts,long 
       default -> false;
     };
     boolean retry=failure instanceof PublicationAccessFailure remote ? !remote.closesVersion()
-        : integrity || (semantic ? !(failure instanceof CodelistFetch.Revoked) : temporary(failure));
+        : integrity || (semantic ? !(failure instanceof CodelistFetch.Revoked || failure instanceof CodelistV2.Limit) : temporary(failure));
     if(!retry)return new CodelistRetry(INVALID,number,started,attempts,total,probes,now,failed);
     Instant next=LotRetry.next(integrity || exhausted(now)?5:(int)Math.min(attempts,5),failure,now).toInstant();
     if(failure instanceof PublicationAccessFailure remote && remote.serverFloor!=null)

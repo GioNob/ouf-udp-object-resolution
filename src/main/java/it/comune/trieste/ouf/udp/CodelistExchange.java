@@ -39,8 +39,9 @@ enum CodelistExchange {
 
   byte[] request(JsonNode body){
     byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    check(bytes.length<=limit(false,body));
     boolean v2=v2(body);
+    if(v2 && bytes.length>limit(false,body))throw new CodelistV2.Limit();
+    check(bytes.length<=limit(false,body));
     boolean choice=this==CHECK_U && body.path("mapping").has(CsvColumnAccess.CHOICE);
     if(v2){
       check(this==CHECK_U || this==MANIFEST_U || this==PAGE_U || this==ARTIFACT_U_evidence || this==ARTIFACT_U_receipt);
@@ -87,6 +88,7 @@ enum CodelistExchange {
       throw v2(request)?PublicationAccessFailure.codelistV2(status,delay,now)
           :PublicationAccessFailure.codelist(status,delay,now);
     }
+    if(v2(request) && bytes.length>limit(true,request))throw new CodelistV2.Limit();
     check(bytes.length<=limit(true,request) && headers.allValues("Content-Type").equals(List.of("application/json"))
         && headers.allValues("Cache-Control").equals(List.of("no-store")) && delays.isEmpty());
     var result=decode(bytes);
@@ -116,7 +118,7 @@ enum CodelistExchange {
           var content=answer.get("content");
           var kind=str(body,"kind");
           check(("ARTIFACT_U_"+kind).equals(name()) && !"localMap".equals(kind));
-          if("evidence".equals(kind))check(content.path("observations").size()<=100000);
+          if("evidence".equals(kind))CodelistV2.evidenceLimit(content);
           CodelistV2.schema(kind,content);
           check(str(answer,"digest").matches("sha256:[a-f0-9]{64}"));
           CodelistV2Index.integrity(body.get("digest").equals(answer.get("digest"))

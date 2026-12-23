@@ -151,7 +151,7 @@ class CodelistV2FlowTest {
       assertThrows(IllegalArgumentException.class,()->route.response(q,wrapped));
       var oversized=Arrays.copyOf(JSON.writeValueAsBytes(answer),2097153);
       Arrays.fill(oversized,JSON.writeValueAsBytes(answer).length,oversized.length,(byte)' ');
-      assertThrows(IllegalArgumentException.class,()->route.receive(q,200,headers,oversized,java.time.Instant.EPOCH));
+      assertEquals("LIMIT",assertThrows(IllegalArgumentException.class,()->route.receive(q,200,headers,oversized,java.time.Instant.EPOCH)).getMessage());
       if(page){
         route.request(q.put("ordinal",65535));
         assertThrows(RuntimeException.class,()->route.request(q.put("ordinal",65536)));
@@ -443,7 +443,7 @@ class CodelistV2FlowTest {
     for(var c:v.get("cases"))if(!c.get("expected").has("iri")){
       ObjectNode proof=c.get("expected").deepCopy();
       proof.put("ruleVersion",123);
-      reader.verify(c.get("input"),proof,null);
+      assertThrows(IllegalArgumentException.class,()->reader.verify(c.get("input"),proof,null));
       assertThrows(IllegalArgumentException.class,()->reader.verify(c.get("input"),proof,proof.get("ruleId")));
     }
     var policy=vector("10-time");
