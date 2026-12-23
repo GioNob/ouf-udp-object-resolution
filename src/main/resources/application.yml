@@ -6,6 +6,9 @@ spring:
     url: ${OUF_UDP_DB_URL}
     username: ${OUF_UDP_DB_USER}
     password: ${OUF_UDP_DB_PASSWORD}
+    hikari:
+      # Short queries only: compiling one can take seconds, running it takes milliseconds.
+      connection-init-sql: set jit=off
   flyway:
     schemas: ouf_udp
     default-schema: ouf_udp
