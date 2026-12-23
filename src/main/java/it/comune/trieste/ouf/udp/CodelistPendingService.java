@@ -37,6 +37,15 @@ final class CodelistPendingService {
     return cell.isMissingNode() || cell.isNull() || cell.isTextual() && cell.textValue().isEmpty();
   }
 
+  // Without a proof from the issuer the tuple comes from the record alone.
+  static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv){
+    var slots=JSON.createObjectNode();
+    var names=slots.putArray("originals");
+    names.addObject().put("field",str(leaf,"field"));
+    for(var dep:leaf.at("/codelist/rule/dependsOn"))names.addObject().set("field",dep);
+    return originals(leaf,raw,indices,csv,slots);
+  }
+
   // The issuer can choose the order of originals, never the source of a cell.
   static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv,JsonNode proof){
     return originals(leaf,raw,indices,csv,proof,true);

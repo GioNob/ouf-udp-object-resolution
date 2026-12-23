@@ -80,6 +80,33 @@ final class LotGraph {
     frequencies.computeIfAbsent(field,k->new HashMap<>()).merge(kind,1L,Long::sum);
   }
 
+  private void pending(String field,String iri,Object tuple){
+    warning(field,"DOUBT");
+    pendingOccurrences++;
+    pendingCodes.add(hash(List.of(field,iri,tuple)));
+  }
+
+  // The outcome counts every cell of the row, also when its node has no content and is not sent.
+  private void unsent(JsonNode row,String node,List<Integer> indices){
+    for(var leaf:fields.values()){
+      if(!node.equals(str(leaf.get("target"),"node")) || !CodelistV2.leaf(leaf))continue;
+      String field=str(leaf,"field");
+      if(!CodelistV2.v3Leaf(leaf)){
+        if(CodelistPendingService.missing(cell(row,field,indices)))missingCells.merge(field,1L,Long::sum);
+        continue;
+      }
+      var originals=CodelistPendingService.originals(leaf,row,indices,csv);
+      var proof=readers.get(field).resolveV2(originals);
+      check(!proof.has("iri"));
+      var tuple=CodelistV2.originals(originals);
+      boolean missing=CodelistV2.fieldMissing(proof);
+      observeClass(field,hash(tuple),missing?"missing":str(proof,"class").toLowerCase(Locale.ROOT));
+      if("DOUBT".equals(str(proof,"class")))pending(field,str(leaf.get("target"),"propertyIri"),tuple);
+    }
+  }
+
+  private Map<String,CodelistValueVerifier> readers=Map.of();
+
   private void verifyClasses(String field,JsonNode metric){
     var tuples=classes.getOrDefault(field,Map.of());
     var rows=frequencies.getOrDefault(field,Map.of());
@@ -467,11 +494,7 @@ final class LotGraph {
           String kind=str(proof,"class");
           observeClass(field,bucket,kind.toLowerCase(Locale.ROOT));
           states.put(iri,"POSITIVE".equals(kind)?"resolved":"unresolved");
-          if("DOUBT".equals(kind)){
-            warning(field,"DOUBT");
-            pendingOccurrences++;
-            pendingCodes.add(hash(List.of(field,iri,key)));
-          }
+          if("DOUBT".equals(kind))pending(field,iri,key);
           if(value==null)continue;
           check("POSITIVE".equals(kind) && proof.path("iri").equals(value));
         }else{
@@ -684,6 +707,7 @@ final class LotGraph {
   }
 
   ObjectNode build(List<Contribution> input,Map<String,CodelistValueVerifier> readers){
+    this.readers=readers;
     if(CodelistV2.V3.equals(CodelistV2.profile(bundle)))
       for(var row:input)CodelistPendingService.verify(bundle,row.payload(),row.record(),readers);
     check("COMPLETE".equals(str(event,"status")) && event.get("handoffCount").longValue()==input.size());
@@ -772,6 +796,7 @@ final class LotGraph {
           var slot=new Slot(type,indices);
           var child=row.get(slot);
           if(child!=null)visited.add(slot);
+          else if(step==n.get("path").size())unsent(record.record(),node,indices);
           if(hop.has("recordGroup") && child==null && parts(record.record(),hop.get("key"),true,indices).isEmpty())continue;
           // Ingestion sends nothing for a node without a key when all the cells below it are empty.
           if(child==null && hop.get("key").isEmpty() && !content(record.record(),node,indices))continue;
