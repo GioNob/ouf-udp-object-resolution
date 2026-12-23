@@ -19,9 +19,12 @@ final class CodelistDoubtFixture {
   final ObjectNode bundle;
   final JsonNode vector;
   String ref,visible;
+  /** Objects that already carry a value for the property, so that no link can be added. */
+  final Set<UUID> occupied=new HashSet<>();
   private int revision,sequence;
 
-  CodelistDoubtFixture(JdbcClient db,TransactionTemplate tx,CodelistPendingRepository pending,String tenant,String label)
+  CodelistDoubtFixture(JdbcClient db,TransactionTemplate tx,CodelistPendingRepository pending,String tenant,String label,
+      String contextLabel)
       throws Exception{
     this.db=db;this.tx=tx;this.pending=pending;this.tenant=tenant;
     var v=CodelistV3Test.vector("08-intersection");
@@ -36,6 +39,8 @@ final class CodelistDoubtFixture {
     ((ObjectNode)bundle.get("scope")).put("tenant",tenant).put("sourceId",source).put("typeCode","record");
     ((ObjectNode)bundle.get("source")).put("mode","CSV").putObject("unitProfileRef").put("unitRef",partition);
     ((ObjectNode)bundle.at("/include/0")).put("dataAccessLabel",label);
+    ((ObjectNode)bundle.withArray("include").addObject().put("field","title").put("dataAccessLabel",contextLabel)
+        .putObject("target")).put("node","record").put("propertyIri","urn:fixture:title");
     db.sql("insert into ouf_udp.lot_partition(id) values(:p)").param("p",partition).update();
     install();
   }
@@ -112,9 +117,10 @@ final class CodelistDoubtFixture {
         String handoff=UUID.randomUUID().toString();
         db.sql("""
             insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
-            values(:h,:u,'urn:fixture:type',jsonb_build_object('handoffId',cast(:o as text),'properties',jsonb_build_object(),
+            values(:h,:u,'urn:fixture:type',jsonb_build_object('handoffId',cast(:o as text),'properties',cast(:values as jsonb),
               'conceptStatus',jsonb_build_object(cast(:iri as text),'unresolved')))
-            """).param("h",h).param("u",row.object()).param("o",handoff).param("iri",iri()).update();
+            """).param("h",h).param("u",row.object()).param("o",handoff).param("iri",iri())
+            .param("values",occupied.contains(row.object())?JSON.createObjectNode().put(iri(),"urn:other").toString():"{}").update();
         var p=JSON.createObjectNode().put("handoffId",handoff).put("ingestionRunId",h);
         p.putObject("lotOccurrence").put("node",bundle.at("/include/0/target/node").textValue()).put("group","g")
             .put("step",0).put("ordinal",items.size()).putArray("indices");

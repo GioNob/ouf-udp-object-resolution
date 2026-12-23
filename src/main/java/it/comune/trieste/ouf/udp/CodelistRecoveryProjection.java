@@ -1,22 +1,31 @@
 package it.comune.trieste.ouf.udp;
 
 import static it.comune.trieste.ouf.udp.LotContract.*;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.util.*;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
 import it.comune.trieste.ouf.udp.CodelistRecoveryOutbox.Claim;
 
 final class CodelistRecoveryProjection {
+  /** Origin of the link: exactly one of a rechecked rule or a person's decision. */
+  record Origin(String effect,UUID decision,JsonNode target,String revision){}
+
   static void publish(JdbcClient db,CanonicalMaterializer materializer,Claim work,Map<String,Object> row,String concept){
-    var request=work.request();
-    String key=CodelistRecoveryApi.key(request);
+    publish(db,materializer,new Origin(CodelistRecoveryApi.key(work.request()),null,work.target(),
+        str(work.request(),"expectedSourceRevision")),row,concept);
+  }
+
+  static void publish(JdbcClient db,CanonicalMaterializer materializer,Origin origin,Map<String,Object> row,String concept){
     if(row.get("visible_hash")!=null){
       check(db.sql("""
-          insert into ouf_udp.codelist_projection(visible_hash,urban_object_id,effect_key,iri,concept)
-          select v.visible_hash,v.urban_object_id,:k,:iri,:concept from ouf_udp.lot_visible_object v
+          insert into ouf_udp.codelist_projection(visible_hash,urban_object_id,effect_key,decision_id,target_ref,iri,concept)
+          select v.visible_hash,v.urban_object_id,:k,:d,:target,:iri,:concept from ouf_udp.lot_visible_object v
           where v.visible_hash=:h and v.urban_object_id=:u and v.body->>'handoffId'=:handoff
             and not jsonb_exists(v.body->'properties',:iri)
-          """).param("h",row.get("visible_hash")).param("u",row.get("urban_id")).param("k",key)
+          """).param("h",row.get("visible_hash")).param("u",row.get("urban_id")).param("k",origin.effect(),java.sql.Types.VARCHAR)
+          .param("d",origin.decision(),java.sql.Types.OTHER)
+          .param("target",origin.decision()==null?null:str(origin.target().get("scope"),"bundleRef"),java.sql.Types.VARCHAR)
           .param("iri",row.get("iri")).param("concept",concept).param("handoff",row.get("handoff_id")).update()==1);
       // Check the same directed triple used by both serving directions before
       // closing the last dependency. A lost endpoint rolls back the effect too.
@@ -44,10 +53,10 @@ final class CodelistRecoveryProjection {
           where h.handoff_id=:h and u.urban_object_id=:u and u.state='ACTIVE' and o.status='ACTIVE'
             and u.last_revision::text=:revision for update of u,o
           """).param("h",row.get("handoff_id")).param("u",row.get("urban_id"))
-          .param("revision",str(request,"expectedSourceRevision")).query().singleRow();
+          .param("revision",origin.revision()).query().singleRow();
       var profile=JSON.convertValue(read((String)original.get("profile")),UdpPorts.MaterializationProfile.class);
       materializer.recoverConcept((String)row.get("handoff_id"),(UUID)row.get("urban_id"),
-          LotIntake.map(read((String)original.get("payload"))),profile,(String)row.get("iri"),concept,work.target());
+          LotIntake.map(read((String)original.get("payload"))),profile,(String)row.get("iri"),concept,origin.target());
     }
   }
 }

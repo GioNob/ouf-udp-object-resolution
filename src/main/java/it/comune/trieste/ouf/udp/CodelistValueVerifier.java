@@ -80,6 +80,11 @@ final class CodelistValueVerifier {
     }else for(var concept:concepts.values())for(var code:concept.get("notations"))add(code.asText(),concept);
   }
 
+  CodelistV2Index entries(){
+    check(v2!=null);
+    return v2.index;
+  }
+
   Map<String,String> preferred(String iri){
     if(v2!=null)return v2.index.preferred(iri);
     var concept=concepts.get(iri);

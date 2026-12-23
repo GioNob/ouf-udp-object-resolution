@@ -152,6 +152,41 @@ paths:
       x-ouf-mcp-eligible: false
       x-ouf-trusted-human-only: true
       responses: {'200': {description: Atomic human confirmation of the entire unchanged issue snapshot}}
+  /api/udp/v1/governance/codelist/doubts/read:
+    post:
+      operationId: readCodelistDoubts
+      x-ouf-capability: codelist.doubt.read
+      x-ouf-mcp-eligible: false
+      x-ouf-trusted-human-only: true
+      description: Contract ouf.codelist-doubts.v1, absent unless enabled. Resumes the person's list, or returns the page named by listId and page.
+      responses:
+        '200': {description: At most 50 doubts; a doubt no longer current or readable carries only its identifier}
+        '403': {description: Reading is not authorized}
+        '404': {description: List unavailable to this person}
+        '503': {description: Retry after the indicated delay}
+  /api/udp/v1/governance/codelist/doubts/approve:
+    post:
+      operationId: approveCodelistDoubts
+      x-ouf-capability: codelist.doubt.decide
+      x-ouf-mcp-eligible: false
+      x-ouf-trusted-human-only: true
+      description: Saves in one transaction the choices of one page. Doubts not named stay open. Repeating the same commandKey and body returns the same reply.
+      responses:
+        '200': {description: Number of choices saved and of doubts already closed}
+        '403': {description: Reading or deciding is not authorized}
+        '404': {description: List unavailable to this person}
+        '409': {description: commandKey already used with another body}
+        '422': {description: Doubt outside the page or entry not offered}
+        '503': {description: Nothing saved; repeat the identical command after the indicated delay}
+  /api/udp/v1/governance/codelist/doubts/summary:
+    post:
+      operationId: summarizeCodelistDoubts
+      x-ouf-capability: codelist.doubt.count
+      x-ouf-mcp-eligible: true
+      description: Column titles, numbers and day of the last notice. Never values or entries.
+      responses:
+        '200': {description: Doubts waiting for a decision, grouped by source and column}
+        '403': {description: Counting is not authorized}
   /api/udp/v1/governance/geometry/issues/{id}:
     get:
       operationId: reviewGeometryConflict
