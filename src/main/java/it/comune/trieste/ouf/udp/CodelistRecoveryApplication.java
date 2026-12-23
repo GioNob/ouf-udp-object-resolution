@@ -88,6 +88,8 @@ final class CodelistRecoveryApplication {
     var value=response.path("value");
     boolean third=CodelistV2.third(value);
     boolean doubt=third && "DOUBT".equals(value.path("class").asText());
+    boolean missing=CodelistV2.fieldMissing(value);
+    boolean pendingV2=!third && CodelistV2.value(value) && !missing && !value.has("iri");
     if(doubt)db.sql("""
         insert into ouf_udp.codelist_pending(code_key)
         select s.code_key from ouf_udp.codelist_property_state s
@@ -99,10 +101,14 @@ final class CodelistRecoveryApplication {
           latest_proof=cast(:proof as jsonb),
           pending_id=case when :doubt then (select p.id from ouf_udp.codelist_property_state s
             join ouf_udp.codelist_pending p using(code_key) where s.id=o.property_id)
-            when :third then null else o.pending_id end,
+            when :clearGroup then null
+            when :pendingV2 and o.pending_id is null then (select p.id from ouf_udp.codelist_property_state s
+              join ouf_udp.codelist_pending p using(code_key) where s.id=o.property_id)
+            else o.pending_id end,
           checked_hash=:hash,reason=coalesce(:reason,reason) where id=:o and version=:v and status='OPEN'
         """).param("o",row.get("occurrence_id")).param("v",row.get("version"))
-        .param("third",third).param("doubt",doubt).param("proof",third?value.toString():null,java.sql.Types.VARCHAR)
+        .param("clearGroup",third || missing).param("pendingV2",pendingV2)
+        .param("doubt",doubt).param("proof",third?value.toString():null,java.sql.Types.VARCHAR)
         .param("status",Set.of("STILL_UNRESOLVED","STALE_TARGET").contains(result)?"OPEN":result)
         .param("hash",request.at("/target/ruleHash").asText())
         .param("reason",response.at("/value/reason").textValue(),java.sql.Types.VARCHAR).update()==1);

@@ -70,7 +70,6 @@ final class LotGraph {
   private final Map<String,Long> unresolved=new HashMap<>();
   private final Map<String,Set<String>> residuals=new HashMap<>();
   private final Map<String,Map<String,Long>> observations=new HashMap<>();
-  private boolean alignMissing;
   private final Map<String,Long> missingCells=new HashMap<>();
   private final Map<String,Map<String,String>> classes=new HashMap<>();
   private final Map<String,Map<String,Long>> frequencies=new HashMap<>();
@@ -445,7 +444,7 @@ final class LotGraph {
       if(CodelistValueVerifier.controlled(leaf)){
         var proof=CodelistPendingService.single(c.payload().path("codeResolutions").path(iri));
         boolean third=CodelistV2.v3Leaf(leaf);
-        if(missing && !third || v2 && (third || alignMissing) && "FIELD_MISSING".equals(proof.path("reason").textValue())){
+        if(missing && !third || v2 && CodelistV2.fieldMissing(proof)){
           check(value==null);
           if(v2)missingCells.merge(field,1L,Long::sum);
           if(third){
@@ -681,11 +680,10 @@ final class LotGraph {
   }
 
   ObjectNode build(List<Contribution> input){
-    return build(input,Map.of(),false);
+    return build(input,Map.of());
   }
 
-  ObjectNode build(List<Contribution> input,Map<String,CodelistValueVerifier> readers,boolean v3Enabled){
-    alignMissing=v3Enabled;
+  ObjectNode build(List<Contribution> input,Map<String,CodelistValueVerifier> readers){
     if(CodelistV2.V3.equals(CodelistV2.profile(bundle)))
       for(var row:input)CodelistPendingService.verify(bundle,row.payload(),row.record(),readers);
     check("COMPLETE".equals(str(event,"status")) && event.get("handoffCount").longValue()==input.size());
@@ -826,7 +824,7 @@ final class LotGraph {
           continue;
         }
         if(CodelistV2.leaf(leaf)){
-          if(alignMissing)check(metric.path("missing").asLong(-1)==missingCells.getOrDefault(f,0L));
+          check(metric.path("missing").asLong(-1)==missingCells.getOrDefault(f,0L));
           check(metric.path("observations").asLong(-1)==tuples.values().stream().mapToLong(Long::longValue).sum()
               && metric.at("/coverage/matched").asLong(-1)==tuples.size()-unmatchedValues.getOrDefault(f,Set.of()).size());
         }

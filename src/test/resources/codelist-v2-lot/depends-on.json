@@ -1384,16 +1384,16 @@
         }
       }, {
         "field" : "/tono",
-        "observations" : 11,
-        "missing" : 3,
-        "distinct" : 9,
+        "observations" : 10,
+        "missing" : 4,
+        "distinct" : 8,
         "distribution" : [ ],
         "coverage" : {
           "matched" : 2,
-          "unmatched" : 7,
+          "unmatched" : 6,
           "ambiguous" : 2,
           "matchedRows" : 3,
-          "unmatchedRows" : 8,
+          "unmatchedRows" : 7,
           "ambiguousRows" : 3
         }
       }, {
@@ -1440,7 +1440,7 @@
       "anomalies" : [ {
         "field" : "/tono",
         "code" : "UNRESOLVED_CODE",
-        "count" : 8,
+        "count" : 7,
         "evidenceRef" : "synthetic:trace"
       } ],
       "reviews" : [ ],
@@ -1463,10 +1463,10 @@
       "duplicateRows" : 0,
       "status" : "COMPLETE",
       "pendingSummary" : {
-        "codes" : 7,
-        "occurrences" : 8
+        "codes" : 6,
+        "occurrences" : 7
       },
-      "outcomeHash" : "sha256:138bb8f5841984694f325057a9a71ec9e5006077ef8461428f538b46b6ae28b5"
+      "outcomeHash" : "sha256:e075740540708b7a7744970c9ada375780b1aad375b76404838d885eb58f0b57"
     },
     "handoffs" : [ {
       "contract" : "ouf.lot-handoff.v1",

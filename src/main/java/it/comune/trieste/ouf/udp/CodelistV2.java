@@ -59,6 +59,10 @@ final class CodelistV2 {
   static boolean extension(JsonNode message){return third(message) || V2.equals(message.at("/extensions/0").textValue());}
   static boolean value(JsonNode proof){return "ouf.codelist.value.v3".equals(proof.path("contract").textValue()) || "ouf.codelist.value.v2".equals(proof.path("contract").textValue());}
 
+  static boolean fieldMissing(JsonNode proof){
+    return value(proof) && "FIELD_MISSING".equals(proof.path("reason").textValue());
+  }
+
   private final JsonNode rule,validity;
   private final ObjectNode header=JSON.createObjectNode().put("contract","ouf.codelist.value.v2");
   private final Map<String,List<Route>> fields=new LinkedHashMap<>();
@@ -253,8 +257,13 @@ final class CodelistV2 {
     var rows=new Counts();
     for(var observation:evidence.get("observations")){
       var input=observation.get("input");
-      check(seen.add(tuple(input)));
-      var result=resolve(input);
+      // Omitted and null slots are equivalent, including discarded proposal fields.
+      var full=originals(input);
+      full.values().removeIf(JsonNode::isNull);
+      check(seen.add(full));
+      var selected=JSON.createArrayNode();
+      for(var cell:input)if(inputs.contains(str(cell,"field")))selected.add(cell);
+      var result=resolve(selected);
       distinct.add(result,1);
       rows.add(result,observation.get("frequency").longValue());
     }

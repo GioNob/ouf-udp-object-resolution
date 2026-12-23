@@ -592,7 +592,7 @@ class LotRuntimeTest {
           from ouf_udp.lot_visible_object v join ouf_udp.lot_generation g using(visible_hash) where v.urban_object_id=:id
           """).param("unit",BUNDLE.at("/source/unitProfileRef/unitRef").asText()).param("id",UUID.fromString(from))
           .param("revision",str(request,"expectedSourceRevision")).param("field",str(request,"field")).param("iri",iri)
-          .param("context",context.toString()).param("family",request.at("/target/ruleId").asText())
+          .param("context",context.toString()).param("family",request.at(v2==null?"/target/ruleId":"/origin/ruleId").asText())
           .param("proof",request.get("origin").toString()).update();
       db.sql("insert into ouf_udp.codelist_pending(code_key) values(:k) on conflict do nothing")
           .param("k",str(request,"pendingId")).update();
@@ -632,7 +632,7 @@ class LotRuntimeTest {
     target.set("ruleHash",vector.at("/published/ruleHash"));
     ObjectNode prior=vector.at("/cases/0/expected").deepCopy();
     prior.remove("iri");
-    prior.put("ruleHash",hash("prior")).putArray("routesUsed");
+    prior.put("ruleId","urn:rule:previous").put("ruleHash",hash("prior")).putArray("routesUsed");
     if(third){
       prior.put("class",kind).put("reason","NONE");
       if("DOUBT".equals(kind))prior.put("reason","HOMONYM").putArray("alternatives").add("urn:first").add("urn:second");

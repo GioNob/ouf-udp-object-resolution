@@ -25,6 +25,55 @@ class CodelistV2Test {
     return r;
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void familySurvivesRepublicationWithinScope(boolean third)throws Exception{
+    var v=third?CodelistV3Test.vector("08-intersection"):vector("08-intersection");
+    var bundle=CodelistV2FlowTest.candidate(v).get("mapping");
+    ((ObjectNode)bundle.get("source")).putObject("unitProfileRef").put("unitRef","unit");
+    ((ObjectNode)bundle.get("scope")).put("typeCode","T");
+    var leaf=bundle.at("/include/0");
+    var before=CodelistPendingRepository.family(bundle,leaf);
+    var rule=(ObjectNode)leaf.at("/codelist/rule");
+    rule.put("ruleId","urn:rule:new").put("edition","8").put("generation","urn:g:new").put("indexHash",hash("new"));
+    assertEquals(before,CodelistPendingRepository.family(bundle,leaf));
+    for(String path:java.util.List.of("/target/schemeIri","/target/node","/target/propertyIri","/field","/routes/1/criterion")){
+      var changed=leaf.deepCopy();
+      int split=path.lastIndexOf('/');
+      ((ObjectNode)changed.at("/codelist/rule"+path.substring(0,split))).put(path.substring(split+1),"other");
+      assertNotEquals(before,CodelistPendingRepository.family(bundle,changed));
+    }
+    ((ObjectNode)bundle.get("scope")).put("tenant","other");
+    assertNotEquals(before,CodelistPendingRepository.family(bundle,leaf));
+  }
+
+  private static void sealEvidence(ObjectNode v){
+    ((ObjectNode)v.get("receipt")).put("evidenceHash",hash(v.get("evidence")));
+    ((ObjectNode)v.at("/published/verification")).put("receiptHash",hash(v.get("receipt")));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void receiptCountsWholeTuplesButLiveCellsRejectExtraFields(boolean third)throws Exception{
+    var v=third?CodelistV3Test.vector("01-lexical"):vector("01-lexical");
+    var observations=(ArrayNode)v.at("/evidence/observations");
+    ObjectNode extra=observations.get(0).deepCopy();
+    var input=extra.withArray("input");
+    input.addObject().put("field","description").put("original","aux");
+    observations.add(extra.put("frequency",3));
+    for(String key:java.util.List.of("distinct","rows")){
+      var counts=(ObjectNode)v.get("receipt").get(key);
+      int n=key.equals("rows")?3:1;
+      counts.put("total",11+n).put(third?"positive":"matched",2+n);
+    }
+    sealEvidence(v);
+    var resolver=reader(v);
+    assertThrows(IllegalArgumentException.class,()->resolver.resolve(input));
+    ((ObjectNode)input.get(1)).putNull("original");
+    sealEvidence(v);
+    assertThrows(IllegalArgumentException.class,()->reader(v));
+  }
+
   @Test void sharedDocuments()throws Exception{
     try(var files=Files.list(ROOT.resolve("vectors"))){
       for(var file:files.toList()){

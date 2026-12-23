@@ -13,7 +13,6 @@ final class CodelistPendingRepository {
   private final JdbcClient db;
   private final String secret;
   private final int limit;
-  @Value("${ouf.udp.codelist-v3-enabled:false}") boolean v3Enabled;
   CodelistPendingRepository(JdbcClient db,@Value("${ouf.udp.codelist-identity-key:}") String secret,
       @Value("${ouf.udp.codelist-pending-limit:100000}") int limit){
     this.db=db;
@@ -76,6 +75,19 @@ final class CodelistPendingRepository {
     return occupied>=0 && incoming>=0 && occupied<=limit && incoming<=limit-occupied;
   }
 
+  static String family(JsonNode bundle,JsonNode leaf){
+    var rule=leaf.at("/codelist/rule");
+    if(!CodelistV2.leaf(leaf))return str(rule,"ruleId");
+    var scope=bundle.get("scope");
+    var routes=new TreeMap<String,List<String>>();
+    for(var route:rule.get("routes"))
+      routes.computeIfAbsent(str(route,"field"),k->new ArrayList<>()).add(str(route,"criterion"));
+    routes.values().forEach(Collections::sort);
+    return hash(List.of(str(scope,"tenant"),str(scope,"sourceId"),scope.path("typeCode"),
+        bundle.at("/source/unitProfileRef/unitRef"),bundle.at("/source/mode"),leaf.at("/codelist/contract"),
+        rule.get("target"),str(rule,"field"),routes));
+  }
+
   private void save(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items){
     var scope=b.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId"),unit=str(b.at("/source/unitProfileRef"),"unitRef");
@@ -94,7 +106,7 @@ final class CodelistPendingRepository {
         var leaf=CodelistPendingService.fieldLeaf(fields,iri,proof);
         String field=str(leaf,"field");
         boolean v2=CodelistV2.value(proof);
-        String family=str(leaf.at("/codelist/rule"),"ruleId");
+        String family=family(b,leaf);
         var context=visible==null?item.record().required(iri):
             v2?CodelistPendingService.originals(leaf,item.record(),indices,csv,proof):
             CodelistPendingService.input(leaf,item.record(),indices,csv,p);
@@ -114,7 +126,7 @@ final class CodelistPendingRepository {
         row.set("proof",proof);
         row.put("observation_key",protect(List.of(tenant,source,unit,item.urban().toString(),revision,iri,path,v2?originals:context)));
         boolean unresolved=CodelistV2.third(proof)?!proof.has("iri"):"unresolved".equalsIgnoreCase(str(proof,"status"));
-        if(unresolved && !(v2 && (v3Enabled || CodelistV2.third(proof)) && "FIELD_MISSING".equals(proof.path("reason").textValue()))){
+        if(unresolved && !CodelistV2.fieldMissing(proof)){
           row.put("code_key",protect(List.of(tenant,source,unit,field,iri,family,v2?originals:proof.get("original"))));
         }
       }

@@ -54,6 +54,43 @@ class CodelistV2PostgresTest extends LotPostgresContext {
     assertEquals(0,db.sql(query).param("origin",origin.toString()).param("target",target.toString()).query(Integer.class).single());
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void publicationCanChangeIdButNotSchemeOrCriteria(boolean third)throws Exception{
+    String sql;
+    try(var resource=getClass().getResourceAsStream("/db/lot/V62__codelist_v3_recheck.sql")){
+      sql=new String(Objects.requireNonNull(resource).readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
+    }
+    var query="""
+        select count(*) from (values ('code',cast(:proof as jsonb),'old',:checked,:iri)) s(field,proof,family,checked_hash,iri)
+        cross join (values (cast(:origin as jsonb),'A')) origin(bundle,bundle_ref)
+        cross join (values ('{"configRevision":2}'::jsonb,'B')) t(bundle,bundle_ref)
+        cross join (values (cast(:target as jsonb))) leaf(value)
+        """+sql.substring(sql.indexOf("where leaf.value"));
+    var v=third?CodelistV3Test.vector("08-intersection"):vector("08-intersection");
+    var origin=(ObjectNode)candidate(v).get("mapping");
+    origin.put("configRevision",1);
+    ((ObjectNode)origin.get("source")).put("mode","CSV");
+    var prior=(ObjectNode)origin.at("/include/0");
+    prior.put("dataAccessLabel","OPEN");
+    var target=prior.deepCopy();
+    var rule=(ObjectNode)target.at("/codelist/rule");
+    rule.put("ruleId","urn:rule:new").put("edition","8").put("generation","urn:g:new").put("indexHash",hash("new"));
+    ((ObjectNode)target.get("codelist")).put("ruleHash",hash(rule));
+    java.util.function.BiFunction<ObjectNode,String,Integer> eligible=(leaf,checked)->db.sql(query)
+        .param("proof",v.at("/cases/1/expected").toString()).param("checked",checked)
+        .param("iri",str(prior.get("target"),"propertyIri")).param("origin",origin.toString())
+        .param("target",leaf.toString()).query(Integer.class).single();
+    String old=str(prior.get("codelist"),"ruleHash");
+    assertEquals(1,eligible.apply(target,old));
+    assertEquals(0,eligible.apply(target,hash(rule)));
+    var other=target.deepCopy();
+    ((ObjectNode)other.at("/codelist/rule/target")).put("schemeIri","urn:other");
+    assertEquals(0,eligible.apply(other,old));
+    ((ObjectNode)rule.at("/routes/1")).put("criterion","OTHER");
+    assertEquals(0,eligible.apply(target,old));
+  }
+
   @Test void evidenceLimitSurvivesRestartAndNewPinCanFetch()throws Exception{
     var v=vector("01-lexical");
     var q=CodelistArtifacts.request(candidate(v).get("mapping"),"evidence",hash(v.get("evidence")));
@@ -174,8 +211,16 @@ class CodelistV2PostgresTest extends LotPostgresContext {
   }
 
   @Test void onlyDoubtsHavePendingGroupsWhileNegativesRemainRecheckable()throws Exception{
-    var v=CodelistV3Test.vector("08-intersection");
-    var reader=CodelistV3Test.reader(v);
+    checkPendingGroups(true);
+  }
+
+  @Test void missingDependencyNeverOpensV2PendingWithV3Off()throws Exception{
+    checkPendingGroups(false);
+  }
+
+  private void checkPendingGroups(boolean third)throws Exception{
+    var v=third?CodelistV3Test.vector("08-intersection"):vector("08-intersection");
+    var reader=CodelistV2Test.reader(v);
     var repo=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]),100);
     String partition=UUID.randomUUID().toString();
     db.sql("insert into ouf_udp.lot_partition(id) values(:p)").param("p",partition).update();
@@ -213,6 +258,20 @@ class CodelistV2PostgresTest extends LotPostgresContext {
     }
     repo.promote(b,partition,ref,items);
     repo.promote(b,partition,ref,items);
+    if(!third){
+      assertEquals(1,db.sql("""
+          select count(*) from ouf_udp.codelist_property_state s
+          left join ouf_udp.codelist_pending_occurrence o on s.id=o.property_id
+          where s.visible_hash=:ref and s.proof->>'reason'='FIELD_MISSING'
+            and s.code_key is null and o.id is null
+          """).param("ref",ref).query(Integer.class).single());
+      assertEquals(2,db.sql("""
+          select count(*) from ouf_udp.codelist_property_state s
+          join ouf_udp.codelist_pending_occurrence o on s.id=o.property_id
+          where s.visible_hash=:ref and o.pending_id is not null
+          """).param("ref",ref).query(Integer.class).single());
+      return;
+    }
     var states=db.sql("""
         select s.proof->>'class' kind,o.pending_id is not null pending,
           s.proof->'alternatives' alternatives,o.reason=s.proof->>'reason' consistent
