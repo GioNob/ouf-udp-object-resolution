@@ -37,6 +37,9 @@ class CodelistV2Test {
     var rule=(ObjectNode)leaf.at("/codelist/rule");
     rule.put("ruleId","urn:rule:new").put("edition","8").put("generation","urn:g:new").put("indexHash",hash("new"));
     assertEquals(before,CodelistPendingRepository.family(bundle,leaf));
+    var routes=(ArrayNode)rule.get("routes");
+    routes.add(routes.remove(0));
+    assertEquals(before,CodelistPendingRepository.family(bundle,leaf));
     for(String path:java.util.List.of("/target/schemeIri","/target/node","/target/propertyIri","/field","/routes/1/criterion")){
       var changed=leaf.deepCopy();
       int split=path.lastIndexOf('/');
@@ -45,6 +48,13 @@ class CodelistV2Test {
     }
     ((ObjectNode)bundle.get("scope")).put("tenant","other");
     assertNotEquals(before,CodelistPendingRepository.family(bundle,leaf));
+
+    var typed=third?CodelistV3Test.vector("02-identifier"):vector("02-identifier");
+    var mapping=CodelistV2FlowTest.candidate(typed).get("mapping");
+    var identifier=mapping.at("/include/0");
+    var family=CodelistPendingRepository.family(mapping,identifier);
+    ((ObjectNode)identifier.at("/codelist/rule/routes/0/identifierType")).put("predicate","urn:other");
+    assertNotEquals(family,CodelistPendingRepository.family(mapping,identifier));
   }
 
   private static void sealEvidence(ObjectNode v){
@@ -69,6 +79,10 @@ class CodelistV2Test {
     sealEvidence(v);
     var resolver=reader(v);
     assertThrows(IllegalArgumentException.class,()->resolver.resolve(input));
+    input.addObject().put("field","description").put("original","other");
+    sealEvidence(v);
+    assertThrows(IllegalArgumentException.class,()->reader(v));
+    input.remove(2);
     ((ObjectNode)input.get(1)).putNull("original");
     sealEvidence(v);
     assertThrows(IllegalArgumentException.class,()->reader(v));

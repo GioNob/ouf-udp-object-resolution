@@ -4,7 +4,8 @@ alter table ouf_udp.codelist_pending_occurrence add column latest_proof jsonb;
 
 update ouf_udp.codelist_pending_occurrence o set pending_id=null
 from ouf_udp.codelist_property_state s
-where o.property_id=s.id and o.status='OPEN' and o.reason='FIELD_MISSING'
+where o.property_id=s.id and o.status='OPEN'
+  and (o.reason='FIELD_MISSING' or s.proof->>'reason'='FIELD_MISSING')
   and s.proof->>'contract'='ouf.codelist.value.v2';
 
 create view ouf_udp.codelist_recheckable with (security_barrier=true) as
@@ -29,8 +30,9 @@ where s.pending_id is not null;
 -- Compare the installed rules directly so pre-existing v2 rows need no family rewrite.
 create function ouf_udp.codelist_route_criteria(rule jsonb) returns jsonb
 language sql immutable strict as $$
-  select jsonb_agg(jsonb_build_array(r->>'field',r->>'criterion') order by r->>'field',r->>'criterion')
-  from jsonb_array_elements(rule->'routes') r
+  select jsonb_agg(criteria order by criteria)
+  from (select jsonb_build_array(r->>'field',r->>'criterion',r->'identifierType') criteria
+        from jsonb_array_elements(rule->'routes') r) routes
 $$;
 
 create or replace view ouf_udp.codelist_target with (security_barrier=true) as

@@ -99,11 +99,10 @@ final class CodelistRecoveryApplication {
     check(db.sql("""
         update ouf_udp.codelist_pending_occurrence o set version=version+1,status=:status,
           latest_proof=cast(:proof as jsonb),
-          pending_id=case when :doubt then (select p.id from ouf_udp.codelist_property_state s
+          pending_id=case when :doubt or (:pendingV2 and o.pending_id is null)
+            then (select p.id from ouf_udp.codelist_property_state s
             join ouf_udp.codelist_pending p using(code_key) where s.id=o.property_id)
             when :clearGroup then null
-            when :pendingV2 and o.pending_id is null then (select p.id from ouf_udp.codelist_property_state s
-              join ouf_udp.codelist_pending p using(code_key) where s.id=o.property_id)
             else o.pending_id end,
           checked_hash=:hash,reason=coalesce(:reason,reason) where id=:o and version=:v and status='OPEN'
         """).param("o",row.get("occurrence_id")).param("v",row.get("version"))

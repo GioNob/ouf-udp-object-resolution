@@ -79,10 +79,11 @@ final class CodelistPendingRepository {
     var rule=leaf.at("/codelist/rule");
     if(!CodelistV2.leaf(leaf))return str(rule,"ruleId");
     var scope=bundle.get("scope");
-    var routes=new TreeMap<String,List<String>>();
+    // Order can change on publication. Different identifier types select different registers.
+    var routes=new ArrayList<String>();
     for(var route:rule.get("routes"))
-      routes.computeIfAbsent(str(route,"field"),k->new ArrayList<>()).add(str(route,"criterion"));
-    routes.values().forEach(Collections::sort);
+      routes.add(hash(List.of(str(route,"field"),str(route,"criterion"),route.path("identifierType"))));
+    Collections.sort(routes);
     return hash(List.of(str(scope,"tenant"),str(scope,"sourceId"),scope.path("typeCode"),
         bundle.at("/source/unitProfileRef/unitRef"),bundle.at("/source/mode"),leaf.at("/codelist/contract"),
         rule.get("target"),str(rule,"field"),routes));

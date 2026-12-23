@@ -607,20 +607,24 @@ class LotRuntimeTest {
   }
 
   @Test void v2PendingResolvesOnceUnderCurrentTargetWithoutV1Recheck()throws Exception{
-    resolvesAfterPublication("UNRESOLVED");
+    recheckAfterPublication("UNRESOLVED",false);
+  }
+
+  @Test void v2MissingOnRecheckLeavesPendingGroup()throws Exception{
+    recheckAfterPublication("UNRESOLVED",true);
   }
 
   @Test void v3NegativeRechecksWithoutPendingGroup()throws Exception{
-    resolvesAfterPublication("NEGATIVE");
+    recheckAfterPublication("NEGATIVE",false);
   }
 
   @Test void v3DoubtResolvesOnceAfterPublication()throws Exception{
-    resolvesAfterPublication("DOUBT");
+    recheckAfterPublication("DOUBT",false);
   }
 
-  private void resolvesAfterPublication(String kind)throws Exception{
+  private void recheckAfterPublication(String kind,boolean missing)throws Exception{
     boolean third=!"UNRESOLVED".equals(kind);
-    var vector=third?CodelistV3Test.vector("01-lexical"):CodelistV2Test.vector("01-lexical");
+    var vector=third?CodelistV3Test.vector("01-lexical"):CodelistV2Test.vector(missing?"08-intersection":"01-lexical");
     var reader=new CodelistValueVerifier(third?CodelistV3Test.reader(vector):CodelistV2Test.reader(vector));
     var fixture=CodelistV2FlowTest.candidate(vector);
     var rule=vector.at("/published/rule");
@@ -630,7 +634,8 @@ class LotRuntimeTest {
     var target=(ObjectNode)request.get("target");
     for(String k:List.of("ruleId","ruleVersion","generation","indexHash"))target.set(k,rule.get(k));
     target.set("ruleHash",vector.at("/published/ruleHash"));
-    ObjectNode prior=vector.at("/cases/0/expected").deepCopy();
+    ObjectNode prior=vector.at(missing?"/cases/2/expected":"/cases/0/expected").deepCopy();
+    if(missing)prior.set("failedField",rule.get("field"));
     prior.remove("iri");
     prior.put("ruleId","urn:rule:previous").put("ruleHash",hash("prior")).putArray("routesUsed");
     if(third){
@@ -655,6 +660,19 @@ class LotRuntimeTest {
         outbox.tick();
       }
       verify(owner,never()).codelist(any(),any());
+      if(missing){
+        assertThat(count("codelist_current")).isZero();
+        assertThat(count("codelist_projection")).isZero();
+        assertThat(db.sql("""
+            select count(*) from ouf_udp.codelist_recovery_operation r
+            join ouf_udp.codelist_recovery_effect e using(effect_key)
+            join ouf_udp.codelist_pending_occurrence o on o.id=r.occurrence_id
+            where r.state='STILL_UNRESOLVED' and o.status='OPEN' and o.version=2
+              and o.pending_id is null and o.reason='FIELD_MISSING'
+              and e.receipt#>>'{value,reason}'=o.reason
+            """).query(Integer.class).single()).isOne();
+        return;
+      }
       assertThat(db.sql("""
           select count(*) from ouf_udp.codelist_recovery_operation r
           join ouf_udp.codelist_recovery_effect e using(effect_key)

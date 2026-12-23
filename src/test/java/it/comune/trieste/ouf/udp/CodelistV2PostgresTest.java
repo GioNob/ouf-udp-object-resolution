@@ -84,11 +84,23 @@ class CodelistV2PostgresTest extends LotPostgresContext {
     String old=str(prior.get("codelist"),"ruleHash");
     assertEquals(1,eligible.apply(target,old));
     assertEquals(0,eligible.apply(target,hash(rule)));
+    var routes=(com.fasterxml.jackson.databind.node.ArrayNode)rule.get("routes");
+    routes.add(routes.remove(0));
+    assertEquals(1,eligible.apply(target,old));
     var other=target.deepCopy();
     ((ObjectNode)other.at("/codelist/rule/target")).put("schemeIri","urn:other");
     assertEquals(0,eligible.apply(other,old));
-    ((ObjectNode)rule.at("/routes/1")).put("criterion","OTHER");
+    ((ObjectNode)rule.at("/routes/1")).put("criterion","LABEL");
     assertEquals(0,eligible.apply(target,old));
+
+    var typed=third?CodelistV3Test.vector("02-identifier"):vector("02-identifier");
+    var original=typed.at("/published/rule");
+    var changed=original.deepCopy();
+    ((ObjectNode)changed.at("/routes/0/identifierType")).put("predicate","urn:other");
+    assertFalse(db.sql("""
+        select ouf_udp.codelist_route_criteria(cast(:a as jsonb)) =
+               ouf_udp.codelist_route_criteria(cast(:b as jsonb))
+        """).param("a",original.toString()).param("b",changed.toString()).query(Boolean.class).single());
   }
 
   @Test void evidenceLimitSurvivesRestartAndNewPinCanFetch()throws Exception{
