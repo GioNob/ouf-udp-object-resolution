@@ -37,23 +37,18 @@ final class CodelistPendingService {
     return cell.isMissingNode() || cell.isNull() || cell.isTextual() && cell.textValue().isEmpty();
   }
 
+  // Without a proof from the issuer the tuple comes from the record alone.
+  static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv){
+    var slots=JSON.createObjectNode();
+    var names=slots.putArray("originals");
+    names.addObject().put("field",str(leaf,"field"));
+    for(var dep:leaf.at("/codelist/rule/dependsOn"))names.addObject().set("field",dep);
+    return originals(leaf,raw,indices,csv,slots);
+  }
+
   // The issuer can choose the order of originals, never the source of a cell.
   static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv,JsonNode proof){
     return originals(leaf,raw,indices,csv,proof,true);
-  }
-
-  // The tuple of an occurrence that was not delivered: no proof lists its cells.
-  static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv){
-    var names=new LinkedHashSet<String>();
-    names.add(str(leaf,"field"));
-    for(var dep:leaf.at("/codelist/rule/dependsOn"))names.add(dep.textValue());
-    var result=JSON.createArrayNode();
-    for(var name:names){
-      var cell=LotOccurrence.value(raw,name,indices,csv);
-      check(cell.isMissingNode() || cell.isTextual() || cell.isNull());
-      result.addObject().put("field",name).set("original",cell.isMissingNode()?JSON.nullNode():cell);
-    }
-    return result;
   }
 
   private static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv,JsonNode proof,boolean complete){
@@ -102,6 +97,10 @@ final class CodelistPendingService {
         if(!CodelistV2.v3Leaf(leaf) && missing(LotOccurrence.value(raw,str(leaf,"field"),indices,csv))){
           check(canonical==null);
           if(!proofs.has(iri))continue;
+        }
+        if(CodelistV2.v3Leaf(leaf) && CodelistV2.oversize(originals(leaf,raw,indices,csv))){
+          check(canonical==null && !proofs.has(iri));
+          continue;
         }
         check(expected.add(iri) && proofs.has(iri));
         var proof=single(proofs.get(iri));

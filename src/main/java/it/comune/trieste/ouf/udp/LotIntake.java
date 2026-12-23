@@ -128,7 +128,7 @@ final class LotIntake {
         LotOccurrence.verifyRow(db,pin,p,original,fileHash);
         if(projection!=null){
           check(projection.isObject() && projection.size()==pin.path("include").size());
-          LotGraph.verifyProjection(pin,lot,p,original,projection);
+          LotGraph.verifyProjection(pin,lot,p,original,projection,contract.readers(pin));
         }
         check(idempotencyKey.equals("handoff:"+evidence.key().substring(7)));
       }

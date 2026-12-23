@@ -129,7 +129,7 @@ class CsvAgreementV3Test {
       var proof=LotOccurrence.verify(b,lot,p,raw,null);
       assertEquals(proof.key(),str(p.get("sourceIdentity"),"sourceObjectId"));
       CodelistPendingService.verify(b,p,proof.properties(),readers);
-      LotGraph.verifyProjection(b,lot,p,raw,columns);
+      LotGraph.verifyProjection(b,lot,p,raw,columns,readers);
       items.add(new LotGraph.Contribution(UUID.nameUUIDFromBytes(proof.key().getBytes(StandardCharsets.UTF_8)),p,raw));
     }
     manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
