@@ -35,10 +35,11 @@ enum CodelistExchange {
   String path(){return str(route(),"path");}
   String scope(){return str(route(),"scope");}
   int limit(boolean response){return route().get(response?"responseBytes":"requestBytes").intValue();}
+  int limit(boolean response,JsonNode request){return v2(request)?2*1024*1024:limit(response);}
 
   byte[] request(JsonNode body){
     byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    check(bytes.length<=limit(false));
+    check(bytes.length<=limit(false,body));
     if(v2(body)){
       check(this==CHECK_U || this==MANIFEST_U || this==PAGE_U || this==ARTIFACT_U_evidence || this==ARTIFACT_U_receipt);
       if(this==CHECK_U){
@@ -65,21 +66,17 @@ enum CodelistExchange {
   }
 
   JsonNode receive(JsonNode request,int status,HttpHeaders headers,byte[] bytes,Instant now){
-    if(status==202){
+    if(status==202 && !v2(request)){
       check(route().path("pending").asBoolean() && bytes.length==0 &&
           headers.allValues("Cache-Control").equals(List.of("no-store")));
     }
     var delays=headers.allValues("Retry-After");
-    if(status!=200){
+    if(status!=200 || v2(request) && !delays.isEmpty()){
       String delay=delays.size()==1?delays.getFirst():null;
-      var failure=PublicationAccessFailure.codelist(status,delay,now);
-      if(v2(request) && failure.retryable() && delay!=null && delay.contains(",")){
-        try{failure.serverFloor=PublicationAccessFailure.retryAfter(delay,now);}
-        catch(PublicationAccessFailure malformed){/* retain the ordinary backoff */}
-      }
-      throw failure;
+      throw v2(request)?PublicationAccessFailure.codelistV2(status,delay,now)
+          :PublicationAccessFailure.codelist(status,delay,now);
     }
-    check(bytes.length<=limit(true) && headers.allValues("Content-Type").equals(List.of("application/json"))
+    check(bytes.length<=limit(true,request) && headers.allValues("Content-Type").equals(List.of("application/json"))
         && headers.allValues("Cache-Control").equals(List.of("no-store")) && delays.isEmpty());
     var result=decode(bytes);
     response(request,result);
@@ -92,25 +89,27 @@ enum CodelistExchange {
         validateV2("checkUDP",answer);
         same(body.get("mapping"),answer,"bundleHash","configRevision","configurationHash");
       }else{
-        CodelistV2Profiles.expect(answer,"VERIFY",true,true);
-        var content=answer.path("content");
         if(this==MANIFEST_U || this==PAGE_U){
-          LotCompatibility.exact(answer,"extensions","content");
           if(this==MANIFEST_U){
-            CodelistV2Index.manifest(content);
-            same(body,content,"indexHash","indexRef");
+            CodelistV2Index.manifest(answer);
+            CodelistV2Index.integrity(body.get("indexHash").equals(answer.get("indexHash")),"CODELIST_INDEX_HASH");
+            same(body,answer,"indexRef");
           }else{
-            CodelistV2.schema("page",content);
-            same(body,content,"indexRef");
-            check(body.get("ordinal").equals(content.get("number")));
+            CodelistV2.schema("page",answer);
+            same(body,answer,"indexRef");
+            check(body.get("ordinal").equals(answer.get("number")));
           }
         }else{
-          LotCompatibility.exact(answer,"extensions","kind","digest","content");
-          same(body,answer,"kind","digest");
+          LotCompatibility.exact(answer,"kind","digest","content");
+          same(body,answer,"kind");
+          var content=answer.get("content");
           var kind=str(body,"kind");
           check(("ARTIFACT_U_"+kind).equals(name()) && !"localMap".equals(kind));
+          if("evidence".equals(kind))check(content.path("observations").size()<=100000);
           CodelistV2.schema(kind,content);
-          check(hash(content).equals(str(body,"digest")));
+          check(str(answer,"digest").matches("sha256:[a-f0-9]{64}"));
+          CodelistV2Index.integrity(body.get("digest").equals(answer.get("digest"))
+              && hash(content).equals(str(body,"digest")),"CODELIST_ARTIFACT_HASH");
           same(body,"receipt".equals(kind)?content:content.get("context"),"tenant","sourceId","generation");
         }
       }

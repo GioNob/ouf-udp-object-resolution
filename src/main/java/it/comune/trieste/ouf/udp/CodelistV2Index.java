@@ -54,9 +54,15 @@ final class CodelistV2Index {
     return interval==null || ((!interval.hasNonNull("from") || date.compareTo(str(interval,"from"))>=0)
         && (!interval.hasNonNull("until") || date.compareTo(str(interval,"until"))<0));
   }
+  static final class Integrity extends IllegalArgumentException {
+    Integrity(String code){super(code);}
+  }
+  static void integrity(boolean valid,String code){
+    if(!valid)throw new Integrity(code);
+  }
   static void manifest(JsonNode m){
     schema("manifest",m);
-    require(unsigned(m,"indexHash").equals(str(m,"indexHash")),"CODELIST_INDEX_HASH");
+    integrity(unsigned(m,"indexHash").equals(str(m,"indexHash")),"CODELIST_INDEX_HASH");
     long remaining=m.get("conceptCount").longValue();
     int n=0;
     for(var ref:m.get("pages")){
@@ -67,7 +73,7 @@ final class CodelistV2Index {
   }
   static void page(JsonNode pin,JsonNode page){
     schema("page",page);
-    require(hash(page).equals(str(pin,"pageHash")),"CODELIST_PAGE_HASH");
+    integrity(hash(page).equals(str(pin,"pageHash")),"CODELIST_PAGE_HASH");
     same(pin,page,"number");
     check(page.get("concepts").size()==pin.get("conceptCount").intValue());
   }

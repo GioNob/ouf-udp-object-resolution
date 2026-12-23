@@ -68,6 +68,42 @@ class CodelistV2PostgresTest extends LotPostgresContext {
         """).param("q",q.toString()).query(Integer.class).single());
   }
 
+  @Test void malformedPageAndIntegrityRetryThenNewCheckReopensClosedVersion()throws Exception{
+    var v=vector("01-lexical");
+    var q=CodelistArtifacts.indexRequest(v.at("/published/rule"),0);
+    q.putArray("extensions").add(CodelistV2.V2);
+    var scope=JSON.createObjectNode();
+    for(var k:List.of("tenant","sourceId","bundleRef"))scope.put(k,UUID.randomUUID().toString());
+    var owner=mock(PublishedRuntimeConfiguration.class);
+    var route=CodelistExchange.PAGE_U;
+    var pin=v.at("/manifest/pages/0");
+    var page=v.at("/pages/0");
+    ObjectNode forged=page.deepCopy();
+    ((ObjectNode)forged.at("/concepts/0")).put("iri","urn:test:other");
+    when(owner.codelist(route,q)).thenReturn(JSON.createObjectNode(),forged)
+        .thenThrow(PublicationAccessFailure.codelistV2(410,null,java.time.Instant.now())).thenReturn(page);
+    assertThrows(PublicationAccessFailure.class,()->worker(owner).scoped(scope).get(route,q,pin));
+    assertEquals(1,db.sql("""
+        update ouf_udp.codelist_fetch set due=clock_timestamp()-interval '1 second'
+        where request=cast(:q as jsonb) and state='READY' and attempts=1 and response is null
+        """).param("q",q.toString()).update());
+    worker(owner).tick();
+    assertEquals(1,db.sql("""
+        update ouf_udp.codelist_fetch f set due=clock_timestamp()-interval '1 second'
+        from ouf_udp.codelist_incident i where f.id=i.incident_key and i.status='OPEN'
+          and f.request=cast(:q as jsonb) and f.state='READY' and f.total=2
+          and f.due>clock_timestamp()+interval '14 minutes' and f.response is null
+        """).param("q",q.toString()).update());
+    worker(owner).tick();
+    worker(owner).tick();
+    verify(owner,times(3)).codelist(route,q);
+    assertTrue(page.equals(worker(owner).scoped(scope).get(route,q,pin)));
+    assertEquals(1,db.sql("""
+        select count(*) from ouf_udp.codelist_fetch f join ouf_udp.codelist_incident i on i.incident_key=f.id
+        where f.request=cast(:q as jsonb) and f.state='VERIFIED' and f.session_no=2 and f.total=4 and i.status='RESOLVED'
+        """).param("q",q.toString()).query(Integer.class).single());
+  }
+
   @Test void withdrawalDuringPausePreventsDispatch()throws Exception{
     var v=vector("01-lexical");
     var q=CodelistArtifacts.indexRequest(v.at("/published/rule"),-1);

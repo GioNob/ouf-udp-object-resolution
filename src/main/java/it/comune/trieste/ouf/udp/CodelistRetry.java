@@ -29,8 +29,16 @@ record CodelistRetry(State state,long number,Instant started,long attempts,long 
   }
 
   CodelistRetry failedV2(Instant now,Cause failed,RuntimeException failure){
-    if(!temporary(failure))return new CodelistRetry(INVALID,number,started,attempts,total,probes,now,failed);
-    Instant next=LotRetry.next(exhausted(now)?5:(int)Math.min(attempts,5),failure,now).toInstant();
+    boolean integrity=failure instanceof CodelistV2Index.Integrity;
+    // A bad remote document is repeatable. A local validation error or veto is not.
+    boolean semantic=failed!=null && switch(failed.operation()){
+      case "MANIFEST_U","PAGE_U","ARTIFACT_U_receipt","ARTIFACT_U_evidence" -> true;
+      default -> false;
+    };
+    boolean retry=failure instanceof PublicationAccessFailure remote ? !remote.closesVersion()
+        : integrity || (semantic ? !(failure instanceof CodelistFetch.Revoked) : temporary(failure));
+    if(!retry)return new CodelistRetry(INVALID,number,started,attempts,total,probes,now,failed);
+    Instant next=LotRetry.next(integrity || exhausted(now)?5:(int)Math.min(attempts,5),failure,now).toInstant();
     if(failure instanceof PublicationAccessFailure remote && remote.serverFloor!=null)
       next=later(next,remote.serverFloor);
     return new CodelistRetry(READY,number,started,attempts,total,probes,next,failed);

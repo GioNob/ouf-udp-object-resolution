@@ -60,19 +60,27 @@ class CodelistV2FlowTest {
     public JsonNode get(CodelistExchange route,JsonNode q,JsonNode pin){
       var reply=JSON.createObjectNode();
       assertTrue(CodelistV2.extension(q));
-      reply.set("extensions",q.get("extensions"));
+      assertEquals(JSON.createArrayNode().add(CodelistV2.V2),q.get("extensions"));
+      if(!q.has("kind")){
+        LotCompatibility.exact(q,"indexRef","indexHash","ordinal","extensions");
+        CodelistValueVerifier.same(q,vector.get("manifest"),"indexRef","indexHash");
+        assertEquals(pin==null?-1:pin.get("number").intValue(),q.get("ordinal").intValue());
+      }
       if(q.has("kind")){
+        LotCompatibility.exact(q,"tenant","sourceId","generation","kind","digest","extensions");
+        CodelistValueVerifier.same(q,vector.get("receipt"),"tenant","sourceId","generation");
+        assertEquals(hash(vector.get(str(q,"kind"))),str(q,"digest"));
         reply.set("kind",q.get("kind"));
         reply.set("digest",q.get("digest"));
         reply.set("content",vector.get(str(q,"kind")));
       }else if(pin==null){
         manifests++;
-        reply.set("content",vector.get("manifest"));
+        return vector.get("manifest");
       }else{
         int number=pin.get("number").intValue();
         if(number==failAt)throw PublicationAccessFailure.network();
         pages++;
-        reply.set("content",vector.get("pages").get(number));
+        return vector.get("pages").get(number);
       }
       return reply;
     }
@@ -117,6 +125,38 @@ class CodelistV2FlowTest {
     var files=new CodelistIndexCache(directory.toString(),false);
     files.configureV2(true,bytes);
     return files;
+  }
+
+  @Test void exactSemanticMessagesAndLimits()throws Exception{
+    var v=vector("01-lexical");
+    var b=candidate(v).get("mapping");
+    var rule=v.at("/published/rule");
+    var source=new Source(v);
+    var headers=java.net.http.HttpHeaders.of(Map.of("Content-Type",List.of("application/json"),
+        "Cache-Control",List.of("no-store")),(k,s)->true);
+    for(var route:List.of(CodelistExchange.MANIFEST_U,CodelistExchange.PAGE_U,
+        CodelistExchange.ARTIFACT_U_receipt,CodelistExchange.ARTIFACT_U_evidence)){
+      boolean page=route==CodelistExchange.PAGE_U;
+      boolean index=page || route==CodelistExchange.MANIFEST_U;
+      String kind=route==CodelistExchange.ARTIFACT_U_receipt?"receipt":"evidence";
+      var q=index?CodelistArtifacts.indexRequest(rule,page?0:-1):CodelistArtifacts.request(b,kind,hash(v.get(kind)));
+      q.putArray("extensions").add(CodelistV2.V2);
+      var wire=decode(route.request(q));
+      var answer=source.get(route,wire,page?v.at("/manifest/pages/0"):null);
+      var actual=route.receive(wire,200,headers,JSON.writeValueAsBytes(answer),java.time.Instant.EPOCH);
+      if(index)assertTrue(actual.equals(page?v.at("/pages/0"):v.get("manifest")));
+      else LotCompatibility.exact(actual,"kind","digest","content");
+      ObjectNode wrapped=index?JSON.createObjectNode().set("content",answer):answer.deepCopy();
+      wrapped.set("extensions",q.get("extensions"));
+      assertThrows(IllegalArgumentException.class,()->route.response(q,wrapped));
+      var oversized=Arrays.copyOf(JSON.writeValueAsBytes(answer),2097153);
+      Arrays.fill(oversized,JSON.writeValueAsBytes(answer).length,oversized.length,(byte)' ');
+      assertThrows(IllegalArgumentException.class,()->route.receive(q,200,headers,oversized,java.time.Instant.EPOCH));
+      if(page){
+        route.request(q.put("ordinal",65535));
+        assertThrows(RuntimeException.class,()->route.request(q.put("ordinal",65536)));
+      }
+    }
   }
 
   @Test void resumesVerifiedPagesAfterRestartAndBoundsSharedBytes()throws Exception{
@@ -172,6 +212,59 @@ class CodelistV2FlowTest {
     assertEquals(2,LotCompatibility.receipts(b,pair,null).size());
     other.putArray("extensions").add(CodelistV2.V1);
     assertThrows(CodelistV2.Unsupported.class,()->LotCompatibility.receipts(b,pair,null));
+  }
+
+  @Test void disabledProfileKeepsInstalledBadRequest()throws Exception{
+    var auth=org.mockito.Mockito.mock(RuntimeIntakeAuthorization.class);
+    org.mockito.Mockito.when(auth.require(org.mockito.Mockito.any(),org.mockito.Mockito.anyString(),
+        org.mockito.Mockito.eq("src"),org.mockito.Mockito.isNull())).thenReturn("tenant");
+    var contract=new LotContract(new FrozenContractValidator(JSON));
+    contract.codes=new CodelistIndexCache("",true);
+    var gate=new LotCompatibility(auth,contract,null,null,null);
+    gate.head=new LotHead(null,null,auth);
+    gate.head.enabled=true;
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    var body=JSON.createObjectNode().put("sourceId","src").put("tenant","tenant");
+    body.putArray("extensions").add(CodelistV2.V2);
+    request.setContent(JSON.writeValueAsBytes(body));
+    assertEquals(400,gate.installed("ONBOARDING",request).getStatusCode().value());
+  }
+
+  @Test void inconsistentV1AttestationIsBadRequest()throws Exception{
+    var vectors=CodelistExchangeTest.vectors();
+    var b=vectors.at("/CHECK_U/request/body/mapping");
+    ObjectNode udp=vectors.at("/CHECK_U/response/body").deepCopy();
+    var other=udp.deepCopy().put("consumer","INGESTION_RUNTIME")
+        .put("attestationRef","ingestion:"+str(udp,"bundleHash").substring(7));
+    var pair=JSON.createArrayNode().add(udp).add(other);
+    other.putArray("extensions").add(CodelistV2.V2);
+    assertThrowsExactly(IllegalArgumentException.class,()->LotCompatibility.receipts(b,pair,null));
+  }
+
+  @Test void v2LabelsReadBundleOnceIncludingUncontrolledProperties()throws Exception{
+    var v=vector("01-lexical");
+    var c=candidate(v);
+    var files=cache(1000000);
+    files.v2.prepare(c,new Source(v));
+    var db=CsvColumnAccessTest.database();
+    var query=org.mockito.Mockito.mock(org.springframework.jdbc.core.simple.JdbcClient.MappedQuerySpec.class);
+    org.mockito.Mockito.when(db.sql("query").query(String.class)).thenReturn(query);
+    org.mockito.Mockito.when(query.optional()).thenReturn(Optional.of(c.get("mapping").toString()));
+    var labels=new ConceptLabels(db,files);
+    var out=new HashMap<String,Object>();
+    var row=Map.<String,Object>of("bundle_ref","b","_policy_source","s");
+    var rule=v.at("/published/rule/target");
+    String p=str(rule,"propertyIri");
+    var r=files.readers(c.get("mapping")).get(str(v.at("/published/rule"),"field"));
+    for(var concept:v.at("/pages/0/concepts")){
+      String iri=str(concept,"iri");
+      if(r.preferred(iri)==null)continue;
+      for(var property:List.of(p,"plain",p))labels.add(out,row,"t",str(rule,"node"),property,iri);
+      assertTrue(out.containsKey(p));
+      break;
+    }
+    assertEquals(1,out.size());
+    org.mockito.Mockito.verify(query).optional();
   }
 
   @Test void newEditionEvictsOnlyMemoryAndRetainsEarlierProof()throws Exception{
@@ -286,9 +379,29 @@ class CodelistV2FlowTest {
     assertThrows(CodelistV2.Unsupported.class,()->LotCompatibility.verifyCandidate(c,contract,source));
     assertEquals(0,source.manifests);
     contract.codes=cache(1000000);
+    var wire=decode(CodelistExchange.CHECK_U.request(c));
+    assertTrue(wire.equals(c));
+    ObjectNode answer=CodelistExchangeTest.vectors().at("/CHECK_U/response/body").deepCopy();
+    answer.putArray("extensions").add(CodelistV2.V2);
+    answer.set("bundleHash",b.get("bundleHash"));
+    CodelistExchange.CHECK_U.response(c,answer);
     LotCompatibility.verifyCandidate(c,contract,source);
     contract.codes=cache(1000000);
-    LotCompatibility.verifyCandidate(c,contract);
+    var install=JSON.createObjectNode().put("eventId",UUID.randomUUID().toString());
+    for(var k:List.of("tenant","sourceId","bundleRef"))install.set(k,b.get("scope").get(k));
+    install.set("asset",c.get("asset"));
+    var archive=c.deepCopy();
+    install.set("candidate",archive);
+    var ingestion=answer.deepCopy().put("consumer","INGESTION_RUNTIME")
+        .put("attestationRef","ingestion:"+hash(c).substring(7));
+    ((ObjectNode)archive.get("evidence")).putArray("attestations").add(answer).add(ingestion);
+    var replay=LotControl.installCandidate(install);
+    var attestations=((ObjectNode)replay.get("evidence")).remove("attestations");
+    assertEquals(2,LotCompatibility.receipts(b,attestations,null).size());
+    assertTrue(replay.equals(c));
+    LotCompatibility.verifyCandidate(replay,contract);
+    install.putArray("extensions").add(CodelistV2.V2);
+    assertThrows(IllegalArgumentException.class,()->LotControl.installCandidate(install));
     assertEquals(1,source.manifests);
     evidence.putArray("extensions").add(CodelistV2.V1);
     assertThrows(CodelistV2.Unsupported.class,()->LotCompatibility.verifyCandidate(c,contract,source));

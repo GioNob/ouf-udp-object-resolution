@@ -31,8 +31,11 @@ final class CodelistV2Cache {
     bytes+=entry.bytes;
     return entry;
   }
-  synchronized CodelistValueVerifier cached(JsonNode leaf,String key){
-    var entry=indexes.get(str(leaf.at("/codelist/rule"),"indexHash"));
+  CodelistValueVerifier cached(JsonNode leaf,String key){
+    return cached(str(leaf.at("/codelist/rule"),"indexHash"),key);
+  }
+  synchronized CodelistValueVerifier cached(String digest,String key){
+    var entry=indexes.get(digest);
     return entry==null?null:entry.readers.get(key);
   }
 
@@ -41,7 +44,7 @@ final class CodelistV2Cache {
     route.request(query);
     var answer=source.get(route,query,pin);
     route.response(query,answer);
-    return answer.get("content");
+    return query.has("kind")?answer.get("content"):answer;
   }
 
   private JsonNode get(String digest,CodelistArtifacts.Fetch source,Supplier<JsonNode> missing){

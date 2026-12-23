@@ -1857,6 +1857,11 @@ class LotHeadPostgresTest extends LotPostgresContext {
     }
     assertThat(db.sql("select attempts from ouf_udp.lot_install_job").query(Integer.class).single()).isEqualTo(attempts);
     assertThat(status(installed("INGESTION",fixture.installedQuery))).isEqualTo(403);
+    for(var profile:List.of(CodelistV2.V1,CodelistV2.V2)){
+      var mismatch=fixture.installedQuery.deepCopy();
+      mismatch.putArray("extensions").add(profile);
+      assertThat(status(installed("ONBOARDING",mismatch))).isEqualTo(400);
+    }
     var malformed=fixture.installedQuery.deepCopy().put("attestationRef","invalid");
     assertThat(status(installed("INGESTION",malformed))).isEqualTo(403);
     assertThat(status(installed("ONBOARDING",malformed))).isEqualTo(400);

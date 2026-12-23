@@ -445,7 +445,7 @@ public class PublishedRuntimeConfiguration {
 
   JsonNode codelist(CodelistExchange route,JsonNode request){
     return secureLot(codelistGateway,()->{
-      var response=exchange(route.path(),route.request(request),null,route);
+      var response=exchange(route.path(),route.request(request),null,route,route.limit(true,request));
       return route.receive(request,response.statusCode(),response.headers(),response.body(),GatewayReadPacing.now());
     });
   }
@@ -454,9 +454,9 @@ public class PublishedRuntimeConfiguration {
     return exchange(path,body,null);
   }
   private HttpResponse<byte[]> exchange(String path,byte[] body,String csvScope){
-    return exchange(path,body,csvScope,null);
+    return exchange(path,body,csvScope,null,0);
   }
-  private HttpResponse<byte[]> exchange(String path,byte[] body,String csvScope,CodelistExchange codes){
+  private HttpResponse<byte[]> exchange(String path,byte[] body,String csvScope,CodelistExchange codes,int responseLimit){
     boolean csv=csvScope!=null;
     if(csv && !"https".equals(gateway.getScheme()))throw PublicationAccessFailure.invalid();
     boolean publication=path.startsWith("/api/onboarding/") || path.startsWith("/api/internal/v1/onboarding/");
@@ -473,7 +473,7 @@ public class PublishedRuntimeConfiguration {
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
     GatewayReadPacing.beforeSend();
     var pending=http.sendAsync(request,info->codes!=null && (info.statusCode()==200 || info.statusCode()==202)
-        ? new LimitedResponse(codes.limit(true)) : info.statusCode()==200 || (csv && info.statusCode()/100!=5)
+        ? new LimitedResponse(responseLimit) : info.statusCode()==200 || (csv && info.statusCode()/100!=5)
         ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
     HttpResponse<byte[]> response;

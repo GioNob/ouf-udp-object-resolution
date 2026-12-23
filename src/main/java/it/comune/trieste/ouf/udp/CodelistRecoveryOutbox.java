@@ -16,9 +16,13 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
-@ConditionalOnProperty(name={"ouf.udp.codelist-v1-enabled","ouf.udp.codelist-recovery-enabled","ouf.udp.deferred-visibility.enabled",
+@org.springframework.boot.autoconfigure.condition.ConditionalOnExpression(
+    "${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false}")
+@ConditionalOnProperty(name={"ouf.udp.codelist-recovery-enabled","ouf.udp.deferred-visibility.enabled",
     "ouf.udp.execution.enabled"},havingValue="true")
 final class CodelistRecoveryOutbox {
+  boolean v1Enabled=true;
+  @Value("${ouf.udp.codelist-v2-enabled:false}") boolean v2Enabled;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final PublishedRuntimeConfiguration owner;
@@ -32,7 +36,14 @@ final class CodelistRecoveryOutbox {
 
   @org.springframework.beans.factory.annotation.Autowired
   CodelistRecoveryOutbox(JdbcClient db,TransactionTemplate tx,PublishedRuntimeConfiguration owner,
-      LotContract contract,CanonicalMaterializer materializer,@Value("${ouf.udp.codelist-recheck-path}") String path){
+      LotContract contract,CanonicalMaterializer materializer,@Value("${ouf.udp.codelist-recheck-path:}") String path,
+      @Value("${ouf.udp.codelist-v1-enabled:false}") boolean legacy){
+    this(db,tx,owner,contract,materializer,legacy?path:CodelistExchange.RECHECK.path());
+    v1Enabled=legacy;
+  }
+
+  CodelistRecoveryOutbox(JdbcClient db,TransactionTemplate tx,PublishedRuntimeConfiguration owner,
+      LotContract contract,CanonicalMaterializer materializer,String path){
     this.db=db;this.tx=tx;this.owner=owner;this.contract=contract;this.path=path;
     this.store=new CodelistRecoveryStore(db);
     this.application=new CodelistRecoveryApplication(db,materializer);
@@ -79,6 +90,14 @@ final class CodelistRecoveryOutbox {
       if(input==null){
         input=context(work);
         progress.done("context",input);
+      }
+      if(work.ticket.v2()){
+        // V2 has no remote RECHECK contract. Resolve the protected occurrence under
+        // the newly verified target, and publish through the same fenced transaction.
+        var proof=reader.resolveV2(input);
+        progress.before(projection(work));
+        tx.executeWithoutResult(status->application.applyLocal(work,proof));
+        return;
       }
       CodelistValueVerifier.same(input,work.context,"original","observedAt");
       if(result==null){
@@ -154,10 +173,30 @@ final class CodelistRecoveryOutbox {
 
   // A new criterion can require an additional source field. Reopen only the accepted
   // occurrence, with current authority, outside the claim transaction.
+  static JsonNode inputs(JsonNode leaf,JsonNode context,boolean csv){
+    var values=CodelistV2.originals(context.required("originals"));
+    String field=str(leaf,"field");
+    check(!CodelistPendingService.missing(values.getOrDefault(field,JSON.nullNode())));
+    var input=JSON.createArrayNode();
+    input.addObject().put("field",field).set("original",values.get(field));
+    for(var dep:leaf.at("/codelist/rule/dependsOn")){
+      String name=dep.textValue();
+      if(!values.containsKey(name) && !csv)return null;
+      input.addObject().put("field",name).set("original",values.get(name));
+    }
+    return input;
+  }
+
   private JsonNode context(Claim work){
-    boolean complete=true;
-    for(var dep:work.leaf.path("dependsOn"))complete&=work.context.has(dep.asText());
-    if(!work.ticket.probe() && (complete || "CSV".equals(work.target.at("/source/mode").asText())))return work.context;
+    boolean csv="CSV".equals(work.target.at("/source/mode").asText());
+    if(work.ticket.v2()){
+      var input=inputs(work.leaf,work.context,csv);
+      if(input!=null)return input;
+    }else{
+      boolean complete=true;
+      for(var dep:work.leaf.path("dependsOn"))complete&=work.context.has(dep.asText());
+      if(!work.ticket.probe() && (complete || csv))return work.context;
+    }
     var payload=db.sql("""
         select coalesce(d.payload,h.payload_json)::text from ouf_udp.codelist_target t
         join ouf_udp.codelist_recovery_operation r on r.occurrence_id=t.occurrence_id
@@ -174,6 +213,20 @@ final class CodelistRecoveryOutbox {
     var raw=intake.lotRaw(lake);
     check(ApiObservation.itemHash((ObjectNode)raw).equals(ApiObservation.parse(LotIntake.map(p)).hash()));
     var indices=p.has("lotOccurrence")?LotOccurrence.parse(p).indices():List.<Integer>of();
+    if(work.ticket.v2()){
+      var saved=CodelistV2.originals(work.context.required("originals"));
+      var input=JSON.createArrayNode();
+      var fields=new LinkedHashSet<String>();
+      fields.add(str(work.leaf,"field"));
+      for(var dep:work.leaf.at("/codelist/rule/dependsOn"))fields.add(dep.textValue());
+      for(var field:fields){
+        var cell=LotOccurrence.value(raw.path("properties"),field,indices,false);
+        if(cell.isMissingNode())cell=JSON.nullNode();
+        check(!saved.containsKey(field) || saved.get(field).equals(cell));
+        input.addObject().put("field",field).set("original",cell);
+      }
+      return input;
+    }
     var context=CodelistPendingService.input(work.leaf,raw.path("properties"),indices,false,p);
     CodelistValueVerifier.same(context,work.context,"original","observedAt");
     return context;
@@ -193,8 +246,11 @@ final class CodelistRecoveryOutbox {
     var rows=db.sql("""
         select t.tenant_id,t.source_id,t.occurrence_id,t.pending_id,t.source_revision,t.version,t.original_ref,
           t.bundle_ref,t.target_ref,t.target_leaf::text leaf_json,t.proof::text proof_json,t.target_bundle->>'generation' generation
-        from ouf_udp.codelist_target t where t.proof->>'contract' is distinct from 'ouf.codelist.value.v2'
-          and t.target_leaf#>>'{codelist,contract}' is distinct from 'ouf.codelist.rule.v2' and not exists(
+        from ouf_udp.codelist_target t where
+          ((:v2 and t.proof->>'contract'='ouf.codelist.value.v2'
+            and t.target_leaf#>>'{codelist,contract}'='ouf.codelist.rule.v2')
+          or (:v1 and t.proof->>'contract' is distinct from 'ouf.codelist.value.v2'
+            and t.target_leaf#>>'{codelist,contract}' is distinct from 'ouf.codelist.rule.v2')) and not exists(
           select from ouf_udp.codelist_recovery_operation r
           left join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
           where r.occurrence_id=t.occurrence_id and not (r.state='STALE_TARGET'
@@ -205,7 +261,7 @@ final class CodelistRecoveryOutbox {
             or b.request#>>'{target,ruleHash}'=t.target_leaf#>>'{codelist,ruleHash}'
             or r.state in ('READY','RUNNING','PROBE','PROBING')))
         order by t.opened_at,t.occurrence_id limit 16
-        """).query().listOfRows();
+        """).param("v2",v2Enabled).param("v1",v1Enabled).query().listOfRows();
     for(var row:rows){
       JsonNode request;
       try{request=CodelistRecoveryApi.request(row,store.now());}
@@ -262,8 +318,9 @@ final class CodelistRecoveryOutbox {
         join ouf_udp.codelist_target t on t.occurrence_id=r.occurrence_id and t.version=r.expected_version
           and t.target_ref=r.target_ref
         where r.state in ('READY','RUNNING','PROBE','PROBING') and r.due<=clock_timestamp()
+          and case when t.target_leaf#>>'{codelist,contract}'='ouf.codelist.rule.v2' then :v2 else :v1 end
         order by r.due,r.id limit 1 for update of r skip locked
-        """).query().listOfRows();
+        """).param("v2",v2Enabled).param("v1",v1Enabled).query().listOfRows();
     if(rows.isEmpty())return null;
     var row=rows.getFirst();
     UUID id=(UUID)row.get("id");

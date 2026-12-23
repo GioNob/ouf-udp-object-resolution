@@ -559,7 +559,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   private JsonNode grantQuery(JsonNode query){
     if(!query.has("extensions"))return query;
     boolean v2=CodelistV2.extension(query);
-    CodelistV2Profiles.expect(query,"GRANT",v2,contract.codes!=null && contract.codes.supportsV2());
+    if(contract.codes==null || !contract.codes.supportsV2())check(JSON.valueToTree(CODELIST).equals(query.get("extensions")));
+    else CodelistV2Profiles.expect(query,"GRANT",v2,true);
     return negotiated(query,true,v2);
   }
 
@@ -568,7 +569,9 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         select (capabilities->'extensions')::text from ouf_udp.lot_attestation where attestation_ref=:id and tenant_id=:t
           and source_id=:s and bundle_ref=:r and jsonb_exists(capabilities,'extensions')
         """).param("id",id).param("t",tenant).param("s",source).param("r",ref).query(String.class).optional();
-    CodelistV2.require(Objects.equals(expected.map(LotContract::read).orElse(null),query.get("extensions")),CodelistV2.UNSUPPORTED);
+    boolean consistent=Objects.equals(expected.map(LotContract::read).orElse(null),query.get("extensions"));
+    if(contract.codes==null || !contract.codes.supportsV2())check(consistent);
+    else CodelistV2.require(consistent,CodelistV2.UNSUPPORTED);
   }
 
   private void requireNative(String tenant,String source,String ref,UUID id,String digest){
@@ -655,7 +658,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     for(var a:pair.values()){
       boolean v2=CodelistV2.bundle(b);
       if(CodelistValueVerifier.present(b)){
-        CodelistV2Profiles.expect(a,"INSTALL",v2,v2);
+        if(v2)CodelistV2Profiles.expect(a,"INSTALL",true,true);
+        else check(JSON.valueToTree(CODELIST).equals(a.get("extensions")));
         if(v2)CodelistExchange.validateV2("check"+str(a,"consumer"),a);
         else CodelistExchange.validate("check"+str(a,"consumer"),a);
       }

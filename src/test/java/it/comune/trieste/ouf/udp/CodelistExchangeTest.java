@@ -271,7 +271,11 @@ class CodelistExchangeTest {
   @Test void disabledProfileHasNoNewEndpointsOrArtifacts(@TempDir Path directory)throws Exception{
     for(var type:List.of(CodelistReadApi.class,CodelistRecoveryOutbox.class,CodelistFetch.class)){
       var condition=type.getAnnotation(org.springframework.boot.autoconfigure.condition.ConditionalOnProperty.class);
-      assertTrue(List.of(condition.name()).contains("ouf.udp.codelist-v1-enabled"));
+      if(type==CodelistRecoveryOutbox.class){
+        assertTrue(List.of(condition.name()).contains("ouf.udp.codelist-recovery-enabled"));
+        assertEquals("${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false}",
+            type.getAnnotation(org.springframework.boot.autoconfigure.condition.ConditionalOnExpression.class).value());
+      }else assertTrue(List.of(condition.name()).contains("ouf.udp.codelist-v1-enabled"));
       assertFalse(condition.matchIfMissing());
     }
     var contract=new LotContract(new FrozenContractValidator(JSON));

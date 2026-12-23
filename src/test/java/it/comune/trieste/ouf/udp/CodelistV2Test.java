@@ -115,6 +115,96 @@ class CodelistV2Test {
     assertEquals(CodelistRetry.State.INVALID,state.reserveV2(state.due()).failedV2(state.due(),null,invalid()).state());
   }
 
+  @Test void whitespaceAndRawAuthorityFollowReference()throws Exception{
+    var label=vector("04-label");
+    ObjectNode first=(ObjectNode)label.at("/cases/0/input/0");
+    first.put("original"," \u00a0 ");
+    assertEquals("FIELD_MISSING",str(reader(label).resolve(label.at("/cases/0/input")),"reason"));
+    var v=vector("10-time");
+    var policy=(ObjectNode)v.at("/published/rule/identityPolicy");
+    policy.put("authority","https://REGISTRY.example");
+    CodelistV2FlowTest.resize(v,v.at("/manifest/conceptCount").intValue());
+    assertFalse(reader(v).resolve(v.at("/cases/0/input")).has("stableIri"));
+    policy.put("authority","https://registry.example/");
+    CodelistV2FlowTest.resize(v,v.at("/manifest/conceptCount").intValue());
+    assertThrows(IllegalArgumentException.class,()->reader(v));
+  }
+
+  @Test void v2ReadFailuresRespectOwnerDelayAndMalformedResponses()throws Exception{
+    var now=java.time.Instant.EPOCH;
+    var route=CodelistExchange.MANIFEST_U;
+    var q=CodelistArtifacts.indexRequest(vector("01-lexical").at("/published/rule"),-1);
+    q.putArray("extensions").add(CodelistV2.V2);
+    var cause=new CodelistRetry.Cause("read",route.name());
+    var running=new CodelistRetry(CodelistRetry.State.READY,1,now,0,0,0,now,cause).reserveV2(now);
+    var after=java.net.http.HttpHeaders.of(java.util.Map.of("Retry-After",java.util.List.of("7200")),(k,v)->true);
+    for(int status:new int[]{401,403,404,408,425,429,500,503,599,400,409,410,422}){
+      var error=assertThrows(RuntimeException.class,()->route.receive(q,status,after,new byte[0],now));
+      var retry=running.failedV2(now,cause,error);
+      if(java.util.Set.of(400,409,410,422).contains(status))assertEquals(CodelistRetry.State.INVALID,retry.state());
+      else{
+        assertEquals(CodelistRetry.State.READY,retry.state());
+        assertEquals(now.plusSeconds(7200),retry.due());
+        assertSame(retry,retry.reserveV2(now.plusSeconds(7199)));
+      }
+    }
+    for(var failure:java.util.List.of(PublicationAccessFailure.invalid(),PublicationAccessFailure.credential(),
+        PublicationAccessFailure.status(401,null,now),PublicationAccessFailure.status(403,null,now),
+        PublicationAccessFailure.status(404,null,now),PublicationAccessFailure.status(425,null,now))){
+      assertEquals(CodelistRetry.State.READY,running.failedV2(now,cause,failure).state());
+    }
+    var dated=java.net.http.HttpHeaders.of(java.util.Map.of("Retry-After",
+        java.util.List.of("Thu, 01 Jan 1970 02:00:00 GMT")),(k,v)->true);
+    var delayed=assertThrows(PublicationAccessFailure.class,()->route.receive(q,401,dated,new byte[0],now));
+    assertEquals(now.plusSeconds(7200),running.failedV2(now,cause,delayed).due());
+    var ok=java.net.http.HttpHeaders.of(java.util.Map.of("Content-Type",java.util.List.of("application/json"),
+        "Cache-Control",java.util.List.of("no-store")),(k,v)->true);
+    for(var body:java.util.List.of("{","{}","null")){
+      var error=assertThrows(RuntimeException.class,()->route.receive(q,200,ok,body.getBytes(),now));
+      assertEquals(CodelistRetry.State.READY,running.failedV2(now,cause,error).state());
+    }
+    var broken=vector("01-lexical").get("manifest");
+    ((ObjectNode)broken).put("edition","8");
+    var error=assertThrows(RuntimeException.class,()->route.receive(q,200,ok,JSON.writeValueAsBytes(broken),now));
+    var retry=running.failedV2(now,cause,error);
+    assertEquals(CodelistRetry.State.READY,retry.state());
+    assertFalse(retry.due().isBefore(now.plusSeconds(900)));
+  }
+
+  @Test void pendingOperationBindsV2RuleAndKeepsEffectKey()throws Exception{
+    var v=vector("10-time");
+    var bundle=CodelistV2FlowTest.candidate(v).get("mapping");
+    var leaf=bundle.at("/include/0");
+    String next=java.util.UUID.randomUUID()+":2:"+hash("next");
+    ((ObjectNode)bundle.get("scope")).put("bundleRef",next);
+    var row=new java.util.HashMap<String,Object>();
+    row.put("leaf_json",leaf.toString());
+    row.put("proof_json",v.at("/cases/6/expected").toString());
+    row.put("source_revision","1");
+    row.put("tenant_id",str(bundle.get("scope"),"tenant"));
+    row.put("source_id",str(bundle.get("scope"),"sourceId"));
+    row.put("occurrence_id",java.util.UUID.randomUUID());
+    row.put("pending_id",java.util.UUID.randomUUID());
+    row.put("version",1);
+    row.put("original_ref","lake://"+java.util.UUID.randomUUID());
+    row.put("bundle_ref",java.util.UUID.randomUUID()+":1:"+hash("prior"));
+    row.put("target_ref",next);
+    row.put("generation",str(bundle,"generation"));
+    var request=CodelistRecoveryApi.request(row,java.time.Instant.EPOCH);
+    CodelistRecoveryApi.bind(request,bundle,leaf);
+    assertEquals(CodelistRecoveryApi.key(request),CodelistRecoveryApi.key(CodelistRecoveryApi.request(row,java.time.Instant.now())));
+    var context=JSON.createObjectNode();
+    context.set("originals",v.at("/cases/0/input"));
+    var input=CodelistRecoveryOutbox.inputs(leaf,context,true);
+    var reader=new CodelistValueVerifier(reader(v));
+    assertTrue(reader.resolveV2(input).equals(v.at("/cases/0/expected")));
+    ((ArrayNode)context.get("originals")).remove(1);
+    assertNull(CodelistRecoveryOutbox.inputs(leaf,context,false));
+    assertEquals("REFERENCE_DATE_MISSING",str(reader.resolveV2(CodelistRecoveryOutbox.inputs(leaf,context,true)),"reason"));
+    ((ObjectNode)request.get("target")).put("indexHash",hash("other"));
+    assertThrows(IllegalArgumentException.class,()->CodelistRecoveryApi.bind(request,bundle,leaf));
+  }
+
   @Test void v1OnlyReaderRefusesV2(){
     var proof=JSON.createObjectNode();
     proof.putArray("extensions").add("ouf.codelist.v2");

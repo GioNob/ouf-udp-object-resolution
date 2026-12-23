@@ -15,6 +15,12 @@ final class ConceptLabels {
   private final JdbcClient db;
   private final CodelistIndexCache cache;
   private record Rule(String tenant,String source,String bundle,String node,String property){}
+  private record Bundle(String tenant,String source,String ref){}
+  private record Property(String node,String iri){}
+  private record Reference(String digest,String key){}
+  private final Map<Bundle,Map<Property,Reference>> editions=Collections.synchronizedMap(new LinkedHashMap<>(32,.75f,true){
+    protected boolean removeEldestEntry(Map.Entry<Bundle,Map<Property,Reference>> entry){return size()>32;}
+  });
   // Only immutable references. The existing bounded verifier cache owns all index data.
   private final Map<Rule,String> keys=Collections.synchronizedMap(new LinkedHashMap<>(32,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Rule,String> entry){return size()>32;}
@@ -23,6 +29,15 @@ final class ConceptLabels {
   ConceptLabels(JdbcClient db,CodelistIndexCache cache){this.db=db;this.cache=cache;}
 
   private CodelistValueVerifier reader(Rule rule){
+    var bundleKey=new Bundle(rule.tenant(),rule.source(),rule.bundle());
+    var property=new Property(rule.node(),rule.property());
+    var edition=v2()?editions.get(bundleKey):null;
+    if(edition!=null){
+      var ref=edition.get(property);
+      if(ref==null)return null;
+      var reader=cache.v2.cached(ref.digest(),ref.key());
+      if(reader!=null)return reader;
+    }
     var key=keys.get(rule);
     var cached=key==null?null:cache.cached(key);
     if(cached!=null)return cached;
@@ -34,6 +49,25 @@ final class ConceptLabels {
     if(result.isEmpty())return null;
     var bundle=read(result.get());
     if(!cache.active(bundle))return null;
+    if(CodelistV2.bundle(bundle)){
+      var refs=new HashMap<Property,Reference>();
+      var descriptors=index(bundle.get("valueMaps"),"valueMapRef");
+      CodelistValueVerifier selected=null;
+      for(var leaf:bundle.get("include"))if(CodelistV2.leaf(leaf)){
+        var target=leaf.get("target");
+        var slot=new Property(str(target,"node"),str(target,"propertyIri"));
+        var descriptor=descriptors.get(str(leaf,"valueMapRef"));
+        refs.put(slot,new Reference(str(leaf.at("/codelist/rule"),"indexHash"),CodelistIndexCache.key(bundle,leaf,descriptor)));
+        try{
+          var loaded=cache.load(bundle,leaf,descriptor);
+          if(property.equals(slot))selected=loaded;
+        }catch(RuntimeException unavailable){
+          log.warn("UDP_CODELIST_LABEL_UNAVAILABLE");
+        }
+      }
+      editions.put(bundleKey,Map.copyOf(refs));
+      return selected;
+    }
     for(var leaf:bundle.path("include")){
       if(!CodelistValueVerifier.controlled(leaf) || !rule.node().equals(leaf.at("/target/node").asText())
           || !rule.property().equals(leaf.at("/target/propertyIri").asText()))continue;

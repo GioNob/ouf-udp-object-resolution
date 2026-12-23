@@ -97,6 +97,8 @@ final class CodelistPendingRepository {
         var context=visible==null?item.record().required(iri):
             v2?CodelistPendingService.originals(leaf,item.record(),indices,csv,proof):
             CodelistPendingService.input(leaf,item.record(),indices,csv,p);
+        var originals=v2?CodelistV2.originals(context):null;
+        if(v2 && CodelistPendingService.missing(originals.getOrDefault(field,JSON.nullNode())))continue;
         var row=batch.addObject().put("urban_id",item.urban().toString()).put("source_revision",revision)
             .put("handoff_id",item.handoff()).put("field",field).put("iri",iri).put("family",family);
         row.set("path",path);
@@ -109,11 +111,9 @@ final class CodelistPendingRepository {
           row.set("context",metadata);
         }
         row.set("proof",proof);
-        row.put("observation_key",protect(List.of(tenant,source,unit,item.urban().toString(),revision,iri,path,context)));
+        row.put("observation_key",protect(List.of(tenant,source,unit,item.urban().toString(),revision,iri,path,v2?originals:context)));
         if("unresolved".equalsIgnoreCase(str(proof,"status"))){
-          var original=v2?index(context,"field").getOrDefault(field,JSON.nullNode()).path("original"):proof.get("original");
-          if(!v2 || original.isTextual() && !original.textValue().isEmpty())
-            row.put("code_key",protect(List.of(tenant,source,unit,field,iri,family,original)));
+          row.put("code_key",protect(List.of(tenant,source,unit,field,iri,family,v2?originals:proof.get("original"))));
         }
       }
     }

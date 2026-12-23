@@ -238,6 +238,11 @@ final class CodelistValueVerifier {
     return new Coverage(rows,missing,resolutions.size());
   }
 
+  JsonNode resolveV2(JsonNode input){
+    check(v2!=null);
+    return v2.resolve(input);
+  }
+
   void verify(JsonNode input,JsonNode proof,JsonNode canonical){
     if(v2!=null){v2.verify(input,proof,canonical);return;}
     validate("value",proof);

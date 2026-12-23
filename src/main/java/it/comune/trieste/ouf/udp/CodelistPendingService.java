@@ -33,6 +33,10 @@ final class CodelistPendingService {
     throw invalid();
   }
 
+  static boolean missing(JsonNode cell){
+    return cell.isMissingNode() || cell.isNull() || cell.isTextual() && cell.textValue().isEmpty();
+  }
+
   // The issuer can choose the order of originals, never the source of a cell.
   static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv,JsonNode proof){
     var names=new LinkedHashSet<String>();
@@ -76,6 +80,10 @@ final class CodelistPendingService {
       String iri=str(target,"propertyIri");
       var canonical=p.path("canonicalPayload").get(iri);
       if(v2){
+        if(missing(LotOccurrence.value(raw,str(leaf,"field"),indices,csv))){
+          check(canonical==null);
+          if(!proofs.has(iri))continue;
+        }
         check(expected.add(iri) && proofs.has(iri));
         var proof=single(proofs.get(iri));
         check(CodelistV2.value(proof) && target.equals(proof.get("target")));

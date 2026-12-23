@@ -41,7 +41,25 @@ final class CodelistRecoveryApplication {
   JsonNode apply(Claim work,JsonNode response){
     var request=work.request();
     CodelistRecoveryApi.bind(request,work.target(),work.leaf());
+    check(!CodelistV2.leaf(work.leaf()));
     CodelistRecoveryApi.reconcile(request,response);
+    return publish(work,response);
+  }
+
+  JsonNode applyLocal(Claim work,JsonNode proof){
+    check(work.ticket().v2() && CodelistV2.leaf(work.leaf()));
+    CodelistRecoveryApi.bind(work.request(),work.target(),work.leaf());
+    CodelistV2.schema("value",proof);
+    CodelistValueVerifier.same(work.request().get("target"),proof,"ruleId","ruleVersion","ruleHash","indexHash");
+    check(work.leaf().at("/codelist/rule/target").equals(proof.get("target")));
+    var receipt=JSON.createObjectNode().put("idempotencyKey",CodelistRecoveryApi.key(work.request()))
+        .put("result","RESOLVED".equals(str(proof,"status"))?"RESOLVED":"STILL_UNRESOLVED");
+    receipt.set("value",proof);
+    return publish(work,receipt);
+  }
+
+  private JsonNode publish(Claim work,JsonNode response){
+    var request=work.request();
     String key=CodelistRecoveryApi.key(request);
     ApiQuarantineService.lockSource(db,str(request,"tenant"),str(request,"sourceId"));
     var previous=db.sql("""

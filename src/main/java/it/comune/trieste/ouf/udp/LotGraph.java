@@ -60,6 +60,7 @@ final class LotGraph {
   private final Map<String,Long> ambiguousRows=new HashMap<>();
   private final Map<String,Set<String>> ambiguousCodes=new HashMap<>();
   private final Set<String> pendingCodes=new HashSet<>();
+  private final Map<String,Map<String,String>> conceptsByTuple=new HashMap<>();
   private long pendingOccurrences;
   private final Map<String,UUID> bindings=new TreeMap<>();
   private final Map<String,List<String>> types=new TreeMap<>();
@@ -406,8 +407,9 @@ final class LotGraph {
       var indices=c.position().indices();
       var original=raw(c.record(),field,indices);
       if(CodelistValueVerifier.controlled(leaf))original=cell(c.record(),field,indices);
-      boolean missing=CodelistV2.leaf(leaf)?original.isMissingNode() || original.isNull() || original.asText().isEmpty():LotValues.missing(original);
-      if(!csv && !missing && !leaf.has("constructor") && !leaf.has("transformations")
+      boolean v2=CodelistV2.leaf(leaf);
+      boolean missing=v2?CodelistPendingService.missing(original):LotValues.missing(original);
+      if(!csv && !v2 && !missing && !leaf.has("constructor") && !leaf.has("transformations")
           && Set.of("IDENTITY","VALUE_MAP_V2").contains(reader))
         observations.computeIfAbsent(field,k->new HashMap<>()).merge(hash(original),1L,Long::sum);
       if(value!=null)representedValues.merge(field,1L,Long::sum);
@@ -415,19 +417,28 @@ final class LotGraph {
       boolean typeMatches=!csv || missing || "string".equals(csvColumns.path(field).path("type").asText("string"));
       if(csv && !CodelistValueVerifier.controlled(leaf))observedCsv(c,leaf,original,value,typeMatches);
       if(CodelistValueVerifier.controlled(leaf)){
-        if(missing && !CodelistV2.leaf(leaf)){check(value==null);continue;}
+        if(missing){check(value==null);continue;}
         var proof=CodelistPendingService.single(c.payload().path("codeResolutions").path(iri));
+        Object key=v2?CodelistV2.originals(proof.required("originals")):original;
+        String bucket=hash(key);
+        if(v2){
+          observations.computeIfAbsent(field,k->new HashMap<>()).merge(bucket,1L,Long::sum);
+          if(value!=null){
+            var previous=conceptsByTuple.computeIfAbsent(field,k->new HashMap<>()).putIfAbsent(bucket,str(proof,"iri"));
+            if(previous!=null && !previous.equals(str(proof,"iri")))
+              unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
+          }
+        }
         states.put(iri,str(proof,"status").toLowerCase(Locale.ROOT));
         if("unresolved".equalsIgnoreCase(str(proof,"status"))){
           check(value==null);
-          if(missing && CodelistV2.leaf(leaf))continue;
           unresolved.merge(field,1L,Long::sum);
           pendingOccurrences++;
-          pendingCodes.add(hash(List.of(field,iri,original)));
-          unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(hash(original));
+          pendingCodes.add(hash(List.of(field,iri,key)));
+          unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
           if(Set.of("AMBIGUOUS_CODE","NORMALIZATION_COLLISION","AMBIGUOUS").contains(str(proof,"reason"))){
             ambiguousRows.merge(field,1L,Long::sum);
-            ambiguousCodes.computeIfAbsent(field,k->new HashSet<>()).add(hash(original));
+            ambiguousCodes.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
           }
         }else check(proof.path("iri").equals(value));
       }else if(!typeMatches){
@@ -645,7 +656,7 @@ final class LotGraph {
           for(String field:fields.keySet()){
             var cell=CodelistValueVerifier.controlled(fields.get(field))
                 ?cell(c.record(),field,List.of()):raw(c.record(),field,List.of());
-            if(CodelistV2.leaf(fields.get(field))?cell.isTextual() && !cell.textValue().isEmpty():!LotValues.missing(cell))
+            if(!CodelistV2.leaf(fields.get(field)) && !LotValues.missing(cell))
               observations.computeIfAbsent(field,k->new HashMap<>()).merge(hash(cell),1L,Long::sum);
           }
         }
@@ -754,9 +765,13 @@ final class LotGraph {
       String f=str(metric,"field");
       var leaf=fields.get(f);
       if(CodelistValueVerifier.controlled(leaf)){
-        if(metric.get("distribution").isEmpty())
-          check(metric.path("distinct").asLong()==observations.getOrDefault(f,Map.of()).size());
-        else verifyDistribution(f,metric);
+        var tuples=observations.getOrDefault(f,Map.of());
+        if(CodelistV2.leaf(leaf)){
+          check(metric.path("observations").asLong(-1)==tuples.values().stream().mapToLong(Long::longValue).sum()
+              && metric.at("/coverage/matched").asLong(-1)==tuples.size()-unmatchedValues.getOrDefault(f,Set.of()).size());
+        }
+        if(metric.get("distribution").isEmpty() || CodelistV2.leaf(leaf))check(metric.path("distinct").asLong()==tuples.size());
+        if(!metric.get("distribution").isEmpty())verifyDistribution(f,metric);
         check(metric.at("/coverage/ambiguous").asLong(-1)==ambiguousCodes.getOrDefault(f,Set.of()).size()
             && metric.at("/coverage/ambiguousRows").asLong(-1)==ambiguousRows.getOrDefault(f,0L)
             && metric.at("/coverage/unmatched").asLong(-1)==unmatchedValues.getOrDefault(f,Set.of()).size()

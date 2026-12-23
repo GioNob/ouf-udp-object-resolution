@@ -550,6 +550,9 @@ class LotRuntimeTest {
 
   private record Suspended(UUID from,UUID to,String iri,JsonNode request){}
   private void suspended(JsonNode request,java.util.function.Consumer<Suspended> verify){
+    suspended(request,null,verify);
+  }
+  private void suspended(JsonNode request,JsonNode v2,java.util.function.Consumer<Suspended> verify){
     stage();
     var claim=worker.claim();
     var plan=worker.prepare(claim);
@@ -572,6 +575,12 @@ class LotRuntimeTest {
       published.putObject("rule").put("field",str(request,"field")).put("propertyIri",iri)
           .put("ruleId",request.at("/target/ruleId").asText()).put("ruleVersion",request.at("/target/ruleVersion").asLong())
           .putObject("vocabulary").put("indexHash",request.at("/target/indexHash").asText());
+      var context=JSON.createObjectNode();
+      if(v2!=null){
+        leaf.setAll((ObjectNode)v2.at("/mapping/include/0"));
+        bundle.set("valueMaps",v2.at("/mapping/valueMaps"));
+        context.set("originals",request.at("/origin/originals"));
+      }
       db.sql("alter table ouf_udp.lot_profile disable trigger lot_pin").update();
       db.sql("update ouf_udp.lot_profile set bundle=cast(:b as jsonb)").param("b",bundle.toString()).update();
       db.sql("alter table ouf_udp.lot_profile enable trigger lot_pin").update();
@@ -579,11 +588,12 @@ class LotRuntimeTest {
           insert into ouf_udp.codelist_property_state(tenant_id,source_id,unit_ref,bundle_ref,partition_id,visible_hash,
             urban_id,source_revision,handoff_id,field,iri,family,path,context,proof,observation_key)
           select v.tenant_id,v.source_id,:unit,v.bundle_ref,g.partition_id,v.visible_hash,v.urban_object_id,
-            :revision,v.body->>'handoffId',:field,:iri,:family,'[]','{}',cast(:proof as jsonb),'observation'
+            :revision,v.body->>'handoffId',:field,:iri,:family,'[]',cast(:context as jsonb),cast(:proof as jsonb),'observation'
           from ouf_udp.lot_visible_object v join ouf_udp.lot_generation g using(visible_hash) where v.urban_object_id=:id
           """).param("unit",BUNDLE.at("/source/unitProfileRef/unitRef").asText()).param("id",UUID.fromString(from))
           .param("revision",str(request,"expectedSourceRevision")).param("field",str(request,"field")).param("iri",iri)
-          .param("family",request.at("/target/ruleId").asText()).param("proof",request.get("origin").toString()).update();
+          .param("context",context.toString()).param("family",request.at("/target/ruleId").asText())
+          .param("proof",request.get("origin").toString()).update();
       db.sql("insert into ouf_udp.codelist_pending(code_key) values(:k) on conflict do nothing")
           .param("k",str(request,"pendingId")).update();
       db.sql("""
@@ -593,6 +603,43 @@ class LotRuntimeTest {
           """).param("id",UUID.fromString(str(request,"occurrenceId"))).param("k",str(request,"pendingId"))
           .param("old",hash("prior")).update();
       verify.accept(new Suspended(UUID.fromString(from),UUID.fromString(edge.get(2).asText()),iri,request));
+    });
+  }
+
+  @Test void v2PendingResolvesOnceUnderCurrentTargetWithoutV1Recheck()throws Exception{
+    var vector=CodelistV2Test.vector("01-lexical");
+    var reader=new CodelistValueVerifier(CodelistV2Test.reader(vector));
+    var fixture=CodelistV2FlowTest.candidate(vector);
+    var rule=vector.at("/published/rule");
+    ObjectNode request=CodelistValueVerifierTest.vector("13-").get("request").deepCopy();
+    request.set("field",rule.get("field"));
+    request.set("propertyIri",rule.at("/target/propertyIri"));
+    var target=(ObjectNode)request.get("target");
+    for(String k:List.of("ruleId","ruleVersion","generation","indexHash"))target.set(k,rule.get(k));
+    target.set("ruleHash",vector.at("/published/ruleHash"));
+    ObjectNode prior=vector.at("/cases/0/expected").deepCopy();
+    prior.remove("iri");
+    prior.put("status","UNRESOLVED").put("reason","NOT_FOUND").put("ruleHash",hash("prior")).putArray("routesUsed");
+    request.set("origin",prior);
+    suspended(request,fixture,s->{
+      var verified=mock(LotContract.class);
+      verified.codes=mock(CodelistIndexCache.class);
+      when(verified.codes.load(any(),any(),any())).thenReturn(reader);
+      for(int restart=0;restart<2;restart++){
+        var outbox=new CodelistRecoveryOutbox(db,tx,owner,verified,materializer,CodelistExchange.RECHECK.path());
+        outbox.v1Enabled=false;
+        outbox.v2Enabled=true;
+        outbox.tick();
+      }
+      verify(owner,never()).codelist(any(),any());
+      assertThat(db.sql("""
+          select count(*) from ouf_udp.codelist_recovery_operation r
+          join ouf_udp.codelist_recovery_effect e using(effect_key)
+          join ouf_udp.codelist_projection p using(effect_key)
+          join ouf_udp.codelist_pending_occurrence o on o.id=r.occurrence_id
+          where r.state='RESOLVED' and o.status='RESOLVED' and o.version=2
+            and e.receipt#>>'{value,contract}'='ouf.codelist.value.v2' and p.concept=e.receipt#>>'{value,iri}'
+          """).query(Integer.class).single()).isOne();
     });
   }
 

@@ -17,6 +17,8 @@ final class CodelistRecoveryApi {
     var published=leaf.get("codelist");
     var rule=published.get("rule");
     var proof=read((String)row.get("proof_json"));
+    boolean v2=CodelistV2.leaf(leaf);
+    check(v2==CodelistV2.value(proof));
     var request=JSON.createObjectNode().put("contract","ouf.codelist.recovery.v1")
         .put("eventType","RECHECK_REQUESTED").put("operationId",UUID.randomUUID().toString())
         .put("eventId",UUID.randomUUID().toString()).put("createdAt",now.toString())
@@ -24,7 +26,7 @@ final class CodelistRecoveryApi {
         .put("occurrenceId",row.get("occurrence_id").toString()).put("pendingId",row.get("pending_id").toString())
         .put("expectedSourceRevision",(String)row.get("source_revision"))
         .put("expectedOccurrenceVersion",((Number)row.get("version")).longValue())
-        .put("field",str(rule,"field")).put("propertyIri",str(rule,"propertyIri"))
+        .put("field",str(rule,"field")).put("propertyIri",str(v2?rule.get("target"):rule,"propertyIri"))
         .put("originalRef",(String)row.get("original_ref")).put("trigger","RULE_UPDATED");
     request.set("referenceDate",proof.get("referenceDate"));
     request.putObject("origin").put("bundleRef",(String)row.get("bundle_ref"))
@@ -32,7 +34,7 @@ final class CodelistRecoveryApi {
     request.putObject("target").put("bundleRef",(String)row.get("target_ref"))
         .put("generation",(String)row.get("generation")).put("ruleId",str(rule,"ruleId"))
         .put("ruleVersion",rule.path("ruleVersion").asLong()).put("ruleHash",str(published,"ruleHash"))
-        .put("indexHash",str(rule.get("vocabulary"),"indexHash")).put("approvalRef",str(published.get("approval"),"receiptRef"));
+        .put("indexHash",str(v2?rule:rule.get("vocabulary"),"indexHash")).put("approvalRef",str(published.get("approval"),"receiptRef"));
     request.put("idempotencyKey",key(request));
     // Normalize Jackson's numeric node widths exactly as on an outbox round trip.
     ObjectNode normalized=(ObjectNode)read(request.toString());
@@ -56,9 +58,11 @@ final class CodelistRecoveryApi {
     CodelistValueVerifier.same(scope,request,"tenant","sourceId");
     CodelistValueVerifier.same(scope,target,"bundleRef");
     CodelistValueVerifier.same(bundle,target,"generation");
-    CodelistValueVerifier.same(rule,request,"field","propertyIri");
+    boolean v2=CodelistV2.leaf(leaf);
+    CodelistValueVerifier.same(rule,request,"field");
+    CodelistValueVerifier.same(v2?rule.get("target"):rule,request,"propertyIri");
     CodelistValueVerifier.same(rule,target,"ruleId","ruleVersion");
-    CodelistValueVerifier.same(rule.get("vocabulary"),target,"indexHash");
+    CodelistValueVerifier.same(v2?rule:rule.get("vocabulary"),target,"indexHash");
     CodelistValueVerifier.same(published,target,"ruleHash");
     check(hash(rule).equals(str(target,"ruleHash")) &&
         published.at("/approval/receiptRef").equals(target.get("approvalRef")));

@@ -120,7 +120,6 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     }
     void shape(String... extra){
       var keys=new ArrayList<>(List.of("eventId","tenant","sourceId","bundleRef"));
-      if("install".equals(kind) && CodelistV2.bundle(body.at("/candidate/mapping")))keys.add("extensions");
       keys.addAll(List.of(extra));
       exact(body,keys.toArray(String[]::new));
     }
@@ -349,16 +348,22 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         .optional().orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
   }
 
+  static ObjectNode installCandidate(JsonNode command){
+    JsonNode original=command.path("candidate");
+    check(original.isObject() && original.path("evidence").isObject());
+    if("CSV".equals(original.at("/mapping/source/mode").asText())){
+      exact(command,"eventId","tenant","sourceId","bundleRef","candidate","asset");
+      check(command.get("asset").equals(original.get("asset")));
+    }else exact(command,"eventId","tenant","sourceId","bundleRef","candidate");
+    return original.deepCopy();
+  }
+
   private void install(Event e){
     UUID id=requireReady(e.tenant(),e.source(),e.ref());
-    JsonNode original=e.body().path("candidate");
-    check(original.isObject() && original.path("evidence").isObject());
-    ObjectNode candidate=original.deepCopy();
+    ObjectNode candidate=installCandidate(e.body());
     var attestations=((ObjectNode)candidate.get("evidence")).remove("attestations");
     check(attestations!=null);
     var b=candidate.get("mapping");
-    if(CodelistV2.bundle(b))CodelistV2Profiles.expect(e.body(),"INSTALL",true,
-        contract.codes!=null && contract.codes.supportsV2());
     if(!CodelistV2.bundle(b))verifyCandidate(candidate,contract);
     var scope=b.get("scope");
     check(e.tenant().equals(str(scope,"tenant")) && e.source().equals(str(scope,"sourceId"))
@@ -379,15 +384,13 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         """).param("b",b.toString()).param("a",attestations.toString()).param("id",id)
         .param("hash",digest).param("pub",hash(candidate.get("publication"))).param("until",OffsetDateTime.parse(str(udp,"expiresAt"))).update()==1);
     if("CSV".equals(b.at("/source/mode").asText())){
-      e.shape("candidate","asset");
       var asset=e.body().get("asset");
-      check(asset.equals(candidate.get("asset")));
       db.sql("""
           insert into ouf_udp.lot_asset(attestation_ref,file_hash,unit_hash,row_hashes)
           values(:id,:h,:unit,cast(:rows as jsonb))
           """).param("id",id).param("h",str(asset,"fileHash")).param("unit",hash(asset.get("unitProfileRef")))
           .param("rows",asset.get("rowHashes").toString()).update();
-    }else e.shape("candidate");
+    }
   }
 
   private void conclude(Event e){

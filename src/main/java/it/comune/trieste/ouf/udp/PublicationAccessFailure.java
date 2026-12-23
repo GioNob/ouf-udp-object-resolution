@@ -7,6 +7,7 @@ import java.time.format.DateTimeFormatter;
 final class PublicationAccessFailure extends IllegalStateException {
   private static final Instant POSTGRES_END=Instant.parse("+294277-01-01T00:00:00Z");
   private final boolean retryable;
+  private final int httpStatus;
   private final Instant retryNotBefore;
   final CodelistRetry.Cause failedRead;
   Instant serverFloor;
@@ -14,11 +15,14 @@ final class PublicationAccessFailure extends IllegalStateException {
     this(code,retryable,retryNotBefore,null);
   }
   private PublicationAccessFailure(String code,boolean retryable,Instant retryNotBefore,CodelistRetry.Cause read){
-    super(code);this.retryable=retryable;this.retryNotBefore=retryNotBefore;this.failedRead=read;
+    this(code,retryable,retryNotBefore,read,0);
+  }
+  private PublicationAccessFailure(String code,boolean retryable,Instant retryNotBefore,CodelistRetry.Cause read,int status){
+    super(code);this.retryable=retryable;this.retryNotBefore=retryNotBefore;this.failedRead=read;this.httpStatus=status;
   }
   PublicationAccessFailure at(CodelistRetry.Cause read){
     if(failedRead!=null)return this;
-    var tagged=new PublicationAccessFailure(getMessage(),retryable,retryNotBefore,read);
+    var tagged=new PublicationAccessFailure(getMessage(),retryable,retryNotBefore,read,httpStatus);
     tagged.serverFloor=serverFloor;
     return tagged;
   }
@@ -39,6 +43,18 @@ final class PublicationAccessFailure extends IllegalStateException {
     }
     return status(status,after,now);
   }
+  private static boolean closesVersion(int status){
+    return status==400 || status==409 || status==410 || status==422;
+  }
+  boolean closesVersion(){return closesVersion(httpStatus);}
+  static PublicationAccessFailure codelistV2(int status,String after,Instant now){
+    if(closesVersion(status))
+      return new PublicationAccessFailure("UDP_CODELIST_HTTP_"+status,false,null,null,status);
+    try{
+      var due=retryAfter(after,now);
+      return deferred(due!=null && due.isBefore(POSTGRES_END)?due:null);
+    }catch(PublicationAccessFailure malformed){return deferred(null);}
+  }
   static PublicationAccessFailure status(int status,String retryAfter,Instant now){
     return status(status,retryAfter,now,null);
   }
@@ -49,7 +65,7 @@ final class PublicationAccessFailure extends IllegalStateException {
     if(status==408 || status==429 || status/100==5)
       return deferred(GatewayReadPacing.later(retryAfter(retryAfter,now),quota));
     return new PublicationAccessFailure(status==401||status==403?"UDP_PUBLICATION_ACCESS_DENIED":
-      status==404||status==410?"UDP_PUBLICATION_REFERENCE_NOT_FOUND":"UDP_PUBLICATION_HTTP_PERMANENT",false,null);
+      status==404||status==410?"UDP_PUBLICATION_REFERENCE_NOT_FOUND":"UDP_PUBLICATION_HTTP_PERMANENT",false,null,null,status);
   }
   static Instant retryAfter(String value,Instant now){
     if(value==null||value.isBlank())return null;

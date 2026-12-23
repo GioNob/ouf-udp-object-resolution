@@ -100,18 +100,23 @@ final class CodelistV2 {
     for(var dep:rule.get("dependsOn"))check(deps.add(dep.textValue()));
     check(deps.equals(inputs));
     if(rule.has("identityPolicy")){
-      var authority=origin(rule.at("/identityPolicy/authority").textValue());
-      check(authority!=null && (authority.getRawPath().isEmpty() || "/".equals(authority.getRawPath()))
-          && authority.getRawQuery()==null && authority.getRawFragment()==null);
+      var authority=str(rule.get("identityPolicy"),"authority");
+      check(authority.equals(origin(authority)));
     }
   }
 
   private Map<String,JsonNode> tuple(JsonNode input){
     schema("input",input);
-    var result=new HashMap<String,JsonNode>();
+    var result=originals(input);
+    check(inputs.containsAll(result.keySet()));
+    return result;
+  }
+
+  static Map<String,JsonNode> originals(JsonNode input){
+    var result=new TreeMap<String,JsonNode>();
     for(var cell:input){
       String name=str(cell,"field");
-      check(inputs.contains(name) && result.put(name,cell.get("original"))==null);
+      check(result.put(name,cell.required("original"))==null);
     }
     return result;
   }
@@ -139,16 +144,14 @@ final class CodelistV2 {
     Set<String> intersection=null;
     for(var field:fields.entrySet()){
       String name=field.getKey();
-      String original=values.getOrDefault(name,JSON.nullNode()).textValue();
-      if(original==null || original.isEmpty()){
-        if(optional.contains(name))continue;
-        return unresolved(out,"FIELD_MISSING",name);
-      }
+      String original=values.getOrDefault(name,JSON.nullNode()).asText("");
       var matches=new HashMap<String,Route>();
-      var failures=EnumSet.of(Failure.NOT_FOUND);
+      var failures=EnumSet.of(Failure.FIELD_MISSING);
       for(var route:field.getValue()){
         var key=normalize(route.criterion,original);
+        if(key.isEmpty())continue;
         if(route.placeholders.contains(key)){failures.add(Failure.PLACEHOLDER);continue;}
+        failures.add(Failure.NOT_FOUND);
         for(var hit:index.hits(route.criterion,key)){
           var c=hit.concept();
           if(!route.accepts(hit.term()) || !c.eligible(rule.get("target")))continue;
@@ -157,7 +160,11 @@ final class CodelistV2 {
           else matches.merge(c.iri(),route,(a,b)->a.rank()<=b.rank()?a:b);
         }
       }
-      if(matches.isEmpty())return unresolved(out,failures.iterator().next().name(),name);
+      if(matches.isEmpty()){
+        var reason=failures.iterator().next();
+        if(reason==Failure.FIELD_MISSING && optional.contains(name))continue;
+        return unresolved(out,reason.name(),name);
+      }
       evidence.put(name,matches);
       if(intersection==null)intersection=new HashSet<>(matches.keySet());
       else intersection.retainAll(matches.keySet());
@@ -173,10 +180,10 @@ final class CodelistV2 {
     return out.put("status","RESOLVED").put("iri",iri);
   }
 
-  private static URI origin(String iri){
+  private static String origin(String iri){
     try{
       var u=URI.create(iri);
-      return u.getHost()==null || u.getRawUserInfo()!=null || u.getPort()>65535?null:u;
+      return u.getHost()==null || u.getRawUserInfo()!=null?null:u.getScheme()+"://"+u.getRawAuthority();
     }catch(IllegalArgumentException invalid){return null;}
   }
   private static void identity(ObjectNode out,JsonNode policy,JsonNode concept){
@@ -186,10 +193,7 @@ final class CodelistV2 {
         choices.add(str(item,"iri"));
     if(choices.size()!=1)return;
     String iri=choices.iterator().next();
-    var uri=origin(iri);
-    var authority=origin(str(policy,"authority"));
-    if(uri!=null && uri.getScheme().equalsIgnoreCase(authority.getScheme())
-        && uri.getHost().equalsIgnoreCase(authority.getHost()) && uri.getPort()==authority.getPort())
+    if(str(policy,"authority").equals(origin(iri)))
       out.put("stableIri",iri).put("stablePredicate",str(policy,"predicate")).put("stableSource",str(policy,"source"));
   }
 
@@ -197,10 +201,15 @@ final class CodelistV2 {
     schema("value",proof);
     var actual=resolve(input);
     if("RESOLVED".equals(str(proof,"status")))check(actual.equals(proof) && proof.get("iri").equals(canonical));
-    else check(canonical==null && input.equals(proof.get("originals")));
+    else{
+      check(canonical==null && input.equals(proof.get("originals")));
+      if(rule.get("ruleVersion").equals(proof.get("ruleVersion")) && rule.get("ruleId").equals(proof.get("ruleId")))
+        check(actual.equals(proof));
+    }
   }
 
   void verifyEvidence(JsonNode receipt,JsonNode evidence){
+    check(evidence.path("observations").size()<=100000);
     schema("receipt",receipt);
     schema("evidence",evidence);
     require(hash(receipt).equals(published.at("/verification/receiptHash").textValue()),"CODELIST_RECEIPT_HASH");

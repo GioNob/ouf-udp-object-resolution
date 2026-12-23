@@ -60,7 +60,8 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
       // Short admission lock only. Reserve room for the largest reply per active read.
       db.sql("select pg_advisory_xact_lock(hashtextextended('udp:codelist:fetch',0))").query().singleRow();
       if(!db.sql("""
-          select exists(select from ouf_udp.codelist_fetch where id=:id and state<>'INSTALLED')
+          select exists(select from ouf_udp.codelist_fetch where id=:id and state<>'INSTALLED'
+              and not (state='INVALID' and request#>>'{extensions,0}'='ouf.codelist.v2'))
             or (select count(*) filter(where state in ('READY','RUNNING','PROBE','PROBING')) < 16
                 and coalesce(sum(coalesce(pg_column_size(response),67108864)),0) <= 1073741824-67108864
                 from ouf_udp.codelist_fetch where state not in ('INSTALLED','INVALID'))
@@ -69,7 +70,9 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
           insert into ouf_udp.codelist_fetch as f(id,route,request,page_pin)
           values(:id,:route,cast(:q as jsonb),cast(:pin as jsonb))
           on conflict(id) do update set state='READY',started=clock_timestamp(),due=clock_timestamp(),
-            session_no=f.session_no+1,attempts=0 where f.state='INSTALLED'
+            session_no=f.session_no+1,attempts=0,response=null where f.state='INSTALLED'
+              or (f.request#>>'{extensions,0}'='ouf.codelist.v2' and
+                (f.state='INVALID' or (f.state='VERIFIED' and jsonb_exists(f.response,'extensions'))))
           """).param("id",id).param("route",route.name()).param("q",request.toString())
           .param("pin",page==null?null:page.toString(),java.sql.Types.VARCHAR).update();
       var selected=reserve(id);
@@ -77,7 +80,10 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
       return selected;
     });
     if(work==null)throw PublicationAccessFailure.network();
-    if(work.cached!=null)return work.cached;
+    if(work.cached!=null){
+      if(CodelistV2.extension(work.request))authorizeScope(work);
+      return work.cached;
+    }
     return execute(work);
   }
 
@@ -97,7 +103,8 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
           select id from ouf_udp.codelist_fetch where state in ('READY','RUNNING')
             and request#>>'{extensions,0}'='ouf.codelist.v2'
             and started<=clock_timestamp()-interval '24 hours'
-          on conflict(incident_key) do nothing
+          on conflict(incident_key) do update set status='OPEN'
+            where ouf_udp.codelist_incident.status<>'OPEN'
           """).update();
       var work=tx.execute(status->db.sql("""
           select id from ouf_udp.codelist_fetch where state in ('READY','RUNNING','PROBE','PROBING')
@@ -137,17 +144,23 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
     return new Work(id,work.fence+1,work.route,work.request,work.page,next,null);
   }
 
-  private void authorize(Work work){
-    if(CodelistV2.extension(work.request)){
-      var scope=work.page.get("scope");
-      check(v2Enabled && !db.sql("""
+  static final class Revoked extends IllegalArgumentException {
+    Revoked(){super("UDP_CODELIST_REVOKED");}
+  }
+
+  private void authorizeScope(Work work){
+    var scope=work.page.get("scope");
+    if(!v2Enabled || db.sql("""
           select exists(select from ouf_udp.lot_control where tenant_id=:t and source_id=:s and bundle_ref=:r
             and kind='withdrawal') or exists(select from ouf_udp.lot_authority_event
             where tenant_id=:t and source_id=:s and bundle_ref=:r and denied)
             or exists(select from ouf_udp.lot_profile where bundle_ref=:r and revoked)
           """).param("t",str(scope,"tenant")).param("s",str(scope,"sourceId")).param("r",str(scope,"bundleRef"))
-          .query(Boolean.class).single());
-    }
+          .query(Boolean.class).single())throw new Revoked();
+  }
+
+  private void authorize(Work work){
+    if(CodelistV2.extension(work.request))authorizeScope(work);
     if(!db.sql("""
         select exists(select from ouf_udp.codelist_fetch where id=:id and fence=:f
           and state in ('RUNNING','PROBING') and lease_until>clock_timestamp())
@@ -168,14 +181,23 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
       if(CodelistV2.extension(work.request))authorize(work);
       work.route.response(work.request,reply);
       if(work.route==CodelistExchange.PAGE_U){
-        if(CodelistV2.extension(work.request))CodelistV2Index.page(work.page,reply.get("content"));
+        if(CodelistV2.extension(work.request))CodelistV2Index.page(work.page,reply);
         else CodelistArtifacts.page(work.request,work.page,reply);
       }
     }catch(RuntimeException failure){
       var next=CodelistV2.extension(work.request)?retry.failedV2(clock.now(),retry.cause(),failure)
           :retry.failed(clock.now(),retry.cause(),failure);
-      tx.executeWithoutResult(status->save(work,next,null,true));
-      if(next.state()==INVALID)throw failure;
+      tx.executeWithoutResult(status->{
+        save(work,next,null,true);
+        if(failure instanceof CodelistV2Index.Integrity)incident(work.id);
+      });
+      if(next.state()==INVALID){
+        if(CodelistV2.extension(work.request) && failure instanceof PublicationAccessFailure remote && remote.closesVersion()){
+          org.slf4j.LoggerFactory.getLogger(getClass()).warn("UDP_CODELIST_VERSION_CLOSED reason={}",remote.getMessage());
+          throw new IllegalArgumentException(remote.getMessage());
+        }
+        throw failure;
+      }
       throw PublicationAccessFailure.deferred(next.due());
     }
     tx.executeWithoutResult(status->save(work,probe?retry.positive(clock.now(),retry.cause()):retry,
@@ -204,11 +226,14 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
           insert into ouf_udp.codelist_fetch_history(id,session_no,started,attempts)
           values(:id,:n,:start,:a) on conflict do nothing
           """).param("id",work.id).param("n",next.number()).param("start",utc(next.started())).param("a",next.attempts()).update();
-      db.sql("""
-          insert into ouf_udp.codelist_incident(incident_key) values(:id)
-          on conflict(incident_key) do update set status='OPEN'
-          """).param("id",work.id).update();
+      incident(work.id);
     }
     if(result!=null)clock.resolve(work.id);
+  }
+  private void incident(String id){
+    db.sql("""
+        insert into ouf_udp.codelist_incident(incident_key) values(:id)
+        on conflict(incident_key) do update set status='OPEN'
+        """).param("id",id).update();
   }
 }
