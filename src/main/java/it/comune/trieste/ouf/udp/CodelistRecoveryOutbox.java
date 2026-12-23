@@ -53,7 +53,7 @@ final class CodelistRecoveryOutbox {
   }
 
   private Cause recheck(){
-    return new Cause(owner.routeId(path),"RECHECK");
+    return new Cause(owner.codelistRouteId(path),"RECHECK");
   }
   private Cause raw(Claim work){
     return new Cause(hash(work.request.get("originalRef")),"READ_RAW");

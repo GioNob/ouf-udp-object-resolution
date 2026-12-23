@@ -22,12 +22,29 @@ public class PublishedRuntimeConfiguration {
   @Value("${ouf.udp.execution.csv-token-directory:}") String csvTokens="";
   @org.springframework.beans.factory.annotation.Autowired(required=false) LotContract lotContract;
   private final ReferenceBatchSettings limits;
+  private URI codelistGateway;
+
+  @org.springframework.beans.factory.annotation.Autowired
+  void configureCodelistGateway(@Value("${ouf.udp.codelist-v1-enabled:false}") boolean enabled,
+      @Value("${ouf.udp.codelist-gateway-url:}") String url){
+    if(enabled)codelistGateway=parseGateway(url,"ouf.udp.codelist-gateway-url");
+  }
+
+  private static URI parseGateway(String url,String error){
+    URI uri;
+    try{uri=URI.create(url);}
+    catch(IllegalArgumentException malformed){throw new IllegalArgumentException(error);}
+    if(!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme())) || uri.getHost()==null
+        || uri.getUserInfo()!=null || uri.getQuery()!=null || uri.getFragment()!=null
+        || !Set.of("","/").contains(uri.getPath()))throw new IllegalArgumentException(error);
+    return uri;
+  }
   private final GatewayReadPacing pacing = new GatewayReadPacing();
   private final ObjectMapper json;private final URI gateway;private final Path token;private final String tenant;private final HttpClient http;
   public PublishedRuntimeConfiguration(ObjectMapper json,@Value("${ouf.udp.execution.gateway-url}") String gateway,@Value("${ouf.udp.execution.token-file}") String token,@Value("${ouf.udp.lake.tenant-id}") String tenant, ReferenceBatchSettings limits){
     this.limits=limits;
-    this.json=json;this.gateway=URI.create(gateway);this.token=Path.of(token);this.tenant=tenant;
-    if(tenant.isBlank()||!Set.of("http","https").contains(this.gateway.getScheme())||this.gateway.getHost()==null||this.gateway.getUserInfo()!=null||this.gateway.getQuery()!=null||this.gateway.getFragment()!=null||!Set.of("","/").contains(this.gateway.getPath()))throw new IllegalArgumentException("UDP_GATEWAY_INVALID");
+    this.json=json;this.gateway=parseGateway(gateway,"UDP_GATEWAY_INVALID");this.token=Path.of(token);this.tenant=tenant;
+    if(tenant.isBlank())throw new IllegalArgumentException("UDP_GATEWAY_INVALID");
     http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
   }
   public Profiles resolve(String ref,String type){
@@ -257,13 +274,13 @@ public class PublishedRuntimeConfiguration {
     }
   }
   private final ThreadLocal<Boolean> lotTransport=new ThreadLocal<>();
-  private <T> T secureLot(java.util.function.Supplier<T> read){
-    if(!"https".equals(gateway.getScheme()))throw invalid();
+  private <T> T secureLot(URI endpoint,java.util.function.Supplier<T> read){
+    if(endpoint==null || !"https".equals(endpoint.getScheme()))throw invalid();
     lotTransport.set(true);
     try{return read.get();}finally{lotTransport.remove();}
   }
   Profiles lotCandidate(JsonNode pinned,JsonNode publication){
-    return secureLot(()->{
+    return secureLot(gateway,()->{
       var scope=pinned.get("scope");
       // RowPublication sends the native document. Reuse the historical checksum and scope checks.
       Map<String,Object> envelope=Map.of("tenantId",LotContract.str(scope,"tenant"),
@@ -277,11 +294,11 @@ public class PublishedRuntimeConfiguration {
   }
   Profiles csvPublication(JsonNode pinned){
     if(!"CSV".equals(pinned.at("/source/mode").asText()))throw invalid();
-    return secureLot(()->readLot(pinned,true));
+    return secureLot(gateway,()->readLot(pinned,true));
   }
   Profiles lotPublication(JsonNode pinned){
     if(CsvLocalKey.present(pinned))throw invalid();
-    return secureLot(()->readLot(pinned,false));
+    return secureLot(gateway,()->readLot(pinned,false));
   }
   private Profiles readLot(JsonNode pinned,boolean csv){
     var scope=pinned.get("scope");
@@ -399,6 +416,7 @@ public class PublishedRuntimeConfiguration {
   }
   void probeReference(CodelistRetry.Cause cause){SemanticReferenceBatch.probe(this,cause);}
 
+  String codelistRouteId(String path){return LotContract.hash(List.of(codelistGateway.toString(),path));}
   String routeId(String path){return LotContract.hash(List.of(gateway.toString(),path));}
 
   String codelistCredential(CodelistExchange route){
@@ -417,7 +435,7 @@ public class PublishedRuntimeConfiguration {
   }
 
   JsonNode codelist(CodelistExchange route,JsonNode request){
-    return secureLot(()->{
+    return secureLot(codelistGateway,()->{
       var response=exchange(route.path(),route.request(request),null,route);
       return route.receive(request,response.statusCode(),response.headers(),response.body(),GatewayReadPacing.now());
     });
@@ -439,7 +457,8 @@ public class PublishedRuntimeConfiguration {
     pacing.before(route,legacy ? limits.fallbackIntervalMs() : limits.gatewayIntervalMs());
 
     String credential=codes!=null?codelistCredential(codes):csv?csvCredential(csvScope):gatewayCredential();
-    var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(4))
+    URI endpoint=codes==null ? gateway : codelistGateway;
+    var builder=HttpRequest.newBuilder(endpoint.resolve(path)).timeout(Duration.ofSeconds(4))
         .header("Authorization","Bearer "+credential);
     var request=body==null ? builder.GET().build() : builder.header("Content-Type","application/json")
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();

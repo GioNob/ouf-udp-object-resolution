@@ -11,8 +11,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class CsvOwnerContextTest {
-  @Test void ownerComponentsAndTheFourBoundariesLoad(){
-    new ApplicationContextRunner()
+  private ApplicationContextRunner runner(){
+    return new ApplicationContextRunner()
         .withPropertyValues("ouf.udp.deferred-visibility.enabled=true","ouf.udp.execution.enabled=true",
             "ouf.udp.lake.tenant-id=tenant","ouf.udp.execution.gateway-url=https://gateway.invalid",
             "ouf.udp.execution.token-file=legacy","ouf.udp.reference-batch.request-bytes=1024",
@@ -29,7 +29,21 @@ class CsvOwnerContextTest {
         .withBean(ObjectMapper.class,()->new ObjectMapper())
         .withUserConfiguration(PublishedRuntimeConfiguration.class,RuntimeIntakeAuthorization.class,LotContract.class,LotHead.class,CsvOwnerClient.class,
             CsvRunAuthority.class,CsvOwnerFailures.class,RuntimeLakeApi.class,LotApi.class,LotIntake.class,
-            LotCompatibility.class,LotPromotion.class,CodelistLotRecovery.class)
+            LotCompatibility.class,LotPromotion.class,CodelistLotRecovery.class);
+  }
+
+  @Test void activeCodelistsRequireSafeGateway(){
+    var active=runner().withPropertyValues("ouf.udp.codelist-v1-enabled=true");
+    for(String url:java.util.List.of("", "https://user@host","https://host/path","https://host?q","https://host#f","ftp://host","bad uri"))
+      active.withPropertyValues("ouf.udp.codelist-gateway-url="+url).run(context->{
+        assertThat(context).hasFailed();
+        assertThat(context.getStartupFailure()).hasRootCauseMessage("ouf.udp.codelist-gateway-url");
+      });
+    active.withPropertyValues("ouf.udp.codelist-gateway-url=https://codes.invalid").run(context->assertThat(context).hasNotFailed());
+  }
+
+  @Test void ownerComponentsAndTheFourBoundariesLoad(){
+    runner()
         .run(context->{
           assertThat(context).hasNotFailed();
           var authority=context.getBean(CsvRunAuthority.class);

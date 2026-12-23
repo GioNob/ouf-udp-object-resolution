@@ -62,6 +62,9 @@ class CodelistExchangeTest {
         "tenant",new ReferenceBatchSettings(262144,100,100,2097152,1,1,1));
     owner.csvTokens=directory.toString();
     Files.writeString(directory.resolve(RECHECK.scope()),"command");
+    owner.configureCodelistGateway(true,"https://codes.invalid");
+    assertEquals(hash(List.of("https://codes.invalid",RECHECK.path())),owner.codelistRouteId(RECHECK.path()));
+    assertEquals(hash(List.of("https://gateway.invalid","/ordinary")),owner.routeId("/ordinary"));
     var client=mock(java.net.http.HttpClient.class);
     org.springframework.test.util.ReflectionTestUtils.setField(owner,"http",client);
     java.net.http.HttpResponse<byte[]> response=mock(java.net.http.HttpResponse.class);
@@ -80,6 +83,7 @@ class CodelistExchangeTest {
     var clock=new java.util.concurrent.atomic.AtomicReference<>(Instant.EPOCH);
     try(var window=GatewayReadPacing.recovery(clock::get,()->{})){
       var wait=assertThrows(PublicationAccessFailure.class,()->owner.codelist(RECHECK,q));
+      verify(client).sendAsync(argThat(req->req.uri().toString().equals("https://codes.invalid"+RECHECK.path())),any());
       clock.set(Instant.ofEpochSecond(30));
       var unknown=assertThrows(PublicationAccessFailure.class,()->owner.codelist(RECHECK,q));
       assertAll(()->assertEquals(Instant.ofEpochSecond(15),wait.retryNotBefore()),

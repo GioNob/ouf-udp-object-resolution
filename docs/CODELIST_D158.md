@@ -16,6 +16,7 @@ Senza originale, posizione e autorità occorre una rilettura autorizzata.
 | Proprietà sotto `ouf.udp` | Uso |
 |---|---|
 | `codelist-v1-enabled` | false. Abilita nuove attestazioni e installazioni. |
+| `codelist-gateway-url` | Obbligatorio con `codelist-v1-enabled=true`. Impostare `OUF_UDP_CODELIST_GATEWAY_URL` sul nome HTTPS dedicato del Gateway, senza credenziali, percorso, query o frammento. Solo MANIFEST_U, PAGE_U, ARTIFACT_U, RECHECK e PROBE_RECHECK usano questo indirizzo. Le altre rotte mantengono `execution.gateway-url`. |
 | `codelist-recovery-enabled` | false. Avvia il recupero e abilita READ e PROBE con codelist-v1, execution e deferred-visibility attivi. |
 | `codelist-index-directory` | Directory persistente preesistente, riservata al servizio, con pubblicazione atomica dei file. |
 | `codelist-identity-key` | Segreto stabile Base64 di almeno 32 byte decodificati. Fornire dal gestore dei segreti. La rotazione richiede migrazione delle identità. |
