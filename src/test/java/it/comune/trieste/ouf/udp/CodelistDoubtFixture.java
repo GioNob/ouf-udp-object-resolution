@@ -7,7 +7,7 @@ import java.util.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** One installed and authorized CSV source. Rows carry synthetic v3 proofs, everything else is the real schema. */
+/** One installed and authorized source, a file or a vertical API. Rows carry synthetic v3 proofs, everything else is the real schema. */
 final class CodelistDoubtFixture {
   static final String KEY=Base64.getEncoder().encodeToString(new byte[32]);
   static final List<String> AB=List.of("urn:fixture:a","urn:fixture:b");
@@ -17,6 +17,7 @@ final class CodelistDoubtFixture {
   final CodelistPendingRepository pending;
   final String tenant,source=UUID.randomUUID().toString(),partition=UUID.randomUUID().toString();
   final ObjectNode bundle;
+  final boolean api;
   final JsonNode vector;
   String ref,visible;
   /** Objects that already carry a value for the property, so that no link can be added. */
@@ -24,25 +25,42 @@ final class CodelistDoubtFixture {
   private int revision,sequence;
 
   CodelistDoubtFixture(JdbcClient db,TransactionTemplate tx,CodelistPendingRepository pending,String tenant,String label,
-      String contextLabel)
-      throws Exception{
+      String contextLabel)throws Exception{
+    this(db,tx,pending,tenant,label,contextLabel,false);
+  }
+  CodelistDoubtFixture(JdbcClient db,TransactionTemplate tx,CodelistPendingRepository pending,String tenant,String label,
+      String contextLabel,boolean api)throws Exception{
+    this.api=api;
     this.db=db;this.tx=tx;this.pending=pending;this.tenant=tenant;
     var v=CodelistV3Test.vector("08-intersection");
     var rule=(ObjectNode)v.at("/published/rule");
-    rule.putArray("dependsOn").add("title").add("when");
-    ((ObjectNode)rule.get("validity")).put("clock","FIELD_DATE").put("field","when").remove("date");
+    rule.put("field",name("code")).putArray("dependsOn").add(name("title")).add(name("when"));
+    for(var route:rule.get("routes"))((ObjectNode)route).put("field",name(str(route,"field")));
+    ((ObjectNode)rule.get("validity")).put("clock","FIELD_DATE").put("field",name("when")).remove("date");
     ((ObjectNode)v.get("published")).put("ruleHash",hash(rule));
     vector=v;
     bundle=(ObjectNode)CodelistV2FlowTest.candidate(v).get("mapping");
     bundle.put("contract","ouf.mapping-bundle.v1").put("configurationHash",hash("configuration"));
     ((ObjectNode)bundle.get("model")).put("contract","ouf.row-model.v2");
     ((ObjectNode)bundle.get("scope")).put("tenant",tenant).put("sourceId",source).put("typeCode","record");
-    ((ObjectNode)bundle.get("source")).put("mode","CSV").putObject("unitProfileRef").put("unitRef",partition);
+    ((ObjectNode)bundle.get("source")).put("mode",api?"SCHEMA":"CSV").putObject("unitProfileRef").put("unitRef",partition);
     ((ObjectNode)bundle.at("/include/0")).put("dataAccessLabel",label);
-    ((ObjectNode)bundle.withArray("include").addObject().put("field","title").put("dataAccessLabel",contextLabel)
+    ((ObjectNode)bundle.withArray("include").addObject().put("field",name("title")).put("dataAccessLabel",contextLabel)
         .putObject("target")).put("node","record").put("propertyIri","urn:fixture:title");
     db.sql("insert into ouf_udp.lot_partition(id) values(:p)").param("p",partition).update();
     install();
+  }
+
+  /** Fields of an API are JSON pointers. */
+  private String name(String column){return api?"/"+column:column;}
+
+  /** The unchanged identity of a record of the API is its object here, as the adapter keeps it. */
+  static void observation(ObjectNode payload,UUID object,int revision){
+    payload.put("operation","UPSERT").putObject("sourceIdentity").put("typeCode","record").put("sourceObjectId",object.toString())
+        .put("sourceRevision",Integer.toString(revision)).put("observedAt","2026-10-01T00:00:00Z");
+    payload.putObject("changeRepresentation").put("mode","FULL_SNAPSHOT").putNull("eventSequence");
+    payload.putObject("apiObservation").put("kind","EVENT").put("epoch","first").put("renderedSchemaVersion","v1")
+        .put("itemSha256","a".repeat(64)).putNull("generation").putNull("snapshotAt");
   }
 
   String iri(){return bundle.at("/include/0/target/propertyIri").textValue();}
@@ -112,6 +130,7 @@ final class CodelistDoubtFixture {
           .param("h",h).param("p",partition).param("r",ref).param("l",JSON.createObjectNode().put("sequenceNo",++sequence).toString()).update();
       db.sql("insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document) values(:h,:h,:p,:n,'{}')")
           .param("h",h).param("p",partition).param("n",sequence).update();
+      var raw=api?raw():null;
       var items=new ArrayList<LotGraph.Contribution>();
       for(var row:rows){
         String handoff=UUID.randomUUID().toString();
@@ -126,8 +145,14 @@ final class CodelistDoubtFixture {
             .put("step",0).put("ordinal",items.size()).putArray("indices");
         p.putObject("codeResolutions").set(iri(),proof(row));
         p.putObject("canonicalPayload");
-        var raw=JSON.createObjectNode().put("code",row.code()).put("title",row.title()).put("when",row.when());
-        items.add(new LotGraph.Contribution(row.object(),p,raw));
+        if(api){
+          observation(p,row.object(),sequence);
+          db.sql("""
+              insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,occurrence_key,root_id)
+              values(:h,:c,gen_random_uuid(),'{}','{}',:raw,:h,:h,:h,:h,:root)
+              """).param("h",handoff).param("c",h).param("raw",raw).param("root",hash(row.object().toString())).update();
+        }
+        items.add(new LotGraph.Contribution(row.object(),p,record(row)));
       }
       pending.promote(bundle,partition,h,items);
       db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h where id=:p")
@@ -136,15 +161,31 @@ final class CodelistDoubtFixture {
     });
   }
 
+  static ObjectNode record(Row row){
+    return JSON.createObjectNode().put("code",row.code()).put("title",row.title()).put("when",row.when());
+  }
+
+  UUID raw(){
+    var id=UUID.randomUUID();
+    db.sql("""
+        insert into ouf_udp.lake_object(lake_object_id,tenant_id,source_id,type_code,tier,content_hash,media_type,
+          logical_size_bytes,locator,state,retention_class,access_label,retention_until)
+        values(:raw,:t,:s,'record','RAW',:hash,'application/json',100,:locator,'VERIFIED','AUDIT','OPEN',
+          transaction_timestamp()+interval '1 day')
+        """).param("raw",id).param("t",tenant).param("s",source).param("hash","sha256:"+id.toString().replace("-","").repeat(2))
+        .param("locator","fixture-"+id).update();
+    return id;
+  }
+
   ObjectNode proof(Row row){
     var rule=bundle.at("/include/0/codelist/rule");
     var proof=JSON.createObjectNode().put("contract","ouf.codelist.value.v3");
     for(var k:List.of("ruleId","ruleVersion","indexHash","revisionId","target","dependsOn"))proof.set(k,rule.get(k));
     proof.set("ruleHash",bundle.at("/include/0/codelist/ruleHash"));
     var originals=proof.putArray("originals");
-    originals.addObject().put("field","code").put("original",row.code());
-    originals.addObject().put("field","title").put("original",row.title());
-    originals.addObject().put("field","when").put("original",row.when());
+    originals.addObject().put("field",name("code")).put("original",row.code());
+    originals.addObject().put("field",name("title")).put("original",row.title());
+    originals.addObject().put("field",name("when")).put("original",row.when());
     proof.put("referenceDate",row.when()).putArray("routesUsed");
     if(row.offered().isEmpty())return proof.put("class","NEGATIVE").put("reason","NONE");
     proof.put("class","DOUBT").put("reason","CONFLICTING_EVIDENCE").set("alternatives",JSON.valueToTree(row.offered()));
