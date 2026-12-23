@@ -11,9 +11,34 @@ import static it.comune.trieste.ouf.udp.CodelistValueVerifier.*;
 
 @Component
 final class CodelistIndexCache {
+  // Reuse a single scheduler when both profiles are installed.
+  @org.springframework.context.annotation.Bean
+  @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name={"ouf.udp.execution.enabled",
+      "ouf.udp.deferred-visibility.enabled","ouf.udp.codelist-v2-enabled"},havingValue="true")
+  @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression("!${ouf.udp.codelist-v1-enabled:false}")
+  static CodelistFetch v2OnlyFetch(org.springframework.jdbc.core.simple.JdbcClient db,
+      org.springframework.transaction.support.TransactionTemplate tx,PublishedRuntimeConfiguration client){
+    return new CodelistFetch(db,tx,client);
+  }
+
   static final int MAX_BYTES=64*1024*1024;
   private final Path directory;
   final boolean enabled;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistIdentity identity;
+  private boolean v2Enabled;
+  CodelistV2Cache v2;
+  @org.springframework.beans.factory.annotation.Autowired
+  void configureV2(@Value("${ouf.udp.codelist-v2-enabled:false}") boolean active,
+      @Value("${ouf.udp.codelist-v2-cache-bytes:134217728}") long bytes){
+    if(active)check(bytes>0);
+    v2Enabled=active;
+    if(active)v2=new CodelistV2Cache(this,bytes);
+  }
+  boolean supportsV2(){return v2Enabled;}
+  boolean active(JsonNode b){return b!=null && CodelistV2.bundle(b)?v2Enabled:enabled;}
+  void version(JsonNode b){
+    CodelistV2.require(!CodelistV2.bundle(b) || supportsV2(),CodelistV2.UNSUPPORTED);
+  }
   private final Map<String,CodelistValueVerifier> compiled=Collections.synchronizedMap(
       new LinkedHashMap<>(16,.75f,true){
         protected boolean removeEldestEntry(Map.Entry<String,CodelistValueVerifier> e){return size()>32;}
@@ -36,7 +61,7 @@ final class CodelistIndexCache {
   // Bypass compiled readers. Only the exact failed file can supply fresh evidence.
   void probe(String digest){artifact(digest);}
 
-  private JsonNode artifact(String digest){
+  JsonNode artifact(String digest){
     check(directory!=null && digest.matches("sha256:[a-f0-9]{64}"));
     try{
       var file=directory.resolve(digest.substring(7)+".json");
@@ -56,7 +81,7 @@ final class CodelistIndexCache {
   JsonNode obtain(String digest,java.util.function.Supplier<JsonNode> missing){
     try{return artifact(digest);}
     catch(Unavailable absent){
-      check(enabled && !Files.isSymbolicLink(directory));
+      check((enabled || v2Enabled) && !Files.isSymbolicLink(directory));
       if(!Files.notExists(directory.resolve(digest.substring(7)+".json"),LinkOption.NOFOLLOW_LINKS))throw absent;
       var value=missing.get();
       check(hash(value).equals(digest));
@@ -65,7 +90,7 @@ final class CodelistIndexCache {
   }
 
   synchronized void install(String digest,JsonNode data){
-    check(enabled && directory!=null && hash(data).equals(digest) && !Files.isSymbolicLink(directory));
+    check((enabled || v2Enabled) && directory!=null && hash(data).equals(digest) && !Files.isSymbolicLink(directory));
     var file=directory.resolve(digest.substring(7)+".json");
     if(Files.exists(file,LinkOption.NOFOLLOW_LINKS)){artifact(digest);return;}
     try{
@@ -109,7 +134,10 @@ final class CodelistIndexCache {
     for(var leaf:b.path("include"))if(controlled(leaf)){
       var descriptor=maps.get(str(leaf,"valueMapRef"));
       check(descriptor!=null);
-      if(!compiled.containsKey(key(b,leaf,descriptor)))return false;
+      if(CodelistV2.leaf(leaf)){
+        version(b);
+        if(v2.cached(leaf,key(b,leaf,descriptor))==null)return false;
+      }else if(!compiled.containsKey(key(b,leaf,descriptor)))return false;
     }
     return true;
   }
@@ -120,6 +148,10 @@ final class CodelistIndexCache {
 
   CodelistValueVerifier load(JsonNode b,JsonNode leaf,JsonNode descriptor){
     check(descriptor!=null);
+    if(CodelistV2.leaf(leaf)){
+      version(b);
+      return v2.verify(b,leaf,descriptor,null,false);
+    }
     var key=key(b,leaf,descriptor);
     var cached=compiled.get(key);
     if(cached!=null)return cached;

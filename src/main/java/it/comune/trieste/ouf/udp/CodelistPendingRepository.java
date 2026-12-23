@@ -89,19 +89,32 @@ final class CodelistPendingRepository {
       String revision=csv?str(p,"ingestionRunId"):Long.toString(ApiObservation.parse(LotIntake.map(p)).revision());
       for(var entry:p.get("codeResolutions").properties()){
         var proof=CodelistPendingService.single(entry.getValue());
-        String field=str(proof,"field"),iri=entry.getKey();
-        var leaf=fields.get(field);
+        String iri=entry.getKey();
+        var leaf=CodelistPendingService.fieldLeaf(fields,iri,proof);
+        String field=str(leaf,"field");
+        boolean v2=CodelistV2.value(proof);
         String family=str(leaf.at("/codelist/rule"),"ruleId");
         var context=visible==null?item.record().required(iri):
+            v2?CodelistPendingService.originals(leaf,item.record(),indices,csv,proof):
             CodelistPendingService.input(leaf,item.record(),indices,csv,p);
         var row=batch.addObject().put("urban_id",item.urban().toString()).put("source_revision",revision)
             .put("handoff_id",item.handoff()).put("field",field).put("iri",iri).put("family",family);
         row.set("path",path);
         row.set("context",context);
+        if(v2){
+          var rule=leaf.at("/codelist/rule");
+          var metadata=JSON.createObjectNode();
+          metadata.set("originals",context);
+          for(var k:List.of("edition","generation","indexHash","snapshotHash"))metadata.set(k,rule.get(k));
+          row.set("context",metadata);
+        }
         row.set("proof",proof);
         row.put("observation_key",protect(List.of(tenant,source,unit,item.urban().toString(),revision,iri,path,context)));
-        if("unresolved".equals(str(proof,"status")))
-          row.put("code_key",protect(List.of(tenant,source,unit,field,iri,family,proof.get("original"))));
+        if("unresolved".equalsIgnoreCase(str(proof,"status"))){
+          var original=v2?index(context,"field").getOrDefault(field,JSON.nullNode()).path("original"):proof.get("original");
+          if(!v2 || original.isTextual() && !original.textValue().isEmpty())
+            row.put("code_key",protect(List.of(tenant,source,unit,field,iri,family,original)));
+        }
       }
     }
     if(batch.isEmpty())return;

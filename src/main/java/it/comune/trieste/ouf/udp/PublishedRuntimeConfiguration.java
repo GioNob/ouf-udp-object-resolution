@@ -25,7 +25,7 @@ public class PublishedRuntimeConfiguration {
   private URI codelistGateway;
 
   @org.springframework.beans.factory.annotation.Autowired
-  void configureCodelistGateway(@Value("${ouf.udp.codelist-v1-enabled:false}") boolean enabled,
+  void configureCodelistGateway(@Value("#{${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false}}") boolean enabled,
       @Value("${ouf.udp.codelist-gateway-url:}") String url){
     if(enabled)codelistGateway=parseGateway(url,"ouf.udp.codelist-gateway-url");
   }
@@ -138,9 +138,9 @@ public class PublishedRuntimeConfiguration {
         if(lotContract==null)throw invalid();
         lotContract.verifyStoredMapping(mappingBundle);
       }
-      types.verifyLotMaps(mappingBundle,exchangeEnabled());
+      types.verifyLotMaps(mappingBundle,exchangeEnabled(mappingBundle));
     }
-    var materialization=materialization(json,rawMaterialization,compositions,types,exchangeEnabled()?mappingBundle:null);
+    var materialization=materialization(json,rawMaterialization,compositions,types,exchangeEnabled(mappingBundle)?mappingBundle:null);
     if(!local&&!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
         resolution.canonicalKeyProperty(),resolution.matchProperty()).anyMatch(v->v==null||v.isBlank()))
       throw new IllegalArgumentException("UDP_RESOLUTION_PROFILE_UNSUPPORTED");
@@ -326,16 +326,16 @@ public class PublishedRuntimeConfiguration {
     verifyLotPins(pinned,historical);
     return active;
   }
-  private boolean exchangeEnabled(){
-    return lotContract!=null && lotContract.codes!=null && lotContract.codes.enabled;
+  private boolean exchangeEnabled(JsonNode mapping){
+    return lotContract!=null && lotContract.codes!=null && lotContract.codes.active(mapping);
   }
 
   private void verifyLotPins(JsonNode pinned,Map<String,Object> historical){
     JsonNode pins=json.valueToTree(historical.get("semanticReferenceBindings"));
-    boolean controlled=exchangeEnabled() && CodelistValueVerifier.present(pinned);
+    boolean controlled=exchangeEnabled(pinned) && CodelistValueVerifier.present(pinned);
     if(controlled){
       JsonNode nativeBundle=json.valueToTree(historical);
-      LotCompatibility.negotiated(nativeBundle,true);
+      LotCompatibility.negotiated(nativeBundle,true,CodelistV2.bundle(pinned));
       // Shared CSV mappings have already passed verifyPublication, including source order.
       boolean shared=CsvColumnAccess.enabled(pinned) && CsvColumnAccess.repeated(pinned);
       for(var leaf:pinned.get("include"))if(CodelistValueVerifier.controlled(leaf)){

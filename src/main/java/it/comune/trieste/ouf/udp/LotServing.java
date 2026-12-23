@@ -500,6 +500,13 @@ final class LotServing {
       }else if(!permits(origin,auth,cap,"object",id,Map.of("propertyIri",iri)))continue;
       result.add(Map.of("propertyIri",iri,"lineageRef",str(object,"lineageId"),"handoffRef",str(object,"handoffId")));
     }
+    if(concepts!=null && concepts.v2() && object.has("conceptStatus")){
+      concepts.pending(result,(UUID)id,property,auth,(String)origin.get("visible_hash"),iri->{
+        if(columns)return readable(origin,object,auth,cap,iri) && readable(origin,object,auth,"lineage.raw.read",iri);
+        var scope=Map.of("propertyIri",iri,"revisionRef",origin.get("current_revision_id").toString());
+        return permits(origin,auth,cap,"object",id,scope) && permits(origin,auth,"lineage.raw.read","object",id,scope);
+      });
+    }
     if(columns && !live(origin,auth))throw invisible();
     return result;
   }

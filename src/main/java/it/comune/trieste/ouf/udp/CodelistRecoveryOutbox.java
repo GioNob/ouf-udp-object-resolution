@@ -193,7 +193,8 @@ final class CodelistRecoveryOutbox {
     var rows=db.sql("""
         select t.tenant_id,t.source_id,t.occurrence_id,t.pending_id,t.source_revision,t.version,t.original_ref,
           t.bundle_ref,t.target_ref,t.target_leaf::text leaf_json,t.proof::text proof_json,t.target_bundle->>'generation' generation
-        from ouf_udp.codelist_target t where not exists(
+        from ouf_udp.codelist_target t where t.proof->>'contract' is distinct from 'ouf.codelist.value.v2'
+          and t.target_leaf#>>'{codelist,contract}' is distinct from 'ouf.codelist.rule.v2' and not exists(
           select from ouf_udp.codelist_recovery_operation r
           left join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
           where r.occurrence_id=t.occurrence_id and not (r.state='STALE_TARGET'

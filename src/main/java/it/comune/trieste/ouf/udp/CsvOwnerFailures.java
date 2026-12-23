@@ -10,6 +10,12 @@ final class CsvOwnerFailures {
   // Spring searches local handlers (including nested causes) before advice.
   // Resolve the database exception before a nested validation or authorization error.
   interface DatabaseHandler {
+    @ExceptionHandler(CodelistV2.Unsupported.class)
+    default ResponseEntity<?> unsupported(){
+      return ResponseEntity.unprocessableEntity().cacheControl(CacheControl.noStore())
+          .body(java.util.Map.of("code",CodelistV2.UNSUPPORTED));
+    }
+
     @ExceptionHandler(CsvColumnAccess.Conflict.class)
     default ResponseEntity<?> propertyConflict(CsvColumnAccess.Conflict failure){
       return ResponseEntity.unprocessableEntity().body(java.util.Map.of("code",failure.getMessage(),"reason",failure.reason));

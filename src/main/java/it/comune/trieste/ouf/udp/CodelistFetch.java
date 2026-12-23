@@ -17,6 +17,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 @ConditionalOnProperty(name={"ouf.udp.execution.enabled","ouf.udp.deferred-visibility.enabled",
     "ouf.udp.codelist-v1-enabled"},havingValue="true")
 final class CodelistFetch implements CodelistArtifacts.Fetch {
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.codelist-v2-enabled:false}") boolean v2Enabled;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.codelist-v1-enabled:false}") boolean v1Enabled=true;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final PublishedRuntimeConfiguration client;
@@ -32,12 +34,28 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
   private record Work(String id,long fence,CodelistExchange route,JsonNode request,JsonNode page,
                       CodelistRetry retry,JsonNode cached){}
 
-  private static String key(CodelistExchange route,JsonNode request){
-    return hash(List.of("SEMANTIC",route.scope(),request));
+  @Override public CodelistArtifacts.Fetch scoped(JsonNode scope){
+    // Local authorization pins are not part of the Semantic wire request.
+    return new CodelistArtifacts.Fetch(){
+      public JsonNode get(CodelistExchange route,JsonNode request,JsonNode page){
+        var pin=JSON.createObjectNode();
+        pin.set("scope",scope);
+        if(page!=null)pin.setAll((com.fasterxml.jackson.databind.node.ObjectNode)page);
+        return CodelistFetch.this.get(route,request,pin);
+      }
+      public void installed(String digest){CodelistFetch.this.installed(digest);}
+    };
+  }
+
+  private static String key(CodelistExchange route,JsonNode request,JsonNode pin){
+    if(!CodelistV2.extension(request))return hash(List.of("SEMANTIC",route.scope(),request));
+    check(pin!=null && pin.has("scope"));
+    return hash(List.of("SEMANTIC",route.scope(),request,pin));
   }
 
   @Override public JsonNode get(CodelistExchange route,JsonNode request,JsonNode page){
-    String id=key(route,request);
+    CodelistV2.require(CodelistV2.extension(request)?v2Enabled:v1Enabled,CodelistV2.UNSUPPORTED);
+    String id=key(route,request,page);
     var work=tx.execute(status->{
       // Short admission lock only. Reserve room for the largest reply per active read.
       db.sql("select pg_advisory_xact_lock(hashtextextended('udp:codelist:fetch',0))").query().singleRow();
@@ -67,17 +85,25 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
   @Override public void installed(String digest){
     db.sql("""
         update ouf_udp.codelist_fetch set state='INSTALLED',response=null
-        where state='VERIFIED' and coalesce(request->>'digest',request->>'indexHash')=:digest
+        where state='VERIFIED' and coalesce(page_pin->>'pageHash',request->>'digest',request->>'indexHash')=:digest
         """).param("digest",digest).update();
   }
 
   @Scheduled(fixedDelayString="${ouf.udp.codelist-poll-ms:1000}")
   void tick(){
     try{
+      if(v2Enabled)db.sql("""
+          insert into ouf_udp.codelist_incident(incident_key)
+          select id from ouf_udp.codelist_fetch where state in ('READY','RUNNING')
+            and request#>>'{extensions,0}'='ouf.codelist.v2'
+            and started<=clock_timestamp()-interval '24 hours'
+          on conflict(incident_key) do nothing
+          """).update();
       var work=tx.execute(status->db.sql("""
           select id from ouf_udp.codelist_fetch where state in ('READY','RUNNING','PROBE','PROBING')
+            and case when request#>>'{extensions,0}'='ouf.codelist.v2' then :enabled else :legacy end
             and due<=clock_timestamp() order by due,id limit 1 for update skip locked
-          """).query(String.class).optional().map(this::reserve).orElse(null));
+          """).param("enabled",v2Enabled).param("legacy",v1Enabled).query(String.class).optional().map(this::reserve).orElse(null));
       if(work!=null)execute(work);
     }catch(PublicationAccessFailure deferred){
       // Persisted by execute. No polling inside a job.
@@ -104,7 +130,7 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
     var prior=work.retry;
     check(prior.state()!=INVALID);
     var now=clock.now();
-    var next=prior.reserve(now);
+    var next=CodelistV2.extension(work.request)?prior.reserveV2(now):prior.reserve(now);
     if(next==prior)throw PublicationAccessFailure.deferred(prior.due());
     save(work,next,null,false);
     if(next.state()==PROBE)return null;
@@ -112,6 +138,16 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
   }
 
   private void authorize(Work work){
+    if(CodelistV2.extension(work.request)){
+      var scope=work.page.get("scope");
+      check(v2Enabled && !db.sql("""
+          select exists(select from ouf_udp.lot_control where tenant_id=:t and source_id=:s and bundle_ref=:r
+            and kind='withdrawal') or exists(select from ouf_udp.lot_authority_event
+            where tenant_id=:t and source_id=:s and bundle_ref=:r and denied)
+            or exists(select from ouf_udp.lot_profile where bundle_ref=:r and revoked)
+          """).param("t",str(scope,"tenant")).param("s",str(scope,"sourceId")).param("r",str(scope,"bundleRef"))
+          .query(Boolean.class).single());
+    }
     if(!db.sql("""
         select exists(select from ouf_udp.codelist_fetch where id=:id and fence=:f
           and state in ('RUNNING','PROBING') and lease_until>clock_timestamp())
@@ -124,15 +160,20 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
     boolean probe=retry.state()==PROBING;
     JsonNode reply;
     try(var window=GatewayReadPacing.recovery(clock::now,()->authorize(work))){
-      check(key(work.route,work.request).equals(work.id) &&
+      check(key(work.route,work.request,work.page).equals(work.id) &&
           (work.route==CodelistExchange.PAGE_U || work.route==CodelistExchange.MANIFEST_U
             || work.route.name().startsWith("ARTIFACT_U_")));
       authorize(work);
       reply=client.codelist(work.route,work.request);
+      if(CodelistV2.extension(work.request))authorize(work);
       work.route.response(work.request,reply);
-      if(work.route==CodelistExchange.PAGE_U)CodelistArtifacts.page(work.request,work.page,reply);
+      if(work.route==CodelistExchange.PAGE_U){
+        if(CodelistV2.extension(work.request))CodelistV2Index.page(work.page,reply.get("content"));
+        else CodelistArtifacts.page(work.request,work.page,reply);
+      }
     }catch(RuntimeException failure){
-      var next=retry.failed(clock.now(),retry.cause(),failure);
+      var next=CodelistV2.extension(work.request)?retry.failedV2(clock.now(),retry.cause(),failure)
+          :retry.failed(clock.now(),retry.cause(),failure);
       tx.executeWithoutResult(status->save(work,next,null,true));
       if(next.state()==INVALID)throw failure;
       throw PublicationAccessFailure.deferred(next.due());
@@ -157,7 +198,8 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
         .param("until",utc(until)).param("reply",result==null?null:result.toString(),java.sql.Types.VARCHAR)
         .param("id",work.id).param("f",work.fence).param("finishing",finishing).update()!=1)
       throw new CodelistRecoveryStore.LeaseLost();
-    if(next.state()==PROBE && work.retry.state()!=PROBING){
+    if(next.state()==PROBE && work.retry.state()!=PROBING ||
+        CodelistV2.extension(work.request) && result==null && next.state()!=INVALID && next.exhausted(clock.now())){
       db.sql("""
           insert into ouf_udp.codelist_fetch_history(id,session_no,started,attempts)
           values(:id,:n,:start,:a) on conflict do nothing

@@ -13,6 +13,7 @@ final class CodelistArtifacts {
   interface Fetch {
     JsonNode get(CodelistExchange route,JsonNode request,JsonNode page);
     default void installed(String digest){}
+    default Fetch scoped(JsonNode scope){return this;}
   }
 
   static ObjectNode request(JsonNode bundle,String kind,String digest){

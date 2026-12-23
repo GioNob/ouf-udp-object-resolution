@@ -22,6 +22,20 @@ record CodelistRetry(State state,long number,Instant started,long attempts,long 
     return attempts>=128 || !now.isBefore(started.plus(Duration.ofHours(24)));
   }
 
+  // D-155. Reporting does not end a session or change its identity.
+  CodelistRetry reserveV2(Instant now){
+    if(state==INVALID || now.isBefore(due))return this;
+    return new CodelistRetry(RUNNING,number,started,attempts+1,total+1,probes,now.plusSeconds(120),cause);
+  }
+
+  CodelistRetry failedV2(Instant now,Cause failed,RuntimeException failure){
+    if(!temporary(failure))return new CodelistRetry(INVALID,number,started,attempts,total,probes,now,failed);
+    Instant next=LotRetry.next(exhausted(now)?5:(int)Math.min(attempts,5),failure,now).toInstant();
+    if(failure instanceof PublicationAccessFailure remote && remote.serverFloor!=null)
+      next=later(next,remote.serverFloor);
+    return new CodelistRetry(READY,number,started,attempts,total,probes,next,failed);
+  }
+
   CodelistRetry reserve(Instant now){
     if(state==INVALID || now.isBefore(due))return this;
     if(state==PROBE || state==PROBING)

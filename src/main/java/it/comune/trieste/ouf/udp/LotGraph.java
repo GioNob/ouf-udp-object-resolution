@@ -406,7 +406,7 @@ final class LotGraph {
       var indices=c.position().indices();
       var original=raw(c.record(),field,indices);
       if(CodelistValueVerifier.controlled(leaf))original=cell(c.record(),field,indices);
-      boolean missing=LotValues.missing(original);
+      boolean missing=CodelistV2.leaf(leaf)?original.isMissingNode() || original.isNull() || original.asText().isEmpty():LotValues.missing(original);
       if(!csv && !missing && !leaf.has("constructor") && !leaf.has("transformations")
           && Set.of("IDENTITY","VALUE_MAP_V2").contains(reader))
         observations.computeIfAbsent(field,k->new HashMap<>()).merge(hash(original),1L,Long::sum);
@@ -415,16 +415,17 @@ final class LotGraph {
       boolean typeMatches=!csv || missing || "string".equals(csvColumns.path(field).path("type").asText("string"));
       if(csv && !CodelistValueVerifier.controlled(leaf))observedCsv(c,leaf,original,value,typeMatches);
       if(CodelistValueVerifier.controlled(leaf)){
-        if(missing){check(value==null);continue;}
+        if(missing && !CodelistV2.leaf(leaf)){check(value==null);continue;}
         var proof=CodelistPendingService.single(c.payload().path("codeResolutions").path(iri));
-        states.put(iri,str(proof,"status"));
-        if("unresolved".equals(str(proof,"status"))){
+        states.put(iri,str(proof,"status").toLowerCase(Locale.ROOT));
+        if("unresolved".equalsIgnoreCase(str(proof,"status"))){
           check(value==null);
+          if(missing && CodelistV2.leaf(leaf))continue;
           unresolved.merge(field,1L,Long::sum);
           pendingOccurrences++;
           pendingCodes.add(hash(List.of(field,iri,original)));
           unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(hash(original));
-          if(Set.of("AMBIGUOUS_CODE","NORMALIZATION_COLLISION").contains(str(proof,"reason"))){
+          if(Set.of("AMBIGUOUS_CODE","NORMALIZATION_COLLISION","AMBIGUOUS").contains(str(proof,"reason"))){
             ambiguousRows.merge(field,1L,Long::sum);
             ambiguousCodes.computeIfAbsent(field,k->new HashSet<>()).add(hash(original));
           }
@@ -644,7 +645,7 @@ final class LotGraph {
           for(String field:fields.keySet()){
             var cell=CodelistValueVerifier.controlled(fields.get(field))
                 ?cell(c.record(),field,List.of()):raw(c.record(),field,List.of());
-            if(!LotValues.missing(cell))
+            if(CodelistV2.leaf(fields.get(field))?cell.isTextual() && !cell.textValue().isEmpty():!LotValues.missing(cell))
               observations.computeIfAbsent(field,k->new HashMap<>()).merge(hash(cell),1L,Long::sum);
           }
         }

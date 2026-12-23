@@ -9,7 +9,10 @@ import static it.comune.trieste.ouf.udp.LotContract.*;
 
 /** Transitions run inside the caller's short transaction. No I/O under the row locks. */
 record CodelistRecoveryStore(JdbcClient db) {
-  record Ticket(UUID id,long fence,String scope,String incident,CodelistRetry retry) {
+  record Ticket(UUID id,long fence,String scope,String incident,CodelistRetry retry,boolean v2) {
+    Ticket(UUID id,long fence,String scope,String incident,CodelistRetry retry){
+      this(id,fence,scope,incident,retry,false);
+    }
     boolean probe(){return retry.state()==PROBING;}
     boolean dispatch(){return probe() || retry.state()==RUNNING;}
     String key(Cause cause){return hash(List.of(scope,cause.operation(),cause.dependency()));}
@@ -50,18 +53,20 @@ record CodelistRecoveryStore(JdbcClient db) {
   Ticket lock(UUID id,Cause initial){
     return db.sql("""
         select r.*,s.started,s.attempts session_attempts,
+          jsonb_path_exists(coalesce(p.bundle,i.mapping),'$.include[*].codelist ? (@.contract == "ouf.codelist.rule.v2")') v2,
           coalesce(p.tenant_id,a.tenant_id) tenant_id,coalesce(p.source_id,a.source_id) source_id
         from ouf_udp.codelist_recovery_operation r
         join ouf_udp.codelist_recovery_session s on s.operation_id=r.id and s.number=r.session_no
         left join ouf_udp.lot_profile p on p.bundle_ref=r.target_ref
         left join ouf_udp.lot_attestation a on a.attestation_ref=r.attestation_ref
+        left join ouf_udp.lot_install_request i on i.attestation_ref=r.attestation_ref
         where r.id=:id for update of r
         """).param("id",id).query((r,i)->new Ticket(id,r.getLong("fence"),
             hash(List.of(r.getString("tenant_id"),r.getString("source_id"))),r.getString("incident_key"),
             new CodelistRetry(State.valueOf(r.getString("state")),r.getLong("session_no"),
                 r.getTimestamp("started").toInstant(),r.getLong("session_attempts"),r.getLong("attempts"),
                 r.getLong("probes"),r.getTimestamp("due").toInstant(),r.getString("failed_operation")==null
-                ?initial:new Cause(r.getString("failed_dependency"),r.getString("failed_operation")))))
+                ?initial:new Cause(r.getString("failed_dependency"),r.getString("failed_operation"))),r.getBoolean("v2")))
         .single();
   }
 
@@ -69,7 +74,7 @@ record CodelistRecoveryStore(JdbcClient db) {
     var ticket=lock(id,initial);
     var now=now();
     var prior=ticket.retry;
-    var next=prior.reserve(now);
+    var next=ticket.v2?prior.reserveV2(now):prior.reserve(now);
     if(next==prior)return null;
     if(next.state()==PROBING){
       String key=ticket.key(next.cause());
@@ -136,7 +141,7 @@ record CodelistRecoveryStore(JdbcClient db) {
     var prior=ticket.retry;
     if(!active(ticket))return null;
     var now=now();
-    var next=failure==null?prior.positive(now,evidence):prior.failed(now,evidence,failure);
+    var next=failure==null?prior.positive(now,evidence):ticket.v2?prior.failedV2(now,evidence,failure):prior.failed(now,evidence,failure);
     if(ticket.probe()){
       int changed=db.sql("""
           update ouf_udp.codelist_probe set due=greatest(due,:due),
@@ -163,13 +168,15 @@ record CodelistRecoveryStore(JdbcClient db) {
         with boundary as (select clock_timestamp() as observed)
         update ouf_udp.codelist_recovery_operation r
         set progress=progress || cast(:progress as jsonb), failed_operation=:op,failed_dependency=:dep,
-            due=least(observed+interval '120 seconds',s.started+interval '24 hours'),
-            lease_until=least(observed+interval '120 seconds',s.started+interval '24 hours')
+            due=case when :v2 then observed+interval '120 seconds'
+              else least(observed+interval '120 seconds',s.started+interval '24 hours') end,
+            lease_until=case when :v2 then observed+interval '120 seconds'
+              else least(observed+interval '120 seconds',s.started+interval '24 hours') end
         from boundary,ouf_udp.codelist_recovery_session s
         where r.id=:id and r.fence=:f and r.state='RUNNING' and r.lease_until>observed
           and s.operation_id=r.id and s.number=r.session_no
         returning r.lease_until
-        """).param("id",ticket.id).param("f",ticket.fence).param("progress",progress.toString())
+        """).param("id",ticket.id).param("f",ticket.fence).param("progress",progress.toString()).param("v2",ticket.v2)
         .param("op",stage.operation()).param("dep",stage.dependency())
         .query((r,i)->r.getTimestamp(1).toInstant()).optional().orElseThrow(LeaseLost::new);
   }
@@ -179,8 +186,10 @@ record CodelistRecoveryStore(JdbcClient db) {
     var cause=next.cause();
     boolean exhausted=next.state()==PROBE;
     String incident=ticket.incident;
-    if(exhausted && prior.state()!=PROBE && prior.state()!=PROBING){
-      if(prior.number()==1)incident=ticket.key(cause);
+    boolean reporting=ticket.v2 && next.state()!=INVALID && next.exhausted(now);
+    if(reporting || exhausted && prior.state()!=PROBE && prior.state()!=PROBING){
+      if(prior.number()==1 && (!ticket.v2 || !prior.exhausted(now) || prior.attempts()==127))
+        incident=ticket.key(cause);
       db.sql("""
           insert into ouf_udp.codelist_incident(incident_key) values(:key)
           on conflict(incident_key) do update set status='OPEN'
@@ -205,7 +214,7 @@ record CodelistRecoveryStore(JdbcClient db) {
         .param("dep",cause.dependency()).param("op",cause.operation()).param("due",utc(next.due()))
         .param("running",next.state()==RUNNING || next.state()==PROBING)
         .param("lease",utc(next.state()==RUNNING?next.due():now.plusSeconds(120))).update()!=1)throw new LeaseLost();
-    return new Ticket(ticket.id,ticket.fence+1,ticket.scope,incident,next);
+    return new Ticket(ticket.id,ticket.fence+1,ticket.scope,incident,next,ticket.v2);
   }
 
   void complete(Ticket ticket,String result){

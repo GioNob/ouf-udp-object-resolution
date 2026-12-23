@@ -1,0 +1,150 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.CodelistV2Test.vector;
+import static it.comune.trieste.ouf.udp.CodelistV2FlowTest.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@EnabledIfEnvironmentVariable(named="OUF_UDP_DB_URL",matches=".+")
+@Transactional
+class CodelistV2PostgresTest extends LotPostgresContext {
+  @Autowired JdbcClient db;
+  @Autowired TransactionTemplate tx;
+
+  private CodelistFetch worker(PublishedRuntimeConfiguration owner){
+    var worker=new CodelistFetch(db,tx,owner);
+    worker.v2Enabled=true;
+    return worker;
+  }
+
+  @Test void restartBackoffAndOneOpenIncidentUntilSuccess()throws Exception{
+    var v=vector("01-lexical");
+    var q=CodelistArtifacts.indexRequest(v.at("/published/rule"),-1);
+    q.putArray("extensions").add(CodelistV2.V2);
+    var scope=JSON.createObjectNode().put("bundleRef",UUID.randomUUID().toString());
+    for(var k:List.of("tenant","sourceId"))scope.set(k,v.get("receipt").get(k));
+    var route=CodelistExchange.MANIFEST_U;
+    var answer=new Source(v).get(route,q,null);
+    var calls=new AtomicInteger();
+    var owner=mock(PublishedRuntimeConfiguration.class);
+    when(owner.codelist(any(),any())).thenAnswer(call->{
+      if(calls.incrementAndGet()<3)throw PublicationAccessFailure.codelist(503,"7200",java.time.Instant.now());
+      return answer;
+    });
+    assertThrows(PublicationAccessFailure.class,()->worker(owner).scoped(scope).get(route,q,null));
+    assertThrows(PublicationAccessFailure.class,()->worker(owner).scoped(scope).get(route,q,null));
+    assertEquals(1,calls.get());
+    assertEquals(1,db.sql("""
+        update ouf_udp.codelist_fetch set started=clock_timestamp()-interval '26 hours',attempts=127,total=127,
+          due=clock_timestamp()-interval '1 minute' where request=cast(:q as jsonb)
+          and due>clock_timestamp()+interval '1 hour' and state='READY'
+        """).param("q",q.toString()).update());
+    worker(owner).tick();
+    assertEquals(2,calls.get());
+    worker(owner).tick();
+    assertEquals(2,calls.get());
+    assertEquals(1,db.sql("""
+        update ouf_udp.codelist_fetch f set due=clock_timestamp()-interval '1 minute'
+        from ouf_udp.codelist_incident i where f.id=i.incident_key and i.status='OPEN'
+          and f.total=128 and f.session_no=1 and f.probes=0 and f.state='READY'
+          and f.request=cast(:q as jsonb) and f.due>clock_timestamp()+interval '1 hour'
+        """).param("q",q.toString()).update());
+    worker(owner).tick();
+    assertTrue(answer.equals(worker(owner).scoped(scope).get(route,q,null)));
+    assertEquals(3,calls.get());
+    assertEquals(1,db.sql("""
+        select count(*) from ouf_udp.codelist_incident i join ouf_udp.codelist_fetch f on f.id=i.incident_key
+        where f.request=cast(:q as jsonb) and i.status='RESOLVED' and f.total=129 and f.probes=0
+        """).param("q",q.toString()).query(Integer.class).single());
+  }
+
+  @Test void withdrawalDuringPausePreventsDispatch()throws Exception{
+    var v=vector("01-lexical");
+    var q=CodelistArtifacts.indexRequest(v.at("/published/rule"),-1);
+    q.putArray("extensions").add(CodelistV2.V2);
+    var scope=JSON.createObjectNode();
+    for(var k:List.of("tenant","sourceId","bundleRef"))scope.put(k,UUID.randomUUID().toString());
+    var owner=mock(PublishedRuntimeConfiguration.class);
+    var calls=new AtomicInteger();
+    when(owner.codelist(any(),any())).thenAnswer(call->{calls.incrementAndGet();throw PublicationAccessFailure.network();});
+    assertThrows(PublicationAccessFailure.class,()->worker(owner).scoped(scope).get(CodelistExchange.MANIFEST_U,q,null));
+    db.sql("""
+        insert into ouf_udp.lot_control(producer,event_id,tenant_id,source_id,bundle_ref,kind,body_hash,source_seq,version_id,effective_at)
+        values('ONBOARDING',gen_random_uuid(),:t,:s,:r,'withdrawal',:h,1,gen_random_uuid(),clock_timestamp())
+        """).param("t",str(scope,"tenant")).param("s",str(scope,"sourceId")).param("r",str(scope,"bundleRef"))
+        .param("h",hash(scope)).update();
+    db.sql("update ouf_udp.codelist_fetch set due=clock_timestamp()-interval '1 minute' where request=cast(:q as jsonb)")
+        .param("q",q.toString()).update();
+    worker(owner).tick();
+    assertEquals(1,calls.get());
+    assertEquals(1,db.sql("select count(*) from ouf_udp.codelist_fetch where request=cast(:q as jsonb) and state='INVALID'")
+        .param("q",q.toString()).query(Integer.class).single());
+  }
+
+  @Test void immutableGenerationStoresPeriodAndSeparateStableTriple()throws Exception{
+    var v=vector("10-time");
+    var reader=CodelistV2Test.reader(v);
+    var repo=new CodelistPendingRepository(db,Base64.getEncoder().encodeToString(new byte[32]),100);
+    String partition=UUID.randomUUID().toString();
+    db.sql("insert into ouf_udp.lot_partition(id) values(:p)").param("p",partition).update();
+    var b=(ObjectNode)candidate(v).get("mapping");
+    var scope=(ObjectNode)b.get("scope");
+    ((ObjectNode)b.get("source")).put("mode","CSV").putObject("unitProfileRef").put("unitRef",partition);
+    b.put("contract","ouf.mapping-bundle.v1");
+    ((ObjectNode)b.get("model")).put("contract","ouf.row-model.v2");
+    String first=null;
+    int count=0;
+    for(int i=1;i<=2;i++){
+      String ref=UUID.randomUUID().toString();
+      if(first==null)first=ref;
+      scope.put("bundleRef",ref);
+      b.put("configRevision",i).put("bundleHash",unsigned(b,"bundleHash"));
+      db.sql("""
+          insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,outcome_contract)
+          values(:r,:t,:s,cast(:b as jsonb),'ouf.lot-outcome.v1')
+          """).param("r",ref).param("t",str(scope,"tenant")).param("s",str(scope,"sourceId")).param("b",b.toString()).update();
+      db.sql("insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:r,:p,:r,'{}')")
+          .param("r",ref).param("p",partition).update();
+      db.sql("""
+          insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
+          values(:r,:r,:p,:i,'{}')
+          """).param("r",ref).param("p",partition).param("i",i).update();
+      var items=new ArrayList<LotGraph.Contribution>();
+      for(var c:v.get("cases")){
+        var proof=reader.resolve(c.get("input"));
+        if(!proof.has("stableIri"))continue;
+        var raw=JSON.createObjectNode();
+        for(var cell:c.get("input"))raw.set(str(cell,"field"),cell.get("original"));
+        var p=JSON.createObjectNode().put("handoffId",UUID.randomUUID().toString()).put("ingestionRunId",ref);
+        p.putObject("lotOccurrence").put("node",str(proof.get("target"),"node")).put("group","g")
+            .put("step",0).put("ordinal",items.size()).putArray("indices");
+        String property=str(proof.get("target"),"propertyIri");
+        p.putObject("codeResolutions").set(property,proof);
+        p.putObject("canonicalPayload").set(property,proof.get("iri"));
+        items.add(new LotGraph.Contribution(UUID.randomUUID(),p,raw));
+      }
+      count=items.size();
+      repo.promote(b,partition,ref,items);
+      repo.promote(b,partition,ref,items);
+    }
+    assertTrue(count>0);
+    assertEquals(count,db.sql("""
+        select count(*) from ouf_udp.codelist_property_state where visible_hash=:h and bundle_ref=:h
+          and proof->>'stableIri'<>proof->>'iri' and proof->>'stableSource' is not null
+          and proof->>'stablePredicate' is not null and proof->>'referenceDate' is not null
+          and jsonb_array_length(proof->'routesUsed')>0 and context->>'edition'=:edition
+          and context->>'indexHash'=proof->>'indexHash' and proof->>'ruleHash'=:rule
+        """).param("h",first).param("edition",v.at("/manifest/edition").textValue())
+        .param("rule",v.at("/published/ruleHash").textValue()).query(Integer.class).single());
+  }
+}

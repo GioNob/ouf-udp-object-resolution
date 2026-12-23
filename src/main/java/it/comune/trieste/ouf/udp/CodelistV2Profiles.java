@@ -1,0 +1,71 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.CodelistV2.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.util.*;
+
+/** UDP transport projections. Keep the owner's closed published and value documents intact. */
+final class CodelistV2Profiles {
+  private static final FrozenContractValidator VALIDATOR=new FrozenContractValidator(JSON);
+  private static final Map<String,JsonNode> DOCUMENTS=new java.util.concurrent.ConcurrentHashMap<>();
+
+  private static void refs(JsonNode node){
+    if(node.has("$ref"))((ObjectNode)node).put("$ref",str(node,"$ref").replace("#/$defs/","#/$defs/v2/$defs/"));
+    node.forEach(CodelistV2Profiles::refs);
+  }
+
+  private static void descriptor(JsonNode doc,boolean mapping){
+    ArrayNode variants=(ArrayNode)doc.at("/$defs/codelist/oneOf");
+    var extra=mapping?"approval":"evidenceRef";
+    ObjectNode published=SCHEMA.at("/$defs/published").deepCopy();
+    refs(published);
+    ((ArrayNode)published.get("required")).add(extra);
+    ((ObjectNode)published.get("properties")).set(extra,variants.get(1).at("/properties/"+extra));
+    variants.set(1,published);
+  }
+
+  static JsonNode profile(String kind,JsonNode original){
+    return DOCUMENTS.computeIfAbsent(kind,k->{
+      ObjectNode doc=original.deepCopy();
+      JsonNode defs=doc.get("$defs");
+      if("exchange".equals(k)){
+        descriptor(defs.get("bundle"),true);
+        descriptor(defs.get("model"),false);
+        for(var name:List.of("nativeCsv","nativeApi","proof","checkUDP","checkINGESTION_RUNTIME",
+            "manifestRequest","pageRequest","artifact"))
+          ((ObjectNode)defs.get(name).at("/properties/extensions")).putArray("const").add(V2);
+        ((ObjectNode)defs.at("/pageRequest/properties/ordinal")).put("maximum",65535);
+      }else if("handoff".equals(k)){
+        var proofs=(ObjectNode)defs.at("/lotHandoff/properties/payload/properties/codeResolutions/patternProperties");
+        String pattern=proofs.fieldNames().next();
+        var options=proofs.putObject(pattern).putArray("oneOf");
+        options.addObject().put("$ref","#/$defs/v2/$defs/value");
+        options.addObject().put("type","array").put("minItems",1).put("maxItems",1)
+            .putObject("items").put("$ref","#/$defs/v2/$defs/value");
+      }else descriptor(doc,"bundle".equals(k));
+      ObjectNode v2=SCHEMA.deepCopy();
+      refs(v2);
+      ((ObjectNode)defs).set("v2",v2);
+      return doc;
+    });
+  }
+
+  static void validate(String kind,String original,JsonNode body){
+    var doc=profile(kind,CodelistValueVerifier.schema(original));
+    if("handoff".equals(kind))VALIDATOR.validateFragment(doc,"lotHandoff",body);
+    else VALIDATOR.validateDocument(doc,body);
+  }
+
+  static void expect(JsonNode document,String stage,boolean v2,boolean supported){
+    var message=JSON.createObjectNode().put("stage",stage);
+    message.set("extensions",document.get("extensions"));
+    negotiate(message,stage,v2?V2:V1,supported);
+  }
+
+  static boolean handoff(JsonNode payload){
+    for(var item:payload.path("codeResolutions"))if(value(CodelistPendingService.single(item)))return true;
+    return false;
+  }
+}

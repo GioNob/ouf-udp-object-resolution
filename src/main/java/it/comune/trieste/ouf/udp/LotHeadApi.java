@@ -53,6 +53,9 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
   static ResponseEntity<?> response(java.util.function.Supplier<JsonNode> operation){
     try{
       return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(operation.get());
+    }catch(CodelistV2.Unsupported unsupported){
+      return ResponseEntity.unprocessableEntity().cacheControl(CacheControl.noStore())
+          .body(java.util.Map.of("code",CodelistV2.UNSUPPORTED));
     }catch(IllegalArgumentException malformed){
       return ResponseEntity.badRequest().cacheControl(CacheControl.noStore()).build();
     }catch(ResponseStatusException denied){

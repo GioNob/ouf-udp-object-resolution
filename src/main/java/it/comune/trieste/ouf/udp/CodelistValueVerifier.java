@@ -13,6 +13,15 @@ final class CodelistValueVerifier {
   private final JsonNode rule, match, normalization;
   private final String digest;
   private final boolean exchange;
+  private final CodelistV2 v2;
+
+  CodelistValueVerifier(CodelistV2 reader){
+    this.v2=reader;
+    concepts=Map.of();
+    rule=match=normalization=null;
+    digest=null;
+    exchange=false;
+  }
   private static final FrozenContractValidator VALIDATOR=new FrozenContractValidator(JSON);
   private static final Map<String,JsonNode> SCHEMAS=new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -39,6 +48,7 @@ final class CodelistValueVerifier {
     this(published,descriptor,data,local,true);
   }
   CodelistValueVerifier(JsonNode published,JsonNode descriptor,JsonNode data,JsonNode local,boolean exchange){
+    this.v2=null;
     this.exchange=exchange;
     validate("rule",published);
     validate("index",data);
@@ -71,6 +81,7 @@ final class CodelistValueVerifier {
   }
 
   Map<String,String> preferred(String iri){
+    if(v2!=null)return v2.index.preferred(iri);
     var concept=concepts.get(iri);
     if(concept==null)return null;
     return preferred(concept,match.path("language").asText(""));
@@ -228,6 +239,7 @@ final class CodelistValueVerifier {
   }
 
   void verify(JsonNode input,JsonNode proof,JsonNode canonical){
+    if(v2!=null){v2.verify(input,proof,canonical);return;}
     validate("value",proof);
     same(rule,proof,"field","propertyIri");
     same(input,proof,"original");

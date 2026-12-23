@@ -24,6 +24,13 @@ enum CodelistExchange {
   }
 
   static void validate(String schema,JsonNode body){VALIDATOR.validateFragment(SCHEMA,schema,body);}
+  static void validateV2(String schema,JsonNode body){
+    VALIDATOR.validateFragment(CodelistV2Profiles.profile("exchange",SCHEMA),schema,body);
+  }
+  private boolean v2(JsonNode request){
+    return request!=null && (this==CHECK_U?CodelistV2.bundle(request.path("mapping")):CodelistV2.extension(request));
+  }
+
   private JsonNode route(){return ROUTES.get(name());}
   String path(){return str(route(),"path");}
   String scope(){return str(route(),"scope");}
@@ -32,7 +39,14 @@ enum CodelistExchange {
   byte[] request(JsonNode body){
     byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     check(bytes.length<=limit(false));
-    if(this!=RECHECK)validate(str(route(),"request"),body);
+    if(v2(body)){
+      check(this==CHECK_U || this==MANIFEST_U || this==PAGE_U || this==ARTIFACT_U_evidence || this==ARTIFACT_U_receipt);
+      if(this==CHECK_U){
+        CodelistV2Profiles.expect(body.path("publication"),"CHECK",true,true);
+        CodelistV2Profiles.expect(body.path("evidence"),"CHECK",true,true);
+      }
+      validateV2(str(route(),"request"),body);
+    }else if(this!=RECHECK)validate(str(route(),"request"),body);
     switch(this){
       case RECHECK -> CodelistRecoveryApi.validate(body);
       case PROBE_RECHECK,PROBE_READ,READ -> CodelistRecoveryApi.validate(body.get("request"));
@@ -56,7 +70,15 @@ enum CodelistExchange {
           headers.allValues("Cache-Control").equals(List.of("no-store")));
     }
     var delays=headers.allValues("Retry-After");
-    if(status!=200)throw PublicationAccessFailure.codelist(status,delays.size()==1?delays.getFirst():null,now);
+    if(status!=200){
+      String delay=delays.size()==1?delays.getFirst():null;
+      var failure=PublicationAccessFailure.codelist(status,delay,now);
+      if(v2(request) && failure.retryable() && delay!=null && delay.contains(",")){
+        try{failure.serverFloor=PublicationAccessFailure.retryAfter(delay,now);}
+        catch(PublicationAccessFailure malformed){/* retain the ordinary backoff */}
+      }
+      throw failure;
+    }
     check(bytes.length<=limit(true) && headers.allValues("Content-Type").equals(List.of("application/json"))
         && headers.allValues("Cache-Control").equals(List.of("no-store")) && delays.isEmpty());
     var result=decode(bytes);
@@ -65,6 +87,35 @@ enum CodelistExchange {
   }
 
   void response(JsonNode body,JsonNode answer){
+    if(v2(body)){
+      if(this==CHECK_U){
+        validateV2("checkUDP",answer);
+        same(body.get("mapping"),answer,"bundleHash","configRevision","configurationHash");
+      }else{
+        CodelistV2Profiles.expect(answer,"VERIFY",true,true);
+        var content=answer.path("content");
+        if(this==MANIFEST_U || this==PAGE_U){
+          LotCompatibility.exact(answer,"extensions","content");
+          if(this==MANIFEST_U){
+            CodelistV2Index.manifest(content);
+            same(body,content,"indexHash","indexRef");
+          }else{
+            CodelistV2.schema("page",content);
+            same(body,content,"indexRef");
+            check(body.get("ordinal").equals(content.get("number")));
+          }
+        }else{
+          LotCompatibility.exact(answer,"extensions","kind","digest","content");
+          same(body,answer,"kind","digest");
+          var kind=str(body,"kind");
+          check(("ARTIFACT_U_"+kind).equals(name()) && !"localMap".equals(kind));
+          CodelistV2.schema(kind,content);
+          check(hash(content).equals(str(body,"digest")));
+          same(body,"receipt".equals(kind)?content:content.get("context"),"tenant","sourceId","generation");
+        }
+      }
+      return;
+    }
     if(this!=RECHECK)validate(str(route(),"response"),answer);
     switch(this){
       case CHECK_U -> same(body.get("mapping"),answer,"bundleHash","configRevision","configurationHash");

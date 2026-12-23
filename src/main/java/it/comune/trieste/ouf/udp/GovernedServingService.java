@@ -181,7 +181,9 @@ public class GovernedServingService {
       var editorial=RowPropertyProvenance.visible(provenance.get(RowPropertyProvenance.KEY),id,scope,auth);
       if(!editorial.isEmpty())item.put(RowPropertyProvenance.KEY,editorial);
     }
-    out.add(item);}return out;}
+    out.add(item);}
+    if(concepts!=null && concepts.v2())concepts.pending(out,id,property,auth,null,iri->true);
+    return out;}
   private Map<String,Object> object(UUID id,ServingAuthorizationContext auth){return db.sql("select urban_object_id,canonical_type,status,current_revision_id,revision,redirect_to,(status='RETIRED' and exists(select 1 from ouf_udp.api_source_object a where a.urban_object_id=o.urban_object_id and a.state='RETIRED')) api_retired from ouf_udp.urban_object_record o where urban_object_id=:i and tenant_id=:t").param("i",id).param("t",auth.tenantId()).query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_VISIBLE"));}
   private void properties(Map<String,Object> projection,UUID objectId,UUID revision,String capability,ServingAuthorizationContext auth){var readTime=PropertyEvidence.now(db);Map<String,Object> out=new LinkedHashMap<>();Map<String,Object> datatypes=new LinkedHashMap<>();
     var labels=new LinkedHashMap<String,Object>();
@@ -220,4 +222,3 @@ public class GovernedServingService {
   }
   public record Page<T>(List<T> items,String nextCursor,boolean partial){public Page(List<T> items,String nextCursor){this(items,nextCursor,false);}public Page{items=List.copyOf(items);}}
 }
-

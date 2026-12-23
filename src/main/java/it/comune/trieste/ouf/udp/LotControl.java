@@ -120,6 +120,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     }
     void shape(String... extra){
       var keys=new ArrayList<>(List.of("eventId","tenant","sourceId","bundleRef"));
+      if("install".equals(kind) && CodelistV2.bundle(body.at("/candidate/mapping")))keys.add("extensions");
       keys.addAll(List.of(extra));
       exact(body,keys.toArray(String[]::new));
     }
@@ -355,12 +356,15 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     ObjectNode candidate=original.deepCopy();
     var attestations=((ObjectNode)candidate.get("evidence")).remove("attestations");
     check(attestations!=null);
-    verifyCandidate(candidate,contract);
     var b=candidate.get("mapping");
+    if(CodelistV2.bundle(b))CodelistV2Profiles.expect(e.body(),"INSTALL",true,
+        contract.codes!=null && contract.codes.supportsV2());
+    if(!CodelistV2.bundle(b))verifyCandidate(candidate,contract);
     var scope=b.get("scope");
     check(e.tenant().equals(str(scope,"tenant")) && e.source().equals(str(scope,"sourceId"))
         && e.ref().equals(str(scope,"bundleRef")));
     var pair=receipts(b,attestations,OffsetDateTime.now());
+    if(CodelistV2.bundle(b))verifyCandidate(candidate,contract);
     var udp=pair.get("UDP");
     check(id.toString().equals(uuid(udp,"attestationRef")));
     String digest=hash(candidate);

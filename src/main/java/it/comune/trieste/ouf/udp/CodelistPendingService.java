@@ -25,6 +25,34 @@ final class CodelistPendingService {
     return input;
   }
 
+  static JsonNode fieldLeaf(Map<String,JsonNode> fields,String property,JsonNode proof){
+    if(!CodelistV2.value(proof))return fields.get(str(proof,"field"));
+    for(var leaf:fields.values())if(CodelistV2.leaf(leaf)
+        && property.equals(leaf.at("/target/propertyIri").textValue())
+        && leaf.at("/target/node").equals(proof.at("/target/node")))return leaf;
+    throw invalid();
+  }
+
+  // The issuer can choose the order of originals, never the source of a cell.
+  static JsonNode originals(JsonNode leaf,JsonNode raw,List<Integer> indices,boolean csv,JsonNode proof){
+    var names=new LinkedHashSet<String>();
+    names.add(str(leaf,"field"));
+    for(var dep:leaf.at("/codelist/rule/dependsOn"))names.add(dep.textValue());
+    var result=JSON.createArrayNode();
+    for(var slot:proof.path("originals")){
+      String name=str(slot,"field");
+      check(names.remove(name));
+      var cell=LotOccurrence.value(raw,name,indices,csv);
+      check(cell.isMissingNode() || cell.isTextual() || cell.isNull());
+      result.addObject().put("field",name).set("original",cell.isMissingNode()?JSON.nullNode():cell);
+    }
+    for(var name:names){
+      var cell=LotOccurrence.value(raw,name,indices,csv);
+      check(cell.isMissingNode() || cell.isNull());
+    }
+    return result;
+  }
+
   static void verify(JsonNode b,JsonNode p,JsonNode raw,Map<String,CodelistValueVerifier> readers){
     if(!"UPSERT".equals(p.path("operation").asText())){check(!p.has("codeResolutions"));return;}
     boolean csv="CSV".equals(b.at("/source/mode").asText());
@@ -35,7 +63,9 @@ final class CodelistPendingService {
     for(var leaf:b.get("include")){
       if(!CodelistValueVerifier.controlled(leaf))continue;
       var rule=leaf.at("/codelist/rule");
-      String node=str(rule,"node");
+      boolean v2=CodelistV2.leaf(leaf);
+      var target=v2?rule.get("target"):rule;
+      String node=str(target,"node");
       if(position==null){check("record".equals(node));}
       else{
         if(!node.equals(position.node()))continue;
@@ -43,8 +73,17 @@ final class CodelistPendingService {
         for(var n:b.get("nodes"))if(str(n,"id").equals(node))terminal=n.path("path").size();
         if(position.step()!=terminal)continue;
       }
-      String iri=str(rule,"propertyIri");
+      String iri=str(target,"propertyIri");
       var canonical=p.path("canonicalPayload").get(iri);
+      if(v2){
+        check(expected.add(iri) && proofs.has(iri));
+        var proof=single(proofs.get(iri));
+        check(CodelistV2.value(proof) && target.equals(proof.get("target")));
+        var reader=readers.get(str(leaf,"field"));
+        check(reader!=null);
+        reader.verify(originals(leaf,raw,indices,csv,proof),proof,canonical);
+        continue;
+      }
       var context=input(leaf,raw,indices,csv,p);
       if(LotValues.missing(context.path("original"))){check(canonical==null);continue;}
       check(expected.add(iri) && proofs.has(iri));

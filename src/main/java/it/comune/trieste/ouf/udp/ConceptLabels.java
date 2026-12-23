@@ -7,7 +7,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 @Component
-@ConditionalOnProperty(name={"ouf.udp.codelist-v1-enabled","ouf.udp.deferred-visibility.enabled"},havingValue="true")
+@ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
+@org.springframework.boot.autoconfigure.condition.ConditionalOnExpression(
+    "${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false}")
 final class ConceptLabels {
   private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(ConceptLabels.class);
   private final JdbcClient db;
@@ -31,6 +33,7 @@ final class ConceptLabels {
         .query(String.class).optional();
     if(result.isEmpty())return null;
     var bundle=read(result.get());
+    if(!cache.active(bundle))return null;
     for(var leaf:bundle.path("include")){
       if(!CodelistValueVerifier.controlled(leaf) || !rule.node().equals(leaf.at("/target/node").asText())
           || !rule.property().equals(leaf.at("/target/propertyIri").asText()))continue;
@@ -39,13 +42,52 @@ final class ConceptLabels {
       try{reader=cache.load(bundle,leaf,descriptor);}
       catch(RuntimeException unavailable){
         // A label is only a courtesy. The canonical concept stays readable without its index.
-        log.warn("concept labels unavailable property={}",rule.property(),unavailable);
+        log.warn("UDP_CODELIST_LABEL_UNAVAILABLE");
         return null;
       }
       keys.put(rule,CodelistIndexCache.key(bundle,leaf,descriptor));
       return reader;
     }
     return null;
+  }
+
+  boolean v2(){return cache.supportsV2();}
+
+  static boolean readable(ServingAuthorizationContext auth,UUID object,String property,String label,
+                          Map<String,String> scope,java.util.function.Predicate<String> canRead){
+    return "HUMAN".equals(auth.principalType()) && canRead.test(scope.get("propertyIri"))
+        && auth.permits(property==null?"lineage.object.read":"lineage.property.read","object",object,label,scope)
+        && auth.permits("lineage.raw.read","object",object,label,scope);
+  }
+
+  // Only current, authorized, still pending occurrences. Never project sibling fields.
+  void pending(List<Map<String,Object>> out,UUID object,String property,ServingAuthorizationContext auth,
+               String visible,java.util.function.Predicate<String> canRead){
+    if(!v2() || !"HUMAN".equals(auth.principalType()) || out.size()>=200)return;
+    var rows=db.sql("""
+        select s.iri,s.field,s.source_id,s.handoff_id,leaf.value->>'dataAccessLabel' access_label
+        from ouf_udp.codelist_current s join ouf_udp.lot_authorized a using(bundle_ref)
+        cross join lateral jsonb_array_elements(a.bundle->'include') leaf
+        where s.tenant_id=:t and s.urban_id=:id and s.visible_hash is not distinct from cast(:visible as text)
+          and s.proof->>'contract'='ouf.codelist.value.v2' and leaf.value->>'field'=s.field
+          and leaf.value#>>'{target,propertyIri}'=s.iri
+          and (cast(:property as text) is null or s.iri=:property)
+        order by s.iri,s.handoff_id limit :limit
+        """).param("t",auth.tenantId()).param("id",object).param("visible",visible,java.sql.Types.VARCHAR)
+        .param("property",property,java.sql.Types.VARCHAR).param("limit",200-out.size()).query().listOfRows();
+    for(var row:rows){
+      String iri=(String)row.get("iri"),label=(String)row.get("access_label");
+      var scope=Map.of("propertyIri",iri,"sourceRef",(String)row.get("source_id"));
+      if(!readable(auth,object,property,label,scope,canRead))continue;
+      var original=db.sql("""
+          select cell.value->>'original' from ouf_udp.codelist_current s
+          cross join lateral jsonb_array_elements(s.context->'originals') cell
+          where s.tenant_id=:t and s.urban_id=:id and s.handoff_id=:h and s.iri=:property
+            and s.visible_hash is not distinct from cast(:visible as text) and cell.value->>'field'=s.field
+          """).param("t",auth.tenantId()).param("id",object).param("h",row.get("handoff_id"))
+          .param("property",iri).param("visible",visible,java.sql.Types.VARCHAR).query(String.class).optional();
+      original.ifPresent(value->out.add(Map.of("propertyIri",iri,"handoffRef",row.get("handoff_id"),"original",value)));
+    }
   }
 
   void add(Map<String,Object> labels,Map<String,Object> row,String tenant,String node,String property,Object value){

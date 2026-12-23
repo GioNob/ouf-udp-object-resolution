@@ -76,8 +76,10 @@ final class CodelistDelta {
     var fields=index(bundle.get("include"),"field");
     for(var entry:payload.path("codeResolutions").properties()){
       var proof=CodelistPendingService.single(entry.getValue());
-      var leaf=fields.get(str(proof,"field"));
-      contexts.set(entry.getKey(),CodelistPendingService.input(leaf,properties,List.of(),false,payload));
+      var leaf=CodelistPendingService.fieldLeaf(fields,entry.getKey(),proof);
+      contexts.set(entry.getKey(),CodelistV2.value(proof)
+          ?CodelistPendingService.originals(leaf,properties,List.of(),false,proof)
+          :CodelistPendingService.input(leaf,properties,List.of(),false,payload));
     }
     return contexts;
   }

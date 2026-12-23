@@ -23,7 +23,8 @@ final class LotContract {
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
   void publication(JsonNode b){
     if(!CodelistValueVerifier.present(b))return;
-    check(codes!=null && codes.enabled && pending!=null);
+    if(CodelistV2.bundle(b))CodelistV2.require(codes!=null && codes.supportsV2(),CodelistV2.UNSUPPORTED);
+    check(codes!=null && codes.active(b) && pending!=null);
     pending.protect(b.get("scope"));
   }
   Map<String,CodelistValueVerifier> readers(JsonNode b){
@@ -121,6 +122,11 @@ final class LotContract {
 
   void handoffShape(JsonNode body){
     if(body.path("payload").has("codeResolutions")){
+      if(CodelistV2Profiles.handoff(body.path("payload"))){
+        CodelistV2.require(codes!=null && codes.supportsV2(),CodelistV2.UNSUPPORTED);
+        CodelistV2Profiles.validate("handoff","lot-outcome.v1.codelist-v1",body);
+        return;
+      }
       var doc=CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1");
       var profile=JSON.createObjectNode().put("$ref","#/$defs/lotHandoff");
       profile.set("$defs",doc.get("$defs"));
@@ -184,7 +190,9 @@ final class LotContract {
     boolean controlled=CodelistValueVerifier.present(b);
     if(controlled){
       check(codes!=null && (!CsvLocalKey.present(b) || localBundle!=null));
-      validator.validateDocument(CodelistValueVerifier.schema("mapping-bundle.v1.codelist-v1"),b);
+      codes.version(b);
+      if(CodelistV2.bundle(b))CodelistV2Profiles.validate("bundle","mapping-bundle.v1.codelist-v1",b);
+      else validator.validateDocument(CodelistValueVerifier.schema("mapping-bundle.v1.codelist-v1"),b);
     }
     boolean local=localBundle!=null && CsvLocalKey.present(b);
     if(local){
@@ -320,6 +328,11 @@ final class LotContract {
         && "UPSERT".equals(str(p,"operation")));
     for(var entry:proofs.properties()){
       var value=CodelistPendingService.single(entry.getValue());
+      if(CodelistV2.value(value)){
+        CodelistV2.schema("value",value);
+        check(entry.getKey().equals(str(value.get("target"),"propertyIri")));
+        continue;
+      }
       CodelistValueVerifier.validate("value",value);
       check(entry.getKey().equals(str(value,"propertyIri")));
     }
