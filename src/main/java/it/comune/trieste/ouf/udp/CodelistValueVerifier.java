@@ -85,6 +85,8 @@ final class CodelistValueVerifier {
     return v2.index;
   }
 
+  JsonNode concept(String iri){return concepts.get(iri);}
+
   Map<String,String> preferred(String iri){
     if(v2!=null)return v2.index.preferred(iri);
     var concept=concepts.get(iri);

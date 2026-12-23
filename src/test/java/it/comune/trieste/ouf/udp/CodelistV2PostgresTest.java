@@ -299,6 +299,40 @@ class CodelistV2PostgresTest extends LotPostgresContext {
     assertEquals(false,states.getLast().get("pending"));
   }
 
+  @Test void publishedPageNamesUseOnlyTheInstalledPublication(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+      throws Exception{
+    var v=PublishedNamesTest.vector(true);
+    ((ObjectNode)v.at("/pages/0/concepts/0")).putArray("labels").addObject()
+        .put("kind","PREF").put("language","it").put("value","Nome ufficiale");
+    PublishedNamesTest.seal(v);
+    var b=PublishedNamesTest.bundle(v,"record urn:p");
+    var scope=b.get("scope");
+    var request=PublishedDataTest.selector().put("contract",CsvLinks.CONTRACT)
+        .put("sourceId",str(scope,"sourceId"));
+    String ref=str(request,"publicationRef");
+    b.put("contract","ouf.mapping-bundle.v1").put("configRevision",1);
+    ((ObjectNode)b.get("model")).put("contract","ouf.row-model.v2");
+    ((ObjectNode)scope).put("bundleRef",ref);
+    b.put("bundleHash",unsigned(b,"bundleHash"));
+    db.sql("""
+        insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,outcome_contract)
+        values(:r,:t,:s,cast(:b as jsonb),'ouf.lot-outcome.v1')
+        """).param("r",ref).param("t",str(scope,"tenant")).param("s",str(scope,"sourceId")).param("b",b.toString()).update();
+    var page=PublishedNamesTest.page(request);
+    PublishedNamesTest.property(page.at("/items/0"),"record","urn:p",v.at("/pages/0/concepts/0/iri").textValue());
+    var labels=new ConceptLabels(db,PublishedNamesTest.cache(directory,v));
+    var named=page.deepCopy();
+    labels.publishedNames(named,str(scope,"tenant"),str(scope,"sourceId"));
+    assertEquals("Nome ufficiale",named.at("/items/0/properties/0/labels/0/label").textValue());
+    // Neither another tenant, nor another source, nor another publication can lend a name.
+    for(int i=0;i<3;i++){
+      var other=page.deepCopy();
+      if(i==2)other.put("publicationRef","other:1:"+hash("other"));
+      labels.publishedNames(other,i==0?"other":str(scope,"tenant"),i==1?"other":str(scope,"sourceId"));
+      assertFalse(other.at("/items/0/properties/0").has("labels"));
+    }
+  }
+
   @Test void immutableGenerationStoresPeriodAndSeparateStableTriple()throws Exception{
     var v=vector("10-time");
     var reader=CodelistV2Test.reader(v);

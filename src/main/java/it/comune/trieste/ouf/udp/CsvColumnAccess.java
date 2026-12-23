@@ -109,7 +109,15 @@ final class CsvColumnAccess {
       // The index verifier checks each column's signed evidence separately.
       var codes=(ObjectNode)result.get("codelist");
       codes.remove(List.of("ruleHash","verification","approval"));
-      if(codes.get("rule") instanceof ObjectNode rule)rule.remove(List.of("field","node"));
+      // From v2 every column has its own rule, and the map takes its name from the rule. Fields, routes and dates
+      // say how a column is read. The columns of one property share the terms they can give.
+      boolean own=CodelistV2.leaf(leaf);
+      if(own)result.remove("valueMapRef");
+      if(codes.get("rule") instanceof ObjectNode rule){
+        rule.remove(List.of("field","node"));
+        if(own)rule.remove(List.of("ruleId","ruleVersion","dependsOn","valueMapRef","routes","combination","validity"));
+        if(own && rule.get("target") instanceof ObjectNode target)target.remove("node");
+      }
     }else if(result.has("codelist"))((ObjectNode)result.get("codelist")).remove("descriptionField");
     return result;
   }
