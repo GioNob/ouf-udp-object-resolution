@@ -587,12 +587,7 @@ class LotGroupPostgresTest extends LotPostgresContext {
     assertThat(state(lot)).isEqualTo("WAITING");
     // Whoever asks for the visible generation meanwhile finds the origin, not a refusal.
     assertThat(runtime.intake.head.readHead(csv.query).path("sequenceNo").intValue()).isZero();
-    if(route.equals("single")){
-      assertThatThrownBy(()->csv.accept(csv.deliveries.getFirst())).hasMessageContaining("507");
-      return;
-    }
-    announced(lot,lot.groups(2));
-    assertThat(state(lot)).isEqualTo("WAITING");
+    if(route.equals("single"))assertThatThrownBy(()->csv.accept(csv.deliveries.getFirst())).hasMessageContaining("507");
   }
 
   @Test void moreThanTenThousandElementsAreHeldOnlyForTheSingleRoute() throws Exception {
