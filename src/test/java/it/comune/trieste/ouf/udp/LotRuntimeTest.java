@@ -31,6 +31,8 @@ class LotRuntimeTest {
     r.add("spring.datasource.password",()->System.getenv("OUF_UDP_DB_PASSWORD"));
     r.add("ouf.udp.lake.required",()->false);
     r.add("ouf.udp.lake.tenant-id",()->TENANT);
+    // BulkLot keeps its originals in a storage of its own: here the periodic check would find them all missing.
+    r.add("ouf.udp.lake.maintenance.initial-delay-ms",()->"86400000");
   }
   @TestConfiguration static class Config {
     // Both lot contexts reuse VERIFIED locators in the same PostgreSQL catalog.

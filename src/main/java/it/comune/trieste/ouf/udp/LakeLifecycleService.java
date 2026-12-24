@@ -287,7 +287,58 @@ public class LakeLifecycleService {
 
   public UUID compact(List<UUID> inputIds,String correlation){if(inputIds==null||inputIds.size()<2||inputIds.size()>100)throw new IllegalArgumentException("UDP_COMPACTION_INPUT_LIMIT");List<LakeCatalogRepository.LakeObject> inputs=inputIds.stream().distinct().map(catalog::get).toList();if(inputs.size()!=inputIds.size())throw new IllegalArgumentException("UDP_COMPACTION_DUPLICATE_INPUT");var first=inputs.getFirst();if(inputs.stream().anyMatch(x->!"VERIFIED".equals(x.state())||!x.tenant().equals(first.tenant())||!x.tier().equals(first.tier())||!x.retentionClass().equals(first.retentionClass())||!x.accessLabel().equals(first.accessLabel())))throw new IllegalArgumentException("UDP_COMPACTION_BOUNDARY_VIOLATION");long total=inputs.stream().mapToLong(LakeCatalogRepository.LakeObject::size).sum();if(total>67_108_864L)throw new IllegalArgumentException("UDP_COMPACTION_SIZE_LIMIT");ByteArrayOutputStream packed=new ByteArrayOutputStream((int)total);for(var input:inputs)packed.writeBytes(storage().read(input.locator()));var output=store(packed.toByteArray(),first.tenant(),"compaction",first.type(),first.tier(),"application/vnd.ouf.compaction-pack",first.retentionClass(),first.accessLabel(),inputs.stream().map(LakeCatalogRepository.LakeObject::retentionUntil).max(Comparator.naturalOrder()).orElseThrow(),correlation);UUID manifest=UUID.randomUUID();catalog.finalizeCompaction(manifest,first.tenant(),output.id(),output.hash(),inputs,correlation);return manifest;}
 
-  public ScanResult reconcile(){UUID scan=UUID.randomUUID();Map<String,LakeObjectStoragePort.StoredObject> inventory=new HashMap<>();for(var stored:storage().inventory())inventory.put(stored.locator(),stored);Set<String> referenced=new HashSet<>();int missing=0,mismatch=0,orphan=0;for(var object:catalog.active()){if("COMPACTED".equals(object.state())){if(object.previousLocator()!=null)referenced.add(object.previousLocator());continue;}referenced.add(object.locator());var actual=inventory.get(object.locator());if(actual==null){catalog.finding(scan,"MISSING_OBJECT","CRITICAL",object.id(),fingerprint(object.locator()),Map.of("state",object.state()));quarantine(object,"UDP_LAKE_MISSING",scan.toString());missing++;}else if(!object.hash().equals(actual.contentHash())||object.size()!=actual.sizeBytes()){catalog.finding(scan,"CHECKSUM_MISMATCH","CRITICAL",object.id(),fingerprint(object.locator()),Map.of("state",object.state()));quarantine(object,"UDP_LAKE_CHECKSUM_MISMATCH",scan.toString());mismatch++;}}for(var stored:inventory.values())if(!referenced.contains(stored.locator())){catalog.finding(scan,"ORPHAN_STORAGE","HIGH",null,fingerprint(stored.locator()),Map.of("sizeBytes",stored.sizeBytes()));orphan++;}return new ScanResult(scan,missing,mismatch,orphan);}
+  /**
+   * Compares the catalogue with the storage. The catalogue is read first: a copy stored while the storage is being listed
+   * is not in it yet, so it cannot look lost. What still looks wrong is asked again alone before the quarantine, because
+   * a quarantined original hides its lot. A quarantine decided here ends here, once the storage proves the same bytes.
+   */
+  public ScanResult reconcile(){
+    var scan=UUID.randomUUID();
+    var objects=catalog.active();
+    var inventory=new HashMap<String,LakeObjectStoragePort.StoredObject>();
+    for(var stored:storage().inventory())inventory.put(stored.locator(),stored);
+    int missing=0,mismatch=0,orphan=0;
+    for(var object:objects){
+      if("COMPACTED".equals(object.state()))continue;
+      var found=inventory.get(object.locator());
+      if(holds(object,found)){
+        if("QUARANTINED".equals(object.state()))release(object,scan.toString());
+        continue;
+      }
+      found=storage().head(object.locator()).orElse(null);
+      // Read again last: a copy that changed state in the meantime belongs to the next scan.
+      if(holds(object,found) || catalog.get(object.id()).version()!=object.version())continue;
+      boolean lost=found==null;
+      catalog.finding(scan,lost?"MISSING_OBJECT":"CHECKSUM_MISMATCH","CRITICAL",object.id(),fingerprint(object.locator()),
+          Map.of("state",object.state()));
+      quarantine(object,lost?"UDP_LAKE_MISSING":"UDP_LAKE_CHECKSUM_MISMATCH",scan.toString());
+      if(lost)missing++;
+      else mismatch++;
+    }
+    inventory.keySet().removeAll(locators(objects));
+    if(!inventory.isEmpty())inventory.keySet().removeAll(locators(catalog.active()));
+    for(var stored:inventory.values()){
+      catalog.finding(scan,"ORPHAN_STORAGE","HIGH",null,fingerprint(stored.locator()),Map.of("sizeBytes",stored.sizeBytes()));
+      orphan++;
+    }
+    return new ScanResult(scan,missing,mismatch,orphan);
+  }
+
+  private static Set<String> locators(List<LakeCatalogRepository.LakeObject> objects){
+    var locators=new HashSet<String>();
+    for(var object:objects)locators.add("COMPACTED".equals(object.state())?object.previousLocator():object.locator());
+    return locators;
+  }
+
+  private static boolean holds(LakeCatalogRepository.LakeObject object,LakeObjectStoragePort.StoredObject found){
+    return found!=null && object.hash().equals(found.contentHash()) && object.size()==found.sizeBytes();
+  }
+
+  private void release(LakeCatalogRepository.LakeObject object,String correlation){
+    if(!catalog.quarantinedByScan(object.id())
+        || storage().prove(object.locator()).filter(proof->proof.durable() && holds(object,proof)).isEmpty())return;
+    catalog.transition(object.id(),object.version(),"QUARANTINED","VERIFIED","SYSTEM","",correlation,Map.of("reason","UDP_LAKE_COPY_RETURNED"));
+  }
 
   private void quarantine(LakeCatalogRepository.LakeObject object,String code,String correlation){if(Set.of("DURABLE","VERIFIED","COMPACTED","COLD").contains(object.state()))catalog.transition(object.id(),object.version(),object.state(),"QUARANTINED","SYSTEM","",correlation,Map.of("safeErrorCode",code));}
   private LakeObjectStoragePort storage(){LakeObjectStoragePort port=storageProvider.getIfAvailable();if(port==null)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LAKE_STORAGE_UNAVAILABLE");return port;}
