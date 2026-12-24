@@ -571,6 +571,30 @@ class LotGroupPostgresTest extends LotPostgresContext {
     accepted(lot,lot.groups(3).getFirst());
   }
 
+  /** The outcome comes before the manifest, which alone says how the elements travel. */
+  @ParameterizedTest @ValueSource(strings={"grouped","single","off"})
+  void anOutcomeOfManyElementsWaitsToKnowTheirRoute(String route) throws Exception {
+    runtime.intake.grouped=!route.equals("off");
+    var csv=install(2);
+    csv.prepare(1,null);
+    var lot=BulkLot.csv(csv);
+    lot.outcome.put("handoffCount",10_001).put("outcomeHash",unsigned(lot.outcome,"outcomeHash"));
+    opened(lot);
+    if(route.equals("off")){
+      assertThat(state(lot)).isEqualTo("HELD CAPACITY");
+      return;
+    }
+    assertThat(state(lot)).isEqualTo("WAITING");
+    // Whoever asks for the visible generation meanwhile finds the origin, not a refusal.
+    assertThat(runtime.intake.head.readHead(csv.query).path("sequenceNo").intValue()).isZero();
+    if(route.equals("single")){
+      assertThatThrownBy(()->csv.accept(csv.deliveries.getFirst())).hasMessageContaining("507");
+      return;
+    }
+    announced(lot,lot.groups(2));
+    assertThat(state(lot)).isEqualTo("WAITING");
+  }
+
   @Test void moreThanTenThousandElementsAreHeldOnlyForTheSingleRoute() throws Exception {
     var lot=csv(2);
     db.sql("update ouf_udp.lot_candidate set state='HELD',reason='CAPACITY'").update();

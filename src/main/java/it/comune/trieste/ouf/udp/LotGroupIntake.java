@@ -25,7 +25,8 @@ import org.springframework.web.server.ResponseStatusException;
  * <pre>
  * lot    (absent) -- first partial manifest of an interface --> WAITING, BULK
  *        WAITING, SINGLE, no element -- manifest --> WAITING, BULK. Never the other way round
- *        HELD CAPACITY -- manifest --> WAITING: 10,000 elements is the limit of the single route
+ *        HELD CAPACITY -- manifest --> WAITING: 10,000 elements is the limit of the single route. An outcome with more,
+ *        received before the manifest, leaves the lot WAITING: only a lot of an earlier version is found HELD
  *        WAITING -- LotClosure, after the last group --> READY or HELD
  * group  (absent) -- manifest --> DECLARED -- commit --> RECEIVED
  *        DECLARED -- later final manifest without it --> (absent)

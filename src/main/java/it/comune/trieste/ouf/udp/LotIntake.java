@@ -15,6 +15,8 @@ import org.springframework.web.server.ResponseStatusException;
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotIntake {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
+  /** The groups are accepted too: only the manifest, after the outcome, says how the elements of a lot travel. */
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.lot-bulk.enabled:false}") boolean grouped;
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
   @org.springframework.beans.factory.annotation.Autowired CodelistLotRecovery codelistRecovery;
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
@@ -319,8 +321,10 @@ final class LotIntake {
           }
           if(csv && delivery)clearManifest(key);
         }
-        if("BLOCKED".equals(str(event,"status")) || expected>10000){
-          hold(db,key.id(),expected>10000?"CAPACITY":"BLOCKED");
+        // Too many for this route. An outcome that comes alone does not yet say that it is the route of the lot.
+        boolean excess=expected>10000 && (!grouped || count>0);
+        if("BLOCKED".equals(str(event,"status")) || excess){
+          hold(db,key.id(),excess?"CAPACITY":"BLOCKED");
         }else if(count==expected){
           db.sql("update ouf_udp.lot_candidate set state='READY' where id=:id and state='WAITING'")
               .param("id",key.id()).update();
