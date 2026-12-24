@@ -44,6 +44,64 @@ class S3LakeObjectStorageAdapterTest {
     });
   }
 
+  // The original travels in one conditional request with its checksum, and in blocks: the first bytes reach
+  // storage while most of the file has not been read yet.
+  @Test void originalIsNotCollectedInMemory() throws Exception {
+    byte[] file=new byte[10*1024*1024];
+    var read=new java.util.concurrent.atomic.AtomicLong();
+    var early=new java.util.concurrent.atomic.AtomicLong(-1);
+    var seen=new java.util.concurrent.atomic.AtomicReference<Map<String,String>>();
+    var status=new java.util.concurrent.atomic.AtomicInteger(200);
+    var server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
+    server.createContext("/",exchange->{
+      try(exchange){
+        Thread.sleep(300);
+        early.set(read.get());
+        var headers=exchange.getRequestHeaders();
+        seen.set(Map.of("condition",String.valueOf(headers.getFirst("If-None-Match")),
+            "checksum",String.valueOf(headers.getFirst("x-amz-checksum-sha256"))));
+        exchange.getRequestBody().readAllBytes();
+        exchange.sendResponseHeaders(status.get(),-1);
+      }catch(InterruptedException stopped){Thread.currentThread().interrupt();}
+    });
+    server.start();
+    System.setProperty("aws.accessKeyId","synthetic");
+    System.setProperty("aws.secretAccessKey","synthetic");
+    try(var client=new S3LakeConfiguration().originalClient("us-east-1","http://127.0.0.1:"+server.getAddress().getPort(),true)){
+      var provider=mock(org.springframework.beans.factory.ObjectProvider.class);
+      when(provider.getObject()).thenReturn(client);
+      var adapter=new S3LakeObjectStorageAdapter(mock(S3Client.class),"bucket");
+      adapter.originalClient=provider;
+      Runnable send=()->{
+        read.set(0);
+        adapter.putOriginal("key",new java.io.ByteArrayInputStream(file){
+          @Override public synchronized int read(byte[] b,int off,int len){
+            int n=super.read(b,off,len);
+            read.addAndGet(Math.max(n,0));
+            return n;
+          }
+        },file.length,"text/csv",RuntimeLakeApi.hash(file));
+      };
+      send.run();
+      assertThat(early.get()).isBetween(0L,file.length/2L);
+      assertThat(read.get()).isEqualTo(file.length);
+      assertThat(seen.get()).isEqualTo(Map.of("condition","*","checksum",java.util.Base64.getEncoder().encodeToString(
+          java.util.HexFormat.of().parseHex(RuntimeLakeApi.hash(file).substring(7)))));
+      status.set(412);
+      send.run();
+      for(int temporary:new int[]{403,409,503}){
+        status.set(temporary);
+        assertThatThrownBy(send::run).isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isTrue());
+      }
+      server.stop(0);
+      assertThatThrownBy(send::run).isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isTrue());
+    }finally{
+      server.stop(0);
+      System.clearProperty("aws.accessKeyId");
+      System.clearProperty("aws.secretAccessKey");
+    }
+  }
+
   @Test void missingHeadIsNotInventedAsDurable(){S3Client s3=mock(S3Client.class);when(s3.headObject(any(HeadObjectRequest.class))).thenThrow(S3Exception.builder().statusCode(404).build());assertThat(new S3LakeObjectStorageAdapter(s3,"bucket").head("missing")).isEmpty();}
 }
 

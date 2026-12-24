@@ -169,6 +169,24 @@ class CsvOwnerEffectTest {
     });
   }
 
+  @Test void originalRenewsAnExpiredAnswerButNeverAcrossADenial(){
+    assertThat(runs.renew(proof)).isSameAs(proof);
+    when(clock.millis()).thenReturn(proof.until());
+    var renewed=runs.renew(proof);
+    assertThat(renewed).isNotSameAs(proof);
+    assertThat(runs.original(renewed,()->{},()->true)).isTrue();
+    verify(sql,atLeastOnce()).param("type","root");
+    // A closed run is not refused here: the part may be known already.
+    verify(sql,atLeastOnce()).param("raw",false);
+    waitForConfirmation(catchThrowable(()->runs.original(proof,()->{},()->true)));
+    assertThatThrownBy(()->runs.original(renewed,()->{},()->{
+      assertThatThrownBy(()->client.run("tenant","source",run,OUTCOME)).isInstanceOf(PublicationAccessFailure.class);
+      return true;
+    })).isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(()->runs.renew(renewed)).isInstanceOfSatisfying(ResponseStatusException.class,
+        e->assertThat(e.getStatusCode().value()).isEqualTo(403));
+  }
+
   @Test void expiryAtCommitRollsBackAndCanBeRenewed(){
     waitForConfirmation(catchThrowable(()->runs.raw(proof,"root",()->{},()->{
       when(clock.millis()).thenReturn(proof.until());

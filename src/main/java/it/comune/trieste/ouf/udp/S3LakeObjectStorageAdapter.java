@@ -17,6 +17,61 @@ public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
   @org.springframework.beans.factory.annotation.Autowired
   org.springframework.beans.factory.ObjectProvider<software.amazon.awssdk.services.s3.S3AsyncClient> ownerRawClient;
 
+  @org.springframework.beans.factory.annotation.Autowired
+  @org.springframework.beans.factory.annotation.Qualifier("originalClient")
+  org.springframework.beans.factory.ObjectProvider<S3Client> originalClient;
+
+  // Storage compares the bytes it receives with this checksum before creating the object.
+  @Override public void putOriginal(String key,java.io.InputStream body,long size,String media,String hash){
+    var sum=Base64.getEncoder().encodeToString(HexFormat.of().parseHex(hash.substring(7)));
+    var request=PutObjectRequest.builder().bucket(bucket).key(key).contentType(media).contentLength(size)
+        .metadata(Map.of(HASH,hash)).checksumSHA256(sum).ifNoneMatch("*").build();
+    original(()->{
+      try{return originalClient.getObject().putObject(request,RequestBody.fromInputStream(body,size));}
+      catch(S3Exception collision){
+        if(collision.statusCode()==412)return null;
+        throw collision;
+      }
+    });
+  }
+
+  @Override public Optional<StoredObject> prove(String key){
+    return original(()->{
+      try{
+        var client=originalClient.getObject();
+        var head=client.headObject(r->r.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED));
+        String sum=head.checksumSHA256();
+        String hash=sum!=null && sum.matches("[A-Za-z0-9+/]{43}=")
+            ?"sha256:"+HexFormat.of().formatHex(Base64.getDecoder().decode(sum)):digest(client,key);
+        return Optional.of(new StoredObject(key,hash,head.contentLength(),true));
+      }catch(S3Exception missing){
+        if(missing.statusCode()==404)return Optional.<StoredObject>empty();
+        throw missing;
+      }
+    });
+  }
+
+  // Storage without checksums: read the bytes back, a block at a time.
+  private String digest(S3Client client,String key){
+    try(var body=new java.security.DigestInputStream(client.getObject(r->r.bucket(bucket).key(key)),
+        java.security.MessageDigest.getInstance("SHA-256"))){
+      body.transferTo(java.io.OutputStream.nullOutputStream());
+      return "sha256:"+HexFormat.of().formatHex(body.getMessageDigest().digest());
+    }catch(java.io.IOException interrupted){throw PublicationAccessFailure.network();}
+    catch(java.security.NoSuchAlgorithmException unavailable){throw new IllegalStateException(unavailable);}
+  }
+
+  // Repeating is always safe here, so every storage failure is a wait (D-155), also those of unknown cause.
+  private static <T> T original(java.util.function.Supplier<T> action){
+    try{return action.get();}
+    catch(S3Exception e){
+      var details=e.awsErrorDetails();
+      var response=details==null?null:details.sdkHttpResponse();
+      throw PublicationAccessFailure.codelist(503,response==null?null:response.firstMatchingHeader("Retry-After").orElse(null),
+          java.time.Instant.now());
+    }catch(software.amazon.awssdk.core.exception.SdkException e){throw PublicationAccessFailure.network();}
+  }
+
   @Override public RawPut prepareRaw(String key,byte[] content,String media,String hash){
     var request=PutObjectRequest.builder().bucket(bucket).key(key).contentType(media).contentLength((long)content.length)
         .metadata(Map.of(HASH,hash)).ifNoneMatch("*").build();
