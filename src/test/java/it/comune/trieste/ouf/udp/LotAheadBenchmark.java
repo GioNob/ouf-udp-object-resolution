@@ -90,14 +90,7 @@ class LotAheadBenchmark extends LotBuildBenchmark {
   }
 
   private long once(Arriving a,String name,int workers,int seconds,int senders) throws Exception {
-    LotVisible.forget(db,tx);
-    another();
-    // Every run starts from a table without the room of the previous one, that would change its plans.
-    db.sql("vacuum full ouf_udp.lot_row").update();
-    db.sql("vacuum analyze").update();
-    db.sql("checkpoint").update();
-    System.gc();
-    announce(a);
+    start(a);
     var promotion=fixture.worker;
     var ahead=new LotAhead(db,tx,promotion);
     ahead.enabled=workers>0;
@@ -110,20 +103,7 @@ class LotAheadBenchmark extends LotBuildBenchmark {
       // As the scheduler of the service: a second between the end of a turn and the next one.
       cycles.scheduleWithFixedDelay(promotion::tick,1,1,TimeUnit.SECONDS);
       cycles.scheduleWithFixedDelay(ahead::tick,1,1,TimeUnit.SECONDS);
-      var waiting=new ConcurrentLinkedQueue<>(IntStream.range(0,a.groups().size()).boxed().toList());
-      var sending=new ArrayList<Future<?>>();
-      for(int i=0;i<senders;i++)sending.add(pool.submit(()->{
-        for(var n=waiting.poll();n!=null;n=waiting.poll()){
-          long at=start+TimeUnit.SECONDS.toNanos(seconds)*n/a.groups().size();
-          for(long left=at-System.nanoTime();left>0;left=at-System.nanoTime())TimeUnit.NANOSECONDS.sleep(left);
-          var group=a.groups().get(n);
-          long one=System.nanoTime();
-          again.addAndGet(sent(a,group));
-          times.add((System.nanoTime()-one)/1_000_000);
-        }
-        return null;
-      }));
-      for(var one:sending)one.get();
+      deliver(a,a.groups().size(),start,seconds,pool,senders,times,again);
       received=System.nanoTime();
       while(!db.sql("select state from ouf_udp.lot_candidate").query(String.class).single().equals("PROMOTED")){
         assertThat(System.nanoTime()-received).isLessThan(TimeUnit.MINUTES.toNanos(10));
@@ -138,6 +118,76 @@ class LotAheadBenchmark extends LotBuildBenchmark {
       return (end-start)/1_000_000;
     }finally{ahead.stop();}
   }
+  private void start(Arriving a) throws Exception {
+    LotVisible.forget(db,tx);
+    another();
+    // Every run starts from a table without the room of the previous one, that would change its plans.
+    db.sql("vacuum full ouf_udp.lot_row").update();
+    db.sql("vacuum analyze").update();
+    db.sql("checkpoint").update();
+    // The simulated permission remembers each request, with its whole group.
+    org.mockito.Mockito.clearInvocations(fixture.authorization);
+    System.gc();
+    // What the runs before this one still hold: it grows only if somebody keeps what is over.
+    say("    held=%d MB",(Runtime.getRuntime().totalMemory()-Runtime.getRuntime().freeMemory())>>20);
+    announce(a);
+  }
+  /** The first groups of a lot, in as many seconds as the whole would take: 0 as fast as they are accepted. */
+  private static void deliver(Arriving a,int some,long start,int seconds,ExecutorService pool,int senders,
+                              Collection<Long> times,java.util.concurrent.atomic.AtomicInteger again) throws Exception {
+    var waiting=new ConcurrentLinkedQueue<>(IntStream.range(0,some).boxed().toList());
+    var sending=new ArrayList<Future<?>>();
+    for(int i=0;i<senders;i++)sending.add(pool.submit(()->{
+      for(var n=waiting.poll();n!=null;n=waiting.poll()){
+        long at=start+TimeUnit.SECONDS.toNanos(seconds)*n/a.groups().size();
+        for(long left=at-System.nanoTime();left>0;left=at-System.nanoTime())TimeUnit.NANOSECONDS.sleep(left);
+        var group=a.groups().get(n);
+        long one=System.nanoTime();
+        again.addAndGet(sent(a,group));
+        times.add((System.nanoTime()-one)/1_000_000);
+      }
+      return null;
+    }));
+    for(var one:sending)one.get();
+  }
+
+  /** What is lost when the last group never comes and the lot is stopped: the rows written for nothing and their removal. */
+  @Test void aFileStoppedAtItsLastGroup() throws Exception {
+    int senders=setting("SENDERS","6").getFirst(),seconds=setting("SECONDS","65").getFirst();
+    var arriving=arriving(setting("ROWS","100000").getFirst(),true,8_000,1_000,Integer.MAX_VALUE);
+    say("--- stopped lot elements=%d senders=%d",arriving.lot().messages.size(),senders);
+    for(int turn=0;turn<=setting("TURNS","3").getFirst();turn++)for(int workers:setting("WORKERS","0,2,4")){
+      start(arriving);
+      var ahead=new LotAhead(db,tx,fixture.worker);
+      ahead.enabled=workers>0;
+      ahead.workers=workers;
+      var times=new ConcurrentLinkedQueue<Long>();
+      try(var cycles=Executors.newScheduledThreadPool(1);var pool=Executors.newFixedThreadPool(senders)){
+        cycles.scheduleWithFixedDelay(ahead::tick,1,1,TimeUnit.SECONDS);
+        long begin=System.nanoTime(),log=log();
+        deliver(arriving,arriving.groups().size()-1,begin,seconds,pool,senders,times,new java.util.concurrent.atomic.AtomicInteger());
+        long received=System.nanoTime();
+        for(long before=-1,now=written();now!=before;now=written()){
+          before=now;
+          Thread.sleep(3_000);
+        }
+        long written=written(),prepared=log();
+        tx.executeWithoutResult(status->LotIntake.hold(db,arriving.lot().id(),"CONFLICT"));
+        long stopped=System.nanoTime();
+        while(count("lot_ahead")>0)Thread.sleep(50);
+        long end=System.nanoTime();
+        assertThat(written()).isZero();
+        var sorted=times.stream().sorted().toList();
+        say("%s ahead=%d receipt=%d ms group median=%d written=%d rows log=%d MB removal=%d ms log=%d MB",turn==0?"warm":"turn "+turn,workers,
+            (received-begin)/1_000_000,sorted.get(sorted.size()/2),written,(prepared-log)>>20,(end-stopped)/1_000_000,(log()-prepared)>>20);
+        cycles.shutdown();
+      }finally{ahead.stop();}
+    }
+  }
+  private long written(){return LotBuild.TABLES.stream().mapToLong(this::count).sum();}
+  /** Bytes of the log of the database: everything that is written, tables and indexes. */
+  private long log(){return db.sql("select pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'0/0')::bigint").query(Long.class).single();}
+
   /**
    * The rows of an earlier file. On empty tables the plan of a foreign key, kept by each connection, reads the whole table
    * until somebody measures it again: seconds for a group, whatever is being compared here.
