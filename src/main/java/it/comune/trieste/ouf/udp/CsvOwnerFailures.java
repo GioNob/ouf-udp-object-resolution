@@ -5,7 +5,8 @@ import org.springframework.http.*;
 import org.springframework.web.bind.annotation.*;
 
 /** Let the submitting durable job own its retry budget. No nested retries or credential details. */
-@RestControllerAdvice(assignableTypes={RuntimeLakeApi.class,LotApi.class,LotGroupApi.class,LotCompatibility.class,LotControl.class})
+@RestControllerAdvice(assignableTypes={RuntimeLakeApi.class,LotApi.class,LotGroupApi.class,LotCompatibility.class,LotControl.class,
+    LakeOriginalCustodyApi.class})
 final class CsvOwnerFailures {
   // Spring searches local handlers (including nested causes) before advice.
   // Resolve the database exception before a nested validation or authorization error.

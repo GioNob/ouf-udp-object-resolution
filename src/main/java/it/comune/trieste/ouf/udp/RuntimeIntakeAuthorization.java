@@ -210,6 +210,20 @@ public class RuntimeIntakeAuthorization {
         && !now.isBefore(rule.validFrom()) && now.isBefore(rule.validUntil()) && constraints.equals(rule.constraints()));
   }
 
+  /**
+   * A read allowed by an ordinary permission. It also serves practices that ended long ago,
+   * so it does not depend on the closed CSV rule, which can be renewed or withdrawn meanwhile.
+   */
+  String requireGranted(HttpServletRequest request,String capability,String source){
+    admit(request,capability);
+    try{
+      var owner=OwnerAuthorization.bind(request);
+      owner.require(capability,new ResourceContext("source",source,tenant,null,Map.of("module","UDP","sourceRef",source)));
+      if(ownerBound(request))currentIdentity(request,owner);
+      return tenant;
+    }catch(SecurityException failure){throw authorizationFailure(request,failure);}
+  }
+
   public String require(HttpServletRequest request,String capability,String source,String run){
     try{
       var owner=OwnerAuthorization.bind(request);
