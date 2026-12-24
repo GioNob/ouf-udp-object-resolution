@@ -252,7 +252,9 @@ class CsvOwnerEffectTest {
   void transientPutPausesAndReconcilesOriginalLocator(boolean expires){
     var failure=PublicationAccessFailure.status(503,"7200",Instant.now());
     when(clock.millis()).thenReturn(proof.until()-1000);
-    assertThat(client.run("tenant","source",run,RAW)).isSameAs(proof);
+    // Others already use a newer answer: this one is good until its own end.
+    assertThat(client.run("tenant","source",run,RAW)).isNotSameAs(proof);
+    client.checkCurrent(proof);
     when(storage.prepareRaw(eq("saved"),any(),any(),any())).thenReturn(()->{
       if(expires)when(clock.millis()).thenReturn(proof.until()+1000);
       return CompletableFuture.failedFuture(failure);
