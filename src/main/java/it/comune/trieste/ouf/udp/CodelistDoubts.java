@@ -245,7 +245,7 @@ final class CodelistDoubts {
     }
     out.put("rows",card.rows()).put("reason",(String)row.get("reason"));
     var offered=proof.get("alternatives");
-    out.set("options",options(offer.index(),offered));
+    out.set("options",offer.reader().entries(index->options(index,offered)));
     return out.put("complete",offered.size()<ENTRIES);
   }
 
@@ -271,14 +271,14 @@ final class CodelistDoubts {
         .orElseThrow(()->problem(HttpStatus.SERVICE_UNAVAILABLE,"UDP_DOUBT_RULE_UNAVAILABLE"));
   }
 
-  private record Offer(CodelistV2Index index,Set<String> compared){}
+  private record Offer(CodelistValueVerifier reader,Set<String> compared){}
   private Offer offer(Map<String,Object> target){
     var bundle=LotContract.read((String)target.get("bundle"));
     var leaf=LotContract.read((String)target.get("leaf"));
     var compared=new HashSet<String>();
     for(var route:leaf.at("/codelist/rule/routes"))compared.add(str(route,"field"));
     return new Offer(contract.codes.load(bundle,leaf,
-        index(bundle.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"))).entries(),compared);
+        index(bundle.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"))),compared);
   }
 
   static ArrayNode options(CodelistV2Index index,JsonNode offered){

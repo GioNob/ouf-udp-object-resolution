@@ -80,15 +80,16 @@ final class CodelistValueVerifier {
     }else for(var concept:concepts.values())for(var code:concept.get("notations"))add(code.asText(),concept);
   }
 
-  CodelistV2Index entries(){
+  /** The entries of the vocabulary, lent for one call. */
+  <R> R entries(java.util.function.Function<CodelistV2Index,R> call){
     check(v2!=null);
-    return v2.index;
+    return v2.index(call);
   }
 
   JsonNode concept(String iri){return concepts.get(iri);}
 
   Map<String,String> preferred(String iri){
-    if(v2!=null)return v2.index.preferred(iri);
+    if(v2!=null)return v2.index(index->index.preferred(iri));
     var concept=concepts.get(iri);
     if(concept==null)return null;
     return preferred(concept,match.path("language").asText(""));
