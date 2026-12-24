@@ -289,11 +289,27 @@ class LotBulkPromotionTest extends LotPostgresContext {
     db.sql("analyze").update();
     tx.executeWithoutResult(status->{
       long opened=opened();
-      assertThat(db.sql("select count(length(body::text)) from ouf_udp.codelist_visible_object").query(Integer.class).single()).isEqualTo(600);
+      int shown=db.sql("select count(length(body::text)) from ouf_udp.codelist_visible_object").query(Integer.class).single();
+      assertThat(shown).as(()->hidden()).isEqualTo(600);
       db.sql("select count(*) from ouf_udp.codelist_visible_edge").query().singleRow();
       db.sql("select count(*) from ouf_udp.lot_known_key").query().singleRow();
       assertThat(opened()-opened).as("less than one for each object").isBetween(0L,599L);
     });
+  }
+
+  /** Which condition hides a published lot. */
+  private String hidden(){
+    return db.sql("""
+        select jsonb_build_object('now',clock_timestamp(),
+          'current',(select count(*) from ouf_udp.lot_current),'authorized',(select count(*) from ouf_udp.lot_authorized),
+          'candidates',(select jsonb_agg(jsonb_build_array(state,reason)) from ouf_udp.lot_candidate),
+          'partitions',(select jsonb_agg(jsonb_build_array(visible_hash,denied)) from ouf_udp.lot_partition),
+          'profiles',(select jsonb_agg(jsonb_build_array(tenant_id,source_id,enabled,revoked)) from ouf_udp.lot_profile),
+          'blocks',(select jsonb_agg(to_jsonb(b)) from ouf_udp.api_source_block b),
+          'retired',(select jsonb_agg(to_jsonb(r)) from ouf_udp.api_property_retirement r),
+          'faults',(select jsonb_agg(to_jsonb(f)) from ouf_udp.lot_authority_fault f),
+          'grants',(select jsonb_agg(jsonb_build_array(producer,seq,version,denied,effective_at,fresh_until)) from ouf_udp.lot_authority_event))::text
+        """).query(String.class).single();
   }
 
   // Of this connection only, including what it has not reported yet: compare two readings in one transaction.
