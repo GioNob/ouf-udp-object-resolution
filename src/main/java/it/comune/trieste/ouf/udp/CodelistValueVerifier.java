@@ -24,6 +24,7 @@ final class CodelistValueVerifier {
   }
   private static final FrozenContractValidator VALIDATOR=new FrozenContractValidator(JSON);
   private static final Map<String,JsonNode> SCHEMAS=new java.util.concurrent.ConcurrentHashMap<>();
+  private static final Map<String,SchemaRules> RULES=new java.util.concurrent.ConcurrentHashMap<>();
 
   static JsonNode schema(String name){
     return SCHEMAS.computeIfAbsent(name,key->{
@@ -33,7 +34,8 @@ final class CodelistValueVerifier {
     });
   }
   static void validate(String kind,JsonNode value){
-    VALIDATOR.validateDocument(schema("codelist."+kind+".v1"),value);
+    var known=RULES.get(kind);
+    (known!=null?known:RULES.computeIfAbsent(kind,k->VALIDATOR.document(schema("codelist."+k+".v1")))).validate(value);
   }
   static boolean controlled(JsonNode leaf){return leaf.path("codelist").has("rule");}
   static boolean present(JsonNode mapping){

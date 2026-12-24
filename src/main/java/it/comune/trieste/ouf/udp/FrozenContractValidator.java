@@ -21,11 +21,13 @@ public final class FrozenContractValidator {
   /** Resolves only the pinned document's own pointers. */
   SchemaRules document(JsonNode doc){return new SchemaRules(doc,doc,false,HERE,this::schema);}
 
-  void validateFragment(JsonNode doc,String name,JsonNode value){
+  /** One definition of a document, for whoever keeps the document. */
+  SchemaRules fragment(JsonNode doc,String name){
     var schema=doc.path("$defs").get(name);
     if(schema==null)throw new ContractViolation("UDP_CONTRACT_INVALID",List.of("$"));
-    new SchemaRules(schema,doc,true,HERE,this::schema).validate(value);
+    return new SchemaRules(schema,doc,true,HERE,this::schema);
   }
+  void validateFragment(JsonNode doc,String name,JsonNode value){fragment(doc,name).validate(value);}
   void validateDocument(JsonNode doc,JsonNode value){document(doc).validate(value);}
   void validateLocal(JsonNode expandedSchema,JsonNode value){local(expandedSchema).validate(value);}
   public void validate(String resource,Object value){

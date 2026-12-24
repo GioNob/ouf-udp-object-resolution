@@ -18,8 +18,10 @@ final class CodelistV2 {
   static final String UNSUPPORTED="CODELIST_VERSION_UNSUPPORTED";
   private static final FrozenContractValidator VALIDATOR=new FrozenContractValidator(JSON);
   static final JsonNode SCHEMA=loadSchema(V2);
+  private static final Rules RULES=new Rules(SCHEMA);
   static final class Third {
     static final JsonNode SCHEMA=loadSchema(V3);
+    private static final Rules RULES=new Rules(SCHEMA);
   }
   static boolean third(JsonNode doc){
     return doc.path("contract").asText().endsWith(".v3") || V3.equals(doc.at("/extensions/0").textValue());
@@ -50,8 +52,16 @@ final class CodelistV2 {
     if(!valid && UNSUPPORTED.equals(reason))throw new Unsupported();
     if(!valid)throw new IllegalArgumentException(reason);
   }
+  /** The rules of each kind, read once: every element of a lot carries values to check. */
+  private record Rules(JsonNode schema,Map<String,SchemaRules> kinds){
+    Rules(JsonNode schema){this(schema,new java.util.concurrent.ConcurrentHashMap<>());}
+    SchemaRules of(String kind){
+      var known=kinds.get(kind);
+      return known!=null?known:kinds.computeIfAbsent(kind,k->VALIDATOR.fragment(schema,k));
+    }
+  }
   static void schema(String kind,JsonNode value){
-    try{VALIDATOR.validateFragment(third(value)?Third.SCHEMA:SCHEMA,kind,value);}
+    try{(third(value)?Third.RULES:RULES).of(kind).validate(value);}
     catch(FrozenContractValidator.ContractViolation bad){throw new IllegalArgumentException("SCHEMA");}
   }
   static void negotiate(JsonNode message,String stage,String pinned,boolean supportsV2){
