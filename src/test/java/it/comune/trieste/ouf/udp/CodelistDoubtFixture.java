@@ -130,7 +130,7 @@ final class CodelistDoubtFixture {
     db.sql("insert into ouf_udp.lot_build(visible_hash,candidate_id,fence,inputs,shared) values(:h,:h,1,'inputs','{}')").param("h",h).update();
     var index=new LotIndex(id->id);
     for(var item:items)index.occurrence(CodelistPendingRepository.content(bundle,item.record()),item.position().ordinal());
-    index.settle(java.util.Map.of());
+    index.settle(key->null);
     for(var item:items.reversed())pending.write(bundle,partition,h,List.of(item),c->api?hash(c.urban().toString()):
         CodelistPendingRepository.numbered(CodelistPendingRepository.content(bundle,c.record()),index.number(c.position().ordinal())));
     db.sql("update ouf_udp.lot_build set state='COMPLETE' where visible_hash=:h").param("h",h).update();

@@ -8,6 +8,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import java.util.function.*;
+import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -27,8 +29,10 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 final class LotBuild {
   // Part of the inputs: another form of the rows never mixes with the rows of an earlier version.
-  private static final String VERSION="ouf.lot-build.v1";
-  private static final int EDGES=5_000,POLL_SECONDS=15;
+  private static final String VERSION="ouf.lot-build.v2";
+  // A part of long texts has fewer elements.
+  private static final long PART_BYTES=4<<20;
+  private static final int EDGES=5_000,KEYS=10_000,POLL_SECONDS=15;
 
   /** The attempt has lost its lot: another worker, a revocation or an expired reservation. Nothing to record. */
   static final class Lost extends RuntimeException {
@@ -36,12 +40,72 @@ final class LotBuild {
   }
   /** @param withdrawals what the source had withdrawn when retired was computed: a cheap comparison for the publication */
   record Built(String visible,String inputs,long fence,String withdrawals,boolean retired){}
-  record Known(Map<String,UUID> base,Map<String,List<LotGraph.External>> external){}
-  private record Part(String[] handoffs){
+  /** @param from the place of its first element among those of the lot @param bytes what its texts take */
+  private record Part(long from,Handoffs handoffs,long bytes){
     // The order of the elements is fixed: the ends and the number tell which they are.
-    UUID id(){return uuid(handoffs[0],handoffs[handoffs.length-1],Integer.toString(handoffs.length));}
+    UUID id(){return uuid(handoffs.get(0),handoffs.get(handoffs.size()-1),Integer.toString(handoffs.size()));}
+  }
+  /** Identifiers of deliveries: 16 bytes each when they are UUID, as those of every producer today. */
+  private static final class Handoffs {
+    private final long[] ids;
+    private final String[] texts;
+    Handoffs(List<String> handoffs){
+      var ids=new long[2*handoffs.size()];
+      for(int i=0;i<handoffs.size() && ids!=null;i++){
+        String text=handoffs.get(i);
+        UUID id=null;
+        if(text.length()==36)try{id=UUID.fromString(text);}catch(IllegalArgumentException other){id=null;}
+        if(id==null || !id.toString().equals(text))ids=null;
+        else{
+          ids[2*i]=id.getMostSignificantBits();
+          ids[2*i+1]=id.getLeastSignificantBits();
+        }
+      }
+      this.ids=ids;
+      texts=ids==null?handoffs.toArray(String[]::new):null;
+    }
+    int size(){return ids==null?texts.length:ids.length/2;}
+    String get(int i){return ids==null?texts[i]:new UUID(ids[2*i],ids[2*i+1]).toString();}
+    String[] all(){
+      var all=new String[size()];
+      Arrays.setAll(all,this::get);
+      return all;
+    }
   }
   private record Edge(UUID from,String iri,UUID to){}
+  /** Links between parts, 36 bytes each until the objects of all the parts are there. */
+  private static final class Crossing {
+    private record Batch(long[] ends,int[] relations){}
+    private final List<Batch> batches=new ArrayList<>();
+    private final List<String> relations=new ArrayList<>();
+    private int last=EDGES;
+    synchronized void add(Edge edge){
+      if(last==EDGES){
+        batches.add(new Batch(new long[4*EDGES],new int[EDGES]));
+        last=0;
+      }
+      int relation=relations.indexOf(edge.iri());
+      if(relation<0){
+        relation=relations.size();
+        relations.add(edge.iri());
+      }
+      var open=batches.getLast();
+      open.relations()[last]=relation;
+      open.ends()[4*last]=edge.from().getMostSignificantBits();
+      open.ends()[4*last+1]=edge.from().getLeastSignificantBits();
+      open.ends()[4*last+2]=edge.to().getMostSignificantBits();
+      open.ends()[4*last+3]=edge.to().getLeastSignificantBits();
+      last++;
+    }
+    int batches(){return batches.size();}
+    List<Edge> batch(int n){
+      var batch=batches.get(n);
+      var edges=new ArrayList<Edge>(EDGES);
+      for(int i=0;i<(n==batches.size()-1?last:EDGES);i++)edges.add(new Edge(new UUID(batch.ends()[4*i],batch.ends()[4*i+1]),
+          relations.get(batch.relations()[i]),new UUID(batch.ends()[4*i+2],batch.ends()[4*i+3])));
+      return edges;
+    }
+  }
   private record Element(LotGraph.Contribution contribution,String root){}
 
   private final JdbcClient db;
@@ -51,11 +115,9 @@ final class LotBuild {
   private final LotIntake.Scope key;
   private final long fence;
   private final int workers,size;
-  private final java.util.function.Function<JsonNode,LakeCatalogRepository.LakeObject> originals;
-  private final JsonNode attested;
+  private final Function<JsonNode,LakeCatalogRepository.LakeObject> originals;
+  private final RowHashes attested;
   private final Runnable alive;
-  // Every handoff of the lot in order: the place of its result.
-  private String[] ordered;
   private final String visible;
   private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(LotBuild.class);
 
@@ -66,7 +128,7 @@ final class LotBuild {
    * @param alive     called now and then by the calling thread, throws when the attempt must stop
    */
   LotBuild(JdbcClient db,TransactionTemplate tx,CodelistPendingRepository pending,LotElements elements,LotIntake.Scope key,long fence,
-           int workers,int size,java.util.function.Function<JsonNode,LakeCatalogRepository.LakeObject> originals,JsonNode attested,Runnable alive){
+           int workers,int size,Function<JsonNode,LakeCatalogRepository.LakeObject> originals,RowHashes attested,Runnable alive){
     this.db=db;
     this.tx=tx;
     this.pending=pending;
@@ -108,9 +170,10 @@ final class LotBuild {
     boolean controlled=CodelistValueVerifier.present(bundle);
     check(!controlled || pending!=null);
     var parts=parts();
+    var room=new Room();
     var index=new LotIndex(urban->uuid("revision",visible,urban.toString()));
     boolean numbered=controlled && elements.csv;
-    if(LotGraph.crossing(bundle) || numbered)each(parts,part->{
+    if(LotGraph.crossing(bundle) || numbered)each(parts,part->room.with(part,()->{
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
       var rows=new HashSet<Long>();
       for(var e:read(part)){
@@ -119,29 +182,43 @@ final class LotBuild {
         if(numbered && c.payload().has("codeResolutions") && rows.add(c.position().ordinal()))
           index.occurrence(CodelistPendingRepository.content(bundle,c.record()),c.position().ordinal());
       }
+    }));
+    var before=new Digests(2);
+    var identities=new Total();
+    var links=new Total();
+    known(db,key,event.at("/lot/baseVisibleHash").textValue(),index,(digest,urban)->{
+      before.update(Digests.Digest.of(digest),(table,at)->{
+        table[at]=urban.getMostSignificantBits();
+        table[at+1]=urban.getLeastSignificantBits();
+      });
+      identities.add(digest,urban.toString());
+    },(digest,found)->{
+      index.available(digest,found);
+      links.add(digest,found.urban().toString(),found.visible());
     });
-    var known=known(db,key,event.at("/lot/baseVisibleHash").textValue(),index.scoped(),index.wanted);
-    index.settle(known.base());
-    index.available.putAll(known.external());
+    index.settle(digest->{
+      var urban=new UUID[1];
+      before.read(digest,(table,at)->urban[0]=new UUID(table[at],table[at+1]));
+      return urban[0];
+    });
     var shared=elements.shared();
-    var links=new TreeMap<String,Object>();
-    known.external().forEach((digest,found)->links.put(digest,
-        found.stream().map(x->List.of(x.urban().toString(),x.visible())).sorted(Comparator.comparing(Object::toString)).toList()));
-    String inputs=hash(List.of(VERSION,key.ref(),hash(elements.publication),shared,new TreeMap<>(known.base()),links));
+    String inputs=hash(List.of(VERSION,key.ref(),hash(elements.publication),shared,identities.toString(),links.toString()));
     if(begin(inputs,shared))return built(inputs);
     var written=new HashSet<>(db.sql("select part from ouf_udp.lot_build_part where visible_hash=:h").param("h",visible)
         .query(UUID.class).list());
     LOG.info("UDP_LOT_BUILD_PARTS lot={} attempt={} parts={} already={}",key.id(),fence,parts.size(),written.size());
 
     var whole=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
-    var crossing=new ConcurrentLinkedQueue<Edge>();
+    var crossing=new Crossing();
     Set<String> epochs=ConcurrentHashMap.newKeySet();
-    each(parts,part->{
+    each(parts,part->room.with(part,()->{
       var read=read(part);
       var items=new ArrayList<LotGraph.Contribution>(read.size());
       var roots=new HashMap<String,String>();
+      var places=new HashMap<String,Integer>();
       for(var e:read){
         var c=e.contribution();
+        places.put(c.handoff(),items.size());
         items.add(new LotGraph.Contribution(index.urban(c.binding(),c.urban()),c.payload(),c.record()));
         roots.put(c.handoff(),e.root());
       }
@@ -151,7 +228,7 @@ final class LotBuild {
       var observed=items.stream().filter(c->c.payload().has("apiObservation")).toList();
       observed.forEach(c->epochs.add(String.valueOf(ApiObservation.parse(LotIntake.map(c.payload())).epoch())));
       var found=links(graph);
-      crossing.addAll(found.outside());
+      found.outside().forEach(crossing::add);
       // A part already written still counts in what the whole must prove.
       if(!written.contains(part.id()))tx.executeWithoutResult(status->{
         guard();
@@ -159,19 +236,19 @@ final class LotBuild {
         if(controlled)pending.write(bundle,key.partition(),visible,items,c->elements.csv
             ?CodelistPendingRepository.numbered(CodelistPendingRepository.content(bundle,c.record()),index.number(c.position().ordinal()))
             :roots.get(c.handoff()));
-        LotResults.stage(db,key,visible,observed,handoff->Arrays.binarySearch(ordered,handoff));
+        LotResults.stage(db,key,visible,observed,handoff->Math.toIntExact(part.from()+places.get(handoff)));
         db.sql("insert into ouf_udp.lot_build_part(visible_hash,part) values(:h,:part)").param("h",visible).param("part",part.id()).update();
       });
       whole.absorb(graph);
-    });
+    }));
     // Both ends of a link must be there first.
-    each(batches(crossing),batch->tx.executeWithoutResult(status->{
+    each(java.util.stream.IntStream.range(0,crossing.batches()).boxed().toList(),n->tx.executeWithoutResult(status->{
       guard();
-      edges(batch,Map.of());
+      edges(crossing.batch(n),Map.of());
     }));
     tx.executeWithoutResult(status->{
       guard();
-      stableKeys(index.stableKeys);
+      stableKeys(index);
     });
     var proofs=whole.conclude(event.get("handoffCount").longValue(),elements.readers,List.of(event.get("outcomeHash"),inputs));
     complete(index,whole.counts(),proofs,epochs);
@@ -198,25 +275,54 @@ final class LotBuild {
 
   // All the elements of a row stay together. A link that waits for a value of another row needs the whole lot at once.
   private List<Part> parts(){
-    record Place(long ordinal,String handoff){}
-    var places=db.sql("select row_ordinal,handoff_id from ouf_udp.lot_delivery where candidate_id=:id order by 1,2")
-        .param("id",key.id()).query((rs,i)->new Place(rs.getLong(1),rs.getString(2))).list();
-    check(places.size()==elements.event.get("handoffCount").longValue());
-    ordered=places.stream().map(Place::handoff).sorted().toArray(String[]::new);
     boolean whole=LotGraph.indivisible(elements.bundle);
     var parts=new ArrayList<Part>();
-    var open=new ArrayList<String>();
-    long last=-1;
-    for(var place:places){
-      if(!whole && open.size()>=size && place.ordinal()!=last){
-        parts.add(new Part(open.toArray(String[]::new)));
-        open.clear();
+    var sizes=new Sizes();
+    var open=new Object(){
+      List<String> handoffs=new ArrayList<>();
+      long from,row=-1;
+      double bytes;
+      void close(){
+        if(!handoffs.isEmpty())parts.add(new Part(from,new Handoffs(handoffs),(long)bytes));
+        from+=handoffs.size();
+        handoffs=new ArrayList<>();
+        bytes=0;
       }
-      open.add(place.handoff());
-      last=place.ordinal();
-    }
-    if(!open.isEmpty())parts.add(new Part(open.toArray(String[]::new)));
+    };
+    stream(db,tx,"select row_ordinal,handoff_id from ouf_udp.lot_delivery where candidate_id=:id order by 1,2",
+        Map.of("id",key.id()),rs->{
+          long row=rs.getLong(1);
+          if(row!=open.row){
+            double bytes=sizes.row(row);
+            if(!whole && (open.handoffs.size()>=size || open.bytes+bytes>PART_BYTES))open.close();
+            open.bytes+=bytes;
+          }
+          open.row=row;
+          open.handoffs.add(rs.getString(2));
+        });
+    open.close();
+    check(open.from==elements.event.get("handoffCount").longValue());
     return parts;
+  }
+
+  /** What the texts of a row take, in the average of the groups that brought it. The rows are asked in order. */
+  private final class Sizes {
+    private record Group(long first,long last,double row){}
+    private final Deque<Group> next;
+    private final List<Group> now=new ArrayList<>();
+    Sizes(){
+      // The sender writes once in each group what the stored elements repeat.
+      next=new ArrayDeque<>(db.sql("""
+          select g.first_row,g.last_row,(g.bytes+g.elements::bigint*length(c.common::text))::float8/(g.last_row-g.first_row+1)
+          from ouf_udp.lot_group g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+          where g.candidate_id=:id and g.state='RECEIVED' order by g.first_row
+          """).param("id",key.id()).query((rs,i)->new Group(rs.getLong(1),rs.getLong(2),rs.getDouble(3))).list());
+    }
+    double row(long ordinal){
+      while(!next.isEmpty() && next.peek().first()<=ordinal)now.add(next.remove());
+      now.removeIf(group->group.last()<ordinal);
+      return now.stream().mapToDouble(Group::row).sum();
+    }
   }
 
   private List<Element> read(Part part){
@@ -224,8 +330,8 @@ final class LotBuild {
         select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id,r.record,r.record_hash
         from ouf_udp.lot_delivery d join ouf_udp.lot_row r on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
         where d.candidate_id=:id and d.handoff_id=any(:h) order by d.handoff_id
-        """).param("id",key.id()).param("h",part.handoffs()).query().listOfRows();
-    check(rows.size()==part.handoffs().length);
+        """).param("id",key.id()).param("h",part.handoffs().all()).query().listOfRows();
+    check(rows.size()==part.handoffs().size());
     var records=new HashMap<String,JsonNode>();
     var found=new ArrayList<Element>(rows.size());
     for(var row:rows){
@@ -242,26 +348,44 @@ final class LotBuild {
     return found;
   }
 
-  /** The stable identities already published for some keys: by the previous generation, and by the other partitions. */
-  static Known known(JdbcClient db,LotIntake.Scope key,String baseHash,Set<String> scoped,Set<String> wanted){
-    var base=new HashMap<String,UUID>();
-    if(baseHash!=null && !scoped.isEmpty())db.sql("""
-        select k.key_digest,k.urban_object_id from ouf_udp.lot_known_key k
-        where k.visible_hash=:h and k.key_digest=any(:keys) and exists(select from ouf_udp.lot_current g
-          join ouf_udp.lot_candidate c on c.id=g.candidate_id
-          where g.visible_hash=:h and g.partition_id=:p and c.bundle_ref=:ref)
-        """).param("h",baseHash).param("keys",scoped.toArray(String[]::new)).param("p",key.partition()).param("ref",key.ref())
-        .query(rs->{base.put(rs.getString(1),rs.getObject(2,UUID.class));});
-    var external=new HashMap<String,List<LotGraph.External>>();
-    if(!wanted.isEmpty())db.sql("""
-        select k.key_digest,k.urban_object_id,k.visible_hash from ouf_udp.lot_current g
-        join ouf_udp.lot_candidate c on c.id=g.candidate_id
-        join ouf_udp.lot_known_key k on k.visible_hash=g.visible_hash
-        where c.bundle_ref=:ref and g.partition_id<>:p and k.key_digest=any(:keys)
-        """).param("ref",key.ref()).param("p",key.partition()).param("keys",wanted.toArray(String[]::new))
-        .query(rs->{external.computeIfAbsent(rs.getString(1),k->new ArrayList<>())
-            .add(new LotGraph.External(rs.getObject(2,UUID.class),rs.getString(3)));});
-    return new Known(base,external);
+  /**
+   * The stable identities already published for the keys of the lot, some keys at a time.
+   * @param base     those of the previous generation
+   * @param external those of the other partitions
+   */
+  static void known(JdbcClient db,LotIntake.Scope key,String baseHash,LotIndex index,BiConsumer<String,UUID> base,
+                    BiConsumer<String,LotGraph.External> external){
+    var current=db.sql("""
+        select g.visible_hash,g.partition_id=:p as own from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        where c.bundle_ref=:ref and (g.partition_id<>:p or g.visible_hash=:h)
+        """).param("p",key.partition()).param("ref",key.ref()).param("h",baseHash,java.sql.Types.VARCHAR).query().listOfRows();
+    String find="select key_digest,urban_object_id,visible_hash from ouf_udp.lot_known_key where visible_hash=any(:h) and key_digest=any(:keys)";
+    for(boolean own:new boolean[]{true,false}){
+      var generations=current.stream().filter(g->own==(Boolean)g.get("own")).map(g->(String)g.get("visible_hash")).toArray(String[]::new);
+      if(generations.length==0)continue;
+      Consumer<List<String>> look=keys->db.sql(find).param("h",generations).param("keys",keys.toArray(String[]::new)).query(rs->{
+        var urban=rs.getObject(2,UUID.class);
+        if(own)base.accept(rs.getString(1),urban);
+        else external.accept(rs.getString(1),new LotGraph.External(urban,rs.getString(3)));
+      });
+      if(own)index.scoped(KEYS,look);
+      else index.wanted(KEYS,look);
+    }
+  }
+  /** The same for the same entries in any order. */
+  private static final class Total {
+    private final long[] sum=new long[4];
+    private long entries;
+    void add(String... entry){
+      String hash=hash(List.of(entry));
+      for(int i=0;i<4;i++)sum[i]+=Long.parseUnsignedLong(hash,hash.length()-64+16*i,hash.length()-48+16*i,16);
+      entries++;
+    }
+    @Override public String toString(){return entries+" "+Arrays.toString(sum);}
+  }
+  /** Row by row: the driver would otherwise keep the whole answer in memory. */
+  static void stream(JdbcClient db,TransactionTemplate tx,String sql,Map<String,Object> parameters,RowCallbackHandler use){
+    tx.executeWithoutResult(status->db.sql(sql).withFetchSize(1_000).params(parameters).query(use));
   }
 
   // --- Writing ---
@@ -398,22 +522,29 @@ final class LotBuild {
         .param("b",edges.stream().map(e->e.to().toString()).toArray(String[]::new));
   }
 
-  private static List<List<Edge>> batches(Collection<Edge> edges){
-    var all=List.copyOf(edges);
-    var batches=new ArrayList<List<Edge>>();
-    for(int i=0;i<all.size();i+=EDGES)batches.add(all.subList(i,Math.min(all.size(),i+EDGES)));
-    return batches;
+  private void stableKeys(LotIndex index){
+    var keys=new ArrayList<String>();
+    var bindings=new ArrayList<String>();
+    var objects=new ArrayList<String>();
+    Runnable write=()->{
+      if(!keys.isEmpty())stableKeys(keys,bindings,objects);
+      for(var column:List.of(keys,bindings,objects))column.clear();
+    };
+    index.stable((key,binding,urban)->{
+      keys.add(key);
+      bindings.add(binding);
+      objects.add(urban.toString());
+      if(keys.size()==KEYS)write.run();
+    });
+    write.run();
   }
-
-  private void stableKeys(Map<String,LotIndex.Stable> keys){
-    if(keys.isEmpty())return;
+  private void stableKeys(List<String> keys,List<String> bindings,List<String> objects){
     db.sql("""
         insert into ouf_udp.lot_stable_key(visible_hash,key_digest,binding,urban_object_id)
         select :h,x.k,x.b,cast(x.u as uuid) from unnest(cast(:k as text[]),cast(:b as text[]),cast(:u as text[])) as x(k,b,u)
         on conflict do nothing
-        """).param("h",visible).param("k",keys.keySet().toArray(String[]::new))
-        .param("b",keys.values().stream().map(LotIndex.Stable::binding).toArray(String[]::new))
-        .param("u",keys.values().stream().map(s->s.urban().toString()).toArray(String[]::new)).update();
+        """).param("h",visible).param("k",keys.toArray(String[]::new)).param("b",bindings.toArray(String[]::new))
+        .param("u",objects.toArray(String[]::new)).update();
   }
 
   // What was written, counted, against what was proven.
@@ -428,7 +559,7 @@ final class LotBuild {
             (select count(*) from ouf_udp.lot_stable_key where visible_hash=:h) as keys
           """).param("h",visible).query().singleRow();
       check((Long)written.get("objects")==index.objects() && (Long)written.get("edges")==index.edges()
-          && (Long)written.get("keys")==index.stableKeys.size());
+          && (Long)written.get("keys")==index.stable());
       // The objects of a generation never change: the publication only looks whether the generation is still current.
       if(!db.sql("""
           select not exists(select from ouf_udp.lot_dependency d where d.visible_hash=:h and not exists(
@@ -443,15 +574,30 @@ final class LotBuild {
           update ouf_udp.lot_build set state='COMPLETE',objects=:objects,edges=:edges,results=:results,aggregates=cast(:counts as jsonb),
             proofs=cast(:proofs as jsonb),epochs=cast(:epochs as jsonb) where visible_hash=:h
           """).param("objects",index.objects()).param("edges",index.edges())
-          .param("results",epochs.isEmpty()?0:ordered.length).param("counts",JSON.valueToTree(counts).toString())
+          .param("results",epochs.isEmpty()?0:elements.event.get("handoffCount").longValue()).param("counts",JSON.valueToTree(counts).toString())
           .param("proofs",JSON.valueToTree(proofs).toString()).param("epochs",observed.toString()).param("h",visible).update();
     });
   }
 
   // --- Several at a time ---
 
+  /** How many parts are in memory together depends on what they take, and not only on how many threads there are. */
+  private static final class Room {
+    // A text becomes nodes, objects and columns to write. Measured: 12 to 16 times its bytes, for some seconds.
+    private static final int TIMES=16;
+    private static final int KILOBYTES=(int)Math.min(Integer.MAX_VALUE,Runtime.getRuntime().maxMemory()/8>>10);
+    private final Semaphore free=new Semaphore(KILOBYTES,true);
+    /** A part that would not fit even alone works alone. */
+    void with(Part part,Runnable work){
+      int needed=(int)Math.min(KILOBYTES,(part.bytes()*TIMES>>10)+1);
+      free.acquireUninterruptibly(needed);
+      try{work.run();}
+      finally{free.release(needed);}
+    }
+  }
+
   /** The first failure stops the others at their next part, and is thrown only when no thread is working any more. */
-  private <T> void each(List<T> parts,java.util.function.Consumer<T> work){
+  private <T> void each(List<T> parts,Consumer<T> work){
     var next=new AtomicInteger();
     var failure=new AtomicReference<Throwable>();
     try(var pool=Executors.newFixedThreadPool(Math.max(1,Math.min(workers,parts.size())),

@@ -25,6 +25,8 @@ final class CsvLotFixture {
   final String ref;
   final String type;
   final boolean columns;
+  // Many rows travel in groups: Ingestion then counts the values of a free column, and does not list them.
+  private final boolean counted;
   final String practice;
   final List<ObjectNode> deliveries=new ArrayList<>();
   final ObjectNode outcome=JSON.createObjectNode();
@@ -84,6 +86,7 @@ final class CsvLotFixture {
   private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples,Boolean links,
                         int linked) throws Exception {
     this.runtime=runtime;
+    counted=linked>1;
     practice=UUID.randomUUID().toString();
     columns=opened!=null;
     boolean exclusion=columns && samples==null;
@@ -149,7 +152,7 @@ final class CsvLotFixture {
       while(rows.size()<count){
         var code=String.format(Locale.ROOT,"M%02d",rows.size()+1);
         var row=((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla",code);
-        if(exclusion)row.put("titolo","Luce");
+        if(exclusion)row.put("titolo",linked>1?"Titolo "+rows.size():"Luce");
         else row.put("lista","A").put("voce","X");
       }
       ((ObjectNode)source.get("observed")).put("rowCount",count).put("fileHash",hash(rows));
@@ -232,6 +235,7 @@ final class CsvLotFixture {
   CsvLotFixture(LotRuntimeTest runtime,String partition,int vector,int revision) throws Exception {
     this.runtime=runtime;
     columns=true;
+    counted=false;
     var doc=CsvLocalKeyTest.vector(vector);
     var r=read(doc.get("revision"+revision).toString().replace(str(doc,"tenant"),TENANT).replace(str(doc,"sourceId"),SOURCE));
     candidate.removeAll();
@@ -403,7 +407,7 @@ final class CsvLotFixture {
       rows.forEach(row->counts.merge(hash(ValueWhitespace.trim(row.get(field).textValue())),1,Integer::sum));
       var metric=measures.addObject().put("field",field).put("observations",rows.size()).put("missing",0).put("distinct",counts.size());
       var buckets=metric.putArray("distribution");
-      counts.forEach((key,count)->buckets.addObject().put("bucketHash",key).put("count",count.intValue()));
+      if(!counted)counts.forEach((key,count)->buckets.addObject().put("bucketHash",key).put("count",count.intValue()));
       metric.putObject("coverage").put("matched",counts.size()).put("matchedRows",rows.size()).put("unmatched",0)
           .put("unmatchedRows",0).put("ambiguous",0).put("ambiguousRows",0);
     }

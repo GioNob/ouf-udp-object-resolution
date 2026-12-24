@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.udp;
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.udp.Digests.Digest;
 import java.util.*;
 
 /**
@@ -47,7 +48,7 @@ final class LotGraph {
   private final Map<List<String>,Long> warnings=new HashMap<>();
   private final Map<String,Set<String>> reviewLineages=new HashMap<>();
   private final Map<String,Set<String>> listValues=new HashMap<>(),listLineages=new HashMap<>();
-  private final Map<String,Set<String>> unmatchedValues=new HashMap<>();
+  private final Map<String,Digests> unmatchedValues=new HashMap<>();
   private final Map<String,Long> unmatchedRows=new HashMap<>();
   private final JsonNode csvColumns;
   /** Null when this graph holds the whole lot. */
@@ -65,9 +66,10 @@ final class LotGraph {
   private final Map<String,String> projectionTypes=new HashMap<>();
   private final Map<String,JsonNode> objects=new TreeMap<>();
   private final Map<String,Long> ambiguousRows=new HashMap<>();
-  private final Map<String,Set<String>> ambiguousCodes=new HashMap<>();
-  private final Set<String> pendingCodes=new HashSet<>();
-  private final Map<String,Map<String,String>> conceptsByTuple=new HashMap<>();
+  private final Map<String,Digests> ambiguousCodes=new HashMap<>();
+  private final Digests pendingCodes=new Digests(0);
+  // The original values of a field and the concept found for them, both as digests.
+  private final Map<String,Digests> conceptsByTuple=new HashMap<>();
   private long pendingOccurrences;
   private final Map<String,UUID> bindings=new TreeMap<>();
   private final Map<String,List<String>> types=new TreeMap<>();
@@ -76,21 +78,48 @@ final class LotGraph {
   private final Map<String,Long> counts=new TreeMap<>();
   private final Map<String,Long> unresolved=new HashMap<>();
   private final Map<String,Set<String>> residuals=new HashMap<>();
-  private final Map<String,Map<String,Long>> observations=new HashMap<>();
+  private final Map<String,Digests> observations=new HashMap<>();
   private final Map<String,Long> missingCells=new HashMap<>();
-  private final Map<String,Map<String,String>> classes=new HashMap<>();
+  // The place of each class in KINDS, from 1.
+  private static final List<String> KINDS=List.of("positive","negative","doubt","missing");
+  private final Map<String,Digests> classes=new HashMap<>();
   private final Map<String,Map<String,Long>> frequencies=new HashMap<>();
 
   private void observeClass(String field,String bucket,String kind){
-    var prior=classes.computeIfAbsent(field,k->new HashMap<>()).putIfAbsent(bucket,kind);
-    check(prior==null || prior.equals(kind));
+    int place=KINDS.indexOf(kind)+1;
+    check(place>0);
+    observeClass(field,Digest.of(bucket),place);
     frequencies.computeIfAbsent(field,k->new HashMap<>()).merge(kind,1L,Long::sum);
+  }
+
+  private void observeClass(String field,Digest bucket,long place){
+    classes.computeIfAbsent(field,k->new Digests(1)).update(bucket,(table,at)->{
+      check(table[at]==0 || table[at]==place);
+      table[at]=place;
+    });
+  }
+  private static void add(Map<String,Digests> to,String field,String bucket){
+    to.computeIfAbsent(field,k->new Digests(0)).add(Digest.of(bucket));
+  }
+  private void observe(String field,String bucket){
+    observations.computeIfAbsent(field,k->new Digests(1)).count(Digest.of(bucket),1);
+  }
+  private void concept(String field,Digest bucket,Digest concept){
+    var before=new Digest[]{concept};
+    conceptsByTuple.computeIfAbsent(field,k->new Digests(2)).update(bucket,(table,at)->{
+      if(table[at]!=0 || table[at+1]!=0)before[0]=new Digest(table[at],table[at+1]);
+      else{
+        table[at]=concept.high();
+        table[at+1]=concept.low();
+      }
+    });
+    if(!before[0].equals(concept))unmatchedValues.computeIfAbsent(field,k->new Digests(0)).add(bucket);
   }
 
   private void pending(String field,String iri,Object tuple){
     warning(field,"DOUBT");
     pendingOccurrences++;
-    pendingCodes.add(hash(List.of(field,iri,tuple)));
+    pendingCodes.add(Digest.of(hash(List.of(field,iri,tuple))));
   }
 
   // The outcome counts every cell of the row, also when its node has no content and is not sent.
@@ -115,12 +144,14 @@ final class LotGraph {
   private Map<String,CodelistValueVerifier> readers=Map.of();
 
   private void verifyClasses(String field,JsonNode metric){
-    var tuples=classes.getOrDefault(field,Map.of());
+    var distinct=new long[KINDS.size()+1];
+    var tuples=classes.get(field);
+    if(tuples!=null)tuples.each((bucket,table,at)->distinct[(int)table[at]]++);
     var rows=frequencies.getOrDefault(field,Map.of());
     var summary=metric.path("summary");
-    for(String kind:List.of("positive","negative","doubt","missing")){
+    for(String kind:KINDS){
       check(summary.path("rows").path(kind).asLong(-1)==rows.getOrDefault(kind,0L));
-      check(summary.path("distinct").path(kind).asLong(-1)==tuples.values().stream().filter(kind::equals).count());
+      check(summary.path("distinct").path(kind).asLong(-1)==distinct[KINDS.indexOf(kind)+1]);
     }
     LotContract.verifySummary(metric,warnings.getOrDefault(List.of(field,"DOUBT"),0L));
     long declared=0;
@@ -390,7 +421,7 @@ final class LotGraph {
     if(missing)return;
     if(!typeMatches)warning(field,"TYPE");
     if(value==null){
-      unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(hash(comparison));
+      add(unmatchedValues,field,hash(comparison));
       unmatchedRows.merge(field,1L,Long::sum);
     }
     if(leaf.has("nativeList")){
@@ -400,13 +431,19 @@ final class LotGraph {
     if(value==null){
       if("VALUE_MAP_V2".equals(str(leaf,"reader"))){
         warning(field,"UNRESOLVED_CODE");
-        reviewLineages.computeIfAbsent(field,k->new HashSet<>()).add(lineage);
+        reviewed(reviewLineages,field,lineage);
         residuals.computeIfAbsent(field,k->new TreeSet<>()).add(comparison.asText());
       }else if(typeMatches && !leaf.has("constructor"))warning(field,"FORMAT");
     }else if("VALUE_MAP_V2".equals(str(leaf,"reader"))){
       listValues.computeIfAbsent(field,k->new TreeSet<>()).add(comparison.asText());
-      listLineages.computeIfAbsent(field,k->new HashSet<>()).add(lineage);
+      reviewed(listLineages,field,lineage);
     }
+  }
+  // Only the elements that a review names are looked for later.
+  private void reviewed(Map<String,Set<String>> to,String field,String lineage){
+    var found=to.computeIfAbsent(field,k->new HashSet<>());
+    var review=csvReviews.get(field);
+    if(review!=null && lineage.equals(review.path("lineageId").textValue()))found.add(lineage);
   }
 
   private void verifyCsvQuality(){
@@ -490,7 +527,7 @@ final class LotGraph {
       boolean missing=v2?CodelistPendingService.missing(original):LotValues.missing(original);
       if(!csv && !v2 && !missing && !leaf.has("constructor") && !leaf.has("transformations")
           && Set.of("IDENTITY","VALUE_MAP_V2").contains(reader))
-        observations.computeIfAbsent(field,k->new HashMap<>()).merge(hash(original),1L,Long::sum);
+        observe(field,hash(original));
       if(value!=null)representedValues.merge(field,1L,Long::sum);
       if(!leaf.has("constructor") && missing)check(value==null);
       boolean typeMatches=!csv || missing || "string".equals(csvColumns.path(field).path("type").asText("string"));
@@ -515,12 +552,8 @@ final class LotGraph {
         Object key=v2?CodelistV2.originals(CodelistPendingService.originals(leaf,c.record(),indices,csv,proof)):original;
         String bucket=hash(key);
         if(v2){
-          observations.computeIfAbsent(field,k->new HashMap<>()).merge(bucket,1L,Long::sum);
-          if(value!=null){
-            var previous=conceptsByTuple.computeIfAbsent(field,k->new HashMap<>()).putIfAbsent(bucket,str(proof,"iri"));
-            if(previous!=null && !previous.equals(str(proof,"iri")))
-              unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
-          }
+          observe(field,bucket);
+          if(value!=null)concept(field,Digest.of(bucket),Digest.of(hash(str(proof,"iri"))));
         }
         if(third){
           String kind=str(proof,"class");
@@ -535,11 +568,11 @@ final class LotGraph {
             check(value==null);
             unresolved.merge(field,1L,Long::sum);
             pendingOccurrences++;
-            pendingCodes.add(hash(List.of(field,iri,key)));
-            unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
+            pendingCodes.add(Digest.of(hash(List.of(field,iri,key))));
+            add(unmatchedValues,field,bucket);
             if(Set.of("AMBIGUOUS_CODE","NORMALIZATION_COLLISION","AMBIGUOUS").contains(str(proof,"reason"))){
               ambiguousRows.merge(field,1L,Long::sum);
-              ambiguousCodes.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
+              add(ambiguousCodes,field,bucket);
             }
           }else check(proof.path("iri").equals(value));
         }
@@ -614,7 +647,8 @@ final class LotGraph {
         aliases.add(c.binding());
         return;
       }
-      check(lot.object(c.urban()));
+      check(!objects.containsKey(id));
+      lot.object();
       lot.content(c.urban(),classIri,labels,accepted);
     }
     var existing=objects.get(id);
@@ -681,10 +715,11 @@ final class LotGraph {
     UUID target=child==null?null:child.urban();
     if(k!=null){
       if(step.has("identityScope") && !step.has("recordGroup")){
-        var matches=(lot==null?available:lot.available).getOrDefault(digest(k),List.of());
-        if(!matches.isEmpty()){
-          if(matches.size()!=1 || (lot==null?keys.containsKey(k):lot.known(digest(k))))throw new Unresolved("MULTIPLE_MATCHES");
-          var match=matches.getFirst();
+        var matches=lot==null?available.getOrDefault(digest(k),List.of()):List.<External>of();
+        if(matches.size()>1)throw new Unresolved("MULTIPLE_MATCHES");
+        var match=lot!=null?lot.external(digest(k)):matches.isEmpty()?null:matches.getFirst();
+        if(match!=null){
+          if(lot==null?keys.containsKey(k):lot.known(digest(k)))throw new Unresolved("MULTIPLE_MATCHES");
           target=match.urban();
           dependencies.put(target.toString(),match.visible());
         }else target=resolve(k);
@@ -704,8 +739,7 @@ final class LotGraph {
       return;
     }
     if(lot!=null){
-      if(lot.edge(edge))edges.add(edge);
-      else check(lot.shared(parent.urban()) || lot.shared(target));
+      if(lot.edge(edge,lot.shared(parent.urban()) || lot.shared(target)))check(edges.add(edge));
       return;
     }
     expected.add(hash(edge));
@@ -746,10 +780,10 @@ final class LotGraph {
   }
 
   private void verifyDistribution(String field,JsonNode metric){
-    var distribution=observations.getOrDefault(field,Map.of());
+    var distribution=observations.getOrDefault(field,NOTHING);
     check(distribution.size()==metric.get("distribution").size());
     for(var bucket:metric.get("distribution"))
-      check(distribution.getOrDefault(str(bucket,"bucketHash"),0L)==bucket.get("count").longValue());
+      check(distribution.number(Digest.of(str(bucket,"bucketHash")))==bucket.get("count").longValue());
   }
 
   // Resolve inputs in the proven occurrence, including suppressed properties.
@@ -824,7 +858,7 @@ final class LotGraph {
     ordered.sort(Comparator.comparingInt(c->c.type().equals(root)?0:aliases.contains(c.binding())?2:1));
     for(var c:ordered){
       String lineage=str(c.payload(),"lineageId");
-      check(lot==null?seen.add(c.binding()) && lineages.add(lineage):lot.element(c.binding(),lineage));
+      check(seen.add(c.binding()) && lineages.add(lineage) && (lot==null || csv || lot.element(c.binding(),lineage)));
       var p=projections.get(c.type());
       var at=c.position();
       check(p!=null && at.node().equals(str(p,"node")) && at.step()==p.get("step").intValue()
@@ -837,7 +871,7 @@ final class LotGraph {
             var cell=CodelistValueVerifier.controlled(fields.get(field))
                 ?cell(c.record(),field,List.of()):raw(c.record(),field,List.of());
             if(!CodelistV2.leaf(fields.get(field)) && !LotValues.missing(cell))
-              observations.computeIfAbsent(field,k->new HashMap<>()).merge(hash(cell),1L,Long::sum);
+              observe(field,hash(cell));
           }
         }
       }
@@ -961,34 +995,34 @@ final class LotGraph {
       String f=str(metric,"field");
       var leaf=fields.get(f);
       if(CodelistValueVerifier.controlled(leaf)){
-        var tuples=observations.getOrDefault(f,Map.of());
+        var tuples=observations.getOrDefault(f,NOTHING);
         if(CodelistV2.v3Leaf(leaf)){
           verifyClasses(f,metric);
           continue;
         }
         if(CodelistV2.leaf(leaf)){
           check(metric.path("missing").asLong(-1)==missingCells.getOrDefault(f,0L));
-          check(metric.path("observations").asLong(-1)==tuples.values().stream().mapToLong(Long::longValue).sum()
-              && metric.at("/coverage/matched").asLong(-1)==tuples.size()-unmatchedValues.getOrDefault(f,Set.of()).size());
+          check(metric.path("observations").asLong(-1)==sum(tuples)
+              && metric.at("/coverage/matched").asLong(-1)==tuples.size()-unmatchedValues.getOrDefault(f,NOTHING).size());
         }
         if(metric.get("distribution").isEmpty() || CodelistV2.leaf(leaf))check(metric.path("distinct").asLong()==tuples.size());
         if(!metric.get("distribution").isEmpty())verifyDistribution(f,metric);
-        check(metric.at("/coverage/ambiguous").asLong(-1)==ambiguousCodes.getOrDefault(f,Set.of()).size()
+        check(metric.at("/coverage/ambiguous").asLong(-1)==ambiguousCodes.getOrDefault(f,NOTHING).size()
             && metric.at("/coverage/ambiguousRows").asLong(-1)==ambiguousRows.getOrDefault(f,0L)
-            && metric.at("/coverage/unmatched").asLong(-1)==unmatchedValues.getOrDefault(f,Set.of()).size()
+            && metric.at("/coverage/unmatched").asLong(-1)==unmatchedValues.getOrDefault(f,NOTHING).size()
             && metric.at("/coverage/matchedRows").asLong(-1)==representedValues.getOrDefault(f,0L));
       }else if(csv){
         if(!metric.get("distribution").isEmpty() || leaf.has("codelist"))verifyDistribution(f,metric);
         else{
           // Not listed. Every row was proven against the approved file: its counts must be those of these rows.
-          var values=observations.getOrDefault(f,Map.of());
+          var values=observations.getOrDefault(f,NOTHING);
           check(metric.get("distinct").longValue()==values.size()
-              && metric.get("observations").longValue()==values.values().stream().mapToLong(Long::longValue).sum());
+              && metric.get("observations").longValue()==sum(values));
         }
         if(!leaf.has("constructor") && !leaf.has("transformations") && "IDENTITY".equals(str(leaf,"reader")))
           check(representedValues.getOrDefault(f,0L)==metric.at("/coverage/matchedRows").asLong());
         check(metric.at("/coverage/unmatchedRows").asLong()==unmatchedRows.getOrDefault(f,0L)
-            && metric.at("/coverage/unmatched").asLong()==unmatchedValues.getOrDefault(f,Set.of()).size());
+            && metric.at("/coverage/unmatched").asLong()==unmatchedValues.getOrDefault(f,NOTHING).size());
         check(metric.at("/coverage/ambiguous").asLong()==0 && metric.at("/coverage/ambiguousRows").asLong()==0);
       }else if(!leaf.has("constructor") && !leaf.has("transformations") && deletedRoots==0){
         check(representedValues.getOrDefault(f,0L)==metric.at("/coverage/matchedRows").longValue());
@@ -1059,7 +1093,7 @@ final class LotGraph {
     for(var indices:LotOccurrence.positions(record,node.path("portion").asText())){
       try{
         var k=key(projection,hop,record,indices);
-        if(k!=null)lot.wanted.add(digest(k));
+        if(k!=null)lot.wanted(digest(k));
       }catch(IllegalArgumentException incomplete){
         // The second pass decides whether this link must exist, with the same calculation.
       }
@@ -1089,38 +1123,42 @@ final class LotGraph {
     deletedRoots+=part.deletedRoots;
     pendingOccurrences+=part.pendingOccurrences;
     missingLists.addAll(part.missingLists);
-    pendingCodes.addAll(part.pendingCodes);
+    part.pendingCodes.each((code,table,at)->pendingCodes.add(code));
     for(var pair:List.of(List.of(counts,part.counts),List.of(unresolved,part.unresolved),List.of(missingCells,part.missingCells),
         List.of(representedValues,part.representedValues),List.of(unmatchedRows,part.unmatchedRows),
         List.of(ambiguousRows,part.ambiguousRows)))add(pair.get(0),pair.get(1));
     add(warnings,part.warnings);
-    part.observations.forEach((field,buckets)->add(observations.computeIfAbsent(field,k->new HashMap<>()),buckets));
+    part.observations.forEach((field,buckets)->{
+      var known=observations.computeIfAbsent(field,k->new Digests(1));
+      buckets.each((bucket,table,at)->known.count(bucket,table[at]));
+    });
     part.frequencies.forEach((field,kinds)->add(frequencies.computeIfAbsent(field,k->new HashMap<>()),kinds));
-    join(ambiguousCodes,part.ambiguousCodes);
-    join(unmatchedValues,part.unmatchedValues);
+    codes(ambiguousCodes,part.ambiguousCodes);
+    codes(unmatchedValues,part.unmatchedValues);
     join(residuals,part.residuals);
     join(listValues,part.listValues);
     join(reviewLineages,part.reviewLineages);
     join(listLineages,part.listLineages);
-    part.classes.forEach((field,buckets)->{
-      var known=classes.computeIfAbsent(field,k->new HashMap<>());
-      buckets.forEach((bucket,kind)->{
-        var before=known.putIfAbsent(bucket,kind);
-        check(before==null || before.equals(kind));
-      });
-    });
-    part.conceptsByTuple.forEach((field,buckets)->{
-      var known=conceptsByTuple.computeIfAbsent(field,k->new HashMap<>());
-      buckets.forEach((bucket,iri)->{
-        var before=known.putIfAbsent(bucket,iri);
-        if(before!=null && !before.equals(iri))unmatchedValues.computeIfAbsent(field,k->new HashSet<>()).add(bucket);
-      });
-    });
+    part.classes.forEach((field,buckets)->buckets.each((bucket,table,at)->observeClass(field,bucket,table[at])));
+    part.conceptsByTuple.forEach((field,buckets)->
+        buckets.each((bucket,table,at)->concept(field,bucket,new Digest(table[at],table[at+1]))));
     part.nativeReviews.forEach((field,review)->nativeReviews.computeIfAbsent(field,k->new NativeReview()).add(review));
   }
   private long represented,repeated;
 
   private static <K> void add(Map<K,Long> to,Map<K,Long> from){from.forEach((k,n)->to.merge(k,n,Long::sum));}
+  private static void codes(Map<String,Digests> to,Map<String,Digests> from){
+    from.forEach((field,codes)->{
+      var known=to.computeIfAbsent(field,k->new Digests(0));
+      codes.each((code,table,at)->known.add(code));
+    });
+  }
+  private static final Digests NOTHING=new Digests(1);
+  private static long sum(Digests counts){
+    var sum=new long[1];
+    counts.each((bucket,table,at)->sum[0]+=table[at]);
+    return sum[0];
+  }
   private static void join(Map<String,Set<String>> to,Map<String,Set<String>> from){
     // Sorted: the hash of the values is part of a review.
     from.forEach((field,values)->to.computeIfAbsent(field,k->new TreeSet<>()).addAll(values));

@@ -678,24 +678,32 @@ class LotBulkPromotionTest extends LotPostgresContext {
       assertThatThrownBy(()->db.sql("delete from ouf_udp."+table).update()).as(table).isInstanceOf(RuntimeException.class);
   }
 
+  /** The object of each key in the previous generation, or the external one. */
+  private List<Map.Entry<String,Object>> known(LotIntake.Scope key,String base,List<String> scoped,List<String> wanted){
+    var index=new LotIndex(id->id);
+    for(String one:scoped)index.canonical(hash("binding "+one),UUID.randomUUID(),one,true,false);
+    wanted.forEach(index::wanted);
+    var found=new ArrayList<Map.Entry<String,Object>>();
+    LotBuild.known(db,key,base,index,(digest,urban)->found.add(Map.entry(digest,urban)),(digest,other)->found.add(Map.entry(digest,other)));
+    return found;
+  }
   @Test void stableIdentitiesAreFoundInBothFormsOfAGeneration() throws Exception {
     var lot=ready(csv(3),1,null);
     promoted(lot.id());
     var key=LotIntake.Scope.of(lot.lot());
     String visible=current();
     UUID one=UUID.randomUUID();
+    String k1=hash("k1");
     tx.executeWithoutResult(status->{
-      db.sql("insert into ouf_udp.lot_stable_key values(:h,'k1','b',:u)").param("h",visible).param("u",one).update();
+      db.sql("insert into ouf_udp.lot_stable_key values(:h,:k,'b',:u)").param("h",visible).param("k",k1).param("u",one).update();
       var elsewhere=new LotIntake.Scope(key.tenant(),key.source(),"elsewhere",key.id(),key.ref());
-      assertThat(LotBuild.known(db,key,visible,Set.of("k1","k2"),Set.of("k1")))
-          .isEqualTo(new LotBuild.Known(Map.of("k1",one),Map.of()));
-      assertThat(LotBuild.known(db,elsewhere,null,Set.of("k1"),Set.of("k1","k2")))
-          .isEqualTo(new LotBuild.Known(Map.of(),Map.of("k1",List.of(new LotGraph.External(one,visible)))));
+      assertThat(known(key,visible,List.of(k1,hash("k2")),List.of(k1))).containsExactly(Map.entry(k1,one));
+      assertThat(known(elsewhere,null,List.of(k1),List.of(k1,hash("k2")))).containsExactly(Map.entry(k1,new LotGraph.External(one,visible)));
       db.sql("set local session_replication_role=replica").update();
       db.sql("delete from ouf_udp.lot_stable_key").update();
-      db.sql("update ouf_udp.lot_generation set document=jsonb_build_object('stableKeys',jsonb_build_object('k1',jsonb_build_object('binding','b','urban',cast(:u as text))))")
-          .param("u",one.toString()).update();
-      assertThat(LotBuild.known(db,key,visible,Set.of("k1"),Set.of()).base()).isEqualTo(Map.of("k1",one));
+      db.sql("update ouf_udp.lot_generation set document=jsonb_build_object('stableKeys',jsonb_build_object(cast(:k as text),jsonb_build_object('binding','b','urban',cast(:u as text))))")
+          .param("k",k1).param("u",one.toString()).update();
+      assertThat(known(key,visible,List.of(k1),List.of())).containsExactly(Map.entry(k1,one));
       status.setRollbackOnly();
     });
   }

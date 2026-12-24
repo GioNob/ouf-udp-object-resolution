@@ -241,18 +241,19 @@ final class LotPromotion {
     check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty());
     var permission=claim.owner()?runs.promotion(event.get("lot"),null):null;
     String fileHash=null;
-    JsonNode groups=null,attested=null,columns=JSON.createObjectNode();
+    JsonNode groups=null,columns=JSON.createObjectNode();
+    RowHashes attested=null;
     if("CSV".equals(b.at("/source/mode").asText())){
       var pins=db.sql("""
-          select a.capabilities::text from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
+          select (a.capabilities-'rowGroups')::text from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
           join ouf_udp.lot_attestation a using(attestation_ref)
           where i.bundle_ref=:r and jsonb_array_length(x.row_hashes)=:n and x.file_hash=a.capabilities->>'fileHash'
           """).param("r",claim.scope().ref()).param("n",event.get("rows").asLong()).query(String.class).single();
       var caps=read(pins);
       fileHash=str(caps,"fileHash");
-      groups=caps.path("rowGroups");
+      groups=groups(claim.scope().ref());
       columns=caps.path("csvColumns");
-      if(claim.bulk())attested=attested(claim.scope().ref());
+      if(claim.bulk())attested=attested(claim.scope().ref(),event.get("rows").intValue());
       check(columns.isObject() && columns.size()==b.path("include").size());
       LotOccurrence.verifyOutcome(b,groups,event);
     }
@@ -299,23 +300,24 @@ final class LotPromotion {
     manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
     check(hash(manifest).equals(str(event,"handoffsHash")));
     items.sort(Comparator.comparing(LotGraph.Contribution::handoff));
-    var known=grouped(claim.scope())?known(claim,items,columns):null;
-    var base=known!=null?base(known):db.sql("""
+    var external=new ArrayList<Map.Entry<String,LotGraph.External>>();
+    boolean grouped=grouped(claim.scope());
+    var base=grouped?known(claim,items,columns,external):db.sql("""
         select jsonb_build_object('stableKeys',g.document->'stableKeys')::text from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
         where g.partition_id=:p and g.visible_hash=:h and c.bundle_ref=:ref
         """).param("p",claim.scope().partition()).param("h",event.at("/lot/baseVisibleHash").textValue(),java.sql.Types.VARCHAR)
         .param("ref",claim.scope().ref()).query(String.class).optional().map(LotContract::read).orElseGet(JSON::createObjectNode);
     var graph=new LotGraph(b,event,base,columns);
-    if(known!=null)known.external().forEach((digest,found)->found.forEach(x->graph.available(digest,x.urban(),x.visible())));
+    if(grouped)external.forEach(x->graph.available(x.getKey(),x.getValue().urban(),x.getValue().visible()));
     else{
-      var external=db.sql("""
+      var others=db.sql("""
           select k.key,k.value->>'urban' as urban,g.visible_hash from ouf_udp.lot_current g
             join ouf_udp.lot_candidate c on c.id=g.candidate_id
             cross join lateral jsonb_each(g.document->'stableKeys') k
           where c.bundle_ref=:r and g.partition_id<>:p limit 10001
           """).param("r",claim.scope().ref()).param("p",claim.scope().partition()).query().listOfRows();
-      check(external.size()<=10000);
-      for(var row:external)graph.available((String)row.get("key"),UUID.fromString((String)row.get("urban")),(String)row.get("visible_hash"));
+      check(others.size()<=10000);
+      for(var row:others)graph.available((String)row.get("key"),UUID.fromString((String)row.get("urban")),(String)row.get("visible_hash"));
     }
     graph.prepareIdentities(items);
     var document=graph.build(items,elements.readers);
@@ -359,23 +361,35 @@ final class LotPromotion {
           join ouf_udp.lot_candidate c on c.id=b.candidate_id where c.bundle_ref=:r)
         """).param("r",key.ref()).query(Boolean.class).single();
   }
-  private LotBuild.Known known(Claim claim,List<LotGraph.Contribution> items,JsonNode columns){
+  private JsonNode known(Claim claim,List<LotGraph.Contribution> items,JsonNode columns,
+                         List<Map.Entry<String,LotGraph.External>> external){
     var index=new LotIndex(id->id);
     var graph=new LotGraph(claim.bundle(),claim.event(),JSON.createObjectNode(),columns,index);
     items.forEach(graph::identify);
-    return LotBuild.known(db,claim.scope(),claim.event().at("/lot/baseVisibleHash").textValue(),index.scoped(),index.wanted);
-  }
-  private static JsonNode base(LotBuild.Known known){
     var base=JSON.createObjectNode();
     var keys=base.putObject("stableKeys");
-    known.base().forEach((digest,urban)->keys.putObject(digest).put("urban",urban.toString()));
+    LotBuild.known(db,claim.scope(),claim.event().at("/lot/baseVisibleHash").textValue(),index,
+        (digest,urban)->keys.putObject(digest).put("urban",urban.toString()),(digest,found)->external.add(Map.entry(digest,found)));
     return base;
   }
 
-  private JsonNode attested(String ref){
-    return read(db.sql("""
-        select x.row_hashes::text from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref) where i.bundle_ref=:r
-        """).param("r",ref).query(String.class).single());
+  private RowHashes attested(String ref,int rows){
+    var hashes=new RowHashes(rows);
+    LotBuild.stream(db,tx,"""
+        select h.value from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
+        cross join lateral jsonb_array_elements_text(x.row_hashes) with ordinality h(value,n) where i.bundle_ref=:r order by h.n
+        """,Map.of("r",ref),rs->hashes.add(rs.getString(1)));
+    return hashes.complete();
+  }
+  // The group of each row. The names are few: each one is kept once.
+  private JsonNode groups(String ref){
+    var names=new HashMap<String,JsonNode>();
+    var groups=JSON.createArrayNode();
+    LotBuild.stream(db,tx,"""
+        select h.value from ouf_udp.lot_installation i join ouf_udp.lot_attestation a using(attestation_ref)
+        cross join lateral jsonb_array_elements(a.capabilities->'rowGroups') with ordinality h(value,n) where i.bundle_ref=:r order by h.n
+        """,Map.of("r",ref),rs->groups.add(names.computeIfAbsent(rs.getString(1),LotContract::read)));
+    return groups;
   }
 
   void validateProperty(boolean csv,UdpPorts.PropertyRule rule,JsonNode value){LotElements.property(types,csv,rule,value);}

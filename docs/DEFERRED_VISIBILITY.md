@@ -184,7 +184,10 @@ transazione. Fino alla fine l'elenco delle domande del nuovo lotto è incompleto
 | CLOSING, ASKING | arresto o guasto passeggero | invariato, riprende da solo dall'ultimo gruppo (`lot_question_work`) |
 | ASKING | tutte scritte | assente |
 
-`ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme.
+`ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme, ma mai più di quanti ne entrano in un ottavo della
+heap. Della preparazione restano in memoria solo impronte e identificativi in tabelle compatte: circa 200 byte per riga di
+file, mai le righe. Con 1 GiB di heap e 300 MB di vocabolari, 100.000 righe con quattro oggetti ciascuna ne tengono vivi circa
+400 MB in tutto. La condizione è che l'esito conti i valori delle colonne libere senza elencarli.
 
 Le righe di un file ammesse a CHECK, installazione, promozione e lettura sono `csv-max-rows`. La strada singola resta a
 10.000 elementi: un file più grande passa solo dai gruppi. Chi legge scorre le radici a pagine dal database e risponde

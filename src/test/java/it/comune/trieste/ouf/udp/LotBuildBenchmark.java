@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.file.*;
 import java.time.OffsetDateTime;
@@ -25,8 +26,41 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
   @Test void tenThousandRows() throws Exception {measure(10_000);}
   @Test void hundredThousandElements() throws Exception {measure(25_000);}
   @Test void hundredThousandRows() throws Exception {measure(100_000);}
+  @Test void tenThousandRowsInProduction() throws Exception {production(10_000);}
+  @Test void hundredThousandRowsInProduction() throws Exception {production(100_000);}
 
-  private static void say(String format,Object... values) throws Exception {
+  /** The preparation with the heap of the installation and 300 MB of vocabularies: what stays in memory, the time, a resume. */
+  private void production(int rows) throws Exception {
+    var publication=ready(rows).candidate.get("publication");
+    int parts=rows*4/fixture.worker.partSize;
+    var live=process("what stays in memory",publication,new LotBuildProcess.Setting("1g",300,0,true));
+    again();
+    process("time",publication,new LotBuildProcess.Setting("1g",300,0,false));
+    again();
+    process("sudden end at half",publication,new LotBuildProcess.Setting("1g",300,parts/2,false));
+    db.sql("update ouf_udp.lot_candidate set due=clock_timestamp()").update();
+    process("resume from half",publication,new LotBuildProcess.Setting("1g",300,0,false));
+    assertThat(live.figures().get("live")).isLessThan(450L);
+  }
+  private LotBuildProcess.Result process(String name,JsonNode publication,LotBuildProcess.Setting setting) throws Exception {
+    var result=LotBuildProcess.run(publication,setting);
+    say("%s: %s %s",name,setting,result);
+    assertThat(result.exit()).as(name).isZero();
+    return result;
+  }
+  /** Forgets the preparation. */
+  private void again(){
+    tx.executeWithoutResult(status->{
+      // Nothing else may delete the rows of a generation.
+      db.sql("set local session_replication_role=replica").update();
+      for(String table:List.of("lot_build_part","lot_build_result","lot_build_dependency","lot_edge","lot_external_edge","lot_suspended_edge",
+          "lot_dependency","lot_stable_key","lot_local_concept","codelist_property_state","lot_object","lot_build","lot_generation"))
+        db.sql("delete from ouf_udp."+table).update();
+    });
+    db.sql("update ouf_udp.lot_candidate set due=clock_timestamp()").update();
+  }
+
+  static void say(String format,Object... values) throws Exception {
     String line=String.format(Locale.ROOT,"BUILD "+format+"%n",values);
     System.out.print(line);
     Files.writeString(Path.of("target","lot-build-benchmark.txt"),line,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
@@ -117,7 +151,8 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
       say("    ms=%d %s",one.getKey()/1_000_000,one.getValue().substring(0,Math.min(160,one.getValue().length())));
   }
 
-  private void measure(int rows) throws Exception {
+  /** A closed lot, that nobody has prepared yet. */
+  private CsvLotFixture ready(int rows) throws Exception {
     var runtime=fixture;
     runtime.contract.linksChoice=true;
     runtime.gate.csvMaxRows=1_000_000;
@@ -156,7 +191,12 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
     csv.deliveries.clear();
     groups.clear();
     lot.messages.clear();
+    return csv;
+  }
 
+  private void measure(int rows) throws Exception {
+    var csv=ready(rows);
+    var runtime=fixture;
     var claim=runtime.worker.claim();
     var prepared=timed("preparation outside the lock",()->runtime.worker.prepare(claim));
     var statements=new ArrayList<Map.Entry<Long,String>>();
