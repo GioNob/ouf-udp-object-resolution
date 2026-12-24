@@ -257,8 +257,8 @@ final class CsvLinks {
       var batch=pending.subList(start,Math.min(start+10000,pending.size()));
       // A grouped lot keeps them as rows: read only those met.
       lots.db.sql("""
-          select urban_object_id::text,dependency_hash from ouf_udp.lot_dependency where visible_hash=:h and urban_object_id in (:ids)
-          """).param("h",pinned.visibleHash()).param("ids",batch).query(rs->{dependencies.put(rs.getString(1),rs.getString(2));});
+          select urban_object_id::text,dependency_hash from ouf_udp.lot_dependency where visible_hash=:h and urban_object_id in (:met)
+          """).param("h",pinned.visibleHash()).param("met",batch).query(rs->{dependencies.put(rs.getString(1),rs.getString(2));});
       var rows=lots.rows("""
            and bundle_ref=:ref and urban_object_id in (:ids)
           """,auth,false).param("ref",str(selector,"publicationRef")).param("ids",batch).query().listOfRows();

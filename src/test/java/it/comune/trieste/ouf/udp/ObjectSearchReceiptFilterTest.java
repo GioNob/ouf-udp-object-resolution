@@ -116,6 +116,9 @@ class ObjectSearchReceiptFilterTest {
     });
     var rows=mock(JdbcClient.ResultQuerySpec.class);
     when(statement.query()).thenReturn(rows);
+    JdbcClient.MappedQuerySpec<UUID> ids=mock(JdbcClient.MappedQuerySpec.class);
+    when(ids.list()).thenReturn(List.of(UUID.randomUUID()));
+    when(statement.query(UUID.class)).thenReturn(ids);
     when(rows.listOfRows()).thenReturn(List.of(Map.of(
         "urban_object_id",UUID.randomUUID(),"current_revision_id",UUID.randomUUID(),"canonical_type","urn:root",
         "_policy_source",selector.get("sourceId").asText(),"_policy_job",UUID.randomUUID(),
