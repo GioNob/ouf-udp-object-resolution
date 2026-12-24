@@ -16,6 +16,8 @@ public final class FrozenContractValidator {
     return PATTERNS.computeIfAbsent(text,java.util.regex.Pattern::compile);
   }
 
+  // Packaged with the code: read once, not for each element of a lot. Nothing modifies the parsed schemas.
+  private final Map<String,JsonNode> schemas=new java.util.concurrent.ConcurrentHashMap<>();
   private final ObjectMapper json;
   private final JsonNode document;
   private final boolean fragment;
@@ -39,10 +41,19 @@ public final class FrozenContractValidator {
     new FrozenContractValidator(json,doc).validateLocal(doc,value);
   }
   public void validate(String resource,Object value){
-    try(InputStream in=getClass().getResourceAsStream(resource)){
-      if(in==null)throw new IOException("missing");validateNode(json.readTree(in),json.valueToTree(value),"$",Path.of(resource.substring(1)).getParent());
+    try{validateNode(schema(resource),json.valueToTree(value),"$",Path.of(resource.substring(1)).getParent());
     }catch(ContractViolation e){throw e.traced();
     }catch(IOException e){throw new ContractViolation("UDP_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
+  }
+  private JsonNode schema(String resource) throws IOException {
+    var known=schemas.get(resource);
+    if(known!=null)return known;
+    try(InputStream in=getClass().getResourceAsStream(resource)){
+      if(in==null)throw new IOException("missing");
+      var schema=json.readTree(in);
+      schemas.put(resource,schema);
+      return schema;
+    }
   }
   private void validateNode(JsonNode schema,JsonNode value,String path,Path base){
     if(document!=null && schema.has("$ref")){
@@ -53,7 +64,7 @@ public final class FrozenContractValidator {
       validateNode(definition,value,path,base);
       if(schema.size()==1)return;
     }
-    else if(schema.has("$ref")){String raw=schema.get("$ref").asText();Path ref=base.resolve(raw).normalize();try(InputStream in=getClass().getResourceAsStream("/"+ref.toString().replace('\\','/'))){if(in==null)throw new IOException();validateNode(json.readTree(in),value,path,ref.getParent());return;}catch(IOException e){throw new ContractViolation("UDP_CONTRACT_REF_UNAVAILABLE",List.of(path));}}
+    else if(schema.has("$ref")){String raw=schema.get("$ref").asText();Path ref=base.resolve(raw).normalize();try{validateNode(schema("/"+ref.toString().replace('\\','/')),value,path,ref.getParent());return;}catch(IOException e){throw new ContractViolation("UDP_CONTRACT_REF_UNAVAILABLE",List.of(path));}}
     if(schema.has("oneOf")){int valid=0;for(JsonNode option:schema.get("oneOf"))if(isValid(option,value,path,base))valid++;if(valid!=1)fail(path);if(document==null)return;}
     if(schema.has("type")&&!matchesType(schema.get("type"),value))fail(path);
     if(schema.has("not")&&isValid(schema.get("not"),value,path,base))fail(path);
