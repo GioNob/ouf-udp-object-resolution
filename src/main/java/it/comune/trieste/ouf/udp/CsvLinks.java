@@ -153,8 +153,10 @@ final class CsvLinks {
     }
     if(total==0 || pathHash!=null && roots.isEmpty()){fence();throw invisible();}
     var rules=stored((String)rows.getFirst().get("lot_body")).path("columnAccess").path("relations");
+    // A reader who can never open a link is told so: an empty cell would look like missing data.
+    boolean denied=!auth.capabilities().contains("urban.relationship.read");
     for(var node:mapping.path("nodes"))for(var hop:node.path("path")){
-      restricted|=!"OPEN".equals(rules.path(str(hop,"propertyIri")).path("label").textValue());
+      restricted|=denied || !"OPEN".equals(rules.path(str(hop,"propertyIri")).path("label").textValue());
     }
     if(!roots.isEmpty() && !rules.isEmpty())
       traverse(mapping,roots.subList(0,aggregate?roots.size():Math.min(size,roots.size())));

@@ -221,6 +221,19 @@ class PublishedDataTest {
     }
   }
 
+  @Test void aReaderWithoutTheRelationshipPermissionLearnsThatLinksAreMissing() throws Exception {
+    var lots=graph(1,1,"child","OPEN",mock(java.sql.ResultSet.class));
+    var full=access("a","OPEN");
+    var capabilities=new HashSet<>(full.capabilities());
+    capabilities.remove("urban.relationship.read");
+    var reader=new ServingAuthorizationContext(full.principalType(),full.subject(),full.tenantId(),capabilities,
+        full.allowedDataLabels(),full.authorizationDecisionRef(),full.correlationId());
+    var page=lots.publishedV2(selector().put("contract",CsvLinks.CONTRACT),reader);
+    assertThat(page.path("linksRestricted").booleanValue()).isTrue();
+    assertThat(page.at("/items/0/groups")).isEmpty();
+    assertThat(page.toString()).doesNotContain("child","urn:r");
+  }
+
   @Test void groupSeeksReauthorizeAndFenceBeforeDelivery() throws Exception {
     var rs=mock(java.sql.ResultSet.class);
     var lots=graph(2,51,"linked","RESTRICTED",rs);
