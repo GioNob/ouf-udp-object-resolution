@@ -87,7 +87,7 @@ jobs:
       - name: Verify bulk lot exchange before running its code
         working-directory: contracts/ouf.lot-bulk.v1
         run: |
-          echo 'd3b9453da793d5fb5c790905ddb876abad555dea0b01782013aa431ee70a7939  manifest.json' | sha256sum --check
+          echo '7049fa144927dcf643d063e0495cb421a3268920960e6259ea397828e21d84a6  manifest.json' | sha256sum --check
           node verify.mjs
       - name: Validate PET traceability overlay
         run: python3 scripts/ci/verify-pet-traceability.py

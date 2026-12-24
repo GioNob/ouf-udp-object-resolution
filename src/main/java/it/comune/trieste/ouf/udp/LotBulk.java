@@ -41,7 +41,6 @@ final class LotBulk {
   record Manifest(JsonNode lot,String outcomeHash,String fileHash,ObjectNode common,List<Original> originals,
                   List<Declared> groups,String hash){
     boolean complete(){return outcomeHash!=null;}
-    boolean exclusive(){return !groups.isEmpty() && groups.stream().allMatch(Declared::exclusive);}
   }
   record Row(long ordinal,String group,int part,Long from,Long until,String hash,String text){}
   record Group(String lotId,String itemsHash,Map<Long,Row> rows,List<JsonNode> elements){}
