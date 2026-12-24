@@ -26,6 +26,9 @@ import org.springframework.transaction.support.TransactionTemplate;
  * Nobody can read a generation before PUBLISHED. Each part has a transaction of its own that holds the row of lot_build
  * in shared mode: a new attempt waits for it, then the parts of the old one find another fence and write nothing.
  * Every identifier derives from the content, hence an interrupted attempt needs no cleaning and no person.
+ *
+ * With arrivals the same work begins while the groups of the lot are still being received (LotAhead): the parts are the
+ * same, and COMPLETE still means that the whole lot has been read and proven.
  */
 final class LotBuild {
   // Part of the inputs: another form of the rows never mixes with the rows of an earlier version.
@@ -38,6 +41,16 @@ final class LotBuild {
   static final class Lost extends RuntimeException {
     Lost(){super("UDP_LOT_ATTEMPT_LOST");}
   }
+  /** No group has come for a while: the attempt gives its place back. @param received the groups it has seen */
+  static final class Idle extends RuntimeException {
+    final int received;
+    Idle(int received){
+      super("UDP_LOT_ARRIVALS_IDLE",null,false,false);
+      this.received=received;
+    }
+  }
+  /** How a lot still arriving is followed. @param workers threads until its last group, then all the others too */
+  record Arrivals(int workers,java.time.Duration idle){}
   /** @param withdrawals what the source had withdrawn when retired was computed: a cheap comparison for the publication */
   record Built(String visible,String inputs,long fence,String withdrawals,boolean retired){}
   /** @param from the place of its first element among those of the lot @param bytes what its texts take */
@@ -118,6 +131,7 @@ final class LotBuild {
   private final Function<JsonNode,LakeCatalogRepository.LakeObject> originals;
   private final RowHashes attested;
   private final Runnable alive;
+  private final Arrivals arrivals;
   private final String visible;
   private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(LotBuild.class);
 
@@ -142,9 +156,10 @@ final class LotBuild {
    * @param originals the verified original of a payload
    * @param attested  the ordered hashes approved for the file, null for an interface
    * @param alive     called now and then by the calling thread, throws when the attempt must stop
+   * @param arrivals  null for a lot already closed
    */
   LotBuild(JdbcClient db,TransactionTemplate tx,CodelistPendingRepository pending,LotElements elements,LotIntake.Scope key,long fence,
-           int workers,int size,Function<JsonNode,LakeCatalogRepository.LakeObject> originals,RowHashes attested,Runnable alive){
+           int workers,int size,Function<JsonNode,LakeCatalogRepository.LakeObject> originals,RowHashes attested,Runnable alive,Arrivals arrivals){
     this.db=db;
     this.tx=tx;
     this.pending=pending;
@@ -156,6 +171,7 @@ final class LotBuild {
     this.originals=originals;
     this.attested=attested;
     this.alive=alive;
+    this.arrivals=arrivals;
     visible=visible(elements.event);
   }
 
@@ -185,15 +201,16 @@ final class LotBuild {
     var event=elements.event;
     boolean controlled=CodelistValueVerifier.present(bundle);
     check(!controlled || pending!=null);
-    var parts=timed(Stage.PLACES,this::parts);
-    var room=new Room();
+    // An element that depends on another row needs the whole lot before its own turn.
+    check(arrivals==null || !LotGraph.crossing(bundle));
+    var parts=arrivals==null?timed(Stage.PLACES,this::parts):null;
     var index=new LotIndex(urban->uuid("revision",visible,urban.toString()));
     boolean numbered=controlled && elements.csv;
-    if(LotGraph.crossing(bundle))each(parts,part->room(room,part,()->timed(Stage.IDENTITY,()->{
+    if(LotGraph.crossing(bundle))each(parts,part->room(part,()->timed(Stage.IDENTITY,()->{
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
       positions(part,graph::identify);
     })));
-    if(numbered)numbers(index);
+    if(numbered && arrivals==null)numbers(index);
     var before=new Digests(2);
     var identities=new Total();
     var links=new Total();
@@ -217,12 +234,12 @@ final class LotBuild {
     if(begin(inputs,shared))return built(inputs);
     var written=new HashSet<>(db.sql("select part from ouf_udp.lot_build_part where visible_hash=:h").param("h",visible)
         .query(UUID.class).list());
-    LOG.info("UDP_LOT_BUILD_PARTS lot={} attempt={} parts={} already={}",key.id(),fence,parts.size(),written.size());
+    LOG.info("UDP_LOT_BUILD_PARTS lot={} attempt={} parts={} already={}",key.id(),fence,parts==null?"arriving":parts.size(),written.size());
 
     var whole=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
     var outside=new Crossing();
     Set<String> epochs=ConcurrentHashMap.newKeySet();
-    each(parts,part->room(room,part,()->{
+    Consumer<Part> second=part->room(part,()->{
       var read=read(part);
       var items=new ArrayList<LotGraph.Contribution>(read.size());
       var roots=new HashMap<String,String>();
@@ -253,7 +270,9 @@ final class LotBuild {
         db.sql("insert into ouf_udp.lot_build_part(visible_hash,part) values(:h,:part)").param("h",visible).param("part",part.id()).update();
       });
       timed(Stage.GRAPH,()->whole.absorb(graph));
-    }));
+    });
+    if(parts!=null)each(parts,second);
+    else each(workers,new Arriving(numbered?index:null),second);
     // Both ends of a link must be there first.
     each(java.util.stream.IntStream.range(0,outside.batches()).boxed().toList(),n->tx.executeWithoutResult(status->{
       guard();
@@ -290,34 +309,132 @@ final class LotBuild {
 
   // All the elements of a row stay together. A link that waits for a value of another row needs the whole lot at once.
   private List<Part> parts(){
-    boolean whole=LotGraph.indivisible(elements.bundle);
     var parts=new ArrayList<Part>();
-    var sizes=new Sizes();
-    var open=new Object(){
-      List<String> handoffs=new ArrayList<>();
-      long from,row=-1;
-      double bytes;
-      void close(){
-        if(!handoffs.isEmpty())parts.add(new Part(from,new Handoffs(handoffs),(long)bytes));
-        from+=handoffs.size();
-        handoffs=new ArrayList<>();
-        bytes=0;
-      }
-    };
+    var division=new Division(parts::add);
+    var sizes=new Sizes(0,Long.MAX_VALUE);
     stream(db,tx,"select row_ordinal,handoff_id from ouf_udp.lot_delivery where candidate_id=:id order by 1,2",
-        Map.of("id",key.id()),rs->{
-          long row=rs.getLong(1);
-          if(row!=open.row){
-            double bytes=sizes.row(row);
-            if(!whole && (open.handoffs.size()>=size || open.bytes+bytes>PART_BYTES))open.close();
-            open.bytes+=bytes;
-          }
-          open.row=row;
-          open.handoffs.add(rs.getString(2));
-        });
-    open.close();
-    check(open.from==elements.event.get("handoffCount").longValue());
+        Map.of("id",key.id()),rs->division.add(rs.getLong(1),rs.getString(2),sizes));
+    division.end();
     return parts;
+  }
+
+  /** The elements come by row, in order: the same lot is always divided in the same way. */
+  private final class Division {
+    private final boolean whole=LotGraph.indivisible(elements.bundle);
+    private final Consumer<Part> use;
+    private List<String> handoffs=new ArrayList<>();
+    private long from,row=-1;
+    private double bytes;
+    Division(Consumer<Part> use){this.use=use;}
+    void add(long row,String handoff,Sizes sizes){
+      if(row!=this.row){
+        double bytes=sizes.row(row);
+        if(!whole && (handoffs.size()>=size || this.bytes+bytes>PART_BYTES))close();
+        this.bytes+=bytes;
+      }
+      this.row=row;
+      handoffs.add(handoff);
+    }
+    private void close(){
+      if(!handoffs.isEmpty())use.accept(new Part(from,new Handoffs(handoffs),(long)bytes));
+      from+=handoffs.size();
+      handoffs=new ArrayList<>();
+      bytes=0;
+    }
+    void end(){
+      close();
+      check(from==elements.event.get("handoffCount").longValue());
+    }
+  }
+
+  /**
+   * The parts of a lot whose groups are still being received. The final manifest says which rows each group can bring:
+   * those before the first group still missing are all there, and nothing can change them any more. A group that comes late
+   * holds back the rows after it, never the result.
+   */
+  private final class Arriving implements Turn<Part> {
+    private static final int LOOK_MILLIS=200,STEP=10_000;
+    private final LotIndex numbers;
+    private final Division division=new Division(this::ready);
+    private final Deque<Part> ready=new ArrayDeque<>();
+    private boolean ended,stopped;
+    private long from,received=-1,since;
+    /** @param numbers tells the equal rows apart, null when nobody needs it */
+    Arriving(LotIndex numbers){this.numbers=numbers;}
+
+    private synchronized void ready(Part part){
+      ready.add(part);
+      notifyAll();
+    }
+    @Override public synchronized Part next(int thread){
+      try{
+        while(!stopped && !ended && (thread>=arrivals.workers() || ready.isEmpty()))wait();
+      }catch(InterruptedException interrupted){
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("UDP_LOT_BUILD_INTERRUPTED");
+      }
+      return stopped?null:ready.poll();
+    }
+    @Override public synchronized void stop(){
+      stopped=true;
+      notifyAll();
+    }
+    private synchronized void end(){
+      ended=true;
+      notifyAll();
+    }
+
+    /** Numbers the rows from the last one taken to this, excluded, and divides them. */
+    private void take(long until){
+      tx.executeWithoutResult(status->{
+        planned();
+        var range=Map.<String,Object>of("id",key.id(),"from",from,"until",until);
+        if(numbers!=null)timed(Stage.IDENTITY,()->{
+          var contents=new TreeMap<Long,String>();
+          stream(db,tx,"""
+              select ordinal,record,record_hash from ouf_udp.lot_row
+              where candidate_id=:id and ordinal>=:from and ordinal<:until and record is not null
+              """,range,rs->contents.put(rs.getLong(1),content(rs.getString(2),rs.getString(3))));
+          numbers.following(contents,rows->Set.copyOf(db.sql("""
+              select distinct row_ordinal from ouf_udp.lot_delivery
+              where candidate_id=:id and row_ordinal=any(:rows) and jsonb_exists(payload,'codeResolutions')
+              """).param("id",key.id()).param("rows",rows.toArray(Long[]::new)).query(Long.class).list()));
+        });
+        var sizes=new Sizes(from,until);
+        timed(Stage.PLACES,()->stream(db,tx,"""
+            select row_ordinal,handoff_id from ouf_udp.lot_delivery
+            where candidate_id=:id and row_ordinal>=:from and row_ordinal<:until order by 1,2
+            """,range,rs->division.add(rs.getLong(1),rs.getString(2),sizes)));
+      });
+    }
+
+    @Override public boolean look() throws InterruptedException {
+      if(ended)return false;
+      var groups=db.sql("""
+          select min(first_row) filter(where state='DECLARED') as missing,max(last_row)+1 as rows,count(*) filter(where state='RECEIVED') as received
+          from ouf_udp.lot_group where candidate_id=:id
+          """).param("id",key.id()).query().singleRow();
+      var missing=(Long)groups.get("missing");
+      long until=missing==null?(Long)groups.get("rows"):missing;
+      if(until>from){
+        until=Math.min(until,from+STEP);
+        take(until);
+        from=until;
+        return true;
+      }
+      if(missing==null){
+        division.end();
+        end();
+        return false;
+      }
+      long now=System.nanoTime();
+      if((Long)groups.get("received")!=received){
+        received=(Long)groups.get("received");
+        since=now;
+      }else if(now-since>arrivals.idle().toNanos())throw new Idle(Math.toIntExact(received));
+      Thread.sleep(LOOK_MILLIS);
+      return true;
+    }
   }
 
   /** What the texts of a row take, in the average of the groups that brought it. The rows are asked in order. */
@@ -325,13 +442,14 @@ final class LotBuild {
     private record Group(long first,long last,double row){}
     private final Deque<Group> next;
     private final List<Group> now=new ArrayList<>();
-    Sizes(){
+    /** The rows from the first to the second, excluded. */
+    Sizes(long from,long until){
       // The sender writes once in each group what the stored elements repeat.
       next=new ArrayDeque<>(db.sql("""
           select g.first_row,g.last_row,(g.bytes+g.elements::bigint*length(c.common::text))::float8/(g.last_row-g.first_row+1)
           from ouf_udp.lot_group g join ouf_udp.lot_candidate c on c.id=g.candidate_id
-          where g.candidate_id=:id and g.state='RECEIVED' order by g.first_row
-          """).param("id",key.id()).query((rs,i)->new Group(rs.getLong(1),rs.getLong(2),rs.getDouble(3))).list());
+          where g.candidate_id=:id and g.state='RECEIVED' and g.last_row>=:from and g.first_row<:until order by g.first_row
+          """).param("id",key.id()).param("from",from).param("until",until).query((rs,i)->new Group(rs.getLong(1),rs.getLong(2),rs.getDouble(3))).list());
     }
     double row(long ordinal){
       while(!next.isEmpty() && next.peek().first()<=ordinal)now.add(next.remove());
@@ -368,7 +486,7 @@ final class LotBuild {
           select ordinal,record,record_hash from ouf_udp.lot_row
           where candidate_id=:id and ordinal>=:from and ordinal<:to and record is not null
           """).param("id",key.id()).param("from",n*ROWS).param("to",(n+1)*ROWS)
-          .query(rs->{index.occurrence(CodelistPendingRepository.content(elements.bundle,LotRow.read(rs.getString(2),rs.getString(3))),rs.getLong(1));})));
+          .query(rs->{index.occurrence(content(rs.getString(2),rs.getString(3)),rs.getLong(1));})));
     timed(Stage.IDENTITY,()->{
       var plain=index.repeated();
       if(plain.isEmpty())return;
@@ -378,15 +496,25 @@ final class LotBuild {
     });
   }
 
+  private String content(String record,String hash){return CodelistPendingRepository.content(elements.bundle,LotRow.read(record,hash));}
+
   private List<Element> read(Part part){
-    var rows=timed(Stage.READ,()->db.sql("""
-        select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id,r.record,r.record_hash
-        from ouf_udp.lot_delivery d join ouf_udp.lot_row r on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
-        where d.candidate_id=:id and d.handoff_id=any(:h) order by d.handoff_id
-        """).param("id",key.id()).param("h",part.handoffs().all()).query().listOfRows());
+    var rows=timed(Stage.READ,()->arrivals==null?texts(part):tx.execute(status->{
+      planned();
+      return texts(part);
+    }));
     check(rows.size()==part.handoffs().size());
     return timed(Stage.VERIFY,()->verified(rows));
   }
+  private List<Map<String,Object>> texts(Part part){
+    return db.sql("""
+        select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id,r.record,r.record_hash
+        from ouf_udp.lot_delivery d join ouf_udp.lot_row r on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
+        where d.candidate_id=:id and d.handoff_id=any(:h) order by d.handoff_id
+        """).param("id",key.id()).param("h",part.handoffs().all()).query().listOfRows();
+  }
+  // The tables grow while the groups arrive: a plan kept since the first ones would read them whole each time.
+  private void planned(){db.sql("select set_config('plan_cache_mode','force_custom_plan',true)").query().singleRow();}
   private List<Element> verified(List<Map<String,Object>> rows){
     var records=new HashMap<String,JsonNode>();
     var found=new ArrayList<Element>(rows.size());
@@ -448,10 +576,15 @@ final class LotBuild {
 
   // --- Writing ---
 
+  /** What an attempt writes, in the order in which it can be removed. */
+  static final List<String> TABLES=List.of("lot_build_part","lot_build_result","lot_build_dependency","lot_edge","lot_external_edge",
+      "lot_suspended_edge","lot_dependency","lot_stable_key","lot_local_concept","codelist_property_state","lot_waiting","lot_class",
+      "lot_presence","lot_link_class","lot_object");
+
   /** True when an earlier attempt had already completed the same content. */
   private boolean begin(String inputs,JsonNode shared){
     return Boolean.TRUE.equals(tx.execute(status->{
-      check(db.sql("select count(*) from ouf_udp.lot_group where candidate_id=:id and rules is distinct from :rules")
+      check(db.sql("select count(*) from ouf_udp.lot_group where candidate_id=:id and state='RECEIVED' and rules is distinct from :rules")
           .param("id",key.id()).param("rules",LotBulk.RULES).query(Integer.class).single()==0);
       db.sql("""
           insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
@@ -481,8 +614,7 @@ final class LotBuild {
             results_seen=case when inputs=:inputs then results_seen else :seen end
           where visible_hash=:h
           """).param("f",fence).param("inputs",inputs).param("shared",shared.toString()).param("seen",seen).param("h",visible).update();
-      if(!same)for(String table:List.of("lot_build_part","lot_build_result","lot_build_dependency","lot_edge","lot_external_edge","lot_suspended_edge","lot_dependency","lot_stable_key",
-          "lot_local_concept","codelist_property_state","lot_waiting","lot_class","lot_presence","lot_link_class","lot_object"))
+      if(!same)for(String table:TABLES)
         db.sql("delete from ouf_udp."+table+" where visible_hash=:h").param("h",visible).update();
       return false;
     }));
@@ -672,6 +804,8 @@ final class LotBuild {
     // A text becomes nodes, objects and columns to write. Measured: 12 to 16 times its bytes, for some seconds.
     private static final int TIMES=16;
     private static final int KILOBYTES=(int)Math.min(Integer.MAX_VALUE,Runtime.getRuntime().maxMemory()/6>>10);
+    // One for all the lots: another one can be prepared while this is arriving.
+    static final Room ONLY=new Room();
     private final Semaphore free=new Semaphore(KILOBYTES,true);
     /** A part that would not fit even alone works alone. */
     int enter(Part part){
@@ -680,30 +814,52 @@ final class LotBuild {
       return needed;
     }
   }
-  private void room(Room room,Part part,Runnable work){
-    int taken=timed(Stage.WAIT,()->room.enter(part));
+  private void room(Part part,Runnable work){
+    int taken=timed(Stage.WAIT,()->Room.ONLY.enter(part));
     try{work.run();}
-    finally{room.free.release(taken);}
+    finally{Room.ONLY.free.release(taken);}
+  }
+
+  /** Who gives the parts to the threads. */
+  private interface Turn<T> {
+    /** The next part for this thread, from 0. It may wait. Null when there are no more. */
+    T next(int thread);
+    /** Called again and again by the calling thread, as long as it finds that other parts may come. */
+    default boolean look() throws InterruptedException {return false;}
+    /** From now on nobody waits. */
+    default void stop(){}
+  }
+  private <T> void each(List<T> parts,Consumer<T> work){
+    var next=new AtomicInteger();
+    each(Math.min(workers,parts.size()),thread->{
+      int n=next.getAndIncrement();
+      return n<parts.size()?parts.get(n):null;
+    },work);
   }
 
   /** The first failure stops the others at their next part, and is thrown only when no thread is working any more. */
-  private <T> void each(List<T> parts,Consumer<T> work){
-    var next=new AtomicInteger();
+  private <T> void each(int threads,Turn<T> turn,Consumer<T> work){
     var failure=new AtomicReference<Throwable>();
-    try(var pool=Executors.newFixedThreadPool(Math.max(1,Math.min(workers,parts.size())),
-        Thread.ofPlatform().name("lot-build-",0).daemon().factory())){
-      for(int i=0;i<Math.min(workers,parts.size());i++)pool.execute(()->{
-        try{
-          for(int n=next.getAndIncrement();n<parts.size() && failure.get()==null;n=next.getAndIncrement())work.accept(parts.get(n));
-        }catch(Throwable stopped){failure.compareAndSet(null,stopped);}
-      });
+    try(var pool=Executors.newFixedThreadPool(Math.max(1,threads),Thread.ofPlatform().name("lot-build-",0).daemon().factory())){
+      for(int i=0;i<threads;i++){
+        int thread=i;
+        pool.execute(()->{
+          try{
+            for(T part=turn.next(thread);part!=null && failure.get()==null;part=turn.next(thread))work.accept(part);
+          }catch(Throwable stopped){
+            failure.compareAndSet(null,stopped);
+            turn.stop();
+          }
+        });
+      }
       pool.shutdown();
       try{
-        do alive.run();while(!pool.awaitTermination(POLL_SECONDS,TimeUnit.SECONDS));
+        do alive.run();while(failure.get()==null && turn.look() || !pool.awaitTermination(POLL_SECONDS,TimeUnit.SECONDS));
       }catch(InterruptedException interrupted){
         Thread.currentThread().interrupt();
         failure.compareAndSet(null,new IllegalStateException("UDP_LOT_BUILD_INTERRUPTED"));
-      }catch(RuntimeException lost){failure.compareAndSet(null,lost);}
+      }catch(RuntimeException lost){failure.compareAndSet(null,lost);
+      }finally{turn.stop();}
     }
     if(failure.get() instanceof RuntimeException stopped)throw stopped;
     if(failure.get() instanceof Error stopped)throw stopped;

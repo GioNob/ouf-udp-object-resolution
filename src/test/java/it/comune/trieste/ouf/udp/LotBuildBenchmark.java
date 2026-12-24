@@ -170,21 +170,23 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
       say("    ms=%d %s",one.getKey()/1_000_000,one.getValue().substring(0,Math.min(160,one.getValue().length())));
   }
 
-  /** A closed lot, that nobody has prepared yet. */
-  private CsvLotFixture ready(int rows) throws Exception {return ready(rows,false);}
-  private CsvLotFixture ready(int rows,boolean coded) throws Exception {
+  /** A lot whose groups are ready to be sent. */
+  record Arriving(CsvLotFixture csv,BulkLot lot,LotGroupApi api,List<ObjectNode> groups){}
+  private Arriving arriving(int rows,boolean coded) throws Exception {return arriving(rows,coded,8_000,1_000,Integer.MAX_VALUE);}
+  /** @param entries of the vocabulary @param size elements of a group @param distinct as in CsvLotFixture */
+  Arriving arriving(int rows,boolean coded,int entries,int size,int distinct) throws Exception {
     var runtime=fixture;
     runtime.contract.linksChoice=true;
     runtime.gate.csvMaxRows=1_000_000;
     runtime.control.csvMaxRows=1_000_000;
     when(runtime.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
-    var csv=coded?CsvLotFixture.manyCoded(runtime,head.partitionKey,rows,3):CsvLotFixture.manyLinked(runtime,head.partitionKey,rows,3);
+    var csv=coded?CsvLotFixture.manyCoded(runtime,head.partitionKey,rows,3,distinct):CsvLotFixture.manyLinked(runtime,head.partitionKey,rows,3);
     csv.commonRaw=runtime.lake.store("{}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
         OffsetDateTime.now().plusDays(365),"benchmark");
     installOwner(csv,configureOwner());
     var intake=new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,lakes,BulkLot.originals(runtime),runtime.validator);
     if(coded){
-      csv.coded(CsvLotFixture.vocabulary(8_000));
+      csv.coded(CsvLotFixture.vocabulary(entries));
       csv.deliveries.clear();
       csv.prepare(1,null);
       when(runtime.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(ownerRun(csv));
@@ -193,9 +195,22 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
     var lot=BulkLot.csv(csv);
     var api=new LotGroupApi(runtime.authorization,intake,16);
     if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
-    runtime.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
-    var groups=lot.groups(1_000);
-    assertThat(lot.announce(api,lot.manifest(true,groups)).status()).isEqualTo(200);
+    return new Arriving(csv,lot,api,lot.groups(size));
+  }
+  void announce(Arriving a){
+    fixture.intake.ownerAccept(a.lot().outcome,false,null,null,List.of(str(a.lot().outcome,"outcomeHash")),()->{});
+    assertThat(a.lot().announce(a.api(),a.lot().manifest(true,a.groups())).status()).isEqualTo(200);
+  }
+
+  /** A closed lot, that nobody has prepared yet. */
+  private CsvLotFixture ready(int rows) throws Exception {return ready(rows,false);}
+  private CsvLotFixture ready(int rows,boolean coded) throws Exception {
+    var arriving=arriving(rows,coded);
+    var csv=arriving.csv();
+    var lot=arriving.lot();
+    var api=arriving.api();
+    announce(arriving);
+    var groups=arriving.groups();
     say("--- rows=%d elements=%d groups=%d max heap=%d MB",rows,lot.messages.size(),groups.size(),Runtime.getRuntime().maxMemory()>>20);
     timed("receipt with four senders",()->{
       var waiting=new java.util.concurrent.ConcurrentLinkedQueue<>(groups);

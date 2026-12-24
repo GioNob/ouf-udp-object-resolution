@@ -68,12 +68,16 @@ final class CsvLotFixture {
 
   /** Every row is one root and a chain of as many objects. */
   static CsvLotFixture manyLinked(LotRuntimeTest runtime,String partition,int count,int linked) throws Exception {
-    return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo"),null,true,linked);
+    return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo"),null,true,linked,Integer.MAX_VALUE);
   }
 
   /** The same with a third column on the second object, that coded() turns into a value of a vocabulary. */
   static CsvLotFixture manyCoded(LotRuntimeTest runtime,String partition,int count,int linked) throws Exception {
-    return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo",CODED),null,true,linked);
+    return manyCoded(runtime,partition,count,linked,Integer.MAX_VALUE);
+  }
+  /** @param distinct after as many rows the same ones come again */
+  static CsvLotFixture manyCoded(LotRuntimeTest runtime,String partition,int count,int linked,int distinct) throws Exception {
+    return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo",CODED),null,true,linked,distinct);
   }
   private static final String CODED="collaudo";
   /** Rows whose cell is not in the vocabulary: one in 143, 0.7%. */
@@ -158,11 +162,11 @@ final class CsvLotFixture {
   }
 
   private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples,Boolean links) throws Exception {
-    this(runtime,partition,count,opened,samples,links,1);
+    this(runtime,partition,count,opened,samples,links,1,Integer.MAX_VALUE);
   }
 
   private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples,Boolean links,
-                        int linked) throws Exception {
+                        int linked,int distinct) throws Exception {
     this.runtime=runtime;
     counted=linked>1;
     practice=UUID.randomUUID().toString();
@@ -192,6 +196,8 @@ final class CsvLotFixture {
       }
       ((ObjectNode)model.at("/plan/roots")).put("dataset","http://www.w3.org/ns/dcat#Dataset");
       mapping.set("roots",model.at("/plan/roots"));
+      // Equal rows are different objects only where no field tells them apart.
+      if(distinct<count)for(var plan:List.of(mapping,model.get("plan")))((ObjectNode)plan.at("/groups/0")).putArray("key");
     }else{
       rows=LotGiro25Test.exchange("lot-control").get("csvInclude");
       model=LotGiro25Test.verifiedExample("esempi/liste.json").deepCopy();
@@ -232,11 +238,12 @@ final class CsvLotFixture {
     ObjectNode source=(ObjectNode)model.get("source");
     if(count>0){
       while(rows.size()<count){
-        var code=String.format(Locale.ROOT,"M%02d",rows.size()+1);
+        int n=rows.size()%distinct;
+        var code=String.format(Locale.ROOT,"M%02d",n+1);
         var row=((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla",code);
         if(exclusion){
-          row.put("titolo",linked>1?"Titolo "+rows.size():"Luce");
-          if(opened.contains(CODED))row.put(CODED,city(rows.size()-1));
+          row.put("titolo",linked>1?"Titolo "+(n+1):"Luce");
+          if(opened.contains(CODED))row.put(CODED,city(n));
         }
         else row.put("lista","A").put("voce","X");
       }

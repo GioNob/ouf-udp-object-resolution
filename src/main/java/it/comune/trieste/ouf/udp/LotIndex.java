@@ -43,7 +43,8 @@ final class LotIndex {
   private final Digests shared=new Digests(0),targets=new Digests(0);
   private final Canonicals canonicals=new Canonicals();
   private final Map<Long,long[]> occurrences=new ConcurrentHashMap<>();
-  private final Map<Long,int[]> numbers=new HashMap<>();
+  private final Map<Long,int[]> numbers=new ConcurrentHashMap<>();
+  private final Digests following=new Digests(2);
   private long stable;
 
   private final Digests elements=new Digests(0),lineages=new Digests(0),repeatable=new Digests(0);
@@ -180,6 +181,35 @@ final class LotIndex {
     int at=(int)(ordinal%ROWS)*2;
     chunk[at]=digest.high();
     chunk[at+1]=digest.low();
+  }
+  /**
+   * The same numbers while the file is arriving, in place of occurrence, repeated and single: its rows come here in order,
+   * some at a time, before the parts they belong to.
+   *
+   * @param contents the next rows
+   * @param counted  which of these rows, also earlier ones, are among those to be told apart
+   */
+  void following(SortedMap<Long,String> contents,Function<Collection<Long>,Set<Long>> counted){
+    // For each content the place of its first row from 1, then the next number: 0 until a second row asks for it.
+    var doubts=new TreeSet<Long>();
+    contents.forEach((row,content)->following.update(Digest.of(content),(table,at)->{
+      if(table[at]==0)table[at]=row+1;
+      else{
+        doubts.add(row);
+        if(table[at+1]==0)doubts.add(table[at]-1);
+      }
+    }));
+    if(doubts.isEmpty())return;
+    var telling=counted.apply(doubts);
+    contents.forEach((row,content)->{
+      if(doubts.contains(row))following.update(Digest.of(content),(table,at)->{
+        long first=table[at]-1;
+        if(table[at+1]==0)table[at+1]=telling.contains(first)?2:1;
+        if(row==first || !telling.contains(row))return;
+        int number=(int)table[at+1]++;
+        if(number>1)numbers.computeIfAbsent(row/ROWS,k->new int[ROWS])[(int)(row%ROWS)]=number;
+      });
+    });
   }
   /** The rows whose content is also of another one: only for them the number depends on which rows count. */
   BitSet repeated(){
