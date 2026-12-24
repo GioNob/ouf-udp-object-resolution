@@ -221,6 +221,7 @@ public class LakeLifecycleService {
   }
 
   byte[] readSourceRaw(LakeCatalogRepository.LakeObject input,LakeCatalogRepository.Segment segment){
+    refuseOriginal(input);
     if(segment!=null)return readCompacted(input,segment);
     byte[] content=storage().read(input.locator());
     if(content.length!=input.size()||!hash(content).equals(input.hash()))
@@ -228,7 +229,13 @@ public class LakeLifecycleService {
     return content;
   }
 
+  // Every reader of one element passes here. The original also holds the rows and columns left out.
+  private static void refuseOriginal(LakeCatalogRepository.LakeObject input){
+    if(LakeOriginals.TYPE.equals(input.type()))throw new StoreRejected(HttpStatus.FORBIDDEN,"UDP_RAW_ORIGINAL_RESTRICTED");
+  }
+
   private byte[] readCompacted(LakeCatalogRepository.LakeObject input,LakeCatalogRepository.Segment segment){
+    refuseOriginal(input);
     if(!"COMPACTED".equals(input.state()) || segment.offset()<0 || segment.length()<0 || segment.packSize()<0
         || segment.packSize()>67_108_864L || segment.length()!=input.size()
         || segment.offset()>segment.packSize()-segment.length())

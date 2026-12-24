@@ -52,6 +52,8 @@ ouf.udp.lake:
     poll-ms: ${OUF_UDP_LAKE_SHADOW_POLL_MS:60000}
     initial-delay-ms: ${OUF_UDP_LAKE_SHADOW_INITIAL_DELAY_MS:300000}
     lease-seconds: ${OUF_UDP_LAKE_SHADOW_LEASE_SECONDS:1800}
+# An original nobody came back for is given up after this time, and its bytes are removed after as much again.
+ouf.udp.lot-bulk.abandon-minutes: ${OUF_UDP_LOT_BULK_ABANDON_MINUTES:60}
 ouf.udp.historical-contracts:
   catalog-path: ${OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH:}
 ouf.udp.reference-integrity:

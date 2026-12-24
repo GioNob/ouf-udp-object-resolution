@@ -329,10 +329,18 @@ public class HandoffIntakeService {
   }
 
   LakeCatalogRepository.LakeObject sourceRaw(Map<String,Object> payload,Map<String,Object> identity){
+    return sourceRaw(payload,identity,false);
+  }
+
+  /**
+   * In a grouped lot the reference is the whole acquisition, excluded rows and columns included. It proves the origin and
+   * nothing else: the content of the element is the record of its row, and lotRaw and readRaw refuse the original.
+   */
+  LakeCatalogRepository.LakeObject sourceRaw(Map<String,Object> payload,Map<String,Object> identity,boolean bulk){
     String ref=text(payload,"rawObjectRef");if(!ref.startsWith("lake://"))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_REQUIRED");
     UUID id;try{id=UUID.fromString(ref.substring(7));}catch(IllegalArgumentException e){throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_INVALID");}
     var raw=lakeCatalog.get(id);
-    if(!tenantId.equals(raw.tenant())||!text(identity,"sourceId").equals(raw.source())||!text(identity,"typeCode").equals(raw.type())||!"RAW".equals(raw.tier())||!Set.of("VERIFIED","COMPACTED").contains(raw.state()))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_NOT_VERIFIED");
+    if(!tenantId.equals(raw.tenant())||!text(identity,"sourceId").equals(raw.source())||bulk!=LakeOriginals.TYPE.equals(raw.type())||!(bulk?LakeOriginals.referenced(db,raw,text(payload,"ingestionRunId")):text(identity,"typeCode").equals(raw.type()))||!"RAW".equals(raw.tier())||!Set.of("VERIFIED","COMPACTED").contains(raw.state()))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_NOT_VERIFIED");
     return raw;
   }
 

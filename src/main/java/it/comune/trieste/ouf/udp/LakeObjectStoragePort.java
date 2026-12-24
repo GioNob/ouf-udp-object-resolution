@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.udp;
 
+import java.io.InputStream;
 import java.util.*;
 
 public interface LakeObjectStoragePort {
@@ -8,6 +9,17 @@ public interface LakeObjectStoragePort {
   interface RawPut { java.util.concurrent.CompletableFuture<Void> start(); }
   default RawPut prepareRaw(String key,byte[] content,String mediaType,String hash){
     throw new IllegalStateException("UDP_LAKE_CONDITIONAL_PUT_REQUIRED");
+  }
+  /**
+   * Send the body while it is read, in one attempt and never over an existing object. A copy already there is not
+   * an error: prove() judges it. If the body fails before its last byte, no object is created.
+   */
+  default void putOriginal(String key,InputStream body,long size,String mediaType,String hash){
+    throw new IllegalStateException("UDP_LAKE_CONDITIONAL_PUT_REQUIRED");
+  }
+  /** Like head(), but the hash comes from the stored bytes and not from our own metadata. */
+  default Optional<StoredObject> prove(String locator){
+    return head(locator).map(h->new StoredObject(locator,RuntimeLakeApi.hash(read(locator)),h.sizeBytes(),h.durable()));
   }
   Optional<StoredObject> head(String locator);
   byte[] read(String locator);

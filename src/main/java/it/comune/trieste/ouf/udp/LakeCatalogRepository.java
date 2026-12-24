@@ -62,6 +62,37 @@ public class LakeCatalogRepository {
       if(!"RAW".equals(tier)||!Set.of("COMPACTED","FAILED","QUARANTINED").contains(object.state()))return object;
       copyNo=Math.incrementExact(previous.number());
     }
+    return add(id,tenant,source,type,tier,hash,mediaType,size,locator,retentionClass,label,retentionUntil,correlation,copyNo);
+  }
+
+  /** A copy still being written belongs to one run. A verified one is shared and keeps the longest retention. */
+  @Transactional(propagation=Propagation.MANDATORY)
+  LakeObject stageOriginal(LakeOriginals.Part part,String retentionClass,OffsetDateTime until){
+    db.sql("select pg_advisory_xact_lock(hashtextextended(:key,0))")
+        .param("key",write(List.of("lake-copy",part.tenant(),"RAW",part.source(),LakeOriginals.TYPE,part.hash()))).query().singleRow();
+    var copies=db.sql("""
+        select * from ouf_udp.lake_object where tenant_id=:tenant and tier='RAW' and content_hash=:hash
+          and source_id=:source and type_code=:type order by copy_no desc for update
+        """).param("tenant",part.tenant()).param("hash",part.hash()).param("source",part.source()).param("type",LakeOriginals.TYPE)
+        .query((rs,n)->new Copy(map(rs),rs.getLong("copy_no"))).list();
+    for(var copy:copies){
+      var object=copy.object();
+      if(!"VERIFIED".equals(object.state()) || !CsvColumnAccess.RESTRICTED.equals(object.accessLabel())
+          || !retentionClass.equals(object.retentionClass()) || !part.media().equals(object.mediaType())
+          || object.size()!=part.bytes())continue;
+      if(object.retentionUntil().isBefore(until))db.sql("""
+          update ouf_udp.lake_object set retention_until=:until,state_version=state_version+1 where lake_object_id=:id
+          """).param("until",until).param("id",object.id()).update();
+      return get(object.id());
+    }
+    var id=UUID.randomUUID();
+    return add(id,part.tenant(),part.source(),LakeOriginals.TYPE,"RAW",part.hash(),part.media(),part.bytes(),
+        "lake/"+part.tenant()+"/raw/"+part.hash().substring(7)+"/"+id,retentionClass,CsvColumnAccess.RESTRICTED,until,
+        part.run(),copies.isEmpty()?0:Math.incrementExact(copies.getFirst().number()));
+  }
+
+  private LakeObject add(UUID id,String tenant,String source,String type,String tier,String hash,String mediaType,long size,
+      String locator,String retentionClass,String label,OffsetDateTime retentionUntil,String correlation,long copyNo){
     db.sql("""
         insert into ouf_udp.lake_object(lake_object_id,tenant_id,source_id,type_code,tier,content_hash,
           media_type,logical_size_bytes,locator,state,retention_class,access_label,retention_until,copy_no)

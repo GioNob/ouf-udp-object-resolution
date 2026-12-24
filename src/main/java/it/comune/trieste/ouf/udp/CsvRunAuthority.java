@@ -47,6 +47,20 @@ final class CsvRunAuthority {
         CsvColumnAccess.enabled(installed)?CsvColumnAccess.RESTRICTED:configured),true);
   }
 
+  /** The original belongs to the run, not to one object type. The caller decides what a closed run may still finish. */
+  <T> T original(Proof proof,Runnable authorize,Supplier<T> effect){
+    var key=proof.key();
+    if(key.operation()!=Operation.RAW)throw LotHead.denied();
+    return tx.execute(status->{
+      ApiQuarantineService.lockSource(db,key.tenant(),key.source());
+      client.protectCommit(proof,authorize);
+      authorize.run();
+      var installed=head.csvInstalled(key.tenant(),key.source(),proof.ref(),null,null);
+      bind(proof,str(installed.get("scope"),"typeCode"),true,false);
+      return effect.get();
+    });
+  }
+
   // Dispatch uses an already committed pin and performs no local writes. Fence
   // start() itself. A later expiry must not hide the in-flight response at commit.
   <T> T dispatchRaw(Proof proof,String type,Runnable authorize,Supplier<T> dispatch){
@@ -68,6 +82,16 @@ final class CsvRunAuthority {
       client.checkCurrent(proof);
       return effect.apply(installed);
     });
+  }
+
+  /** An upload can outlive its short answer. Ask again, but never across a denial. */
+  Proof renew(Proof previous){
+    var key=previous.key();
+    if(client.state(previous)==State.DENIED)throw LotHead.denied();
+    var next=client.run(key.tenant(),key.source(),key.run(),key.operation());
+    if(client.state(previous)==State.DENIED)throw LotHead.denied();
+    if(previous.generation()!=next.generation())throw PublicationAccessFailure.network();
+    return next;
   }
 
   // Scheduled promotion has no inbound servlet identity. Its own live grant and the
@@ -117,6 +141,10 @@ final class CsvRunAuthority {
   // Publication is the first ONBOARDING PUBLISH event in grant26. The lot wire format has
   // no grantHash: freeze the first verified association and compare all subsequent answers.
   private void bind(Proof proof,String type,boolean mayInsert){
+    bind(proof,type,mayInsert,proof.key().operation()==Operation.RAW);
+  }
+
+  private void bind(Proof proof,String type,boolean mayInsert,boolean open){
     var k=proof.key();
     if(!db.sql("""
         select exists(select from ouf_udp.lot_v62 v join ouf_udp.lot_attestation a
@@ -138,7 +166,7 @@ final class CsvRunAuthority {
           and type_code=:type and bundle_ref=:r and publication_id=:pub and lot_id=:lot and grant_hash=:grant
           and (not :raw or not exists(select from ouf_udp.lot_candidate c where c.bundle_ref=:r
             and c.lot->>'ingestionRunId'=cast(:run as text) and c.outcome is not null)))
-        """,proof,type).param("raw",k.operation()==Operation.RAW).query(Boolean.class).single())throw LotHead.denied();
+        """,proof,type).param("raw",open).query(Boolean.class).single())throw LotHead.denied();
     client.checkCurrent(proof);
   }
 

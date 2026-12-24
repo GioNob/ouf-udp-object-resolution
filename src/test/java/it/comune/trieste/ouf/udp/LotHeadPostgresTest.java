@@ -1074,6 +1074,38 @@ class LotHeadPostgresTest extends LotPostgresContext {
     verify(storage,times(1)).prepareRaw(any(),any(),any(),any());
   }
 
+  @Test void originalPinsTheRunBeforeItsOutcomeAndNeedsTheOwnersGrant() throws Exception {
+    var csv=ownerCsv();
+    var lot=csv.outcome.get("lot");
+    String run=str(lot,"ingestionRunId");
+    byte[] file=("sigla;titolo;esclusa\n"+run+"\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var deposit=new LakeOriginalsTest.Deposit();
+    var provider=mock(org.springframework.beans.factory.ObjectProvider.class);
+    when(provider.getIfAvailable()).thenReturn(deposit);
+    var originals=new LakeOriginals(db,tx,beans.getBean(LakeCatalogRepository.class),provider,365,"AUDIT",60);
+    originals.runs=fixture.intake.runs;
+    var part=new LakeOriginals.Part(TENANT,SOURCE,run,1,RuntimeLakeApi.hash(file),file.length,"text/csv");
+    // Without the owner's binding the same source is closed.
+    assertThatThrownBy(()->originals.receive(part,new java.io.ByteArrayInputStream(file),false,()->{}))
+        .isInstanceOf(ResponseStatusException.class);
+    assertThat(deposit.calls).isEmpty();
+    var receipt=originals.receive(part,new java.io.ByteArrayInputStream(file),true,()->{});
+    assertThat(db.sql("select count(*) from ouf_udp.lot_owner_run where run_id=:r and lot_id=:l").param("r",UUID.fromString(run))
+        .param("l",UUID.fromString(str(lot,"lotId"))).query(Long.class).single()).isOne();
+    fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
+    assertThat(originals.receive(part,new java.io.ByteArrayInputStream(file),true,()->{}))
+        .isEqualTo(new LakeOriginals.Receipt(receipt.lake(),true));
+    var late=new LakeOriginals.Part(TENANT,SOURCE,run,2,part.hash(),part.bytes(),"text/csv");
+    assertThatThrownBy(()->originals.receive(late,new java.io.ByteArrayInputStream(file),true,()->{}))
+        .isInstanceOfSatisfying(LotBulk.Refused.class,e->assertThat(e.code).isEqualTo("UDP_ORIGINAL_CLOSED"));
+    // The permission to upload is still cached: a denial of any other operation withdraws it.
+    doThrow(PublicationAccessFailure.status(403,null,Instant.now())).when(fixture.owner).ownerRead(eq("lot-runs"),any());
+    assertThatThrownBy(()->originals.runs.client.run(TENANT,SOURCE,run,CsvOwnerClient.Operation.PROMOTE))
+        .isInstanceOf(PublicationAccessFailure.class);
+    assertThatThrownBy(()->originals.receive(part,new java.io.ByteArrayInputStream(file),true,()->{}))
+        .isInstanceOf(PublicationAccessFailure.class);
+  }
+
   private void denyRaw(CsvLotFixture csv){
     var client=fixture.intake.runs.client;
     doThrow(PublicationAccessFailure.status(403,null,Instant.now())).when(fixture.owner).ownerRead(eq("lot-runs"),any());
