@@ -20,12 +20,13 @@ La rotta è `ORIGINAL` di [ouf.lot-bulk.v1](../contracts/ouf.lot-bulk.v1/README.
 - Il lotto prende un riferimento per parte, una volta, con l'annuncio. Gli elementi non toccano il contatore.
 - Chi legge il RAW di un elemento non riceve mai l'originale: nel modo massivo il contenuto è il record della riga.
 
-## Proposta: come Onboarding sa che l'originale è al sicuro
+## Come Onboarding sa che l'originale è al sicuro
 
-**Non fa parte di `ouf.lot-bulk.v1` e nessuna rotta la espone.** In UDP esiste solo la verifica interna, `LakeOriginals.custody`.
-Rotta, permesso e contratto vanno approvati dai moduli interessati.
+`POST /api/internal/v1/lake/original-custody`, solo per il workload di Onboarding, permesso `ouf.udp.original-custody.read`.
+La rotta esiste solo con entrambi gli interruttori della consegna massiva. Non fa parte di `ouf.lot-bulk.v1`.
 
-`POST /api/internal/v1/lake/original-custody`, lettore Onboarding, permesso proposto `ouf.udp.original-custody.read`.
+Il permesso è ordinario e lo approva una persona. Non fa parte della regola chiusa `csv-execution-v2`: la domanda arriva
+anche per pratiche finite da tempo, e un membro in più fermerebbe tutti i caricamenti fino a una nuova approvazione.
 
 ```json
 { "contract": "ouf.original-custody.v1", "sourceId": "…", "ingestionRunId": "…" }
@@ -35,8 +36,9 @@ Rotta, permesso e contratto vanno approvati dai moduli interessati.
   "originals": [ { "part": 1, "contentHash": "sha256:…", "bytes": 9134211 } ] }
 ```
 
-- `SAFE`: ogni parte è `STORED`, è usata dal suo lotto e i suoi byte sono stati verificati nel deposito **durante la risposta**.
+- `SAFE`: ogni parte è `STORED`, è usata dal suo lotto e il deposito ne ha confermato **durante la risposta** presenza,
+  dimensione e impronta (quella calcolata alla scrittura; se il deposito non la conserva, i byte si rileggono).
   Il riferimento del lotto impedisce la cancellazione.
-- `PENDING`: ogni altro caso, anche un'esecuzione sconosciuta. Un deposito irraggiungibile dà 503.
+- `PENDING`: ogni altro caso, anche un'esecuzione sconosciuta. Un deposito irraggiungibile o una politica assente danno 503.
 - Onboarding cancella la propria copia solo con `SAFE`, una sola parte, e `contentHash` e `bytes` uguali a quelli del file
   che ha approvato. In ogni altro caso conserva la copia e richiede più tardi. La risposta non si conserva.
