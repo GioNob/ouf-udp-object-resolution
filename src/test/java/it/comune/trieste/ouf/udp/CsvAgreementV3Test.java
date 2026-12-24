@@ -24,6 +24,14 @@ class CsvAgreementV3Test {
   static final Path ROOT=Path.of("src/test/resources/csv-agreement-v3");
   @TempDir Path directory;
 
+  // As written by Onboarding in dated-partial: the unreadable cells of each typed column, by row.
+  private static final Map<String,Map<Integer,String>> UNREADABLE=Map.of(
+      "posti",Map.of(20,"n.d.",150,"da verificare"),
+      "giorno",Map.of(21,"2024-02-30",150,"n.d."),
+      "scadenza",Map.of(22,"31/02/2026",150,"da definire"),
+      "chiusura",Map.of(23,"00-00-0000",150,"-"),
+      "avvio",Map.of(24,"00/00/0000",150,"n.d."));
+
   static Stream<String> cases()throws Exception{
     try(var files=Files.list(ROOT)){
       return files.map(p->p.getFileName().toString()).filter(p->p.endsWith(".json") && !p.equals("index.json"))
@@ -83,7 +91,10 @@ class CsvAgreementV3Test {
   }
 
   @ParameterizedTest @MethodSource("cases")
-  void everyLotCanBePromoted(String name)throws Exception{
+  void everyLotCanBePromoted(String name)throws Exception{promotable(name);}
+
+  /** The generation a promotion would store. */
+  private JsonNode promotable(String name)throws Exception{
     var fixture=read(name);
     var candidate=fixture.required("candidate");
     var pub=candidate.get("publication");
@@ -138,7 +149,8 @@ class CsvAgreementV3Test {
     items.sort(Comparator.comparing(LotGraph.Contribution::handoff));
     var graph=new LotGraph(b,event,JSON.createObjectNode(),columns);
     graph.prepareIdentities(items);
-    var objects=graph.build(items,readers).get("objects");
+    var document=graph.build(items,readers);
+    var objects=document.get("objects");
     var rules=new HashMap<String,UdpPorts.PropertyRule>();
     for(var rule:profiles.materialization().properties())rules.put(rule.propertyIri(),rule);
     var promotion=new LotPromotion(null,null,contract,publications,null,new CanonicalMaterializer(null,JSON,null));
@@ -148,6 +160,7 @@ class CsvAgreementV3Test {
       promotion.validateProperty(true,rules.get(entry.getKey()),entry.getValue());
     }
     assertEquals(rules.keySet(),found);
+    return document;
   }
 
   /** The person confirmed day/month/year: the calendar date is stored, the cell of the file is kept. */
@@ -162,6 +175,98 @@ class CsvAgreementV3Test {
     assertTrue(dates.stream().allMatch(d->d.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")),dates::toString);
     assertEquals("22/10/1999",lot.at("/rows/0/scadenza").textValue());
     assertEquals(" 12-11-2025 ",lot.at("/rows/4/chiusura").textValue());
+  }
+
+  /** D-191: an unreadable cell loses its value and nothing else. The row, its other values and the original stay. */
+  @Test
+  void unreadableCellsStayEmptyAndKeepTheirOriginal()throws Exception{
+    var lot=read("lots/dated-partial");
+    var outcome=lot.required("outcome");
+    assertEquals("COMPLETE",str(outcome,"status"));
+    assertEquals(300,outcome.required("rows").intValue());
+    assertEquals(300,outcome.required("represented").intValue());
+    for(String none:List.of("blocks","excluded","reviews"))assertTrue(outcome.required(none).isEmpty(),none);
+    var warnings=new TreeMap<String,Integer>();
+    for(var anomaly:outcome.required("anomalies"))if("FORMAT".equals(str(anomaly,"code")))
+      warnings.put(str(anomaly,"field"),anomaly.required("count").intValue());
+    // Two for each column, ten in all: a cell already empty in the file gives none.
+    assertEquals(Map.of("posti",2,"giorno",2,"scadenza",2,"chiusura",2,"avvio",2),warnings);
+
+    var records=new TreeMap<Integer,JsonNode>();
+    var linked=new TreeMap<Integer,JsonNode>();
+    for(var message:lot.required("handoffs")){
+      var at=message.at("/payload/lotOccurrence");
+      assertNull(("record".equals(str(at,"node"))?records:linked)
+          .put(at.required("ordinal").intValue(),message.at("/payload/canonicalPayload")));
+    }
+    assertEquals(300,records.size());
+    for(int n=0;n<300;n++){
+      var row=lot.required("rows").get(n);
+      for(var column:UNREADABLE.entrySet()){
+        String field=column.getKey(),original=row.required(field).textValue();
+        String unreadable=column.getValue().get(n);
+        if(unreadable!=null)assertEquals(unreadable,original);
+        boolean empty=original==null || original.isBlank();
+        var values=("avvio".equals(field)?linked:records).get(n);
+        // The date is the only property of the linked object: unreadable leaves it without values,
+        // empty in the file means that it does not exist.
+        if("avvio".equals(field))assertEquals(!empty,values!=null,"linked object of row "+n);
+        if(values!=null)assertEquals(unreadable==null && !empty,values.has("urn:fixture:prisma:"+field),field+" of row "+n);
+      }
+      assertEquals(str(row,"id_sede"),str(records.get(n),"urn:fixture:prisma:sigla"));
+    }
+    assertEquals(297,linked.size());
+    assertEquals(List.of(24,150),linked.entrySet().stream().filter(e->e.getValue().isEmpty()).map(Map.Entry::getKey).toList());
+  }
+
+  /** The graph rebuilt here from the original cells holds what Ingestion sent, without losing or adding an object. */
+  @Test
+  void theGraphOfUnreadableCellsAgreesWithIngestion()throws Exception{
+    var sent=new HashMap<String,JsonNode>();
+    for(var message:read("lots/dated-partial").required("handoffs"))
+      sent.put(str(message.get("item"),"handoffId"),message.at("/payload/canonicalPayload"));
+    var document=promotable("dated-partial");
+    assertEquals(597,document.get("objects").size());
+    assertEquals(297,document.get("edges").size());
+    var classes=new TreeMap<String,Integer>();
+    int empty=0;
+    for(var object:document.get("objects")){
+      classes.merge(str(object,"classIri"),1,Integer::sum);
+      if(object.get("properties").isEmpty())empty++;
+      assertEquals(sent.remove(str(object,"handoffId")),object.get("properties"));
+    }
+    assertTrue(sent.isEmpty());
+    assertEquals(Map.of("urn:fixture:prisma:Modulo",300,"urn:fixture:prisma:Luogo",297),classes);
+    assertEquals(2,empty);
+  }
+
+  /** A value for an unreadable cell, or a readable value left out, is not what the original says. */
+  @Test
+  void aLotThatDisagreesOnAnUnreadableCellIsRefused()throws Exception{
+    var fixture=read("dated-partial");
+    var b=fixture.at("/candidate/mapping");
+    var contract=contract();
+    LotCompatibility.verifyCandidate(fixture.get("candidate"),contract,source(read("index"),fixture.get("artifacts")));
+    var readers=contract.readers(b);
+    var columns=fixture.at("/candidate/evidence/model/source/projection/columns");
+    var run=read("lots/dated-partial");
+    int checked=0;
+    for(var message:run.get("handoffs")){
+      var payload=(ObjectNode)message.get("payload");
+      int n=payload.at("/lotOccurrence/ordinal").intValue();
+      String field="record".equals(payload.at("/lotOccurrence/node").textValue())?"scadenza":"avvio";
+      if(!UNREADABLE.get(field).containsKey(n) && n!=0)continue;
+      var raw=run.get("rows").get(n);
+      LotGraph.verifyProjection(b,run.get("lot"),payload,raw,columns,readers);
+      var values=(ObjectNode)payload.get("canonicalPayload");
+      String iri="urn:fixture:prisma:"+field;
+      if(n==0)assertNotNull(values.remove(iri));
+      else values.put(iri,"2026-01-01");
+      assertThrows(IllegalArgumentException.class,
+          ()->LotGraph.verifyProjection(b,run.get("lot"),payload,raw,columns,readers),field+" of row "+n);
+      checked++;
+    }
+    assertEquals(6,checked);
   }
 
   @ParameterizedTest @ValueSource(strings={"/target/schemeIri","/target/level","/indexHash","/unmatchedPolicy"})
