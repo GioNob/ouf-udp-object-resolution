@@ -25,14 +25,21 @@ class LotAheadBenchmark extends LotBuildBenchmark {
   }
 
   /**
-   * Only the receipt of a file that comes after a small one, with the plans of the foreign keys as they were (kept) or as
-   * LotGroupIntake asks for them. Nobody measures the table again in the meantime: the worst case of the minute between
-   * two rounds of the database.
+   * A connection that has just received a few rows goes on with large groups, with the plans of the foreign keys as they
+   * were (kept) or as LotGroupIntake asks for them. Nobody measures the table again in the meantime: the worst case of the
+   * minute between two rounds of the database.
    */
-  @Test void receiptAfterASmallFile() throws Exception {
+  @Test void receiptAfterFewRows() throws Exception {
     int rows=setting("ROWS","30000").getFirst(),senders=setting("SENDERS","6").getFirst();
-    var arriving=arriving(rows,true,8_000,1_000,Integer.MAX_VALUE);
-    say("--- receipt after a small file rows=%d groups=%d senders=%d",rows,arriving.groups().size(),senders);
+    var whole=arriving(rows,true,8_000,1_000,Integer.MAX_VALUE);
+    var messages=whole.lot().messages;
+    var groups=new ArrayList<ObjectNode>();
+    for(int from=0,size;from<messages.size();from+=size){
+      size=Math.min(from<senders*80?40:1_000,messages.size()-from);
+      groups.add(whole.lot().group(messages.subList(from,from+size)));
+    }
+    var arriving=new Arriving(whole.csv(),whole.lot(),whole.api(),groups);
+    say("--- receipt after few rows rows=%d groups=%d senders=%d",rows,groups.size(),senders);
     earlier=60;
     db.sql("alter table ouf_udp.lot_row set (autovacuum_enabled=false)").update();
     try{
@@ -85,6 +92,8 @@ class LotAheadBenchmark extends LotBuildBenchmark {
   private long once(Arriving a,String name,int workers,int seconds,int senders) throws Exception {
     LotVisible.forget(db,tx);
     another();
+    // Every run starts from a table without the room of the previous one, that would change its plans.
+    db.sql("vacuum full ouf_udp.lot_row").update();
     db.sql("vacuum analyze").update();
     db.sql("checkpoint").update();
     System.gc();
