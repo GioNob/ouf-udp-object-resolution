@@ -1037,10 +1037,12 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(db.sql("select state||coalesce(' '||reason,'') from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("PROMOTED");
     assertThat(db.sql("select state from ouf_udp.lot_build").query(String.class).single()).isEqualTo("PUBLISHED");
     var grouped=LotVisible.of(db,lot.id(),csv.search);
+    LotReadings.same(db,tx,csv.search,kind+", grouped");
     LotVisible.forget(db,tx);
     completeOwner(csv);
     fixture.worker.tick();
     var single=LotVisible.of(db,lot.id(),csv.search);
+    LotReadings.same(db,tx,csv.search,kind+", single");
     single.forEach((view,rows)->assertThat(grouped.get(view)).as(view).isEqualTo(rows));
     assertThat(single.get("links").toString()).contains(kind.equals("linked")?"\"count\":2":"\"count\":0");
   }
@@ -1176,9 +1178,42 @@ class LotHeadPostgresTest extends LotPostgresContext {
 
   /** The first pass only numbers equal rows and places the elements: their proofs are verified once, by the second. */
   @Test void theElementsOfAFileWithAVocabularyAreVerifiedOnlyOnce() throws Exception {
+    var statements=new java.util.concurrent.ConcurrentLinkedQueue<String>();
+    coded(150,1,statements::add);
+    assertThat(statements).filteredOn(sql->sql.contains("d.payload::text")).hasSize(300/50);
+    // One proof and one identity of its own for each row.
+    assertThat(db.sql("select count(distinct row_key) from ouf_udp.codelist_property_state").query(Integer.class).single()).isEqualTo(150);
+  }
+
+  /** Whatever a reader may see, and whatever the objects have: counted by class it is the same as object by object. */
+  @Test void theCountsOfAGenerationShowWhatItsObjectsShow() throws Exception {
+    var csv=coded(20,3,sql->{});
+    String visible=db.sql("select visible_hash from ouf_udp.lot_current").query(String.class).single();
+    assertThat(LotReadings.same(db,tx,csv.search,"as written")).isPositive();
+    int shown=0;
+    for(int seed=0;seed<40;seed++){
+      int state=seed;
+      shown+=tx.execute(status->{
+        status.setRollbackOnly();
+        db.sql("set local session_replication_role=replica").update();
+        var random=new java.util.Random(state);
+        LotReadings.change(db,visible,csv.mapping.get("include"),random);
+        if(random.nextInt(3)==0)LotReadings.project(db,visible,csv.mapping.get("include"),random);
+        return LotReadings.same(db,nested(),csv.search,"state "+state,random);
+      });
+    }
+    assertThat(shown).isGreaterThan(200);
+  }
+  private org.springframework.transaction.support.TransactionTemplate nested(){
+    var nested=new org.springframework.transaction.support.TransactionTemplate(tx.getTransactionManager());
+    nested.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_NESTED);
+    return nested;
+  }
+
+  private CsvLotFixture coded(int rows,int linked,java.util.function.Consumer<String> before) throws Exception {
     when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
     fixture.contract.linksChoice=true;
-    var csv=CsvLotFixture.manyCoded(fixture,head.partitionKey,150,1);
+    var csv=CsvLotFixture.manyCoded(fixture,head.partitionKey,rows,linked);
     installOwner(csv,configureOwner());
     csv.coded(CsvLotFixture.vocabulary(300));
     csv.deliveries.clear();
@@ -1194,14 +1229,11 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(lot.announce(bulk,lot.manifest(true,groups)).status()).isEqualTo(200);
     for(var group:groups)assertThat(lot.send(bulk,group).status()).isEqualTo(200);
     new LotClosure(db,tx).run();
-    var statements=new java.util.concurrent.ConcurrentLinkedQueue<String>();
-    org.springframework.test.util.ReflectionTestUtils.setField(fixture.worker,"db",BulkLot.tapped(db,statements::add));
+    org.springframework.test.util.ReflectionTestUtils.setField(fixture.worker,"db",BulkLot.tapped(db,before));
     fixture.worker.partSize=50;
     fixture.worker.tick();
     assertThat(candidate()).isEqualTo("PROMOTED 1");
-    assertThat(statements).filteredOn(sql->sql.contains("d.payload::text")).hasSize(300/50);
-    // One proof and one identity of its own for each row.
-    assertThat(db.sql("select count(distinct row_key) from ouf_udp.codelist_property_state").query(Integer.class).single()).isEqualTo(150);
+    return csv;
   }
 
   @Test void fromTheOriginalToOneElementWithAStopInBetween() throws Exception {

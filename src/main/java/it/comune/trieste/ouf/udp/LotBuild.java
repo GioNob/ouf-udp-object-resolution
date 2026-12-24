@@ -29,7 +29,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 final class LotBuild {
   // Part of the inputs: another form of the rows never mixes with the rows of an earlier version.
-  private static final String VERSION="ouf.lot-build.v2";
+  private static final String VERSION="ouf.lot-build.v3";
   // A part of long texts has fewer elements.
   private static final long PART_BYTES=4<<20;
   private static final int EDGES=5_000,KEYS=10_000,ROWS=2_000,POLL_SECONDS=15;
@@ -245,7 +245,7 @@ final class LotBuild {
       // A part already written still counts in what the whole must prove.
       if(!written.contains(part.id()))tx.executeWithoutResult(status->{
         guard();
-        write(graph,found.inside());
+        write(graph,found.inside(),part.id());
         if(controlled)timed(Stage.VALUES,()->pending.write(bundle,key.partition(),visible,items,c->elements.csv
             ?CodelistPendingRepository.numbered(CodelistPendingRepository.content(bundle,c.record()),index.number(c.position().ordinal()))
             :roots.get(c.handoff())));
@@ -257,7 +257,7 @@ final class LotBuild {
     // Both ends of a link must be there first.
     each(java.util.stream.IntStream.range(0,outside.batches()).boxed().toList(),n->tx.executeWithoutResult(status->{
       guard();
-      edges(outside.batch(n),Map.of());
+      edges(outside.batch(n),Map.of(),null);
     }));
     tx.executeWithoutResult(status->{
       guard();
@@ -482,7 +482,7 @@ final class LotBuild {
           where visible_hash=:h
           """).param("f",fence).param("inputs",inputs).param("shared",shared.toString()).param("seen",seen).param("h",visible).update();
       if(!same)for(String table:List.of("lot_build_part","lot_build_result","lot_build_dependency","lot_edge","lot_external_edge","lot_suspended_edge","lot_dependency","lot_stable_key",
-          "lot_local_concept","codelist_property_state","lot_object"))
+          "lot_local_concept","codelist_property_state","lot_waiting","lot_class","lot_presence","lot_link_class","lot_object"))
         db.sql("delete from ouf_udp."+table+" where visible_hash=:h").param("h",visible).update();
       return false;
     }));
@@ -509,8 +509,8 @@ final class LotBuild {
     return links;
   }
 
-  private void write(LotGraph graph,List<Edge> inside){
-    timed(Stage.OBJECTS,()->objects(graph));
+  private void write(LotGraph graph,List<Edge> inside,UUID part){
+    var classes=timed(Stage.OBJECTS,()->objects(graph));
     var dependencies=graph.dependencies();
     if(!dependencies.isEmpty())db.sql("""
         insert into ouf_udp.lot_dependency(visible_hash,urban_object_id,dependency_hash)
@@ -519,21 +519,27 @@ final class LotBuild {
         """).param("h",visible).param("id",dependencies.keySet().toArray(String[]::new))
         .param("visible",dependencies.values().toArray(String[]::new)).update();
     suspended(graph.suspendedEdges());
-    edges(inside,dependencies);
+    edges(inside,dependencies,classes);
+    if(classes!=null)classes.write(db,visible,part);
   }
 
-  private void objects(LotGraph graph){
+  private LotClasses objects(LotGraph graph){
     var objects=graph.objects();
     var ids=objects.keySet().toArray(String[]::new);
-    db.sql("""
-        insert into ouf_udp.lot_object(visible_hash,urban_object_id,revision_id,canonical_type,body)
-        select :h,cast(x.id as uuid),cast(x.revision as uuid),x.type,cast(x.body as jsonb)
-        from unnest(cast(:id as text[]),cast(:revision as text[]),cast(:type as text[]),cast(:body as text[])) as x(id,revision,type,body)
-        on conflict do nothing
+    // Only the table of a file is read as a whole.
+    var classes=elements.csv?new LotClasses(elements.bundle.get("include"),objects):null;
+    var added=db.sql("""
+        insert into ouf_udp.lot_object(visible_hash,urban_object_id,revision_id,canonical_type,body,class)
+        select :h,cast(x.id as uuid),cast(x.revision as uuid),x.type,cast(x.body as jsonb),cast(x.class as uuid)
+        from unnest(cast(:id as text[]),cast(:revision as text[]),cast(:type as text[]),cast(:body as text[]),cast(:class as text[]))
+          as x(id,revision,type,body,class)
+        on conflict do nothing returning urban_object_id::text
         """).param("h",visible).param("id",ids)
         .param("revision",Arrays.stream(ids).map(id->uuid("revision",visible,id).toString()).toArray(String[]::new))
         .param("type",objects.values().stream().map(o->str(o,"classIri")).toArray(String[]::new))
-        .param("body",objects.values().stream().map(JsonNode::toString).toArray(String[]::new)).update();
+        .param("body",objects.values().stream().map(JsonNode::toString).toArray(String[]::new))
+        .param("class",Arrays.stream(ids).map(id->classes==null?null:classes.of(id)).toArray(String[]::new)).query(String.class).list();
+    if(classes!=null)added.forEach(classes::add);
     var lists=graph.localLists();
     if(!lists.isEmpty())db.sql("""
         insert into ouf_udp.lot_local_concept(visible_hash,concept_id,body)
@@ -541,6 +547,7 @@ final class LotBuild {
         order by x.id collate "C" on conflict do nothing
         """).param("h",visible).param("id",lists.keySet().toArray(String[]::new))
         .param("body",lists.values().stream().map(JsonNode::toString).toArray(String[]::new)).update();
+    return classes;
   }
 
   private void suspended(List<Object> edges){
@@ -558,15 +565,29 @@ final class LotBuild {
         """).param("h",visible).param("batch",batch.toString()).update();
   }
 
-  private void edges(List<Edge> edges,Map<String,String> dependencies){timed(Stage.LINKS,()->insert(edges,dependencies));}
-  private void insert(List<Edge> edges,Map<String,String> dependencies){
+  /** @param classes of the part, null for the links between two parts */
+  private void edges(List<Edge> edges,Map<String,String> dependencies,LotClasses classes){
+    timed(Stage.LINKS,()->insert(edges,dependencies,classes));
+  }
+  private void insert(List<Edge> edges,Map<String,String> dependencies,LotClasses classes){
     var own=new ArrayList<Edge>();
     var external=new ArrayList<Edge>();
     for(var e:edges)(dependencies.containsKey(e.from().toString()) || dependencies.containsKey(e.to().toString())?external:own).add(e);
-    if(!own.isEmpty())columns(db.sql("""
+    String insert="""
         insert into ouf_udp.lot_edge(visible_hash,relationship_id,source_object_id,relation_iri,target_object_id)
         select :h,x.id,x.a,x.iri,x.b from unnest(cast(cast(:id as text[]) as uuid[]),cast(cast(:a as text[]) as uuid[]),
           cast(:iri as text[]),cast(cast(:b as text[]) as uuid[])) as x(id,a,iri,b) on conflict do nothing
+        returning source_object_id::text a,relation_iri iri,target_object_id::text b
+        """;
+    if(!own.isEmpty() && classes!=null)columns(db.sql(insert).param("id",relationships(own)),own)
+        .query(rs->{classes.link(rs.getString(1),rs.getString(2),rs.getString(3));});
+    else if(!own.isEmpty())columns(db.sql("with added as ("+insert+"""
+        )
+        insert into ouf_udp.lot_link_class(visible_hash,part,source_class,relation_iri,target_class,links)
+        select :h,gen_random_uuid(),x.class,added.iri,y.class,count(*) from added
+        join ouf_udp.lot_object x on x.visible_hash=:h and x.urban_object_id=added.a::uuid and x.class is not null
+        join ouf_udp.lot_object y on y.visible_hash=:h and y.urban_object_id=added.b::uuid and y.class is not null
+        group by x.class,added.iri,y.class
         """).param("id",relationships(own)),own).update();
     if(!external.isEmpty())columns(db.sql("""
         insert into ouf_udp.lot_external_edge(visible_hash,relationship_id,dependency_hash,source_object_id,relation_iri,target_object_id)
@@ -633,6 +654,8 @@ final class LotBuild {
           insert into ouf_udp.lot_build_dependency(visible_hash,dependency_hash)
           select distinct visible_hash,dependency_hash from ouf_udp.lot_external_edge where visible_hash=:h
           """).param("h",visible).update();
+      LotClasses.waiting(db,visible);
+      LotClasses.close(db,visible);
       db.sql("""
           update ouf_udp.lot_build set state='COMPLETE',objects=:objects,edges=:edges,results=:results,aggregates=cast(:counts as jsonb),
             proofs=cast(:proofs as jsonb),epochs=cast(:epochs as jsonb) where visible_hash=:h

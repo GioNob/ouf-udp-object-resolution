@@ -87,7 +87,9 @@ final class LotServing {
   Generation generation(JsonNode selector,String tenant){
     var matches=db.sql("""
         select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer
-        from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        from ouf_udp.lot_candidate c join ouf_udp.lot_partition s on s.id=c.partition_id
+        -- Asked for one generation at a time, the view never opens the others.
+        cross join lateral (select * from ouf_udp.lot_current x where x.visible_hash=s.visible_hash and x.candidate_id=c.id offset 0) g
         join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
         join ouf_udp.lot_installation i on i.bundle_ref=p.bundle_ref
         join ouf_udp.lot_install_job j on j.attestation_ref=i.attestation_ref
@@ -144,7 +146,8 @@ final class LotServing {
   boolean replaced(JsonNode selector,ServingAuthorizationContext auth,String previousHash){
     return db.sql("""
           select exists(select from ouf_udp.lot_generation old
-            join ouf_udp.lot_current head on head.partition_id=old.partition_id and head.seq>old.seq
+            join ouf_udp.lot_partition s on s.id=old.partition_id
+            cross join lateral (select * from ouf_udp.lot_current x where x.visible_hash=s.visible_hash and x.seq>old.seq offset 0) head
             join ouf_udp.lot_candidate c on c.id=old.candidate_id
             join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
             where old.visible_hash=:hash and head.tenant_id=:tenant and head.source_id=:source
@@ -248,7 +251,7 @@ final class LotServing {
         String id=value.get("localConcept").asText();
         // A grouped lot keeps its lists as rows: read only the entries shown.
         value=(concepts.has(id)?concepts.get(id):rows.computeIfAbsent(List.of(visible,id),key->stored(db.sql("""
-            select c.body::text from ouf_udp.lot_local_concept c join ouf_udp.lot_current g using(visible_hash)
+            select c.body::text from ouf_udp.lot_local_concept c join ouf_udp.lot_current g on g.visible_hash=:hash
             where g.tenant_id=:tenant and c.visible_hash=:hash and c.concept_id=:id
             """).param("tenant",tenant).param("hash",visible).param("id",id).query(String.class).optional()
             .orElseThrow(LotServing::invisible)))).path("notation");
@@ -269,44 +272,26 @@ final class LotServing {
     // typeCode identifies the record projection. canonical_type in lot_object is its class IRI.
     // Count only readable roots, even when a graph contains additional derived objects.
     if(pinned.represented()<=0 || pinned.represented()>csvMaxRows)throw invisible();
+    var overview=LotOverview.of(this,selector,pinned,auth);
     int count=0;
-    for(var row:roots(selector,auth,pinned,concepts!=null)){
-      var body=stored((String)row.get("lot_body"));
-      var values=page==null?null:new LinkedHashMap<String,JsonNode>();
-      if(body.has("columnAccess")){
-        if(page==null){
-          if(anyReadable(row,body,auth,capability))count++;
-        }else{
-          body.path("properties").fields().forEachRemaining(entry->{
-            if(readable(row,body,auth,capability,entry.getKey()))values.put(entry.getKey(),entry.getValue());
-          });
-          if(!values.isEmpty()){
-            page.add((UUID)row.get("urban_object_id"),values,pinned.visibleHash());
-            count++;
-          }
-        }
-        continue;
-      }
-      var labels=body.path("labels");
-      var id=row.get("urban_object_id");
-      var type=Map.of("canonicalType",row.get("canonical_type").toString());
-      if(!allowed(row,labels,auth,capability,"object",id,type))continue;
-      var entries=body.path("properties").fields();
-      boolean readable=false;
-      while(entries.hasNext()){
-        var entry=entries.next();
-        var scope=Map.of("propertyIri",entry.getKey(),"revisionRef",row.get("current_revision_id").toString());
-        if(!allowed(row,labels,auth,capability,"object",id,scope))continue;
-        if(entry.getValue().has("geoJson") && !allowed(row,labels,auth,"urban.geometry.read","object",id,scope))continue;
-        readable=true;
-        if(page==null)break;
-        values.put(entry.getKey(),entry.getValue());
-      }
-      if(readable && allowed(row,labels,auth,capability,"object",id,type)){
-        if(page!=null)page.add((UUID)id,values,pinned.visibleHash());
-        count++;
-      }
+    if(overview!=null){
+      count=Math.toIntExact(overview.rows(capability));
+      if(page!=null && count>0)page.columns.addAll(overview.columns(capability));
     }
+    // With an overview only the rows of the page are read, otherwise all of them.
+    if(overview==null || page!=null && count>0)
+      for(var row:roots(selector,auth,pinned,concepts!=null,overview==null?null:new Seek(page.after,page.size+1))){
+        var body=stored((String)row.get("lot_body"));
+        var values=new LinkedHashMap<String,JsonNode>();
+        for(var entry:body.path("properties").properties())if(property(row,body,auth,capability,entry.getKey())){
+          values.put(entry.getKey(),entry.getValue());
+          if(page==null)break;
+        }
+        if(values.isEmpty())continue;
+        if(page!=null)page.add((UUID)row.get("urban_object_id"),values,pinned.visibleHash());
+        if(overview==null)count++;
+        else if(page.more)break;
+      }
     if(count==0)throw invisible();
     if(!pinned.equals(generation(selector,auth.tenantId()))){
       if(page!=null)throw changed();
@@ -315,18 +300,32 @@ final class LotServing {
     return new CsvReceipt(str(selector,"publicationRef"),pinned.lotId(),pinned.sequence(),pinned.visibleHash(),count,"VISIBLE");
   }
 
+  /** One property of an object. Before the classification of the columns the labels were those of the whole object. */
+  static boolean property(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String capability,String iri){
+    if(body.has("columnAccess"))return readable(row,body,auth,capability,iri);
+    var labels=body.path("labels");
+    var id=row.get("urban_object_id");
+    var scope=Map.of("propertyIri",iri,"revisionRef",row.get("current_revision_id").toString());
+    return allowed(row,labels,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString()))
+        && allowed(row,labels,auth,capability,"object",id,scope)
+        && (!body.path("properties").path(iri).has("geoJson") || allowed(row,labels,auth,"urban.geometry.read","object",id,scope));
+  }
+
   int roots=1_000;
+  /** Only the rows after one of them, the first ones asked for together. */
+  record Seek(UUID after,int first){}
 
   /**
    * The roots of a generation in order, a page at a time: a file can have more rows than fit in memory. The rows of a
    * generation never change, and a page of one no longer current is empty: whoever reads to the end has seen exactly
    * the number represented by the lot, otherwise the reading fails.
+   * @param seek null for all of them
    */
-  Iterable<Map<String,Object>> roots(JsonNode selector,ServingAuthorizationContext auth,Generation pinned,boolean conceptNode){
+  Iterable<Map<String,Object>> roots(JsonNode selector,ServingAuthorizationContext auth,Generation pinned,boolean conceptNode,Seek seek){
     return ()->new Iterator<>(){
       private List<Map<String,Object>> page=List.of();
-      private int next,read;
-      private UUID after;
+      private int next,read,size=seek==null?roots:Math.min(roots,seek.first());
+      private UUID after=seek==null?null:seek.after();
       private boolean last;
 
       @Override public boolean hasNext(){
@@ -338,13 +337,14 @@ final class LotServing {
                 and (cast(:after as uuid) is null or urban_object_id>:after)
               order by urban_object_id limit :size
               """).param("hash",pinned.visibleHash()).param("type",str(selector,"canonicalType"))
-              .param("after",after,Types.OTHER).param("size",roots).query(UUID.class).list();
+              .param("after",after,Types.OTHER).param("size",size).query(UUID.class).list();
           page=ids.isEmpty()?List.of():rows(" and visible_hash=:hash and urban_object_id=any(:ids) order by urban_object_id",auth,conceptNode)
               .param("hash",pinned.visibleHash()).param("ids",ids.toArray(UUID[]::new)).query().listOfRows();
           next=0;
           read+=page.size();
-          last=ids.size()<roots;
-          if(page.size()!=ids.size() || read>pinned.represented() || last && read!=pinned.represented())throw invisible();
+          last=ids.size()<size;
+          size=Math.min(roots,size*2);
+          if(page.size()!=ids.size() || read>pinned.represented() || last && seek==null && read!=pinned.represented())throw invisible();
           if(!ids.isEmpty())after=ids.getLast();
         }
         return next<page.size();
@@ -358,7 +358,9 @@ final class LotServing {
 
   Optional<Map<String,Object>> current(UUID id,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return Optional.empty();
-    return rows(" and urban_object_id=:id",auth).param("id",id)
+    return rows("""
+         and urban_object_id=:id and visible_hash=any(array(select visible_hash from ouf_udp.lot_object where urban_object_id=:id))
+        """,auth).param("id",id)
         .query().listOfRows().stream().findFirst();
   }
 
@@ -378,7 +380,7 @@ final class LotServing {
     return allowed(row,stored((String)row.get("lot_body")).path("labels"),auth,capability,kind,id,scope);
   }
 
-  private boolean live(Map<String,Object> row,ServingAuthorizationContext auth){
+  boolean live(Map<String,Object> row,ServingAuthorizationContext auth){
     return "HUMAN".equals(auth.principalType()) && db.sql("""
         select exists(select from ouf_udp.lot_current g where tenant_id=:t and visible_hash=:h
           and (:csvRule or not exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_attestation a using(bundle_ref)
@@ -528,8 +530,8 @@ final class LotServing {
           live.visible_hash,o.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
         from ouf_udp.codelist_object_history o join ouf_udp.lot_generation g using(visible_hash)
         join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
-        join ouf_udp.lot_current live on live.partition_id=g.partition_id
-        where live.visible_hash=:h and p.enabled and not p.revoked and p.tenant_id=:t and c.bundle_ref=:bundle
+        join ouf_udp.lot_current live on live.visible_hash=:h and live.partition_id=g.partition_id
+        where p.enabled and not p.revoked and p.tenant_id=:t and c.bundle_ref=:bundle
           and o.urban_object_id=:id and o.revision<:before
           and (cast(:asOf as timestamptz) is null or o.recorded_at<=:asOf)
         order by o.revision desc limit :limit
@@ -591,15 +593,16 @@ final class LotServing {
     var edges=db.sql("""
         select e.relationship_id,e.source_object_id,e.relation_iri,e.target_object_id
         from (
-          select visible_hash,relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_edge
+          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_edge where visible_hash=:h
           union all
-          select visible_hash,relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.codelist_visible_edge
+          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.codelist_visible_edge where visible_hash=:h
           union all
-          select v.h,r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id
-          from ouf_udp.lot_link r join ouf_udp.lot_current live on live.visible_hash=r.visible_hash
-          cross join lateral (values(r.visible_hash),(r.dependency_hash)) v(h)
-        ) e join ouf_udp.lot_current g using(visible_hash)
-        where g.visible_hash=:h and g.tenant_id=:tenant and e.%s=:id
+          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_link where visible_hash=:h
+          union all
+          select r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id from ouf_udp.lot_link r
+          where r.dependency_hash=:h and r.%1$s=:id
+            and exists(select from ouf_udp.lot_current live where live.visible_hash=r.visible_hash offset 0)
+        ) e where e.%1$s=:id and exists(select from ouf_udp.lot_current g where g.visible_hash=:h and g.tenant_id=:tenant)
           and (cast(:after as uuid) is null or e.relationship_id>:after)
         order by e.relationship_id limit :lim
         """.formatted(anchor)).param("h",origin.get("visible_hash")).param("tenant",auth.tenantId())
@@ -632,17 +635,16 @@ final class LotServing {
   // Bulk readers fence the pinned generation (including its dependencies) once after evaluation.
   boolean authorizedEdge(Map<String,Object> origin,JsonNode body,Map<String,Object> other,JsonNode otherBody,
                          boolean inbound,Map<String,Object> edge,ServingAuthorizationContext auth){
-    var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
-        "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
     return origin.get("urban_object_id").equals(edge.get(inbound?"target_object_id":"source_object_id"))
         && other.get("urban_object_id").equals(edge.get(inbound?"source_object_id":"target_object_id"))
         && anyReadable(origin,body,auth,"urban.object.read") && anyReadable(other,otherBody,auth,"urban.object.read")
-        && endpoint(origin,body,inbound?"target":"source",edge,scope,auth)
-        && endpoint(other,otherBody,inbound?"source":"target",edge,scope,auth);
+        && endpoint(origin,body,inbound?"target":"source",edge,auth)
+        && endpoint(other,otherBody,inbound?"source":"target",edge,auth);
   }
 
-  private boolean endpoint(Map<String,Object> row,JsonNode body,String side,Map<String,Object> edge,
-                           Map<String,String> scope,ServingAuthorizationContext auth){
+  boolean endpoint(Map<String,Object> row,JsonNode body,String side,Map<String,Object> edge,ServingAuthorizationContext auth){
+    var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
+        "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
     var rule=body.path("columnAccess").path("relations").path(scope.get("relationIri"));
     String label=rule.path("label").textValue();
     if(!(CsvColumnAccess.RESTRICTED.equals(label) || linksChoice && "OPEN".equals(label)) || !rule.path(side).isArray())return false;

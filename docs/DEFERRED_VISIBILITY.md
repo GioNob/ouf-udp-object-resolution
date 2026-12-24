@@ -201,8 +201,18 @@ file, mai le righe. Con 1 GiB di heap e 300 MB di vocabolari, 100.000 righe con 
 420 MB in tutto. La condizione è che l'esito conti i valori delle colonne libere senza elencarli.
 
 Le righe di un file ammesse a CHECK, installazione, promozione e lettura sono `csv-max-rows`. La strada singola resta a
-10.000 elementi: un file più grande passa solo dai gruppi. Chi legge scorre le radici a pagine dal database e risponde
-soltanto se ne ha viste tante quante il lotto ne rappresenta; il conteggio dei collegamenti procede allo stesso modo.
+10.000 elementi: un file più grande passa solo dai gruppi.
+
+La lettura di un lotto costa quanto ciò che mostra (V70). Ritiri, dinieghi e dipendenze si seguono a partire dalla
+generazione chiesta, mai da tutte. Insieme agli oggetti si scrivono i loro conteggi per classe (`lot_class`,
+`lot_presence`, `lot_link_class`): una classe riunisce gli oggetti che un permesso non può distinguere, cioè stesso tipo,
+stesse etichette, stesse geometrie e stessi ingressi. Chi legge applica le regole di sempre una volta per classe e ne
+ricava righe, colonne e collegamenti visibili; dal database prende soltanto le righe della pagina, cercate per chiave.
+
+I conteggi non si usano quando un permesso nomina singoli oggetti o collegamenti, né per le generazioni scritte prima di
+V70: in questi casi si scorrono tutte le radici, e si risponde soltanto se ne sono state viste tante quante il lotto ne
+rappresenta. Anche il numero dei collegamenti torna a contarli uno per uno se dipendono da un dubbio ancora aperto, se
+arrivano in un'altra partizione o se chi legge vede solo una parte degli oggetti di una classe.
 
 L'annuncio prende l'[originale](ORIGINAL_CUSTODY.md) già conservato, una volta per parte e nella propria transazione: un
 arresto fra originale e annuncio non lascia riferimenti, e la ripetizione identica prosegue da dove si era fermata.

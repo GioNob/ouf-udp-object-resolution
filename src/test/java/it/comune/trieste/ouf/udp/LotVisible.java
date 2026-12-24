@@ -143,7 +143,7 @@ final class LotVisible {
           select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='ouf_udp' and c.relkind='r'
             and (c.relname in ('lot_partition','lot_candidate','lot_delivery','lot_generation','lot_object','lot_edge','lot_reference',
                 'lot_final','lot_tombstone','lot_group','lot_row','lot_original','lot_rejection','lot_stable_key','lot_local_concept','lot_dependency','lot_suspended_edge','lot_external_edge','lot_availability','lot_csv_manifest','codelist_property_state','codelist_pending',
-                'codelist_pending_occurrence','lot_question_work') or c.relname like 'lot\\_build%')
+                'codelist_pending_occurrence','lot_question_work','lot_class','lot_presence','lot_link_class','lot_waiting') or c.relname like 'lot\\_build%')
           """).query(String.class).list())db.sql("delete from ouf_udp."+table).update();
     });
   }

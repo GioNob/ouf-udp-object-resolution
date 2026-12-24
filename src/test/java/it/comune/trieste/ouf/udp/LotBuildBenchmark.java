@@ -73,7 +73,7 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
       // Nothing else may delete the rows of a generation.
       db.sql("set local session_replication_role=replica").update();
       for(String table:List.of("lot_build_part","lot_build_result","lot_build_dependency","lot_edge","lot_external_edge","lot_suspended_edge",
-          "lot_dependency","lot_stable_key","lot_local_concept","codelist_property_state","lot_object","lot_build","lot_generation"))
+          "lot_dependency","lot_stable_key","lot_local_concept","codelist_property_state","lot_waiting","lot_class","lot_presence","lot_link_class","lot_object","lot_build","lot_generation"))
         db.sql("delete from ouf_udp."+table).update();
     });
     db.sql("update ouf_udp.lot_candidate set due=clock_timestamp()").update();
@@ -247,10 +247,15 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
     request.remove("limit");
     timed("receipt of the file",()->lots.csvReceipt(csv.search,LotVisible.READER));
     timed("one page of the table",()->lots.published(request,LotVisible.READER));
+    var middle=request.deepCopy();
+    for(int page=0;page<100;page++)middle.put("cursor",lots.published(middle,LotVisible.READER).nextCursor());
+    timed("page 101 of the table",()->lots.published(middle,LotVisible.READER));
     request.put("contract",CsvLinks.CONTRACT);
     timed("one page with links",()->lots.publishedV2(request,LotVisible.READER));
     timed("count of the links",()->lots.relatedCount(csv.search,LotVisible.READER));
     var id=db.sql("select urban_object_id from ouf_udp.lot_object limit 1").query(UUID.class).single();
     timed("one object",()->lots.current(id,LotVisible.READER));
+    var type=db.sql("select canonical_type from ouf_udp.lot_object where urban_object_id=:id").param("id",id).query(String.class).single();
+    timed("one page of the objects of a type",()->lots.search(type,null,51,null,LotVisible.READER));
   }
 }

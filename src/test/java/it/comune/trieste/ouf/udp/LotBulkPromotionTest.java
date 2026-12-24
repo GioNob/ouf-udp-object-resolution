@@ -74,7 +74,10 @@ class LotBulkPromotionTest extends LotPostgresContext {
     }
   }
 
-  private Map<String,List<String>> visible(String id,CsvLotFixture csv){return LotVisible.of(db,id,csv==null?null:csv.search);}
+  private Map<String,List<String>> visible(String id,CsvLotFixture csv){
+    if(csv!=null)assertThat(LotReadings.same(db,tx,csv.search,"")).isPositive();
+    return LotVisible.of(db,id,csv==null?null:csv.search);
+  }
 
   private static void same(Map<String,List<String>> bulk,Map<String,List<String>> single){
     assertThat(bulk.keySet()).isEqualTo(single.keySet());
@@ -626,16 +629,24 @@ class LotBulkPromotionTest extends LotPostgresContext {
         """).update()).hasMessageContaining("lot_asset_row_hashes_check");
   }
 
+  private void withoutClasses(){
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      for(String table:List.of("lot_presence","lot_link_class","lot_class"))db.sql("delete from ouf_udp."+table).update();
+    });
+  }
+
   @Test void aReadingInPagesIsTheSameWhateverTheirSize() throws Exception {
     var csv=csv(23);
     promoted(ready(csv,1,null).id());
     var request=((ObjectNode)csv.search.deepCopy()).put("contract","ouf.published-data.v1").put("pageSize",7);
     request.remove("limit");
     var seen=new ArrayList<JsonNode>();
-    for(int size:new int[]{1_000,1,7,23}){
+    for(int size:new int[]{1_000,1,7,23,-1_000,-1,-7,-23}){
+      if(size==-1_000)withoutClasses();
       var lots=new LotServing(db);
       lots.linksChoice=true;
-      lots.roots=size;
+      lots.roots=Math.abs(size);
       seen.add(JSON.valueToTree(List.of(lots.csvReceipt(csv.search,LotVisible.READER),lots.published(request,LotVisible.READER),
           lots.publishedV2(request.deepCopy().put("contract",CsvLinks.CONTRACT),LotVisible.READER),lots.relatedCount(csv.search,LotVisible.READER))));
     }
@@ -643,20 +654,24 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(seen).allMatch(seen.getFirst()::equals);
   }
 
-  @Test void aFileReplacedWhileItIsReadIsNeverMixed() throws Exception {
+  /** With the counts of its classes, and row by row as for a generation written before them. */
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void aFileReplacedWhileItIsReadIsNeverMixed(boolean classes) throws Exception {
     var csv=csv(23);
     promoted(ready(csv,1,null).id());
+    if(!classes)withoutClasses();
     ready(csv,2,current());
     var worker=worker(sql->{},2);
     var claim=worker.claim();
     var prepared=worker.prepare(claim);
     var pages=new AtomicInteger();
     var lots=new LotServing(BulkLot.tapped(db,sql->{
-      if(sql.contains("codelist_visible_object") && pages.incrementAndGet()==3)publish(worker,claim,prepared);
+      if(sql.contains(classes?"from ouf_udp.lot_class":"codelist_visible_object") && pages.incrementAndGet()==(classes?1:3))
+        publish(worker,claim,prepared);
     }));
     lots.roots=5;
     assertThatThrownBy(()->lots.csvReceipt(csv.search,LotVisible.READER)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
-    assertThat(pages.get()).isEqualTo(3);
+    assertThat(pages.get()).isEqualTo(classes?1:3);
     assertThat(lots.csvReceipt(csv.search,LotVisible.READER).count()).isEqualTo(23);
   }
 
