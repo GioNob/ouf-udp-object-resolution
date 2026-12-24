@@ -1061,7 +1061,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     fixture.contract.linksChoice=true;
     fixture.intake.grouped=true;
     var csv=CsvLotFixture.manyLinked(fixture,head.partitionKey,2_501,3);
-    csv.commonRaw=fixture.lake.store("{}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
+    csv.commonRaw=fixture.lake.store("{\"many\":true}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
         java.time.OffsetDateTime.now().plusDays(365),"many");
     installOwner(csv,configureOwner());
     var bulk=new LotGroupApi(fixture.authorization,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
@@ -1130,7 +1130,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(call->JSON.writeValueAsBytes(
         call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1").put("mode","CSV")
           .put("state",active || ahead.get()==0?"ACTIVE":"REVOKED").put("validUntil",clock.millis()+30000).put("publicationId",publication)
-          .put("lotId",str(first,"lotId")).put("grantHash",hash("grant")).put("bundleRef",csv.ref)));
+          .put("lotId",str(first,"lotId")).put("grantHash",hash("grant "+str(first,"lotId"))).put("bundleRef",csv.ref)));
     if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
     var bulk=new LotGroupApi(fixture.authorization,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
         lakes,BulkLot.originals(fixture),fixture.validator),8);
@@ -1553,7 +1553,8 @@ class LotHeadPostgresTest extends LotPostgresContext {
     }
     doAnswer(call->JSON.writeValueAsBytes(call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1")
         .put("mode","CSV").put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+25000)
-        .put("publicationId",pub.toString()).put("lotId",str(csv.outcome.get("lot"),"lotId")).put("grantHash",hash("grant"))
+        .put("publicationId",pub.toString()).put("lotId",str(csv.outcome.get("lot"),"lotId"))
+        .put("grantHash",hash("grant "+str(csv.outcome.get("lot"),"lotId")))
         .put("bundleRef",csv.ref))).when(fixture.owner).ownerRead(eq("lot-runs"),any());
     fixture.worker.tick();
     assertThat(new LotServing(db).csvReceipt(csv.search,human()).state()).isEqualTo("VISIBLE");
@@ -1597,7 +1598,9 @@ class LotHeadPostgresTest extends LotPostgresContext {
       AuthorizationPolicy.Grant... grants){
     return new LocalAuthorization.PolicySnapshot(
         new AuthorizationPolicy.PolicyBundle("policy",1,Instant.now(),List.of(new AuthorizationPolicy.CapabilityDescriptor(
-            "ouf.onboarding.configuration.read","READ","read",Set.of(PrincipalContext.ActorType.SERVICE))),List.of(grants)),
+            "ouf.onboarding.configuration.read","READ","read",Set.of(PrincipalContext.ActorType.SERVICE)),
+            new AuthorizationPolicy.CapabilityDescriptor("urban.object.search","READ","read",Set.of(PrincipalContext.ActorType.HUMAN))),
+            List.of(grants)),
         "0".repeat(64),Instant.now());
   }
 
@@ -2087,7 +2090,13 @@ class LotHeadPostgresTest extends LotPostgresContext {
     var visibleObject=db.sql("select urban_object_id from ouf_udp.lot_visible_object order by urban_object_id limit 1")
         .query(UUID.class).single();
     when(partial.permits(eq("urban.object.search"),eq("object"),eq(visibleObject),eq("OPEN"),anyMap())).thenReturn(true);
+    // The permission of a single object is written in the policy: the objects are then judged one by one.
+    when(partial.owner()).thenReturn(mock(OwnerAuthorization.class));
+    when(serving.policy.currentSnapshot()).thenReturn(policy(new AuthorizationPolicy.Grant("one-object","urban.object.search",TENANT,null,
+        "reader",null,Instant.now().minusSeconds(60),Instant.now().plusSeconds(600),new AuthorizationPolicy.GrantConstraints(
+            "ALLOW",null,"object",visibleObject.toString(),Map.of(),null,null,null,null,null))));
     assertThat(serving.csvReceipt(first.search,partial).count()).isOne();
+    when(serving.policy.currentSnapshot()).thenReturn(policy());
     var restricted=mock(ServingAuthorizationContext.class);
     when(restricted.tenantId()).thenReturn(TENANT);
     when(restricted.principalType()).thenReturn("HUMAN");
