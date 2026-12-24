@@ -73,6 +73,18 @@ final class BulkLot {
         "RESTRICTED",OffsetDateTime.now().plusDays(365),UUID.randomUUID().toString()));
   }
 
+  /** Some fixtures approve a file whose bytes nobody has. The catalogue gets its row, without content. */
+  void certified(JdbcClient db,LakeCatalogRepository lake,String fileHash){
+    var id=UUID.randomUUID();
+    db.sql("""
+        insert into ouf_udp.lake_object select (jsonb_populate_record(l,jsonb_build_object('lake_object_id',:id,'type_code',:id,
+          'content_hash',:hash))).*
+        from ouf_udp.lake_object l where lake_object_id=cast(:from as uuid)
+        """).param("id",id.toString()).param("hash",fileHash).param("from",parts.getFirst().id().toString()).update();
+    parts.set(0,lake.get(id));
+    refresh();
+  }
+
   JsonNode lot(){return outcome.get("lot");}
   String id(){return LotIntake.Scope.of(lot()).id();}
   List<LakeCatalogRepository.LakeObject> parts(){return parts;}

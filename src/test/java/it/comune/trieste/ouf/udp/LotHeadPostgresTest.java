@@ -29,6 +29,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
   @Autowired org.springframework.beans.factory.config.AutowireCapableBeanFactory beans;
   @Autowired JdbcClient db;
   @Autowired TransactionTemplate tx;
+  @Autowired LakeCatalogRepository lakes;
   private LotRuntimeTest fixture;
   private LotHead head;
   private LotHeadApi api;
@@ -954,6 +955,52 @@ class LotHeadPostgresTest extends LotPostgresContext {
   private void completeOwner(CsvLotFixture csv){
     fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
     reconcile(csv.deliveries,d->deliverOwner(csv,d));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"plain","columns","excluded","local","linked"})
+  void aRunWithAGrantDeliversItsGroups(String kind) throws Exception {
+    fixture.contract.linksChoice=kind.equals("linked");
+    var csv=switch(kind){
+      case "plain" -> ownerCsv(true);
+      case "columns" -> ownerCsv(false,Set.of("titolo"));
+      case "excluded" -> ownerCsv(false,Set.of());
+      case "linked" -> installOwner(CsvLotFixture.linked(fixture,head.partitionKey,true),configureOwner());
+      default -> localCsv(1,2);
+    };
+    when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
+    var bulk=new LotGroupApi(fixture.authorization,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
+        lakes,fixture.validator),8);
+    var lot=BulkLot.csv(csv);
+    if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(db,lakes,str(csv.asset,"fileHash"));
+    fixture.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+    var groups=lot.groups(1);
+    var manifest=lot.manifest(true,groups);
+    // The run has never stored this object: it belongs to someone else.
+    assertThat(lot.announce(bulk,manifest).code()).isEqualTo("UDP_LOT_ORIGINAL_REQUIRED");
+    db.sql("insert into ouf_udp.lot_owner_raw values(:t,cast(:run as uuid),'raw:original:1',:hash,:id)").param("t",TENANT)
+        .param("run",str(lot.lot(),"ingestionRunId")).param("hash",hash("request")).param("id",lot.parts().getFirst().id()).update();
+    var announced=lot.announce(bulk,manifest);
+    assertThat(announced.status()).as(announced.toString()).isEqualTo(200);
+    for(var g:groups.subList(1,groups.size())){
+      var answer=lot.send(bulk,g);
+      assertThat(answer.status()).as(answer.toString()).isEqualTo(200);
+      assertThat(answer.body().get("rejected")).isEmpty();
+    }
+    // A caller without the grant, or with another one, does not enter.
+    when(fixture.authorization.ownerBound(any())).thenReturn(false);
+    assertThat(lot.send(bulk,groups.getFirst()).status()).isEqualTo(403);
+    when(fixture.authorization.ownerBound(any())).thenReturn(true);
+    var runs=fixture.intake.runs;
+    var other=mock(PublishedRuntimeConfiguration.class);
+    when(other.ownerRead(eq("lot-runs"),any())).thenAnswer(call->JSON.writeValueAsBytes(((ObjectNode)decode(
+        fixture.owner.ownerRead("lot-runs",call.getArgument(1)))).put("grantHash",hash("other"))));
+    fixture.intake.runs=new CsvRunAuthority(db,tx,head,new CsvOwnerClient(other));
+    assertThat(lot.send(bulk,groups.getFirst()).status()).isEqualTo(403);
+    fixture.intake.runs=runs;
+    assertThat(lot.send(bulk,groups.getFirst()).status()).isEqualTo(200);
+    new LotClosure(db,tx).run();
+    assertThat(db.sql("select transport||' '||state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("BULK READY");
   }
 
   private void reconcile(List<ObjectNode> deliveries,java.util.function.Function<ObjectNode,LotIntake.Ack> send){
