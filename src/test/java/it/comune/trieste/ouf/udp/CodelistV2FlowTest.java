@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import java.util.*;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -177,6 +178,17 @@ class CodelistV2FlowTest {
     assertTrue(weight>0);
     restart.readers(c.get("mapping"));
     assertEquals(weight,restart.v2.bytes());
+    // Every check of the same list asks for its files, not for their content: a lost page is fetched again.
+    long begun=System.nanoTime();
+    for(int i=0;i<5;i++)restart.v2.prepare(c,source);
+    long repeated=(System.nanoTime()-begun)/5_000_000;
+    assertEquals(140,source.pages);
+    assertTrue(repeated<1000,"a repeated check took "+repeated+" ms");
+    var lost=directory.resolve(v.at("/manifest/pages/7/pageHash").asText().substring(7)+".json");
+    Files.delete(lost);
+    restart.v2.prepare(c,source);
+    assertEquals(141,source.pages);
+    assertTrue(Files.exists(lost));
     var small=cache(weight-1);
     assertThrows(IllegalArgumentException.class,()->small.v2.prepare(c,null));
     assertEquals(0,small.v2.bytes());

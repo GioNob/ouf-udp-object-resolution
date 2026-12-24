@@ -49,8 +49,13 @@ final class CodelistV2Cache {
 
   private JsonNode get(String digest,CodelistArtifacts.Fetch source,Supplier<JsonNode> missing){
     if(source==null)return files.artifact(digest);
-    var data=files.obtain(digest,missing);
-    files.install(digest,data);
+    // A file already there has just been read and proved: nothing to write, and no second reading.
+    JsonNode data;
+    if(files.stored(digest))data=files.artifact(digest);
+    else{
+      data=files.obtain(digest,missing);
+      files.install(digest,data);
+    }
     source.installed(digest);
     return data;
   }
@@ -71,10 +76,11 @@ final class CodelistV2Cache {
   private Entry load(JsonNode rule,CodelistArtifacts.Fetch source,boolean fresh){
     String profile=rule.has("engineHash")?V3:V2;
     String digest=str(rule,"indexHash");
-    if(!fresh)synchronized(this){
-      var entry=indexes.get(digest);
-      if(entry!=null)return entry;
-    }
+    Entry known;
+    synchronized(this){known=indexes.get(digest);}
+    // The digest names the content, so what this process has proved stays true. A new check only makes sure
+    // that every file is still there for the next restart: reading a national list again takes many seconds.
+    if(known!=null && (!fresh || stored(known,source)))return known;
     var data=get(digest,source,()->{
       ObjectNode manifest=fetch(source,MANIFEST_U,CodelistArtifacts.indexRequest(rule,-1),null,profile).deepCopy();
       manifest.remove("indexHash");
@@ -104,6 +110,15 @@ final class CodelistV2Cache {
     return remember(new Entry(index,weight,new LinkedHashMap<>(16,.75f,true){
       protected boolean removeEldestEntry(Map.Entry<String,CodelistValueVerifier> e){return size()>32;}
     }));
+  }
+
+  private boolean stored(Entry entry,CodelistArtifacts.Fetch source){
+    var digests=new ArrayList<String>();
+    digests.add(str(entry.index.manifest,"indexHash"));
+    for(var pin:entry.index.manifest.get("pages"))digests.add(str(pin,"pageHash"));
+    if(!digests.stream().allMatch(files::stored))return false;
+    if(source!=null)digests.forEach(source::installed);
+    return true;
   }
 
   void prepare(JsonNode candidate,CodelistArtifacts.Fetch source){

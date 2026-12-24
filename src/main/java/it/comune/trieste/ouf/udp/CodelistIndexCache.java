@@ -87,6 +87,11 @@ final class CodelistIndexCache {
     }
   }
 
+  boolean stored(String digest){
+    return directory!=null && digest.matches("sha256:[a-f0-9]{64}")
+        && Files.isRegularFile(directory.resolve(digest.substring(7)+".json"),LinkOption.NOFOLLOW_LINKS);
+  }
+
   JsonNode obtain(String digest,java.util.function.Supplier<JsonNode> missing){
     try{return artifact(digest);}
     catch(Unavailable absent){
