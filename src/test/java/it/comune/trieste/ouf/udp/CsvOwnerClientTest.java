@@ -67,6 +67,41 @@ class CsvOwnerClientTest {
     verify(gateway,times(5)).ownerRead(any(),any());
   }
 
+  @Test void thePermissionIsRenewedBeforeItsEndAndTheOldOneStaysGood(){
+    var first=client.run("tenant","roads",run,HANDOFF);
+    when(clock.millis()).thenReturn(now+19999);
+    assertThat(client.run("tenant","roads",run,HANDOFF)).isSameAs(first);
+    when(clock.millis()).thenReturn(now+20000);
+    reply.put("validUntil",now+50000);
+    var second=client.run("tenant","roads",run,HANDOFF);
+    assertThat(second.until()).isEqualTo(now+50000);
+    assertThat(client.run("tenant","roads",run,HANDOFF)).isSameAs(second);
+    // A group sent just before is still being written.
+    client.checkCurrent(first);
+    when(clock.millis()).thenReturn(now+30000);
+    assertThat(client.state(first)).isEqualTo(CsvOwnerClient.State.EXPIRED);
+    assertThat(client.state(second)).isEqualTo(CsvOwnerClient.State.CURRENT);
+    verify(gateway,times(2)).ownerRead(eq("lot-runs"),any());
+    doThrow(PublicationAccessFailure.status(403,null,Instant.now())).when(gateway).ownerRead(any(),any());
+    assertThatThrownBy(()->client.run("tenant","roads",run,OUTCOME)).isInstanceOf(PublicationAccessFailure.class);
+    for(var proof:List.of(first,second))assertThat(client.state(proof)).isEqualTo(CsvOwnerClient.State.DENIED);
+  }
+
+  @Test void anOwnerThatDoesNotAnswerDoesNotTakeBackThePermission(){
+    var first=client.run("tenant","roads",run,HANDOFF);
+    when(clock.millis()).thenReturn(now+25000);
+    doThrow(PublicationAccessFailure.network()).when(gateway).ownerRead(any(),any());
+    assertThat(client.run("tenant","roads",run,HANDOFF)).isSameAs(first);
+    client.checkCurrent(first);
+    when(clock.millis()).thenReturn(now+30000);
+    assertThatThrownBy(()->client.run("tenant","roads",run,HANDOFF)).isInstanceOfSatisfying(PublicationAccessFailure.class,
+        e->assertThat(e.retryable()).isTrue());
+    // Refused while it is being renewed: at once, whatever time was left.
+    doThrow(PublicationAccessFailure.status(403,null,Instant.now())).when(gateway).ownerRead(any(),any());
+    assertThatThrownBy(()->client.run("tenant","roads",run,HANDOFF)).isInstanceOfSatisfying(PublicationAccessFailure.class,
+        e->assertThat(e.retryable()).isFalse());
+  }
+
   @Test void a03AndA15NoCrossSourceRunOrOperation(){
     client.run("tenant","roads",run,RAW);
     assertThatThrownBy(()->client.run("tenant","other",run,RAW)).isInstanceOf(PublicationAccessFailure.class);

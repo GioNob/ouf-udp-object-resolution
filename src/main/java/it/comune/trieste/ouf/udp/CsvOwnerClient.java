@@ -32,7 +32,12 @@ final class CsvOwnerClient {
     final Map<Key,CompletableFuture<Proof>> reads=new HashMap<>(); // guarded by cache
     volatile boolean denied;
   }
-  record Proof(Key key,String grant,String publication,String lot,String ref,long until,Generation generation){}
+  /** Asked again from renew on, and good until its own end: who is already using it never waits for the next one. */
+  record Proof(Key key,String grant,String publication,String lot,String ref,long until,long renew,Generation generation){
+    Proof(Key key,String grant,String publication,String lot,String ref,long until,Generation generation){
+      this(key,grant,publication,lot,ref,until,until,generation);
+    }
+  }
 
   private final PublishedRuntimeConfiguration gateway;
   private final Clock clock;
@@ -90,7 +95,9 @@ final class CsvOwnerClient {
           && key.source().equals(str(answer,"sourceId")) && key.operation().name().equals(str(answer,"operation")));
       String grant=str(answer,"grantHash"),lot=uuid(str(answer,"lotId"));
       check(grant.matches("sha256:[0-9a-f]{64}") && !key.run().equals(lot));
-      return new Proof(key,grant,uuid(str(answer,"publicationId")),lot,str(answer,"bundleRef"),expiry(answer),generation);
+      long until=expiry(answer);
+      // A third of its life is left to the transactions that are given it just before.
+      return new Proof(key,grant,uuid(str(answer,"publicationId")),lot,str(answer,"bundleRef"),until,until-(until-clock.millis())/3,generation);
     }catch(IllegalArgumentException invalid){throw PublicationAccessFailure.invalid();}
   }
 
@@ -100,12 +107,14 @@ final class CsvOwnerClient {
     var scope=new Run(tenant,run);
     CompletableFuture<Proof> pending;
     Generation generation;
+    Proof previous=null;
     boolean leader;
     synchronized(cache){
       generation=cache.get(scope);
       pending=generation==null?null:generation.reads.get(key);
-      leader=pending==null || expired(pending);
+      leader=pending==null || pending.isDone() && pending.resultNow().renew()<=clock.millis();
       if(leader){
+        if(pending!=null)previous=pending.resultNow();
         if(pending==null && entries>=4096){
           prune();
           if(entries>=4096)throw PublicationAccessFailure.network();
@@ -124,8 +133,11 @@ final class CsvOwnerClient {
     if(leader){
       try{pending.complete(resolve(key,generation));}
       catch(RuntimeException failure){
-        if(failure instanceof PublicationAccessFailure f && !f.retryable())deny(scope,f);
-        synchronized(cache){
+        boolean denied=failure instanceof PublicationAccessFailure f && !f.retryable();
+        if(denied)deny(scope,(PublicationAccessFailure)failure);
+        // The owner does not answer: the permission already given still has its own time.
+        if(!denied && previous!=null && previous.until()>clock.millis())pending.complete(previous);
+        else synchronized(cache){
           if(cache.get(scope)==generation && generation.reads.remove(key,pending)){
             entries--;
             if(generation.reads.isEmpty()){
@@ -198,8 +210,8 @@ final class CsvOwnerClient {
     synchronized(cache){
       var generation=proof.generation();
       if(generation.denied)return State.DENIED;
-      var entry=generation.reads.get(proof.key());
-      if(entry==null || entry.getNow(null)!=proof)return State.EVICTED;
+      // A newer answer to the same question does not take this one back. Only a denial does, and it reaches the generation.
+      if(cache.get(generation.scope)!=generation)return State.EVICTED;
       return clock.millis()>=proof.until()?State.EXPIRED:State.CURRENT;
     }
   }
