@@ -116,7 +116,7 @@ final class VocabularyMemory {
 
   /** A vocabulary that stays in memory, for the tests that need no budget. */
   static CodelistV2.Vocabulary held(CodelistV2Index index){
-    var searches=new HashMap<String,CodelistV3.Search>();
+    var searches=new java.util.concurrent.ConcurrentHashMap<String,CodelistV3.Search>();
     return new CodelistV2.Vocabulary(){
       public <R> R index(Function<CodelistV2Index,R> call){return call.apply(index);}
       public <R> R search(String key,JsonNode request,Function<CodelistV3.Search,R> call){

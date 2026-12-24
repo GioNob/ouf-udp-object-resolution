@@ -26,19 +26,25 @@ final class LotBuildProcess {
     @Autowired JdbcClient db;
     @Autowired TransactionTemplate tx;
   }
-  /** @param vocabularies MB @param stopAt parts written before a sudden end, 0 for none @param live measures what stays in memory */
-  record Setting(String heap,int vocabularies,int stopAt,boolean live){}
+  /**
+   * @param vocabularies MB
+   * @param stopAt       parts written before a sudden end, 0 for none
+   * @param live         measures what stays in memory
+   * @param times        preparations of the same lot, one after the other: the first one finds a cold process
+   */
+  record Setting(String heap,int vocabularies,int stopAt,boolean live,int times){}
   record Result(int exit,Map<String,Long> figures){}
 
-  static Result run(JsonNode publication,Setting setting) throws Exception {
+  /** @param input the publication, and the vocabulary of the fixture if it has one */
+  static Result run(JsonNode installed,Setting setting) throws Exception {
     var input=Files.createTempFile("lot-build",".json");
     var arguments=Files.createTempFile("lot-build",".args");
     try{
-      Files.writeString(input,publication.toString());
+      Files.writeString(input,installed.toString());
       // Serial is what the JVM chooses by itself in a container below 1792 MB.
       Files.writeString(arguments,String.join("\n","-Xmx"+setting.heap(),"-XX:+UseSerialGC","-XX:+ExitOnOutOfMemoryError","-cp",
           '"'+System.getProperty("java.class.path").replace("\\","\\\\")+'"',LotBuildProcess.class.getName(),
-          '"'+input.toString().replace("\\","\\\\")+'"',setting.vocabularies()+"",setting.stopAt()+"",setting.live()+""));
+          '"'+input.toString().replace("\\","\\\\")+'"',setting.vocabularies()+"",setting.stopAt()+"",setting.live()+"",setting.times()+""));
       var process=new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),"@"+arguments)
           .redirectErrorStream(true).start();
       var figures=new TreeMap<String,Long>();
@@ -47,7 +53,8 @@ final class LotBuildProcess {
         for(String line=lines.readLine();line!=null;line=lines.readLine()){
           if(line.startsWith("FIGURE "))figures.put(line.split(" ")[1],Long.parseLong(line.split(" ")[2]));
           else if(line.startsWith("HEAP "))LotBuildBenchmark.say("  %s",line);
-          last.add(line);
+          else if(line.contains("UDP_LOT_BUILD_"))LotBuildBenchmark.say("  %s",line.substring(line.indexOf("UDP_LOT_BUILD_")));
+          if(!line.contains(" INFO ") || line.contains("UDP_"))last.add(line);
           if(last.size()>40)last.remove();
         }
       }
@@ -76,7 +83,8 @@ final class LotBuildProcess {
     new TestContextManager(Context.class).prepareTestInstance(context);
     var runtime=new LotRuntimeTest();
     context.beans.autowireBean(runtime);
-    var publication=(com.fasterxml.jackson.databind.node.ObjectNode)read(Files.readString(Path.of(args[0])));
+    var input=read(Files.readString(Path.of(args[0])));
+    var publication=input.get("publication");
     var profile=new PublishedRuntimeConfiguration.Profiles(LotIntake.map(publication),null,PublishedRuntimeConfiguration.materialization(
         JSON,LotIntake.map(publication.at("/extractionProfile/runtime/udp/materialization")),Map.of(),new PublishedValueTypes()),null);
     // Nothing may record its calls: they would be counted as memory of the preparation.
@@ -91,21 +99,33 @@ final class LotBuildProcess {
     when(runs.promotion(any(),any())).thenReturn(proof);
     var contract=new LotContract(runtime.validator);
     contract.linksChoice=true;
+    boolean coded=!input.path("vocabulary").isNull() && input.has("vocabulary");
+    var heap=ManagementFactory.getMemoryMXBean();
+    int megabytes=Integer.parseInt(args[1]);
+    if(coded){
+      System.gc();
+      long used=heap.getHeapMemoryUsage().getUsed();
+      contract.codes=CsvLotFixture.codes(read(input.get("vocabulary").toString()));
+      System.gc();
+      // The vocabulary of the lot is one of those in memory.
+      megabytes-=(int)(heap.getHeapMemoryUsage().getUsed()-used>>20);
+    }
+    ((com.fasterxml.jackson.databind.node.ObjectNode)input).remove("vocabulary");
     var worker=new LotPromotion(context.db,context.tx,contract,owner,runtime.nativeIntake,runtime.materializer);
     worker.head=new LotHead(context.db,context.tx,new RuntimeIntakeAuthorization(LotRuntimeTest.TENANT));
     worker.runs=runs;
+    if(coded)worker.pending=new CodelistPendingRepository(context.db,CodelistDoubtFixture.KEY);
 
     int stopAt=Integer.parseInt(args[2]);
     boolean live=Boolean.parseBoolean(args[3]);
     var vocabularies=new CodelistMemory(()->1L<<30,CodelistMemory.TURN);
-    int megabytes=Integer.parseInt(args[1]);
+    int others=megabytes;
     vocabularies.use("vocabularies",charge->{
-      charge.upTo((long)megabytes<<20);
+      charge.upTo((long)others<<20);
       var bytes=new ArrayList<byte[]>();
-      for(int i=0;i<megabytes;i++)bytes.add(new byte[(1<<20)-32]);
+      for(int i=0;i<others;i++)bytes.add(new byte[(1<<20)-32]);
       return bytes;
     },loaded->loaded.size());
-    var heap=ManagementFactory.getMemoryMXBean();
     System.gc();
     figure("before",heap.getHeapMemoryUsage().getUsed()>>20);
     var claim=worker.claim();
@@ -126,9 +146,14 @@ final class LotBuildProcess {
         }
       }catch(Exception stopped){stopped.printStackTrace();}
     });
-    long start=System.nanoTime();
-    worker.prepare(claim);
-    figure("ms",(System.nanoTime()-start)/1_000_000);
+    for(int turn=1;;turn++){
+      long start=System.nanoTime();
+      worker.prepare(claim);
+      figure(turn==1?"ms":"ms"+turn,(System.nanoTime()-start)/1_000_000);
+      if(turn==Integer.parseInt(args[4]))break;
+      LotBuildBenchmark.again(context.db,context.tx);
+      claim=worker.claim();
+    }
     figure("live",most.get()>>20);
     long collecting=0;
     for(var collector:ManagementFactory.getGarbageCollectorMXBeans())collecting+=collector.getCollectionTime();

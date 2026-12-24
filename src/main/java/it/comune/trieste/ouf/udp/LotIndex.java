@@ -181,6 +181,26 @@ final class LotIndex {
     chunk[at]=digest.high();
     chunk[at+1]=digest.low();
   }
+  /** The rows whose content is also of another one: only for them the number depends on which rows count. */
+  BitSet repeated(){
+    var times=new Digests(1);
+    contents((row,content)->times.count(content,1));
+    var repeated=new BitSet();
+    contents((row,content)->times.read(content,(table,at)->{if(table[at]>1)repeated.set(Math.toIntExact(row));}));
+    return repeated;
+  }
+  /** This row is not among those to be told apart. */
+  void single(long ordinal){
+    var chunk=occurrences.get(ordinal/ROWS);
+    int at=(int)(ordinal%ROWS)*2;
+    chunk[at]=chunk[at+1]=0;
+  }
+  private void contents(BiConsumer<Long,Digest> use){
+    for(long part:new TreeSet<>(occurrences.keySet())){
+      var chunk=occurrences.get(part);
+      for(int row=0;row<ROWS;row++)if(chunk[2*row]!=0 || chunk[2*row+1]!=0)use.accept(part*ROWS+row,new Digest(chunk[2*row],chunk[2*row+1]));
+    }
+  }
   private static final int ROWS=1_024;
 
   /** The keys with an explicit scope, to be looked up in the previous generation before settling. */

@@ -28,28 +28,47 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
   @Test void hundredThousandRows() throws Exception {measure(100_000);}
   @Test void tenThousandRowsInProduction() throws Exception {production(10_000);}
   @Test void hundredThousandRowsInProduction() throws Exception {production(100_000);}
+  @Test void tenThousandRowsWithAVocabulary() throws Exception {coded(9_500);}
+  @Test void hundredThousandRowsWithAVocabulary() throws Exception {coded(100_000);}
+  @Test void whatStaysInMemoryWithAVocabulary() throws Exception {
+    var live=process("what stays in memory",ready(100_000,true),new LotBuildProcess.Setting("1g",300,0,true,1));
+    assertThat(live.figures().get("live")).isLessThan(450L);
+  }
+
+  /** Four types and three links for each row, a value of a vocabulary, some cells it does not know: as a first lot, then warm. */
+  private void coded(int rows) throws Exception {
+    var csv=ready(rows,true);
+    var result=process("first lot of the process, then the same again",csv,new LotBuildProcess.Setting("1g",300,0,false,3));
+    say("  elements=%d objects=%d links=%d values=%d ms per 1,000 elements=%d",
+        db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single(),
+        db.sql("select count(*) from ouf_udp.lot_object").query(Long.class).single(),
+        db.sql("select count(*) from ouf_udp.lot_edge").query(Long.class).single(),
+        db.sql("select count(*) from ouf_udp.codelist_property_state").query(Long.class).single(),result.figures().get("ms")*1_000/(rows*4));
+  }
 
   /** The preparation with the heap of the installation and 300 MB of vocabularies: what stays in memory, the time, a resume. */
   private void production(int rows) throws Exception {
-    var publication=ready(rows).candidate.get("publication");
+    var publication=ready(rows,false);
     int parts=rows*4/fixture.worker.partSize;
-    var live=process("what stays in memory",publication,new LotBuildProcess.Setting("1g",300,0,true));
+    var live=process("what stays in memory",publication,new LotBuildProcess.Setting("1g",300,0,true,1));
     again();
-    process("time",publication,new LotBuildProcess.Setting("1g",300,0,false));
+    process("time",publication,new LotBuildProcess.Setting("1g",300,0,false,1));
     again();
-    process("sudden end at half",publication,new LotBuildProcess.Setting("1g",300,parts/2,false));
+    process("sudden end at half",publication,new LotBuildProcess.Setting("1g",300,parts/2,false,1));
     db.sql("update ouf_udp.lot_candidate set due=clock_timestamp()").update();
-    process("resume from half",publication,new LotBuildProcess.Setting("1g",300,0,false));
+    process("resume from half",publication,new LotBuildProcess.Setting("1g",300,0,false,1));
     assertThat(live.figures().get("live")).isLessThan(450L);
   }
-  private LotBuildProcess.Result process(String name,JsonNode publication,LotBuildProcess.Setting setting) throws Exception {
-    var result=LotBuildProcess.run(publication,setting);
+  private LotBuildProcess.Result process(String name,CsvLotFixture csv,LotBuildProcess.Setting setting) throws Exception {
+    var input=JSON.createObjectNode().set("publication",csv.candidate.get("publication"));
+    var result=LotBuildProcess.run(((ObjectNode)input).set("vocabulary",csv.vocabulary()),setting);
     say("%s: %s %s",name,setting,result);
     assertThat(result.exit()).as(name).isZero();
     return result;
   }
+  private void again(){again(db,tx);}
   /** Forgets the preparation. */
-  private void again(){
+  static void again(org.springframework.jdbc.core.simple.JdbcClient db,org.springframework.transaction.support.TransactionTemplate tx){
     tx.executeWithoutResult(status->{
       // Nothing else may delete the rows of a generation.
       db.sql("set local session_replication_role=replica").update();
@@ -152,19 +171,27 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
   }
 
   /** A closed lot, that nobody has prepared yet. */
-  private CsvLotFixture ready(int rows) throws Exception {
+  private CsvLotFixture ready(int rows) throws Exception {return ready(rows,false);}
+  private CsvLotFixture ready(int rows,boolean coded) throws Exception {
     var runtime=fixture;
     runtime.contract.linksChoice=true;
     runtime.gate.csvMaxRows=1_000_000;
     runtime.control.csvMaxRows=1_000_000;
     when(runtime.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
-    var csv=CsvLotFixture.manyLinked(runtime,head.partitionKey,rows,3);
+    var csv=coded?CsvLotFixture.manyCoded(runtime,head.partitionKey,rows,3):CsvLotFixture.manyLinked(runtime,head.partitionKey,rows,3);
     csv.commonRaw=runtime.lake.store("{}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
         OffsetDateTime.now().plusDays(365),"benchmark");
     installOwner(csv,configureOwner());
+    var intake=new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,lakes,BulkLot.originals(runtime),runtime.validator);
+    if(coded){
+      csv.coded(CsvLotFixture.vocabulary(8_000));
+      csv.deliveries.clear();
+      csv.prepare(1,null);
+      when(runtime.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(ownerRun(csv));
+      intake.codelistRecovery=csv.recovery();
+    }
     var lot=BulkLot.csv(csv);
-    var api=new LotGroupApi(runtime.authorization,new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,
-        lakes,BulkLot.originals(runtime),runtime.validator),16);
+    var api=new LotGroupApi(runtime.authorization,intake,16);
     if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
     runtime.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
     var groups=lot.groups(1_000);

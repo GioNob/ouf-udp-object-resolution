@@ -447,7 +447,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     return csv;
   }
 
-  private org.mockito.stubbing.Answer<byte[]> ownerRun(CsvLotFixture csv){
+  org.mockito.stubbing.Answer<byte[]> ownerRun(CsvLotFixture csv){
     var lot=csv.outcome.get("lot");
     var pub=db.sql("select event_id from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
         .param("r",csv.ref).query(UUID.class).single();
@@ -1172,6 +1172,36 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(once.get()).isTrue();
     assertThat(candidate()).doesNotStartWith("PROMOTED");
     if(!who.equals("OWNER"))assertThat(candidate()).startsWith("HELD REVOKED");
+  }
+
+  /** The first pass only numbers equal rows and places the elements: their proofs are verified once, by the second. */
+  @Test void theElementsOfAFileWithAVocabularyAreVerifiedOnlyOnce() throws Exception {
+    when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
+    fixture.contract.linksChoice=true;
+    var csv=CsvLotFixture.manyCoded(fixture,head.partitionKey,150,1);
+    installOwner(csv,configureOwner());
+    csv.coded(CsvLotFixture.vocabulary(300));
+    csv.deliveries.clear();
+    csv.prepare(1,null);
+    when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(ownerRun(csv));
+    var intake=new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,lakes,BulkLot.originals(fixture),fixture.validator);
+    intake.codelistRecovery=csv.recovery();
+    var bulk=new LotGroupApi(fixture.authorization,intake,8);
+    var lot=BulkLot.csv(csv);
+    if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
+    fixture.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+    var groups=lot.groups(100);
+    assertThat(lot.announce(bulk,lot.manifest(true,groups)).status()).isEqualTo(200);
+    for(var group:groups)assertThat(lot.send(bulk,group).status()).isEqualTo(200);
+    new LotClosure(db,tx).run();
+    var statements=new java.util.concurrent.ConcurrentLinkedQueue<String>();
+    org.springframework.test.util.ReflectionTestUtils.setField(fixture.worker,"db",BulkLot.tapped(db,statements::add));
+    fixture.worker.partSize=50;
+    fixture.worker.tick();
+    assertThat(candidate()).isEqualTo("PROMOTED 1");
+    assertThat(statements).filteredOn(sql->sql.contains("d.payload::text")).hasSize(300/50);
+    // One proof and one identity of its own for each row.
+    assertThat(db.sql("select count(distinct row_key) from ouf_udp.codelist_property_state").query(Integer.class).single()).isEqualTo(150);
   }
 
   @Test void fromTheOriginalToOneElementWithAStopInBetween() throws Exception {

@@ -71,6 +71,84 @@ final class CsvLotFixture {
     return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo"),null,true,linked);
   }
 
+  /** The same with a third column on the second object, that coded() turns into a value of a vocabulary. */
+  static CsvLotFixture manyCoded(LotRuntimeTest runtime,String partition,int count,int linked) throws Exception {
+    return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo",CODED),null,true,linked);
+  }
+  private static final String CODED="collaudo";
+  /** Rows whose cell is not in the vocabulary: one in 143, 0.7%. */
+  private static String city(int row){return row%143==142?"Comune "+row:VocabularyMemory.name(row%215,"");}
+  private ObjectNode vocabulary;
+  private CodelistIndexCache codes;
+
+  /** Rules, pages and proofs of a vocabulary of some thousand entries, compared with codes and names. */
+  static ObjectNode vocabulary(int size) throws Exception {
+    var vector=VocabularyMemory.rich(size,"",true);
+    var rule=vector.withObject("/published/rule").put("field",CODED);
+    for(var route:rule.get("routes"))((ObjectNode)route).put("field",CODED);
+    ((ObjectNode)rule.get("target")).put("node","linked").put("propertyIri","urn:fixture:prisma:"+CODED);
+    VocabularyMemory.reseal(vector);
+    return vector;
+  }
+  static CodelistIndexCache codes(JsonNode vector) throws Exception {
+    var codes=org.mockito.Mockito.mock(CodelistIndexCache.class,org.mockito.Mockito.withSettings().stubOnly());
+    var readers=Map.of(CODED,new CodelistValueVerifier(VocabularyMemory.compile(vector)));
+    when(codes.readers(org.mockito.ArgumentMatchers.any())).thenReturn(readers);
+    when(codes.active(org.mockito.ArgumentMatchers.any())).thenReturn(true);
+    when(codes.supportsV3()).thenReturn(true);
+    return codes;
+  }
+
+  /**
+   * The installed mapping with a vocabulary in place of the free column. The installation of a vocabulary has its own
+   * tests: here the rows of the profile change after it, so that the real intake and preparation see a controlled column.
+   */
+  void coded(ObjectNode vector) throws Exception {
+    vocabulary=vector;
+    codes=codes(vector);
+    var rule=vector.at("/published/rule");
+    var leaf=(ObjectNode)index(mapping.get("include"),"field").get(CODED);
+    leaf.put("reader","VALUE_MAP_V2").set("valueMapRef",rule.get("valueMapRef"));
+    ((ObjectNode)leaf.get("target")).put("role","CONCEPT");
+    ObjectNode published=vector.get("published").deepCopy();
+    ObjectNode approval=((ObjectNode)mapping.at("/model/approval")).deepCopy();
+    leaf.set("codelist",published.set("approval",approval.put("decision","APPROVE").put("decisionId",str(approval,"receiptRef").substring("ths:row-model:".length()))));
+    var map=mapping.putArray("valueMaps").addObject();
+    for(var key:List.of("valueMapRef","revisionId"))map.set(key,rule.get(key));
+    map.put("targetVocabulary",str(rule.get("target"),"schemeIri")+"@"+str(rule,"publicationSetId"));
+    var definition=map.putObject("definition").put("kind","INDEX_REF");
+    definition.set("targetVocabulary",map.get("targetVocabulary"));
+    for(var key:List.of("indexHash","indexRef"))definition.set(key,rule.get(key));
+    map.put("definitionSha256",hash(definition).substring(7));
+    mapping.put("bundleHash",unsigned(mapping,"bundleHash"));
+    var publication=(ObjectNode)candidate.get("publication");
+    for(var property:publication.at("/extractionProfile/runtime/udp/materialization/properties"))
+      if(property.get("propertyIri").equals(leaf.at("/target/propertyIri")))
+        ((ObjectNode)property).put("datatype","http://www.w3.org/2001/XMLSchema#anyURI");
+    var profile=new PublishedRuntimeConfiguration.Profiles(LotIntake.map(publication),null,PublishedRuntimeConfiguration.materialization(
+        JSON,LotIntake.map(publication.at("/extractionProfile/runtime/udp/materialization")),Map.of(),new PublishedValueTypes()),null);
+    when(runtime.owner.lotPublication(mapping.deepCopy())).thenReturn(profile);
+    when(runtime.owner.csvPublication(mapping.deepCopy())).thenReturn(profile);
+    runtime.tx.executeWithoutResult(status->{
+      runtime.db.sql("set local session_replication_role=replica").update();
+      for(String sql:List.of("update ouf_udp.lot_profile set bundle=cast(:b as jsonb) where bundle_ref=:r",
+          """
+          update ouf_udp.lot_install_request set mapping=cast(:b as jsonb),attestations=(select jsonb_agg(x
+            ||jsonb_build_object('bundleHash',cast(:b as jsonb)->>'bundleHash')) from jsonb_array_elements(attestations) x)
+          where attestation_ref=(select attestation_ref from ouf_udp.lot_installation where bundle_ref=:r)
+          """,
+          "update ouf_udp.lot_attestation set bundle_hash=cast(:b as jsonb)->>'bundleHash' where bundle_ref=:r"))
+        assertThat(runtime.db.sql(sql).param("b",mapping.toString()).param("r",ref).update()).isOne();
+    });
+    var recovery=org.mockito.Mockito.mock(CodelistLotRecovery.class);
+    runtime.contract.codes=codes;
+    runtime.contract.verifyStoredMapping(mapping);
+    runtime.intake.codelistRecovery=recovery;
+    runtime.worker.pending=new CodelistPendingRepository(runtime.db,CodelistDoubtFixture.KEY);
+  }
+  CodelistLotRecovery recovery(){return runtime.intake.codelistRecovery;}
+  JsonNode vocabulary(){return vocabulary;}
+
   private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples) throws Exception {
     this(runtime,partition,count,opened,samples,null);
   }
@@ -101,7 +179,7 @@ final class CsvLotFixture {
         third.put("field","collaudo");
         ((ObjectNode)third.get("target")).put("propertyIri","urn:fixture:prisma:collaudo");
         ((ObjectNode)model.get("plan")).withArray("leaves").set(2,third);
-        for(var row:rows)((ObjectNode)row).put("collaudo","OK");
+        for(var row:rows)((ObjectNode)row).put("collaudo",linked>1?city(0):"OK");
       }
       var includes=mapping.putArray("include");
       for(var leaf:model.at("/plan/leaves")){
@@ -143,6 +221,10 @@ final class CsvLotFixture {
           .put("classIri","urn:linked").put("resolutionStrategy","OCCURRENCE").put("onNoMatch","NONE");
       ((ObjectNode)mapping.at("/include/1/target")).put("node",id);
       ((ObjectNode)model.at("/plan/leaves/1/target")).put("node",id);
+      if(n==0 && opened.contains(CODED)){
+        ((ObjectNode)mapping.at("/include/2/target")).put("node",id);
+        ((ObjectNode)model.at("/plan/leaves/2/target")).put("node",id);
+      }
       ((ObjectNode)model.get("plan")).set("nodes",mapping.get("nodes").deepCopy());
       if(links)mapping.put("openLinksV1",true);
     }
@@ -152,7 +234,10 @@ final class CsvLotFixture {
       while(rows.size()<count){
         var code=String.format(Locale.ROOT,"M%02d",rows.size()+1);
         var row=((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla",code);
-        if(exclusion)row.put("titolo",linked>1?"Titolo "+rows.size():"Luce");
+        if(exclusion){
+          row.put("titolo",linked>1?"Titolo "+rows.size():"Luce");
+          if(opened.contains(CODED))row.put(CODED,city(rows.size()-1));
+        }
         else row.put("lista","A").put("voce","X");
       }
       ((ObjectNode)source.get("observed")).put("rowCount",count).put("fileHash",hash(rows));
@@ -364,12 +449,22 @@ final class CsvLotFixture {
         if(str(leaf,"reader").startsWith("DECIMAL_"))values.putObject(iri).set("decimal",value);
         else values.set(iri,value);
       }
+      var resolutions=JSON.createObjectNode();
+      if(vocabulary!=null && "linked".equals(node)){
+        String iri="urn:fixture:prisma:"+CODED;
+        var value=resolve(row.get(CODED).textValue());
+        values.remove(iri);
+        if(value.has("iri"))values.set(iri,value.get("iri"));
+        resolutions.set(iri,value);
+      }
       var payload=JSON.createObjectNode().put("operation","UPSERT").put("publicationRef",ref)
-          .put("contentHash",hash(values)).put("acquiredAt",OffsetDateTime.now().toInstant().toString());
+          .put("acquiredAt",OffsetDateTime.now().toInstant().toString());
+      if(!resolutions.isEmpty())payload.set("codeResolutions",resolutions);
+      payload.set("canonicalPayload",values);
+      payload.put("contentHash",contentHash(payload));
       payload.set("ingestionRunId",lot.get("ingestionRunId"));
       payload.set("contractRefs",refs);
-      payload.set("canonicalPayload",values);
-      payload.putObject("changeRepresentation").put("mode","FULL_SNAPSHOT").put("canonicalContentHash",hash(values));
+      payload.putObject("changeRepresentation").put("mode","FULL_SNAPSHOT").set("canonicalContentHash",payload.get("contentHash"));
       var labels=payload.putArray("dataAccessLabels");
       var seen=new HashSet<String>();
       for(var policy:candidate.at("/publication/dataAccessPolicies"))
@@ -410,9 +505,33 @@ final class CsvLotFixture {
       if(!counted)counts.forEach((key,count)->buckets.addObject().put("bucketHash",key).put("count",count.intValue()));
       metric.putObject("coverage").put("matched",counts.size()).put("matchedRows",rows.size()).put("unmatched",0)
           .put("unmatchedRows",0).put("ambiguous",0).put("ambiguousRows",0);
+      if(vocabulary!=null && field.equals(CODED))summary(metric,counts);
     }
+    if(vocabulary!=null)outcome.putObject("pendingSummary").put("codes",0).put("occurrences",0);
     outcome.put("outcomeHash",unsigned(outcome,"outcomeHash"));
     runtime.contract.envelope(outcome,false);
+  }
+
+  private final Map<String,JsonNode> resolved=new HashMap<>();
+  private JsonNode resolve(String cell) throws Exception {
+    var value=resolved.get(cell);
+    if(value==null)resolved.put(cell,value=decode(JSON.writeValueAsBytes(codes.readers(mapping).get(CODED).resolveV2(VocabularyMemory.cell(vocabulary,cell)))));
+    return value;
+  }
+  private void summary(ObjectNode metric,Map<String,Integer> counts){
+    int[] distinct=new int[2],seen=new int[2];
+    resolved.forEach((cell,value)->{
+      int found=value.has("iri")?0:1;
+      distinct[found]++;
+      seen[found]+=counts.get(hash(ValueWhitespace.trim(cell)));
+    });
+    metric.putArray("distribution");
+    ((ObjectNode)metric.get("coverage")).put("matched",distinct[0]).put("matchedRows",seen[0]).put("unmatched",distinct[1]).put("unmatchedRows",seen[1]);
+    var summary=metric.putObject("summary").put("contract","ouf.codelist.summary.v3").put("status",seen[1]==0?"VERIFIED":"VERIFIED_PARTIAL")
+        .put("route","route").put("meaning","meaning").put("explanation","explanation");
+    for(var part:Map.of("distinct",distinct,"rows",seen).entrySet())
+      summary.putObject(part.getKey()).put("total",part.getValue()[0]+part.getValue()[1]).put("positive",part.getValue()[0])
+          .put("negative",part.getValue()[1]).put("doubt",0).put("missing",0);
   }
 
   LotIntake.Ack accept(ObjectNode delivery){
