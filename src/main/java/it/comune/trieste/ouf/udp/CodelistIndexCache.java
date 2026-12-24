@@ -30,11 +30,19 @@ final class CodelistIndexCache {
   CodelistV2Cache v2;
   @org.springframework.beans.factory.annotation.Autowired
   void configureV2(@Value("${ouf.udp.codelist-v2-enabled:false}") boolean active,
-      @Value("${ouf.udp.codelist-v2-cache-bytes:134217728}") long bytes){
-    if(active || v3Enabled)check(bytes>0);
+      @Value("${ouf.udp.codelist-v2-cache-bytes:536870912}") long bytes){
+    check(bytes>0 && heapFraction>0 && heapFraction<1);
+    byteLimit=bytes;
     v2Enabled=active;
-    if(active || v3Enabled)v2=new CodelistV2Cache(this,bytes);
+    if(active || v3Enabled)v2=new CodelistV2Cache(this);
   }
+  private long byteLimit=536870912;
+  // The rest of the heap is for lots, files, proofs being read and requests.
+  @Value("${ouf.udp.codelist-heap-fraction:0.4}") double heapFraction=.4;
+  /** Everything compiled from the vocabularies, of every version. */
+  CodelistMemory memory=new CodelistMemory(this::limit,CodelistMemory.TURN);
+  /** What the heap can give, never more than what the installation allows. */
+  long limit(){return Math.min(byteLimit,(long)(Runtime.getRuntime().maxMemory()*heapFraction));}
   boolean supportsV2(){return v2Enabled;}
   boolean supportsV3(){return v3Enabled;}
   boolean active(JsonNode b){
@@ -48,10 +56,7 @@ final class CodelistIndexCache {
   void version(JsonNode b){
     CodelistV2.require(!CodelistV2.bundle(b) || active(b),CodelistV2.UNSUPPORTED);
   }
-  private final Map<String,CodelistValueVerifier> compiled=Collections.synchronizedMap(
-      new LinkedHashMap<>(16,.75f,true){
-        protected boolean removeEldestEntry(Map.Entry<String,CodelistValueVerifier> e){return size()>32;}
-      });
+  private record CompiledKey(String key){}
 
   CodelistIndexCache(@Value("${ouf.udp.codelist-index-directory:}") String directory,
       @Value("${ouf.udp.codelist-v1-enabled:false}") boolean enabled){
@@ -150,8 +155,8 @@ final class CodelistIndexCache {
       check(descriptor!=null);
       if(CodelistV2.leaf(leaf)){
         version(b);
-        if(v2.cached(leaf,key(b,leaf,descriptor))==null)return false;
-      }else if(!compiled.containsKey(key(b,leaf,descriptor)))return false;
+        if(!v2.compiled(leaf,key(b,leaf,descriptor)))return false;
+      }else if(cached(key(b,leaf,descriptor))==null)return false;
     }
     return true;
   }
@@ -167,14 +172,20 @@ final class CodelistIndexCache {
       return v2.verify(b,leaf,descriptor,null,false);
     }
     var key=key(b,leaf,descriptor);
-    var cached=compiled.get(key);
+    var cached=cached(key);
     if(cached!=null)return cached;
-    var result=verify(b,leaf,descriptor,this::artifact);
-    compiled.put(key,result);
+    var weight=new long[1];
+    var result=verify(b,leaf,descriptor,digest->{
+      var document=artifact(digest);
+      weight[0]+=2*HeapWeight.tree(document);
+      return document;
+    });
+    // The reader keeps the concepts of the index and one entry for each notation.
+    memory.keep(new CompiledKey(key),result,weight[0]);
     return result;
   }
 
-  CodelistValueVerifier cached(String key){return compiled.get(key);}
+  CodelistValueVerifier cached(String key){return memory.get(new CompiledKey(key));}
 
   CodelistValueVerifier verify(JsonNode b,JsonNode leaf,JsonNode descriptor,java.util.function.Function<String,JsonNode> get){
     var published=leaf.get("codelist");

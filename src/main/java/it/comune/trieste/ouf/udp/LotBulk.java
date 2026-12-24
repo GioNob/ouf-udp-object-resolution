@@ -4,6 +4,7 @@ import static it.comune.trieste.ouf.udp.LotContract.*;
 
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
@@ -43,18 +44,18 @@ final class LotBulk {
     boolean complete(){return outcomeHash!=null;}
   }
   record Row(long ordinal,String group,int part,Long from,Long until,String hash,String text){}
-  record Group(String lotId,String itemsHash,Map<Long,Row> rows,List<JsonNode> elements){}
-  record Element(Row row,JsonNode record,String key,JsonNode item,JsonNode payload){
+  /** @param items the canonical text of each item, by handoff */
+  record Group(String lotId,String itemsHash,Map<Long,Row> rows,List<JsonNode> elements,Map<String,String> items){}
+  /** The two texts are the canonical ones under the hashes: what is stored is what was verified, serialized once. */
+  record Element(Row row,JsonNode record,String key,JsonNode item,JsonNode payload,String itemText,String payloadText){
     String handoff(){return item.get("handoffId").textValue();}
   }
 
-  private final FrozenContractValidator validator;
-  private final JsonNode manifest,group;
+  private final SchemaRules manifest,group;
 
   LotBulk(FrozenContractValidator validator){
-    this.validator=validator;
-    manifest=schema("ouf.lot-manifest.v1.schema.json");
-    group=schema("ouf.lot-handoff-group.v1.schema.json");
+    manifest=validator.document(schema("ouf.lot-manifest.v1.schema.json"));
+    group=validator.document(schema("ouf.lot-handoff-group.v1.schema.json"));
   }
 
   private static JsonNode schema(String name){
@@ -101,10 +102,10 @@ final class LotBulk {
         && headers.run().equals(lot.path("ingestionRunId").textValue()),SCOPE);
   }
 
-  private JsonNode decoded(byte[] body,JsonNode schema){
+  private JsonNode decoded(byte[] body,SchemaRules schema){
     try{
       var node=decode(body);
-      validator.validateDocument(schema,node);
+      schema.validate(node);
       return node;
     }catch(IllegalArgumentException | FrozenContractValidator.ContractViolation malformed){throw new Refused(422,INVALID);}
   }
@@ -149,13 +150,13 @@ final class LotBulk {
     var g=decoded(body,group);
     String digest=str(g,"itemsHash");
     if(!headers.key().equals("group:"+digest))throw new Refused(400,HEADER);
-    var items=new TreeMap<String,JsonNode>();
+    var items=new TreeMap<String,String>();
     var elements=new ArrayList<JsonNode>();
     for(var e:g.get("elements")){
-      need(items.put(str(e.get("item"),"handoffId"),e.get("item"))==null,INVALID);
+      need(items.put(str(e.get("item"),"handoffId"),canonicalText(e.get("item")))==null,INVALID);
       elements.add(e);
     }
-    need(LotContract.hash(items.values()).equals(digest),HASH);
+    need(HistoricalContractCatalog.hash("["+String.join(",",items.values())+"]").equals(digest),HASH);
     var rows=new TreeMap<Long,Row>();
     for(var r:g.get("rows")){
       var range=r.path("bytes");
@@ -164,7 +165,29 @@ final class LotBulk {
           str(r,"recordHash"),r.get("record").textValue());
       need((from==null || from<=until) && rows.put(row.ordinal(),row)==null,INVALID);
     }
-    return new Group(str(g,"lotId"),digest,rows,elements);
+    return new Group(str(g,"lotId"),digest,rows,elements,items);
+  }
+
+  private static final ObjectReader RECORD=JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+
+  private static void member(String name,JsonNode value,StringBuilder out){
+    ApiObservation.appendString(name,out);
+    ApiObservation.appendCanonical(value,out.append(':'));
+  }
+
+  /** Canonical text of common and own together. The members of common are written once for the whole group. */
+  private static String canonical(Map<String,String> common,ObjectNode own){
+    var names=new ArrayList<>(common.keySet());
+    own.fieldNames().forEachRemaining(names::add);
+    Collections.sort(names);
+    var out=new StringBuilder(4096);
+    for(String name:names){
+      out.append(out.isEmpty()?'{':',');
+      String written=common.get(name);
+      if(written!=null)out.append(written);
+      else member(name,own.get(name),out);
+    }
+    return out.append('}').toString();
   }
 
   /**
@@ -179,11 +202,12 @@ final class LotBulk {
       need(HistoricalContractCatalog.hash(row.text()).equals(row.hash())
           && (attested==null || row.hash().equals(attested.apply(row.ordinal()))),HASH);
       try{
-        records.put(row.ordinal(),JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(row.text()));
+        records.put(row.ordinal(),RECORD.readTree(row.text()));
       }catch(IOException malformed){throw new Refused(422,INVALID);}
     }
     var result=new ArrayList<Element>();
     var used=new HashSet<Long>();
+    var shared=new HashMap<Integer,Map<String,String>>();
     for(var e:g.elements()){
       long ordinal=e.get("row").longValue();
       var row=g.rows().get(ordinal);
@@ -197,7 +221,17 @@ final class LotBulk {
       payload.setAll(own);
       payload.put("rawObjectRef",originals.get(row.part()).ref());
       var item=e.get("item");
-      need(LotContract.hash(payload).equals(str(item,"payloadHash")),HASH);
+      String text=canonical(shared.computeIfAbsent(row.part(),part->{
+        var members=new HashMap<String,String>();
+        var fixed=common.deepCopy().put("rawObjectRef",originals.get(part).ref());
+        for(var m:fixed.properties()){
+          var out=new StringBuilder();
+          member(m.getKey(),m.getValue(),out);
+          members.put(m.getKey(),out.toString());
+        }
+        return members;
+      }),own);
+      need(HistoricalContractCatalog.hash(text).equals(str(item,"payloadHash")),HASH);
       var at=payload.path("lotOccurrence");
       need(at.path("ordinal").isIntegralNumber() && at.get("ordinal").longValue()==ordinal
           && row.group().equals(at.path("group").textValue()),INVALID);
@@ -205,7 +239,7 @@ final class LotBulk {
       var record=records.get(ordinal);
       if(payload.has("apiObservation"))need(record instanceof ObjectNode original
           && ApiObservation.itemHash(original).equals(payload.at("/apiObservation/itemSha256").asText().replaceFirst("^sha256:","")),HASH);
-      result.add(new Element(row,record,str(e,"idempotencyKey"),item,payload));
+      result.add(new Element(row,record,str(e,"idempotencyKey"),item,payload,g.items().get(str(item,"handoffId")),text));
     }
     need(used.size()==g.rows().size(),INVALID);
     return result;

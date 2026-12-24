@@ -17,4 +17,6 @@ WORKDIR /app
 COPY --from=build /build/target/udp-object-resolution-*.jar app.jar
 USER 10004:10004
 STOPSIGNAL SIGTERM
+# A process without memory ends, and the container starts it again. MemoryGuard ends the one that only collects.
+ENV JDK_JAVA_OPTIONS="-XX:+ExitOnOutOfMemoryError"
 ENTRYPOINT ["java","-jar","/app/app.jar"]

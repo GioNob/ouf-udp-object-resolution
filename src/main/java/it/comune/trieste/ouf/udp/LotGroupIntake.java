@@ -6,13 +6,16 @@ import static it.comune.trieste.ouf.udp.LotContract.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -66,12 +69,15 @@ final class LotGroupIntake {
     boolean admits(boolean exclusive){return open() || exclusive && "HELD".equals(state);}
   }
 
-  private static final String COLUMNS="""
-      select lot::text,outcome::text,state,reason,transport,accepted,manifest_hash,manifest_final,common::text
-      from ouf_udp.lot_candidate where id=:id\s""";
+  private Optional<Stored> stored(String id,String lock){return stored(id,"outcome::text",lock);}
 
-  private Optional<Stored> stored(String id,String lock){
-    return db.sql(COLUMNS+lock).param("id",id).query((rs,n)->{
+  // The outcome of a file has the distribution of every column, a megabyte for 10,000 rows. Only a manifest needs it.
+  private Optional<Stored> header(String id,String lock){return stored(id,"null",lock);}
+
+  private Optional<Stored> stored(String id,String outcomeText,String lock){
+    return db.sql("select lot::text,"+outcomeText+"""
+        ,state,reason,transport,accepted,manifest_hash,manifest_final,common::text
+        from ouf_udp.lot_candidate where id=:id\s"""+lock).param("id",id).query((rs,n)->{
       var lot=read(rs.getString(1));
       String outcome=rs.getString(2),common=rs.getString(9);
       return new Stored(LotIntake.Scope.of(lot),lot,outcome==null?null:read(outcome),rs.getString(3),rs.getString(4),
@@ -85,11 +91,13 @@ final class LotGroupIntake {
   }
 
   // A wait on a lock must not outlive the request. The sender repeats the same message.
-  private <T> T write(Supplier<T> work){
+  private <T> T write(Supplier<T> work){return write(status->work.get());}
+
+  private <T> T write(Function<TransactionStatus,T> work){
     try{
       return tx.execute(status->{
         db.sql("set local lock_timeout='5s'").update();
-        return work.get();
+        return work.apply(status);
       });
     }catch(org.springframework.dao.DataAccessException failure){
       // Our own checks missed a value the database refuses. The same bytes would be refused forever.
@@ -295,7 +303,7 @@ final class LotGroupIntake {
       throw new Refused(409,"UDP_LOT_MANIFEST_REQUIRED");
     }
     if(found.size()>1)throw conflict();
-    var lot=stored(found.getFirst(),"").orElseThrow();
+    var lot=header(found.getFirst(),"").orElseThrow();
     var key=lot.key();
     var pin=single.profile(key);
     boolean csv="CSV".equals(pin.at("/source/mode").asText());
@@ -313,7 +321,7 @@ final class LotGroupIntake {
     verify(g,declared,lot,pin,csv,accepted,rejected);
     final var grant=proof;
     try{
-      return write(()->store(g,declared,lot,pin,csv,grant,authorize,accepted,rejected,bytes));
+      return write(status->store(status,g,declared,lot,pin,csv,grant,authorize,accepted,rejected,bytes));
     }catch(Refused refused){
       // The evidence of a conflict needs the exclusive lock, hence a new transaction from the start.
       if(!csv && CONFLICT.equals(refused.code))write(()->{
@@ -424,14 +432,14 @@ final class LotGroupIntake {
     node.forEach(LotGroupIntake::storable);
   }
 
-  private JsonNode store(Group g,Declared declared,Stored read,JsonNode pin,boolean csv,CsvOwnerClient.Proof proof,Runnable authorize,
+  private JsonNode store(TransactionStatus status,Group g,Declared declared,Stored read,JsonNode pin,boolean csv,CsvOwnerClient.Proof proof,Runnable authorize,
                          List<Accepted> verified,List<Rejected> refused,long bytes){
     var key=read.key();
     if(declared.exclusive())ApiQuarantineService.lockSource(db,key.tenant(),key.source());
     else ApiQuarantineService.shareSource(db,key.tenant(),key.source());
     if(proof!=null)single.runs.client.protectCommit(proof,authorize);
     // The promotion worker stops a revoked lot without the source lock: this row lock makes it wait.
-    var lot=stored(key.id(),declared.exclusive()?"for update":"for share").orElseThrow();
+    var lot=header(key.id(),declared.exclusive()?"for update":"for share").orElseThrow();
     check(pin.equals(single.profile(key)));
     if(csv){
       single.head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
@@ -452,8 +460,8 @@ final class LotGroupIntake {
         accepted.add(a);
       }catch(IllegalArgumentException invalid){rejected.add(new Rejected(a.element(),code(invalid)));}
     }
-    rows(key,g);
-    deliveries(key,accepted);
+    rows(status,key,g);
+    deliveries(status,key,accepted);
     if(!rejected.isEmpty())rejections(key,rejected);
     withdrawn.forEach(item->single.withdraw(key,lot.lot(),item));
     var receipt=UUID.randomUUID();
@@ -469,22 +477,36 @@ final class LotGroupIntake {
     return response;
   }
 
+  // "On conflict" looks every key up before writing it, which costs as much as the write. A group normally meets nothing:
+  // the first attempt relies on the unique indexes alone. If one of them objects, the same rows go in the careful way.
+  private int insert(TransactionStatus status,String sql,UnaryOperator<JdbcClient.StatementSpec> values){
+    var before=status.createSavepoint();
+    try{
+      int written=values.apply(db.sql(sql)).update();
+      status.releaseSavepoint(before);
+      return written;
+    }catch(org.springframework.dao.DuplicateKeyException present){
+      status.rollbackToSavepoint(before);
+      status.releaseSavepoint(before);
+      return values.apply(db.sql(sql+" on conflict do nothing")).update();
+    }
+  }
+
   // Two groups may share a row or an element. A fixed order excludes a deadlock, and what was already
   // there must be equal: "do nothing" alone would hide a different content.
-  private void rows(LotIntake.Scope key,Group g){
+  private void rows(TransactionStatus status,LotIntake.Scope key,Group g){
     var rows=List.copyOf(g.rows().values());
     var ordinals=rows.stream().map(Row::ordinal).toArray(Long[]::new);
     var parts=rows.stream().map(Row::part).toArray(Integer[]::new);
     var groups=rows.stream().map(Row::group).toArray(String[]::new);
     var hashes=rows.stream().map(Row::hash).toArray(String[]::new);
-    int written=db.sql("""
+    int written=insert(status,"""
         insert into ouf_udp.lot_row(candidate_id,ordinal,part,group_id,byte_from,byte_to,record_hash,record)
         select :id,x.* from unnest(cast(:n as bigint[]),cast(:part as integer[]),cast(:g as text[]),cast(:a as bigint[]),
           cast(:z as bigint[]),cast(:h as text[]),cast(:record as text[])) as x(n,part,g,a,z,h,record) order by x.n
-        on conflict do nothing
-        """).param("id",key.id()).param("n",ordinals).param("part",parts).param("g",groups)
+        """,sql->sql.param("id",key.id()).param("n",ordinals).param("part",parts).param("g",groups)
         .param("a",rows.stream().map(Row::from).toArray(Long[]::new)).param("z",rows.stream().map(Row::until).toArray(Long[]::new))
-        .param("h",hashes).param("record",rows.stream().map(Row::text).toArray(String[]::new)).update();
+        .param("h",hashes).param("record",rows.stream().map(Row::text).toArray(String[]::new)));
     if(written<rows.size() && db.sql("""
         select count(*) from unnest(cast(:n as bigint[]),cast(:part as integer[]),cast(:g as text[]),cast(:h as text[])) as x(n,part,g,h)
         join ouf_udp.lot_row r on r.candidate_id=:id and r.ordinal=x.n and r.part=x.part and r.group_id=x.g and r.record_hash=x.h
@@ -492,11 +514,11 @@ final class LotGroupIntake {
         .query(Integer.class).single()<rows.size())throw conflict();
   }
 
-  private void deliveries(LotIntake.Scope key,List<Accepted> accepted){
+  private void deliveries(TransactionStatus status,LotIntake.Scope key,List<Accepted> accepted){
     if(accepted.isEmpty())return;
     accepted.sort(Comparator.comparing(a->a.element().handoff()));
     var handoffs=accepted.stream().map(a->a.element().handoff()).toArray(String[]::new);
-    var items=accepted.stream().map(a->a.element().item().toString()).toArray(String[]::new);
+    var items=accepted.stream().map(a->a.element().itemText()).toArray(String[]::new);
     var occurrences=accepted.stream().map(a->a.proof().key()).toArray(String[]::new);
     var keys=accepted.stream().map(a->a.element().key()).toArray(String[]::new);
     var ordinals=accepted.stream().map(a->a.element().row().ordinal()).toArray(Long[]::new);
@@ -505,20 +527,20 @@ final class LotGroupIntake {
         select exists(select from ouf_udp.handoff_intake where handoff_id=any(:h))
           or exists(select from ouf_udp.lot_rejection where candidate_id=:id and handoff_id=any(:h))
         """).param("h",handoffs).param("id",key.id()).query(Boolean.class).single())throw conflict();
-    int written=db.sql("""
+    int written=insert(status,"""
         insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,
           occurrence_key,root_id,row_ordinal)
         select x.h,:id,gen_random_uuid(),cast(x.item as jsonb),cast(x.payload as jsonb),x.raw,x.k,x.digest,x.row,x.occ,x.root,x.n
         from unnest(cast(:h as text[]),cast(:item as text[]),cast(:payload as text[]),cast(cast(:raw as text[]) as uuid[]),cast(:k as text[]),
           cast(:digest as text[]),cast(:row as text[]),cast(:occ as text[]),cast(:root as text[]),cast(:n as bigint[]))
           as x(h,item,payload,raw,k,digest,row,occ,root,n)
-        order by x.h collate "C" on conflict do nothing
-        """).param("h",handoffs).param("id",key.id()).param("item",items)
-        .param("payload",accepted.stream().map(a->a.element().payload().toString()).toArray(String[]::new))
+        order by x.h collate "C"
+        """,sql->sql.param("h",handoffs).param("id",key.id()).param("item",items)
+        .param("payload",accepted.stream().map(a->a.element().payloadText()).toArray(String[]::new))
         .param("raw",accepted.stream().map(a->str(a.element().payload(),"rawObjectRef").substring(7)).toArray(String[]::new))
         .param("k",keys).param("digest",Arrays.stream(keys).map(k->hash(List.of(key.tenant(),key.source(),k))).toArray(String[]::new))
         .param("row",accepted.stream().map(a->a.proof().row()).toArray(String[]::new)).param("occ",occurrences)
-        .param("root",accepted.stream().map(a->a.proof().root()).toArray(String[]::new)).param("n",ordinals).update();
+        .param("root",accepted.stream().map(a->a.proof().root()).toArray(String[]::new)).param("n",ordinals));
     // The item carries the payload hash, hence the whole content.
     if(written<accepted.size() && db.sql("""
         select count(*) from unnest(cast(:h as text[]),cast(:item as text[]),cast(:occ as text[]),cast(:k as text[]),cast(:n as bigint[]))
@@ -541,7 +563,7 @@ final class LotGroupIntake {
         on conflict do nothing
         """).param("id",key.id()).param("h",handoffs)
         .param("n",rejected.stream().map(r->r.element().row().ordinal()).toArray(Long[]::new))
-        .param("item",rejected.stream().map(r->r.element().item().toString()).toArray(String[]::new))
+        .param("item",rejected.stream().map(r->r.element().itemText()).toArray(String[]::new))
         .param("code",rejected.stream().map(Rejected::code).toArray(String[]::new)).update();
   }
 }

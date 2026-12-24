@@ -18,7 +18,7 @@ class CodelistV3LotTest {
     var contract=new LotContract(new FrozenContractValidator(JSON));
     contract.codes=new CodelistIndexCache("",false);
     contract.codes.v3Enabled=true;
-    contract.codes.configureV2(true,1000000);
+    contract.codes.configureV2(true,1<<24);
     contract.envelope(lot.required("outcome"),false);
     var items=new ArrayList<LotGraph.Contribution>();
     for(var message:lot.required("handoffs")){
@@ -73,10 +73,12 @@ class CodelistV3LotTest {
     }
   }
 
+  private static int builds(CodelistV2 reader){return reader.engine.search(s->s.index.builds());}
+
   @Test void evidenceVisitsAdjacentDatesTogether()throws Exception{
     try(var file=getClass().getResourceAsStream("/codelist-v3-lot/dated-evidence.json")){
       var reader=CodelistV3Test.reader(decode(file.readAllBytes()));
-      assertTrue(reader.engine.index.builds()<=60,"builds "+reader.engine.index.builds());
+      assertTrue(builds(reader)<=60,"builds "+builds(reader));
     }
   }
 
@@ -85,7 +87,7 @@ class CodelistV3LotTest {
     try(var file=getClass().getResourceAsStream("/codelist-v3-lot/dated-evidence.json")){
       var f=decode(file.readAllBytes());
       var reader=CodelistV3Test.reader(f);
-      int before=reader.engine.index.builds(),row=0;
+      int before=builds(reader),row=0;
       var days=List.of("2001-01-02","2001-05-02","2001-01-12","2001-06-02","2001-03-02","2001-07-02");
       for(var o:f.at("/evidence/observations")){
         var input=o.required("input").deepCopy();
@@ -94,7 +96,7 @@ class CodelistV3LotTest {
         reader.resolve(input);
       }
       assertEquals(300,row);
-      assertTrue(reader.engine.index.builds()-before<=6,"builds "+(reader.engine.index.builds()-before));
+      assertTrue(builds(reader)-before<=6,"builds "+(builds(reader)-before));
     }
   }
 }

@@ -36,7 +36,7 @@ class CodelistV2LotTest {
     var rows=new ArrayList<LotGraph.Contribution>();
     var contract=new LotContract(new FrozenContractValidator(JSON));
     contract.codes=new CodelistIndexCache("",false);
-    contract.codes.configureV2(true,1000000);
+    contract.codes.configureV2(true,1<<24);
     contract.envelope(event,false);
     report(b,event);
     for(var message:expected.required("handoffs")){
@@ -69,7 +69,7 @@ class CodelistV2LotTest {
     ObjectNode validity=vector("10-time").at("/published/rule/validity").deepCopy();
     rule.set("validity",validity.put("field",day));
     ((ObjectNode)v.get("published")).put("ruleHash",hash(rule));
-    var resolver=new CodelistV2(v.get("published"),new CodelistV2Index(v.get("manifest"),v.get("pages")));
+    var resolver=VocabularyMemory.compile(v);
     var b=(ObjectNode)CodelistV2FlowTest.candidate(v).get("mapping");
     ((ObjectNode)b.get("source")).put("mode",csv?"CSV":"SCHEMA").putObject("unitProfileRef").put("unitRef","test");
     b.put("changeRepresentationProfile","FULL_SNAPSHOT");

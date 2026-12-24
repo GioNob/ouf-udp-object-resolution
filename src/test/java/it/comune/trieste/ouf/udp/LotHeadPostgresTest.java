@@ -878,6 +878,36 @@ class LotHeadPostgresTest extends LotPostgresContext {
         """).param("hash",receipt.visibleHash()).param("type",csv.type).query(UUID.class).list());
   }
 
+  // Opening the document again for every object and edge makes the cost grow with the square of the lot. Then a
+  // publication outlives the 30 seconds of its authorization, is rolled back, and never ends.
+  @Test void aPublicationOpensItsDocumentAFixedNumberOfTimes() throws Exception {
+    var csv=installCsv(CsvLotFixture.manyRows(fixture,query.path("partitionKey").asText(),600));
+    csv.prepare(1,null);
+    fixture.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
+    reconcile(csv.deliveries,csv::accept);
+    var claim=Objects.requireNonNull(fixture.worker.claim());
+    var prepared=fixture.worker.prepare(claim);
+    long before=documentPagesRead();
+    tx.executeWithoutResult(status->{
+      fixture.worker.publish(claim,prepared);
+      db.sql("select pg_stat_force_next_flush()").query().singleRow();
+    });
+    long read=documentPagesRead()-before;
+    long pages=db.sql("""
+        select pg_relation_size(reltoastrelid)/8192 from pg_class where oid='ouf_udp.lot_generation'::regclass
+        """).query(Long.class).single();
+    assertThat(pages).isPositive();
+    assertThat(read).isPositive().isLessThan(60*pages);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_current where visible_hash=:h").param("h",visible(csv.outcome))
+        .query(Integer.class).single()).isOne();
+  }
+  private long documentPagesRead(){
+    return db.sql("""
+        select coalesce(toast_blks_hit,0)+coalesce(toast_blks_read,0) from pg_statio_all_tables
+        where schemaname='ouf_udp' and relname='lot_generation'
+        """).query(Long.class).single();
+  }
+
   @Test void columnAccessSurvivesPromotionAndFiltersEveryRead() throws Exception {
     var csv=ownerCsv(false,Set.of("titolo"));
     completeOwner(csv);

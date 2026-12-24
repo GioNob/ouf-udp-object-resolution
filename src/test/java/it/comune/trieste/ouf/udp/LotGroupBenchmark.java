@@ -6,6 +6,10 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.servlet.ReadListener;
+import jakarta.servlet.ServletInputStream;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletRequestWrapper;
 import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.concurrent.*;
@@ -13,6 +17,7 @@ import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.AutowireCapableBeanFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -25,6 +30,22 @@ class LotGroupBenchmark extends LotPostgresContext {
   @Autowired JdbcClient db;
   @Autowired TransactionTemplate tx;
   @Autowired LakeCatalogRepository lake;
+
+  /** A server reads the body in blocks. The mock gives one byte at a time, which would take half of the processor. */
+  private static HttpServletRequest inBlocks(MockHttpServletRequest request){
+    var body=new java.io.ByteArrayInputStream(request.getContentAsByteArray());
+    return new HttpServletRequestWrapper(request){
+      @Override public ServletInputStream getInputStream(){
+        return new ServletInputStream(){
+          @Override public int read(){return body.read();}
+          @Override public int read(byte[] to,int from,int length){return body.read(to,from,length);}
+          @Override public boolean isFinished(){return body.available()==0;}
+          @Override public boolean isReady(){return true;}
+          @Override public void setReadListener(ReadListener listener){throw new UnsupportedOperationException();}
+        };
+      }
+    };
+  }
 
   @Test void elementsPerSecond() throws Exception {
     long begin=System.nanoTime();
@@ -51,8 +72,8 @@ class LotGroupBenchmark extends LotPostgresContext {
     assertThat(runtime.intake.outcome(lot.outcome,List.of(LotContract.str(lot.outcome,"outcomeHash"))).ref()).isNotNull();
     var groups=lot.groups(GROUP);
     assertThat(lot.announce(api,lot.manifest(true,groups)).status()).isEqualTo(200);
-    var requests=groups.stream().map(g->(java.util.function.Supplier<org.springframework.mock.web.MockHttpServletRequest>)
-        ()->lot.request(LotBulk.GROUPS,g)).toList();
+    var requests=groups.stream().map(g->(java.util.function.Supplier<HttpServletRequest>)
+        ()->inBlocks(lot.request(LotBulk.GROUPS,g))).toList();
     System.out.printf("BULK rows=%d payload=%d body=%d prepared ms=%d%n",ROWS,lot.messages.getFirst().get("payload").toString().length(),
         requests.getFirst().get().getContentLength(),(System.nanoTime()-begin)/1_000_000);
     for(int parallel:new int[]{4,1,2,4,8}){

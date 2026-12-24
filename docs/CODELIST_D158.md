@@ -21,6 +21,8 @@ Senza originale, posizione e autorità occorre una rilettura autorizzata.
 | `codelist-index-directory` | Directory persistente preesistente, riservata al servizio, con pubblicazione atomica dei file. |
 | `codelist-identity-key` | Segreto stabile Base64 di almeno 32 byte decodificati. Fornire dal gestore dei segreti. La rotazione richiede migrazione delle identità. |
 | `codelist-pending-limit` | Rimossa: il numero di occorrenze aperte non ferma mai un lotto o un aggiornamento. Un valore ancora impostato viene ignorato. |
+| `codelist-heap-fraction` | 0.4. Parte della memoria massima della JVM per i vocabolari compilati. Maggiore di 0 e minore di 1. |
+| `codelist-v2-cache-bytes` | 536870912. Tetto in byte di heap: vale il minore fra questo e la parte precedente. |
 | `codelist-recheck-path` | Per il recupero impostare `/api/internal/v1/ingestion/codelist/recheck`. |
 | `execution.csv-token-directory` | Anche per gli scambi del vocabolario, file distinti con nome uguale allo scope esatto di ciascun POST uscente. |
 | `codelist-poll-ms` | 1000. Al massimo 16 nuove operazioni e una consegna per ciclo e istanza. |
@@ -31,8 +33,33 @@ gli artefatti mancanti e li deposita come file `<64 cifre esadecimali di H>.json
 Sono richiesti indice completo, ricevuta, evidenza e l'eventuale mappa locale.
 Il limite locale è 64 MiB per documento, compreso l'indice ricomposto da UDP.
 Conservare almeno altri 64 MiB liberi sul volume. Il percorso deriva dalla sola impronta.
-La cache conserva al massimo 32 regole compilate. Una mancanza temporanea
-restituisce indisponibilità e un contenuto discordante impedisce l'uso.
+Una mancanza temporanea restituisce indisponibilità e un contenuto discordante impedisce l'uso.
+
+### Memoria dei vocabolari
+
+UDP tiene in memoria una sola copia di ogni indice, qualunque sia il numero di
+fonti e regole che lo usano. Anche il motore di ricerca v3 è condiviso, quando
+le regole pongono la stessa domanda allo stesso indice. Ricevute e prove restano
+di ogni fonte.
+
+Il peso è la memoria della JVM che indice e motore possono raggiungere, non i
+byte JSON. Lo spazio viene riservato prima di riempirlo. Quando più vocabolari
+non stanno insieme, si alternano a turni di 15 secondi e tornano dai file della
+directory, senza interrogare Semantic. Un vocabolario che da solo supera il
+limite è rifiutato subito: CHECK risponde 422 con `UDP_CODELIST_MEMORY_LIMIT` e
+il registro riporta i byte richiesti e quelli disponibili. Il lavoro già
+approvato resta in attesa con lo stesso motivo e riprende quando il limite
+aumenta. Come ordine di grandezza, 35.700 concetti con le etichette chiedono
+220 MB: dare alla JVM almeno 1 GB, per esempio con `-XX:MaxRAMPercentage=70` in
+un contenitore da 1,5 GB. Senza questa opzione la JVM usa un quarto della
+memoria del contenitore.
+
+Un processo senza memoria termina con codice 3. `ExitOnOutOfMemoryError` vale
+per l'errore esplicito. `UDP_MEMORY_EXHAUSTED` indica invece che per due minuti
+almeno l'80% del tempo è servito a raccogliere memoria e che le raccolte hanno
+lasciato occupato almeno l'85% della heap. Il contenitore deve avere una
+politica di riavvio che riparta dopo un codice diverso da zero. Il lavoro in
+corso riprende come dopo ogni altro arresto.
 
 Concordare `extensions: ["ouf.codelist.v1"]` in publication ed evidence del CHECK, nelle due
 attestazioni di INSTALL e nella richiesta di verifica dell'installazione per il grant.

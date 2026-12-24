@@ -21,7 +21,7 @@ class CodelistV3Test {
   }
 
   static CodelistV2 reader(JsonNode base){
-    var r=new CodelistV2(base.get("published"),new CodelistV2Index(base.get("manifest"),base.get("pages")));
+    var r=VocabularyMemory.compile(base);
     r.verifyEvidence(base.get("receipt"),base.get("evidence"));
     return r;
   }
@@ -41,15 +41,15 @@ class CodelistV3Test {
     var candidate=CodelistV2FlowTest.candidate(vector);
     var bundle=candidate.get("mapping");
     var files=new CodelistIndexCache(directory.toString(),false);
-    files.configureV2(true,1000000);
+    files.configureV2(true,1<<24);
     assertThrows(CodelistV2.Unsupported.class,()->files.version(bundle));
     files.v3Enabled=true;
-    files.configureV2(false,1000000);
+    files.configureV2(false,1<<24);
     assertThrows(CodelistV2.Unsupported.class,()->files.version(CodelistV2FlowTest.candidate(CodelistV2Test.vector("08-intersection")).get("mapping")));
     files.v2.prepare(candidate,new CodelistV2FlowTest.Source(vector));
     var restart=new CodelistIndexCache(directory.toString(),false);
     restart.v3Enabled=true;
-    restart.configureV2(false,1000000);
+    restart.configureV2(false,1<<24);
     restart.v2.prepare(candidate,null);
     var reader=restart.readers(bundle).get(str(vector.at("/published/rule"),"field"));
     for(var c:vector.get("cases"))assertEquals(c.get("expected"),reader.resolveV2(c.get("input")));
@@ -63,7 +63,7 @@ class CodelistV3Test {
     String field=str(rule,"field");
     ((ObjectNode)rule.get("target")).put("node","record");
     ((ObjectNode)v.get("published")).put("ruleHash",hash(rule));
-    var resolver=new CodelistV2(v.get("published"),new CodelistV2Index(v.get("manifest"),v.get("pages")));
+    var resolver=VocabularyMemory.compile(v);
     var b=(ObjectNode)CodelistV2FlowTest.candidate(v).get("mapping");
     ((ObjectNode)b.get("source")).put("mode","CSV").putObject("unitProfileRef").put("unitRef","test");
     b.put("changeRepresentationProfile","FULL_SNAPSHOT");
@@ -93,7 +93,7 @@ class CodelistV3Test {
       p.putObject("codeResolutions").set(iri,proof);
       rows.add(new LotGraph.Contribution(id,p,raw));
     }
-    if(third)assertEquals(4,resolver.engine.cached());
+    if(third)assertEquals(4,resolver.engine.<Integer>search(CodelistV3.Search::cached));
     var event=JSON.createObjectNode().put("status","COMPLETE").put("handoffCount",6).put("represented",6).put("rows",6);
     event.putObject("lot");
     event.putArray("reviews");

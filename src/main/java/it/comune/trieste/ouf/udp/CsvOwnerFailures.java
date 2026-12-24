@@ -16,6 +16,12 @@ final class CsvOwnerFailures {
           .body(java.util.Map.of("code",CodelistV2.UNSUPPORTED));
     }
 
+    @ExceptionHandler(CodelistV2.MemoryLimit.class)
+    default ResponseEntity<?> memoryLimit(CodelistV2.MemoryLimit failure){
+      return ResponseEntity.unprocessableEntity().cacheControl(CacheControl.noStore())
+          .body(java.util.Map.of("code",failure.getMessage()));
+    }
+
     @ExceptionHandler(CsvColumnAccess.Conflict.class)
     default ResponseEntity<?> propertyConflict(CsvColumnAccess.Conflict failure){
       return ResponseEntity.unprocessableEntity().body(java.util.Map.of("code",failure.getMessage(),"reason",failure.reason));

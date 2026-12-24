@@ -725,6 +725,32 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(single.get("objects")).hasSizeGreaterThanOrEqualTo(csv.rows.size());
   }
 
+  /** The counts of a column whose values are not listed are those of the file, never of one of its parts. */
+  @ParameterizedTest @ValueSource(ints={0,1})
+  void theCountsOfAnUnlistedColumnAreThoseOfAllTheParts(int wrong) throws Exception {
+    var csv=csv(30);
+    csv.deliveries.clear();
+    csv.prepare(1,null);
+    for(var one:csv.outcome.get("measures")){
+      var metric=(ObjectNode)one;
+      var leaf=index(csv.mapping.get("include"),"field").get(str(metric,"field"));
+      if(leaf.has("codelist") || metric.get("distinct").longValue()!=30 && metric.get("distinct").longValue()!=1)continue;
+      metric.putArray("distribution");
+      if(wrong==0 || metric.get("distinct").longValue()<2)continue;
+      metric.put("distinct",metric.get("distinct").longValue()-wrong);
+      var coverage=(ObjectNode)metric.get("coverage");
+      coverage.put("matched",coverage.get("matched").longValue()-wrong);
+    }
+    // One column is different in every row, the other has one value that comes back in every part.
+    assertThat(csv.outcome.get("measures")).filteredOn(m->m.get("distribution").isEmpty())
+        .extracting(m->m.get("distinct").longValue()).containsExactlyInAnyOrder(30L-wrong,1L);
+    var lot=BulkLot.csv(csv);
+    receive(lot,7);
+    closure.run();
+    worker(sql->{},3).tick();
+    assertThat(state(lot.id())).isEqualTo(wrong==0?"PROMOTED":"HELD UDP_LOT_INVALID");
+  }
+
   @Test void aFileShowsTheSameObjects() throws Exception {
     var csv=CsvLotFixture.manyRows(runtime,"bulk",120);
     install(csv);
