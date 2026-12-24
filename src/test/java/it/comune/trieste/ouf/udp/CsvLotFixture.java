@@ -64,6 +64,11 @@ final class CsvLotFixture {
     return new CsvLotFixture(runtime,partition,count,null,null);
   }
 
+  /** Every row is one root and a chain of as many objects. */
+  static CsvLotFixture manyLinked(LotRuntimeTest runtime,String partition,int count,int linked) throws Exception {
+    return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo"),null,true,linked);
+  }
+
   private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples) throws Exception {
     this(runtime,partition,count,opened,samples,null);
   }
@@ -73,6 +78,11 @@ final class CsvLotFixture {
   }
 
   private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples,Boolean links) throws Exception {
+    this(runtime,partition,count,opened,samples,links,1);
+  }
+
+  private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples,Boolean links,
+                        int linked) throws Exception {
     this.runtime=runtime;
     practice=UUID.randomUUID().toString();
     columns=opened!=null;
@@ -119,16 +129,17 @@ final class CsvLotFixture {
       }
       ((ObjectNode)model.get("plan")).set("leaves",mapping.get("include").deepCopy());
     }
-    if(links!=null){
-      var node=mapping.withArray("nodes").addObject().put("id","linked").put("parent","record").put("portion","")
+    for(int n=0;links!=null && n<linked;n++){
+      String id=n==0?"linked":"linked"+n;
+      var node=mapping.withArray("nodes").addObject().put("id",id).put("parent",n==0?"record":n==1?"linked":"linked"+(n-1)).put("portion","")
           .put("reason","Object linked by occurrence.");
       node.putArray("evidenceRefs").add("file");
       node.putArray("path").addObject().put("propertyIri","urn:related").put("classIri","urn:linked")
           .put("direction","INVERSE").put("optionalKey",false).putArray("key");
-      mapping.withArray("projections").addObject().put("typeCode","LINKED").put("node","linked").put("step",1)
+      mapping.withArray("projections").addObject().put("typeCode",id.toUpperCase(Locale.ROOT)).put("node",id).put("step",1)
           .put("classIri","urn:linked").put("resolutionStrategy","OCCURRENCE").put("onNoMatch","NONE");
-      ((ObjectNode)mapping.at("/include/1/target")).put("node","linked");
-      ((ObjectNode)model.at("/plan/leaves/1/target")).put("node","linked");
+      ((ObjectNode)mapping.at("/include/1/target")).put("node",id);
+      ((ObjectNode)model.at("/plan/leaves/1/target")).put("node",id);
       ((ObjectNode)model.get("plan")).set("nodes",mapping.get("nodes").deepCopy());
       if(links)mapping.put("openLinksV1",true);
     }
@@ -137,7 +148,9 @@ final class CsvLotFixture {
     if(count>0){
       while(rows.size()<count){
         var code=String.format(Locale.ROOT,"M%02d",rows.size()+1);
-        ((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla",code).put("lista","A").put("voce","X");
+        var row=((com.fasterxml.jackson.databind.node.ArrayNode)rows).addObject().put("sigla",code);
+        if(exclusion)row.put("titolo","Luce");
+        else row.put("lista","A").put("voce","X");
       }
       ((ObjectNode)source.get("observed")).put("rowCount",count).put("fileHash",hash(rows));
     }

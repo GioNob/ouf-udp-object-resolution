@@ -1,0 +1,131 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.LotRuntimeTest.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.when;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.file.*;
+import java.time.OffsetDateTime;
+import java.util.*;
+import java.util.concurrent.atomic.*;
+import org.junit.jupiter.api.*;
+
+/**
+ * From a closed lot to the readers. Not in the ordinary suite: its name does not end with Test. Run one method at a time
+ * with -Dtest=LotBuildBenchmark#tenThousandRows. Every row has four objects and three links. The figures go to
+ * target/lot-build-benchmark.txt too. The rows are placed in the database directly: the intake has its own benchmark.
+ */
+// The maintenance of the lake would look for the original in a storage that this context does not have.
+@org.springframework.test.context.TestPropertySource(properties="ouf.udp.lake.maintenance.initial-delay-ms=86400000")
+class LotBuildBenchmark extends LotHeadPostgresTest {
+  @Test void tenThousandElements() throws Exception {measure(2_500);}
+  @Test void tenThousandRows() throws Exception {measure(10_000);}
+  @Test void hundredThousandElements() throws Exception {measure(25_000);}
+  @Test void hundredThousandRows() throws Exception {measure(100_000);}
+
+  private static void say(String format,Object... values) throws Exception {
+    String line=String.format(Locale.ROOT,"BUILD "+format+"%n",values);
+    System.out.print(line);
+    Files.writeString(Path.of("target","lot-build-benchmark.txt"),line,StandardOpenOption.CREATE,StandardOpenOption.APPEND);
+  }
+  private interface Work<T>{T run() throws Exception;}
+  private static <T> T timed(String name,Work<T> work) throws Exception {
+    System.gc();
+    var peak=new AtomicLong();
+    var stop=new AtomicBoolean();
+    var heap=java.lang.management.ManagementFactory.getMemoryMXBean();
+    long before=heap.getHeapMemoryUsage().getUsed();
+    var watch=Thread.ofPlatform().daemon().start(()->{
+      while(!stop.get()){
+        peak.accumulateAndGet(heap.getHeapMemoryUsage().getUsed(),Math::max);
+        try{Thread.sleep(20);}catch(InterruptedException e){return;}
+      }
+    });
+    long start=System.nanoTime();
+    try{return work.run();}
+    finally{
+      long ms=(System.nanoTime()-start)/1_000_000;
+      stop.set(true);
+      watch.join();
+      say("%s ms=%d heap before=%d MB peak=%d MB",name,ms,before>>20,peak.get()>>20);
+    }
+  }
+
+  private void measure(int rows) throws Exception {
+    var runtime=fixture;
+    runtime.contract.linksChoice=true;
+    runtime.gate.csvMaxRows=1_000_000;
+    runtime.control.csvMaxRows=1_000_000;
+    when(runtime.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
+    var csv=CsvLotFixture.manyLinked(runtime,head.partitionKey,rows,3);
+    csv.commonRaw=runtime.lake.store("{}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
+        OffsetDateTime.now().plusDays(365),"benchmark");
+    installOwner(csv,configureOwner());
+    var lot=BulkLot.csv(csv);
+    var api=new LotGroupApi(runtime.authorization,new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,
+        lakes,BulkLot.originals(runtime),runtime.validator),16);
+    if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
+    runtime.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+    var groups=lot.groups(1_000);
+    assertThat(lot.announce(api,lot.manifest(true,groups)).status()).isEqualTo(200);
+    say("--- rows=%d elements=%d groups=%d max heap=%d MB",rows,lot.messages.size(),groups.size(),Runtime.getRuntime().maxMemory()>>20);
+    timed("receipt with four senders",()->{
+      var waiting=new java.util.concurrent.ConcurrentLinkedQueue<>(groups);
+      try(var pool=java.util.concurrent.Executors.newFixedThreadPool(4)){
+        var senders=new ArrayList<java.util.concurrent.Future<?>>();
+        for(int i=0;i<4;i++)senders.add(pool.submit(()->{
+          for(var group=waiting.poll();group!=null;group=waiting.poll()){
+            // A proof of the run lasts some seconds: the sender repeats the group that met its end.
+            try{assertThat(lot.send(api,group).status()).isEqualTo(200);}
+            catch(PublicationAccessFailure expired){assertThat(lot.send(api,group).status()).isEqualTo(200);}
+          }
+        }));
+        for(var sender:senders)sender.get();
+      }
+      return null;
+    });
+    new LotClosure(db,tx).run();
+    assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("READY");
+    for(String table:List.of("lot_row","lot_delivery","lot_candidate"))db.sql("analyze ouf_udp."+table).update();
+    csv.deliveries.clear();
+    groups.clear();
+    lot.messages.clear();
+
+    var claim=runtime.worker.claim();
+    var prepared=timed("preparation outside the lock",()->runtime.worker.prepare(claim));
+    var statements=new ArrayList<Map.Entry<Long,String>>();
+    org.springframework.test.util.ReflectionTestUtils.setField(runtime.worker,"db",
+        BulkLot.tapped(db,sql->statements.add(Map.entry(System.nanoTime(),sql.strip().replaceAll("\\s+"," ")))));
+    timed("publication under the lock",()->{
+      tx.executeWithoutResult(status->runtime.worker.publish(claim,prepared));
+      return null;
+    });
+    statements.add(Map.entry(System.nanoTime(),"commit"));
+    // The longest statements, each one up to the following.
+    var longest=new TreeMap<Long,String>(Comparator.reverseOrder());
+    for(int i=1;i<statements.size();i++)
+      longest.put(statements.get(i).getKey()-statements.get(i-1).getKey(),statements.get(i-1).getValue());
+    for(var one:longest.entrySet().stream().limit(4).toList())
+      say("  ms=%d %s",one.getKey()/1_000_000,one.getValue().substring(0,Math.min(160,one.getValue().length())));
+    assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("PROMOTED");
+    say("objects=%d edges=%d document=%d bytes",db.sql("select count(*) from ouf_udp.lot_object").query(Long.class).single(),
+        db.sql("select count(*) from ouf_udp.lot_edge").query(Long.class).single(),
+        db.sql("select length(document::text) from ouf_udp.lot_generation").query(Long.class).single());
+    for(String table:List.of("lot_object","lot_edge"))db.sql("analyze ouf_udp."+table).update();
+    var lots=new LotServing(db);
+    lots.csvMaxRows=1_000_000;
+    lots.linksChoice=true;
+    ObjectNode request=((ObjectNode)csv.search.deepCopy()).put("contract","ouf.published-data.v1").put("pageSize",50);
+    request.remove("limit");
+    timed("receipt of the file",()->lots.csvReceipt(csv.search,LotVisible.READER));
+    timed("one page of the table",()->lots.published(request,LotVisible.READER));
+    request.put("contract",CsvLinks.CONTRACT);
+    timed("one page with links",()->lots.publishedV2(request,LotVisible.READER));
+    timed("count of the links",()->lots.relatedCount(csv.search,LotVisible.READER));
+    var id=db.sql("select urban_object_id from ouf_udp.lot_object limit 1").query(UUID.class).single();
+    timed("one object",()->lots.current(id,LotVisible.READER));
+  }
+}

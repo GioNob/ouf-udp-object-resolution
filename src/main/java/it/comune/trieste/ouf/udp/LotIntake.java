@@ -297,7 +297,7 @@ final class LotIntake {
           update ouf_udp.lot_candidate set accepted=accepted+:n,bytes=bytes+:bytes,
             csv_manifest_verified=csv_manifest_verified or :verified,
             outcome=coalesce(outcome,cast(:outcome as jsonb)),receipt=coalesce(receipt,cast(:receipt as uuid))
-          where id=:id and accepted+:n<=10000 and bytes+:bytes<=67108864
+          where id=:id and (transport='BULK' or accepted+:n<=10000 and bytes+:bytes<=67108864)
           returning accepted,outcome::text,state
           """).param("n",delivery?1:0).param("bytes",body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
           .param("verified",csv && delivery).param("outcome",delivery?null:body.toString(),java.sql.Types.VARCHAR)

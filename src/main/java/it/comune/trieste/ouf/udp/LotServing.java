@@ -268,16 +268,9 @@ final class LotServing {
     var pinned=generation(selector,auth.tenantId());
     // typeCode identifies the record projection. canonical_type in lot_object is its class IRI.
     // Count only readable roots, even when a graph contains additional derived objects.
-    int bound=Math.min(csvMaxRows,10000);
-    if(pinned.represented()<=0 || pinned.represented()>bound)throw invisible();
-    var rows=rows("""
-         and visible_hash=:hash and body->>'typeCode'=:type
-         order by urban_object_id limit :bound
-        """,auth).param("hash",pinned.visibleHash())
-        .param("type",str(selector,"canonicalType")).param("bound",bound+1).query().listOfRows();
-    if(rows.size()!=pinned.represented())throw invisible();
+    if(pinned.represented()<=0 || pinned.represented()>csvMaxRows)throw invisible();
     int count=0;
-    for(var row:rows){
+    for(var row:roots(selector,auth,pinned,concepts!=null)){
       var body=stored((String)row.get("lot_body"));
       var values=page==null?null:new LinkedHashMap<String,JsonNode>();
       if(body.has("columnAccess")){
@@ -320,6 +313,47 @@ final class LotServing {
       throw invisible();
     }
     return new CsvReceipt(str(selector,"publicationRef"),pinned.lotId(),pinned.sequence(),pinned.visibleHash(),count,"VISIBLE");
+  }
+
+  int roots=1_000;
+
+  /**
+   * The roots of a generation in order, a page at a time: a file can have more rows than fit in memory. The rows of a
+   * generation never change, and a page of one no longer current is empty: whoever reads to the end has seen exactly
+   * the number represented by the lot, otherwise the reading fails.
+   */
+  Iterable<Map<String,Object>> roots(JsonNode selector,ServingAuthorizationContext auth,Generation pinned,boolean conceptNode){
+    return ()->new Iterator<>(){
+      private List<Map<String,Object>> page=List.of();
+      private int next,read;
+      private UUID after;
+      private boolean last;
+
+      @Override public boolean hasNext(){
+        if(next<page.size())return true;
+        if(!last){
+          // The view would compute every object again for each page: choose the identifiers first, from the key.
+          var ids=db.sql("""
+              select urban_object_id from ouf_udp.lot_object where visible_hash=:hash and body->>'typeCode'=:type
+                and (cast(:after as uuid) is null or urban_object_id>:after)
+              order by urban_object_id limit :size
+              """).param("hash",pinned.visibleHash()).param("type",str(selector,"canonicalType"))
+              .param("after",after,Types.OTHER).param("size",roots).query(UUID.class).list();
+          page=ids.isEmpty()?List.of():rows(" and visible_hash=:hash and urban_object_id=any(:ids) order by urban_object_id",auth,conceptNode)
+              .param("hash",pinned.visibleHash()).param("ids",ids.toArray(UUID[]::new)).query().listOfRows();
+          next=0;
+          read+=page.size();
+          last=ids.size()<roots;
+          if(page.size()!=ids.size() || read>pinned.represented() || last && read!=pinned.represented())throw invisible();
+          if(!ids.isEmpty())after=ids.getLast();
+        }
+        return next<page.size();
+      }
+      @Override public Map<String,Object> next(){
+        if(!hasNext())throw new NoSuchElementException();
+        return page.get(next++);
+      }
+    };
   }
 
   Optional<Map<String,Object>> current(UUID id,ServingAuthorizationContext auth){

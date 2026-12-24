@@ -103,6 +103,13 @@ create table ouf_udp.lot_build_result (
 );
 create index lot_final_object on ouf_udp.lot_final(tenant_id,source_id,source_object_id,position desc);
 
+-- How many rows a file may have is decided by csv-max-rows. This is only the physical bound (LotOccurrence.MAX_ROWS).
+alter table ouf_udp.lot_asset drop constraint lot_asset_row_hashes_check,
+  add constraint lot_asset_row_hashes_check check (jsonb_typeof(row_hashes)='array' and jsonb_array_length(row_hashes)<=1000000);
+
+-- The roots of a generation in order, without opening the objects derived from them.
+create index lot_object_root on ouf_udp.lot_object(visible_hash,(body->>'typeCode'),urban_object_id);
+
 create view ouf_udp.lot_known_key as
 select visible_hash,key_digest,binding,urban_object_id from ouf_udp.lot_stable_key
 union all

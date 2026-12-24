@@ -30,8 +30,8 @@ class LotHeadPostgresTest extends LotPostgresContext {
   @Autowired JdbcClient db;
   @Autowired TransactionTemplate tx;
   @Autowired LakeCatalogRepository lakes;
-  private LotRuntimeTest fixture;
-  private LotHead head;
+  LotRuntimeTest fixture;
+  LotHead head;
   private LotHeadApi api;
   private LotCompatibility compatibility;
   private RuntimeIntakeAuthorization auth;
@@ -403,7 +403,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     return ownerCsv(threeRows,null);
   }
 
-  private CsvOwnerClient configureOwner() throws Exception {
+  CsvOwnerClient configureOwner() throws Exception {
     head.enabled=false;
     var client=new CsvOwnerClient(fixture.owner);
     fixture.gate.ownerClient=client;
@@ -420,7 +420,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     return installOwner(new CsvLotFixture(fixture,head.partitionKey,threeRows,opened),configureOwner());
   }
 
-  private CsvLotFixture installOwner(CsvLotFixture csv,CsvOwnerClient client) throws Exception {
+  CsvLotFixture installOwner(CsvLotFixture csv,CsvOwnerClient client) throws Exception {
     csv.checkAndGrant();
     var profile=fixture.owner.lotPublication(csv.mapping);
     when(fixture.owner.csvPublication(csv.mapping)).thenReturn(profile);

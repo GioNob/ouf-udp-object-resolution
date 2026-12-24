@@ -27,13 +27,19 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
   }
   String key(String row){return hash(List.of(row,node,step,indices));}
 
+  /** Physical bound of lot_asset. The operational one is ouf.udp.deferred-visibility.csv-max-rows. */
+  static final int MAX_ROWS=1_000_000;
+
+  /** A file comes with a hash and a group for every row. Never less than the size allowed to any other body. */
+  static int bodyLimit(int rows){return Math.max(2097152,200*Math.min(rows,MAX_ROWS));}
+
   static void verifyProfile(JsonNode source,int limit){
     var observed=source.path("observed");
     LotCompatibility.exact(source,"sourceId","mode","unitProfileRef","schemaVersion","projection","schemaHash","observed");
     LotCompatibility.exact(observed,"fileHash","rowCount","columns");
     var count=observed.path("rowCount");
     check(count.isIntegralNumber() && count.canConvertToInt() && count.intValue()>0
-        && count.intValue()<=Math.min(limit,10000) && str(observed,"fileHash").matches("sha256:[0-9a-f]{64}"));
+        && count.intValue()<=Math.min(limit,MAX_ROWS) && str(observed,"fileHash").matches("sha256:[0-9a-f]{64}"));
     String schema=hash(Map.of("schemaVersion",source.path("schemaVersion"),"projection",source.path("projection")));
     // unitProfileRef.schemaHash is the native producer pin, independent of the projection hash.
     check(schema.equals(str(source,"schemaHash")) && source.at("/unitProfileRef/unitRef").asText().startsWith("table:"));
@@ -70,7 +76,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     var source=candidate.at("/evidence/model/source");
     var count=source.at("/observed/rowCount");
     var hashes=asset.get("rowHashes");
-    check("CSV".equals(source.path("mode").asText()) && hashes.isArray() && hashes.size()<=10000
+    check("CSV".equals(source.path("mode").asText()) && hashes.isArray() && hashes.size()<=MAX_ROWS
         && count.isIntegralNumber() && hashes.size()==count.longValue()
         && source.path("unitProfileRef").equals(asset.get("unitProfileRef"))
         && candidate.at("/mapping/source/unitProfileRef").equals(asset.get("unitProfileRef"))

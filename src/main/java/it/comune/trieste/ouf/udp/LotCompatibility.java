@@ -392,7 +392,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   ResponseEntity<?> checkMapping(@RequestBody byte[] bytes,HttpServletRequest request){
     auth.admitMapping(request);
     if(draining)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
-    if(bytes.length>2097152)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
+    if(bytes.length>LotOccurrence.bodyLimit(csvMaxRows))throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
     check(request.getQueryString()==null);
     var candidate=decode(bytes);
     var b=candidate.path("mapping");

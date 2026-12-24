@@ -47,4 +47,28 @@ class RuntimeIntakeSizeFilterTest {
         .andExpect(result -> assertThat(result.getResolvedException()).hasRootCauseMessage("UDP_INTAKE_BODY_LIMIT"));
     verifyNoInteractions(service);
   }
+
+  @Test void theBodyOfAFileAndOfAnOutcomeGrowWithTheConfiguredRows() throws Exception {
+    var filter=new RuntimeIntakeSizeFilter();
+    int usual=2*1024*1024;
+    var file=java.util.List.of(LotCompatibility.PATH,"/api/internal/v1/udp/lot-control/ONBOARDING/install");
+    for(String path:java.util.List.of(file.get(0),file.get(1),LotApi.OUTCOMES,LotApi.HANDOFFS)){
+      assertThat(answer(filter,path,usual)).as(path).isEqualTo(200);
+      assertThat(answer(filter,path,usual+1)).as(path).isEqualTo(413);
+    }
+    filter.csvMaxRows=100_000;
+    filter.maxOutcomeBytes=usual*2;
+    for(String path:file)assertThat(java.util.List.of(answer(filter,path,20_000_000),answer(filter,path,20_000_001))).containsExactly(200,413);
+    assertThat(java.util.List.of(answer(filter,LotApi.OUTCOMES,usual*2),answer(filter,LotApi.OUTCOMES,usual*2+1))).containsExactly(200,413);
+    assertThat(answer(filter,LotApi.HANDOFFS,usual+1)).isEqualTo(413);
+  }
+  private static int answer(Filter filter,String path,int length) throws Exception {
+    var request=new org.springframework.mock.web.MockHttpServletRequest("POST",path){
+      @Override public long getContentLengthLong(){return length;}
+      @Override public int getContentLength(){return length;}
+    };
+    var response=new org.springframework.mock.web.MockHttpServletResponse();
+    filter.doFilter(request,response,new org.springframework.mock.web.MockFilterChain());
+    return response.getStatus();
+  }
 }

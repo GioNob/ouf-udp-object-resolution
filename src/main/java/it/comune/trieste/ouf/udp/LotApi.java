@@ -18,6 +18,9 @@ final class LotApi implements CsvOwnerFailures.DatabaseHandler {
   private final LotIntake intake;
   private final LotContract contract;
 
+  // An outcome lists every distinct value of every column: it grows with the rows of the lot.
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.lot-bulk.max-outcome-bytes:2097152}") int maxOutcomeBytes=2097152;
+
   LotApi(RuntimeIntakeAuthorization auth,LotIntake intake,LotContract contract){
     this.auth=auth;
     this.intake=intake;
@@ -37,7 +40,7 @@ final class LotApi implements CsvOwnerFailures.DatabaseHandler {
   private ResponseEntity<?> receive(byte[] bytes,HttpServletRequest request,boolean delivery){
     String capability=delivery?"udp.candidate.write":WRITE;
     auth.admitIngestion(request,capability);
-    if(bytes.length>2097152)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
+    if(bytes.length>(delivery?2097152:maxOutcomeBytes))throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
     check(request.getQueryString()==null);
     var body=decode(bytes);
     var lot=body.path("lot");

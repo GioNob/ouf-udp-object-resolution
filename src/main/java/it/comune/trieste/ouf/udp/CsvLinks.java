@@ -118,8 +118,7 @@ final class CsvLinks {
   }
 
   private void load(){
-    int bound=Math.min(10000,lots.csvMaxRows);
-    if(pinned.represented()<1 || pinned.represented()>bound)throw invisible();
+    if(pinned.represented()<1 || pinned.represented()>lots.csvMaxRows)throw invisible();
     var mapping=read(lots.db.sql("""
         select jsonb_build_object('include',p.bundle->'include','nodes',p.bundle->'nodes',
           'projections',p.bundle->'projections','dependencies',coalesce(g.document->'dependencies','{}'))::text
@@ -134,15 +133,13 @@ final class CsvLinks {
       var target=leaf.get("target");
       projected.computeIfAbsent(str(target,"node"),k->new HashSet<>()).add(str(target,"propertyIri"));
     }
-    var rows=lots.rows("""
-         and visible_hash=:hash and body->>'typeCode'=:type
-         order by urban_object_id limit :bound
-        """,auth,false).param("hash",pinned.visibleHash()).param("type",str(selector,"canonicalType"))
-        .param("bound",bound+1).query().listOfRows();
-    if(rows.size()!=pinned.represented()){fence();throw invisible();}
     int size=Math.min(50,selector.path("pageSize").asInt(50));
-    for(var row:rows){
+    JsonNode rules=null;
+    var all=lots.roots(selector,auth,pinned,false).iterator();
+    while(more(all)){
+      var row=all.next();
       var v=new Vertex(row,stored((String)row.get("lot_body")));
+      if(rules==null)rules=v.body.path("columnAccess").path("relations");
       if(!visibleRoot(v))continue;
       total++;
       if(aggregate || (pathHash!=null?root.equals(v.id()):
@@ -150,16 +147,32 @@ final class CsvLinks {
         vertices.put(v.id(),v);
         roots.add(v.id());
       }
+      // The links are counted a page at a time: only their identifiers remain.
+      if(aggregate && roots.size()==lots.roots)follow(mapping,rules);
     }
     if(total==0 || pathHash!=null && roots.isEmpty()){fence();throw invisible();}
-    var rules=stored((String)rows.getFirst().get("lot_body")).path("columnAccess").path("relations");
     // A reader who can never open a link is told so: an empty cell would look like missing data.
     boolean denied=!auth.capabilities().contains("urban.relationship.read");
     for(var node:mapping.path("nodes"))for(var hop:node.path("path")){
       restricted|=denied || !"OPEN".equals(rules.path(str(hop,"propertyIri")).path("label").textValue());
     }
-    if(!roots.isEmpty() && !rules.isEmpty())
-      traverse(mapping,roots.subList(0,aggregate?roots.size():Math.min(size,roots.size())));
+    if(aggregate)follow(mapping,rules);
+    else if(!roots.isEmpty() && !rules.isEmpty())traverse(mapping,roots.subList(0,Math.min(size,roots.size())));
+  }
+
+  /** A generation replaced while it is read is a change, not an absence. */
+  private boolean more(Iterator<Map<String,Object>> rows){
+    try{return rows.hasNext();}
+    catch(ResponseStatusException incomplete){
+      fence();
+      throw incomplete;
+    }
+  }
+
+  private void follow(JsonNode mapping,JsonNode rules){
+    if(!roots.isEmpty() && !rules.isEmpty())traverse(mapping,roots);
+    roots.clear();
+    vertices.clear();
   }
 
   private record Step(String node,int step,String type,String iri,boolean inverse,boolean terminal){}

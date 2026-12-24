@@ -107,5 +107,7 @@ ouf.udp.lot-bulk:
   abandon-minutes: ${OUF_UDP_LOT_BULK_ABANDON_MINUTES:60}
   # Parts of a lot written at the same time before its publication. Each one uses a connection.
   publish-workers: ${OUF_UDP_LOT_BULK_PUBLISH_WORKERS:4}
+  # An outcome lists the distinct values of each column, about 110 bytes each.
+  max-outcome-bytes: ${OUF_UDP_LOT_BULK_MAX_OUTCOME_BYTES:2097152}
 ouf.udp.schema-change.enabled: ${OUF_UDP_SCHEMA_CHANGE_ENABLED:false}
 ouf.udp.property-provenance.enabled: ${OUF_UDP_PROPERTY_PROVENANCE_ENABLED:false}

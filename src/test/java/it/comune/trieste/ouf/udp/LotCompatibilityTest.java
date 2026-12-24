@@ -114,6 +114,12 @@ class LotCompatibilityTest {
     ((ObjectNode)source.get("unitProfileRef")).put("schemaHash",hash("native selector"));
     LotOccurrence.verifyProfile(source,rows);
     assertThatThrownBy(()->LotOccurrence.verifyProfile(source,rows-1)).isInstanceOf(IllegalArgumentException.class);
+    ((ObjectNode)source.get("observed")).put("rowCount",100_000);
+    LotOccurrence.verifyProfile(source,100_000);
+    assertThatThrownBy(()->LotOccurrence.verifyProfile(source,99_999)).isInstanceOf(IllegalArgumentException.class);
+    ((ObjectNode)source.get("observed")).put("rowCount",LotOccurrence.MAX_ROWS+1);
+    assertThatThrownBy(()->LotOccurrence.verifyProfile(source,Integer.MAX_VALUE)).isInstanceOf(IllegalArgumentException.class);
+    ((ObjectNode)source.get("observed")).put("rowCount",rows);
     ((ObjectNode)source.get("projection")).put("delimiter","|");
     assertThatThrownBy(()->LotOccurrence.verifyProfile(source,rows)).isInstanceOf(IllegalArgumentException.class);
   }

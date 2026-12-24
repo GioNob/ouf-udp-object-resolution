@@ -253,7 +253,9 @@ class LotBulkPromotionTest extends LotPostgresContext {
     var arrived=new CountDownLatch(1);
     var go=new CountDownLatch(1);
     var turns=new AtomicInteger();
+    var late=new ConcurrentLinkedQueue<String>();
     var slow=worker(sql->{
+      if(go.getCount()==0)late.add(sql);
       if(place.isEmpty() || !sql.contains(place) || turns.incrementAndGet()>1)return;
       arrived.countDown();
       try{go.await(30,TimeUnit.SECONDS);}catch(InterruptedException e){throw new IllegalStateException(e);}
@@ -288,6 +290,11 @@ class LotBulkPromotionTest extends LotPostgresContext {
       running.get(30,TimeUnit.SECONDS);
     }
     if(other.get()!=null)assertThat(other.get()).isInstanceOf(LotBuild.Lost.class);
+    if(!place.contains("COMPLETE")){
+      // Not even rows that would be equal: with other inputs they would not be.
+      assertThat(late).isNotEmpty().noneMatch(sql->sql.contains("insert into") && !sql.contains(".lot_build(") && !sql.contains(".lot_generation("));
+      if(place.contains("d.item"))assertThat(other.get()).isInstanceOf(LotBuild.Lost.class);
+    }
     assertThat(state(lot.id())).isEqualTo("PROMOTED");
     assertThat(List.of(count("lot_generation"),count("lot_object"),count("lot_visible_object"))).containsExactly(1,24,24);
   }
@@ -424,6 +431,79 @@ class LotBulkPromotionTest extends LotPostgresContext {
         select f.outcome from ouf_udp.lot_final f join ouf_udp.lot_delivery d using(handoff_id) where d.candidate_id=:id
         """).param("id",claim.scope().id()).query(String.class).list();
     assertThat(results).hasSize(deliveries.size()).contains("DUPLICATE");
+  }
+
+  // --- Large files ---
+
+  @Test void aFileOverTheBoundOfTheSingleRouteIsInstalledReceivedAndRead() throws Exception {
+    int rows=10_001;
+    var csv=CsvLotFixture.manyRows(runtime,"bulk",rows);
+    csv.commonRaw=runtime.lake.store("{}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","OPEN",
+        java.time.OffsetDateTime.now().plusDays(365),"many");
+    // Without a decision of the operator the bound is still the one of the single route.
+    assertThatThrownBy(csv::checkAndGrant).isInstanceOf(IllegalArgumentException.class);
+    runtime.gate.csvMaxRows=20_000;
+    install(csv);
+    csv.prepare(1,null);
+    var lot=BulkLot.csv(csv);
+    receive(lot,1_000);
+    promoted(lot.id());
+    var lots=new LotServing(db);
+    lots.linksChoice=true;
+    assertThatThrownBy(()->lots.csvReceipt(csv.search,LotVisible.READER)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    lots.csvMaxRows=20_000;
+    assertThat(lots.csvReceipt(csv.search,LotVisible.READER).count()).isEqualTo(rows);
+    var request=((ObjectNode)csv.search.deepCopy()).put("contract","ouf.published-data.v1").put("pageSize",50);
+    request.remove("limit");
+    var page=lots.published(request,LotVisible.READER);
+    assertThat(page.count()).isEqualTo(rows);
+    assertThat(page.items()).hasSize(50);
+    var next=lots.published(request.put("cursor",page.nextCursor()),LotVisible.READER);
+    assertThat(next.items().getFirst().id().toString()).isGreaterThan(page.items().getLast().id().toString());
+    request.put("contract",CsvLinks.CONTRACT).remove("cursor");
+    assertThat(lots.publishedV2(request,LotVisible.READER).get("count").asInt()).isEqualTo(rows);
+  }
+
+  @Test void theDatabaseKeepsOnlyThePhysicalBoundOfAFile(){
+    db.sql("insert into ouf_udp.lot_asset select attestation_ref,'f','u',(select jsonb_agg(n) from generate_series(1,100000) n) from ouf_udp.lot_installation")
+        .update();
+    assertThatThrownBy(()->db.sql("""
+        insert into ouf_udp.lot_asset select gen_random_uuid(),'f','u',(select jsonb_agg(n) from generate_series(1,1000001) n)
+        """).update()).hasMessageContaining("lot_asset_row_hashes_check");
+  }
+
+  @Test void aReadingInPagesIsTheSameWhateverTheirSize() throws Exception {
+    var csv=csv(23);
+    promoted(ready(csv,1,null).id());
+    var request=((ObjectNode)csv.search.deepCopy()).put("contract","ouf.published-data.v1").put("pageSize",7);
+    request.remove("limit");
+    var seen=new ArrayList<JsonNode>();
+    for(int size:new int[]{1_000,1,7,23}){
+      var lots=new LotServing(db);
+      lots.linksChoice=true;
+      lots.roots=size;
+      seen.add(JSON.valueToTree(List.of(lots.csvReceipt(csv.search,LotVisible.READER),lots.published(request,LotVisible.READER),
+          lots.publishedV2(request.deepCopy().put("contract",CsvLinks.CONTRACT),LotVisible.READER),lots.relatedCount(csv.search,LotVisible.READER))));
+    }
+    assertThat(seen.getFirst().at("/0/count").asInt()).isEqualTo(23);
+    assertThat(seen).allMatch(seen.getFirst()::equals);
+  }
+
+  @Test void aFileReplacedWhileItIsReadIsNeverMixed() throws Exception {
+    var csv=csv(23);
+    promoted(ready(csv,1,null).id());
+    ready(csv,2,current());
+    var worker=worker(sql->{},2);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    var pages=new AtomicInteger();
+    var lots=new LotServing(BulkLot.tapped(db,sql->{
+      if(sql.contains("codelist_visible_object") && pages.incrementAndGet()==3)publish(worker,claim,prepared);
+    }));
+    lots.roots=5;
+    assertThatThrownBy(()->lots.csvReceipt(csv.search,LotVisible.READER)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    assertThat(pages.get()).isEqualTo(3);
+    assertThat(lots.csvReceipt(csv.search,LotVisible.READER).count()).isEqualTo(23);
   }
 
   // --- Inputs of the preparation ---

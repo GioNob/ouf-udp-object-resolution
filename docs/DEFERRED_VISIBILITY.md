@@ -164,6 +164,10 @@ Ogni pezzo ha la propria transazione e vale solo se il numero del tentativo (`fe
 insieme quello superato non scrive più nulla. Chi legge passa sempre da `lot_partition.visible_hash`, quindi vede la
 versione vecchia intera o la nuova intera. `ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme.
 
+Le righe di un file ammesse a CHECK, installazione, promozione e lettura sono `csv-max-rows`. La strada singola resta a
+10.000 elementi: un file più grande passa solo dai gruppi. Chi legge scorre le radici a pagine dal database e risponde
+soltanto se ne ha viste tante quante il lotto ne rappresenta; il conteggio dei collegamenti procede allo stesso modo.
+
 L'annuncio prende l'[originale](ORIGINAL_CUSTODY.md) già conservato, una volta per parte e nella propria transazione: un
 arresto fra originale e annuncio non lascia riferimenti, e la ripetizione identica prosegue da dove si era fermata.
 
@@ -171,7 +175,8 @@ Sulle tre rotte nessuna risposta parte prima che il corpo sia stato letto o scar
 questo, un rifiuto durante l'invio chiude la connessione e il mittente non riceve il motivo. Oltre 16 MiB, o senza
 lunghezza dichiarata, la connessione si chiude subito.
 
-Prova di carico, fuori dalla suite: `-Dtest=LotGroupBenchmark`.
+Prove di carico, fuori dalla suite: `-Dtest=LotGroupBenchmark` per la ricezione e
+`-Dtest=LotBuildBenchmark#hundredThousandRows` per pubblicazione e lettura.
 
 ## Ripresa e limiti
 
@@ -213,7 +218,7 @@ o ritiro del referente esclude anche i derivati fino a nuova riconciliazione. Am
 L'unicità della sequenza impedisce di aggirare un buco cambiando ID.
 La cancellazione nega l'intera partizione dipendente in attesa del ricalcolo.
 
-Limiti interni iniziali per lotto di 10.000 consegne, 64 MiB di documenti e
+Limiti interni di un lotto della strada singola: 10.000 consegne, 64 MiB di documenti e
 64 MiB di letture RAW. L'ammissione di nuovi lotti ordinari si ferma a 128
 lotti pendenti o 1 GiB pendente per fonte. Le cancellazioni conservano priorità.
 La diagnostica può raggruppare per stato e motivo senza leggere i payload.

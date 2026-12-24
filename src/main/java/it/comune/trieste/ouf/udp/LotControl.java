@@ -44,6 +44,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.mapping-reader:}") String udpReader="";
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.ingestion-workload:}") String ingestionReader="";
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}") int csvMaxRows=10000;
 
   static String admit(RuntimeIntakeAuthorization auth,HttpServletRequest request,String producer,String kind){
     String capability=switch(producer+"/"+kind){
@@ -85,7 +86,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   private ResponseEntity<?> dispatch(String producer,String kind,HttpServletRequest request,boolean lookup){
     String cap=admit(auth,request,producer,kind);
     if(auth.ownerBound(request) && "decision".equals(kind))throw forbidden();
-    var bytes=boundedBody(request,lookup?4096:"install".equals(kind)?2097152:65536);
+    var bytes=boundedBody(request,lookup?4096:"install".equals(kind)?LotOccurrence.bodyLimit(csvMaxRows):65536);
     var body=decode(bytes);
     if(!lookup && "install".equals(kind) && CsvColumnAccess.enabled(body.at("/candidate/mapping"))
         && !auth.ownerBound(request))throw forbidden();
