@@ -23,7 +23,7 @@ final class CodelistRecoveryApplication {
         select t.visible_hash,t.urban_id,t.handoff_id,t.iri,t.occurrence_id,t.version
         from ouf_udp.codelist_recovery_operation r
         join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
-        join ouf_udp.codelist_target t on t.occurrence_id=r.occurrence_id
+        cross join lateral (select * from ouf_udp.codelist_target x where x.occurrence_id=r.occurrence_id offset 0) t
         join ouf_udp.codelist_pending_occurrence o on o.id=r.occurrence_id
         where r.id=:id and r.effect_key=:k and r.fence=:f and r.state=:state and r.lease_until>clock_timestamp()
           and t.version=r.expected_version and t.target_ref=r.target_ref

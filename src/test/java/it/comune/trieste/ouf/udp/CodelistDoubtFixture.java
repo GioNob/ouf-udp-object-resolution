@@ -66,7 +66,7 @@ final class CodelistDoubtFixture {
   String iri(){return bundle.at("/include/0/target/propertyIri").textValue();}
 
   void install(){
-    ref=UUID.randomUUID().toString();
+    ref=UUID.randomUUID()+":1:"+hash("bundle");
     ((ObjectNode)bundle.get("scope")).put("bundleRef",ref);
     bundle.put("configRevision",++revision).remove("bundleHash");
     bundle.put("bundleHash",unsigned(bundle,"bundleHash"));

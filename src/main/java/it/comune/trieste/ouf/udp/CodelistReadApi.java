@@ -80,14 +80,14 @@ final class CodelistReadApi {
           when o.status<>'OPEN' or o.version<>r.expected_version then 'SUPERSEDED'
           when origin.revoked or dest.revoked then 'REVOKED'
           when r.state='STALE_TARGET' or exists(select from ouf_udp.codelist_target x
-            where x.occurrence_id=o.id and x.target_ref<>r.target_ref) then 'STALE_TARGET'
+            where x.occurrence_id=o.id and x.target_ref<>r.target_ref offset 0) then 'STALE_TARGET'
           when r.state in ('RUNNING','READY','PROBE','PROBING') and jsonb_exists(r.progress,'context') and exists(
             select from ouf_udp.codelist_target t where t.occurrence_id=o.id and t.version=r.expected_version
               and t.target_ref=r.target_ref and t.original_ref=b.request->>'originalRef'
               and t.source_revision=b.request->>'expectedSourceRevision'
               and t.target_bundle->>'generation'=b.request#>>'{target,generation}'
               and t.target_leaf#>>'{codelist,ruleHash}'=b.request#>>'{target,ruleHash}'
-              and t.target_leaf#>>'{codelist,approval,receiptRef}'=b.request#>>'{target,approvalRef}')
+              and t.target_leaf#>>'{codelist,approval,receiptRef}'=b.request#>>'{target,approvalRef}' offset 0)
             then 'CURRENT' end as status
         from ouf_udp.codelist_recovery_operation r
         join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id
@@ -110,9 +110,9 @@ final class CodelistReadApi {
         select t.target_bundle::text as bundle,t.target_leaf::text as leaf,
           (r.progress->'context')::text as input
         from ouf_udp.codelist_recovery_operation r
-        join ouf_udp.codelist_target t on t.occurrence_id=r.occurrence_id
-          and t.version=r.expected_version and t.target_ref=r.target_ref
-        where r.id=:id and r.fence=:f and t.original_ref=:ref and t.source_revision=:revision
+        cross join lateral (select * from ouf_udp.codelist_target x where x.occurrence_id=r.occurrence_id offset 0) t
+        where r.id=:id and r.fence=:f and t.version=r.expected_version and t.target_ref=r.target_ref
+          and t.original_ref=:ref and t.source_revision=:revision
         """).param("id",row.get("id")).param("f",row.get("fence")).param("ref",str(q,"originalRef"))
         .param("revision",str(q,"expectedSourceRevision")).query().listOfRows().stream().findFirst()
         .orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
