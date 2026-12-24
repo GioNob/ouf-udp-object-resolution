@@ -121,6 +121,7 @@ class LotReadingTest extends LotPostgresContext {
     linked.remove("cursor");
     measure.accept(Map.entry("page with links",()->lots.publishedV2(linked,LotVisible.READER)));
     measure.accept(Map.entry("count of the links",()->lots.relatedCount(csv.search,LotVisible.READER)));
+    measure.accept(Map.entry("objects of a type",()->assertThat(lots.search((String)row.get("canonical_type"),null,11,null,LotVisible.READER)).hasSize(11)));
     measure.accept(Map.entry("object",()->lots.current(id,LotVisible.READER)));
     measure.accept(Map.entry("links of an object",()->lots.relationships(row,false,null,50,LotVisible.READER)));
     return costs;
@@ -198,6 +199,15 @@ class LotReadingTest extends LotPostgresContext {
     }
     for(int i=1;i<=OTHERS;i++)LotClasses.waiting(db,"v"+i);
   }
+  private List<UUID> pages(String publication,int size){
+    var found=new ArrayList<UUID>();
+    for(int before=-1;before<found.size();){
+      before=found.size();
+      new LotServing(db).search("urn:x",found.isEmpty()?null:found.getLast(),size,publication,LotVisible.READER)
+          .forEach(row->found.add((UUID)row.get("urban_object_id")));
+    }
+    return found;
+  }
   private List<String> rows(String view,String visible){
     return db.sql("select v::text from ouf_udp."+view+" v where cast(:h as text) is null or v.visible_hash=:h order by 1")
         .param("h",visible,java.sql.Types.VARCHAR).query(String.class).list();
@@ -222,6 +232,11 @@ class LotReadingTest extends LotPostgresContext {
           assertThat(rows("lot_current",one)).as(one+" in state "+seed).isEqualTo(rows("earlier_lot_current",one));
           assertThat(rows("codelist_visible_edge",one)).as(one+" in state "+seed).isEqualTo(rows("earlier_codelist_visible_edge",one));
         }
+        for(String publication:Arrays.asList(null,"other"+(1+seed%OTHERS)))for(int size:new int[]{1,3,50})
+          assertThat(pages(publication,size)).as("state "+seed).isEqualTo(db.sql("""
+              select urban_object_id from ouf_udp.codelist_visible_object where canonical_type='urn:x'
+                and (cast(:p as text) is null or bundle_ref=:p) order by 1
+              """).param("p",publication,java.sql.Types.VARCHAR).query(UUID.class).list());
         seen.add(current.size());
         edges[0]+=open.size();
         // Shown also by the generation where they end.

@@ -366,12 +366,32 @@ final class LotServing {
 
   List<Map<String,Object>> search(String type,UUID after,int limit,String publication,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return List.of();
-    return rows("""
-         and canonical_type=:type and (cast(:publication as text) is null or bundle_ref=:publication)
-         and (cast(:after as uuid) is null or urban_object_id>:after)
-         order by urban_object_id limit :limit
-        """,auth).param("type",type).param("publication",publication,Types.VARCHAR)
-        .param("after",after,Types.OTHER).param("limit",limit).query().listOfRows();
+    var found=new ArrayList<Map<String,Object>>();
+    // As for the roots: the identifiers come from the index, and only these objects are computed. A lot that cannot be
+    // read is passed over in growing steps.
+    for(int size=limit;;size=Math.min(roots,size*2)){
+      var ids=db.sql("""
+          select distinct o.urban_object_id from ouf_udp.lot_object o
+          where o.canonical_type=:type and (cast(:after as uuid) is null or o.urban_object_id>:after)
+            and exists(select from ouf_udp.lot_generation g
+              join ouf_udp.lot_partition s on s.id=g.partition_id and s.visible_hash=g.visible_hash
+              join ouf_udp.lot_candidate c on c.id=g.candidate_id
+              where g.visible_hash=o.visible_hash and (cast(:publication as text) is null or c.bundle_ref=:publication) offset 0)
+          order by o.urban_object_id limit :size
+          """).param("type",type).param("publication",publication,Types.VARCHAR).param("after",after,Types.OTHER)
+          .param("size",size).query(UUID.class).list();
+      if(!ids.isEmpty()){
+        found.addAll(rows("""
+             and canonical_type=:type and (cast(:publication as text) is null or bundle_ref=:publication)
+             and urban_object_id=any(:ids)
+             and visible_hash=any(array(select o.visible_hash from ouf_udp.lot_object o where o.urban_object_id=any(:ids)))
+             order by urban_object_id
+            """,auth).param("type",type).param("publication",publication,Types.VARCHAR)
+            .param("ids",ids.toArray(UUID[]::new)).query().listOfRows());
+        after=ids.getLast();
+      }
+      if(ids.size()<size || found.size()>=limit)return found.subList(0,Math.min(limit,found.size()));
+    }
   }
 
   private boolean permits(Map<String,Object> row,ServingAuthorizationContext auth,String capability,

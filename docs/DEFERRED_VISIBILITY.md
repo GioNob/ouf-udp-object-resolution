@@ -214,6 +214,9 @@ V70: in questi casi si scorrono tutte le radici, e si risponde soltanto se ne so
 rappresenta. Anche il numero dei collegamenti torna a contarli uno per uno se dipendono da un dubbio ancora aperto, se
 arrivano in un'altra partizione o se chi legge vede solo una parte degli oggetti di una classe.
 
+La ricerca degli oggetti di un tipo, che attraversa i lotti, prende gli identificativi dall'indice e applica le regole
+soltanto a quelli della pagina.
+
 L'annuncio prende l'[originale](ORIGINAL_CUSTODY.md) già conservato, una volta per parte e nella propria transazione: un
 arresto fra originale e annuncio non lascia riferimenti, e la ripetizione identica prosegue da dove si era fermata.
 
