@@ -109,7 +109,7 @@ final class LotHead {
   private JsonNode proof(String tenant,String source,String ref,UUID attestation,String digest,boolean csv,
                          JsonNode headScope,boolean historical){
     var jobs=db.sql("""
-        select j.state,r.mapping::text as mapping from ouf_udp.lot_attestation a
+        select j.state,j.reason,r.mapping::text as mapping from ouf_udp.lot_attestation a
         join ouf_udp.lot_install_job j using(attestation_ref)
         join ouf_udp.lot_install_request r using(attestation_ref)
         left join ouf_udp.lot_installation prior on prior.attestation_ref=a.attestation_ref and prior.bundle_ref=a.bundle_ref
@@ -176,8 +176,13 @@ final class LotHead {
     var job=jobs.getFirst();
     var mapping=LotContract.read((String)job.get("mapping"));
     if(headScope!=null && !headScope.equals(mapping.get("scope")))throw denied();
-    if("READY".equals(job.get("state")))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    if("READY".equals(job.get("state")))throw job.get("reason")==null?new Installing():new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
     return mapping;
+  }
+
+  /** The first attempt is running and takes a few seconds. After a failure the usual wait applies. */
+  static final class Installing extends ResponseStatusException {
+    Installing(){super(HttpStatus.SERVICE_UNAVAILABLE);}
   }
 
   void requireOwner(JsonNode scope){

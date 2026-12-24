@@ -390,6 +390,6 @@ class LotCsvReviewTest {
     assertThat(LotHeadApi.response(()->head.readHead(wrong)).getStatusCode().value()).isEqualTo(403);
     var pending=LotHeadApi.response(()->head.readHead(csv.query));
     assertThat(pending.getStatusCode().value()).isEqualTo(503);
-    assertThat(pending.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+    assertThat(pending.getHeaders().getFirst("Retry-After")).isEqualTo("1");
   }
 }

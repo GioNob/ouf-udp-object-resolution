@@ -341,12 +341,20 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(current()).isOne();
   }
 
+  @Test void anInstallationThatAlreadyFailedAsksForMoreTimeThanOneStillRunning() throws Exception {
+    fixture.setupPending(head);
+    db.sql("update ouf_udp.lot_install_job set reason='UDP_PUBLICATION_UNAVAILABLE',retry_since=clock_timestamp()").update();
+    var waiting=installed("ONBOARDING",fixture.installedQuery);
+    assertThat(status(waiting)).isEqualTo(503);
+    assertThat(waiting.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+  }
+
   @Test void pendingInstallationIsRetryableOnlyWithCurrentAuthorityAndMatchingPins() throws Exception {
     fixture.setupPending(head);
     for(String reader:List.of("ONBOARDING","AUTHORIZATION")){
       var pending=installed(reader,fixture.installedQuery);
       assertThat(status(pending)).isEqualTo(503);
-      assertThat(pending.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+      assertThat(pending.getHeaders().getFirst("Retry-After")).isEqualTo("1");
       assertThat(pending.getBody()).isNull();
       assertThat(status(installed(reader,fixture.installedQuery.deepCopy().put("candidateHash",hash("other"))))).isEqualTo(403);
     }
@@ -382,7 +390,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     for(String reader:List.of("ONBOARDING","AUTHORIZATION","INGESTION")){
       var pending=readHead(reader,csv.query);
       assertThat(status(pending)).isEqualTo(503);
-      assertThat(pending.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+      assertThat(pending.getHeaders().getFirst("Retry-After")).isEqualTo("1");
       var wrong=csv.query.deepCopy();
       ((ObjectNode)wrong.get("scope")).put("typeCode","other");
       assertThat(status(readHead(reader,wrong))).isEqualTo(403);
