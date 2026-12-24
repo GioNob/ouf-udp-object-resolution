@@ -60,7 +60,7 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
       return ResponseEntity.badRequest().cacheControl(CacheControl.noStore()).build();
     }catch(ResponseStatusException denied){
       var response=ResponseEntity.status(denied.getStatusCode()).headers(denied.getHeaders()).cacheControl(CacheControl.noStore());
-      if(denied.getStatusCode().value()==503)response.header(HttpHeaders.RETRY_AFTER,"5");
+      if(denied.getStatusCode().value()==503)response.header(HttpHeaders.RETRY_AFTER,denied instanceof LotHead.Installing?"1":"5");
       return response.build();
     }catch(org.springframework.dao.DataAccessException | org.springframework.transaction.TransactionException failure){
       return CsvOwnerFailures.database(failure);
