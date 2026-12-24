@@ -183,7 +183,8 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
     runtime.control.csvMaxRows=1_000_000;
     when(runtime.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
     var csv=coded?CsvLotFixture.manyCoded(runtime,head.partitionKey,rows,3,distinct):CsvLotFixture.manyLinked(runtime,head.partitionKey,rows,3);
-    csv.commonRaw=runtime.lake.store("{}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
+    // Content of its own: the same one cannot be kept both open and restricted, and other tests keep it open.
+    csv.commonRaw=runtime.lake.store("{\"kept\":\"restricted\"}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
         OffsetDateTime.now().plusDays(365),"benchmark");
     installOwner(csv,configureOwner());
     var intake=new LotGroupIntake(BulkLot.tapped(db,sql->sending.accept(sql)),tx,runtime.intake,runtime.contract,runtime.nativeIntake,lakes,BulkLot.originals(runtime),runtime.validator);

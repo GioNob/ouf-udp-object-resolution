@@ -91,7 +91,10 @@ final class LotVisible {
     for(var id:db.sql("select urban_object_id from ouf_udp.lot_object where visible_hash=:v order by 1 limit 200").param("v",visible)
         .query(UUID.class).list()){
       var row=lots.current(id,READER).orElseThrow();
-      read.add(text(lots.project(row,"urban.object.read",READER)));
+      var shown=lots.project(row,"urban.object.read",READER);
+      read.add(text(shown));
+      // An object of a file without a property of its own is only the end of a link.
+      if(shown==null)continue;
       read.add(text(lots.lineage(row,null,READER)));
       for(boolean inbound:List.of(true,false)){
         var edges=lots.relationships(row,inbound,null,50,READER).items().stream()
