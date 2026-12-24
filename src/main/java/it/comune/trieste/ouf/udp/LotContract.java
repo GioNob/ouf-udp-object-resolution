@@ -17,7 +17,8 @@ final class LotContract {
       .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
   private final FrozenContractValidator validator;
-  private final JsonNode bundle, outcome, handoff, localBundle, localModel;
+  private final JsonNode bundle, localBundle, localModel;
+  private final SchemaRules outcome, handoff, item, codedHandoff;
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistIndexCache codes;
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
@@ -51,8 +52,13 @@ final class LotContract {
     localBundle=enabled?schema("mapping-bundle.v1.csv-key-128.schema.json"):null;
     localModel=enabled?schema("row-model.v2.csv-key-128.schema.json"):null;
     var doc=schema("lot-outcome.v1.schema.json");
-    outcome=expand(doc,doc);
-    handoff=expand(doc,doc.at("/$defs/lotHandoff"));
+    outcome=validator.local(expand(doc,doc));
+    var delivery=expand(doc,doc.at("/$defs/lotHandoff"));
+    handoff=validator.local(delivery);
+    item=validator.local(delivery.at("/properties/item"));
+    var coded=JSON.createObjectNode().put("$ref","#/$defs/lotHandoff");
+    coded.set("$defs",CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1").get("$defs"));
+    codedHandoff=validator.document(coded);
     var mapping=schema("mapping-bundle.v1.schema.json");
     bundle=expand(mapping,mapping);
   }
@@ -87,7 +93,10 @@ final class LotContract {
   static void check(boolean ok){if(!ok)throw invalid();}
   static JsonNode decode(byte[] body){
     try{
-      var node=JSON.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString());
+      var text=new String(body,StandardCharsets.UTF_8);
+      // Malformed bytes always become U+FFFD: only a text that contains it needs the strict decoder.
+      if(text.indexOf('\uFFFD')>=0)text=StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString();
+      var node=JSON.readTree(text);
       safe(node,0);
       return node;
     } catch(IOException | IllegalArgumentException malformed){throw invalid();}
@@ -102,14 +111,21 @@ final class LotContract {
     n.forEach(v->safe(v,depth+1));
   }
   private static void unicode(String s){
-    check(s.codePoints().noneMatch(c->c>=0xd800 && c<=0xdfff));
+    for(int i=0;i<s.length();i++)if(Character.isSurrogate(s.charAt(i))){
+      check(Character.isHighSurrogate(s.charAt(i)) && i+1<s.length() && Character.isLowSurrogate(s.charAt(i+1)));
+      i++;
+    }
   }
   static String hash(Object value){
     JsonNode n=value instanceof JsonNode node?node:JSON.valueToTree(value);
     safe(n,0);
+    return HistoricalContractCatalog.hash(canonicalText(n));
+  }
+  /** Only for a node that came from {@link #decode}, which has already checked every number and text of it. */
+  static String canonicalText(JsonNode decoded){
     var out=new StringBuilder();
-    ApiObservation.appendCanonical(n,out);
-    return HistoricalContractCatalog.hash(out.toString());
+    ApiObservation.appendCanonical(decoded,out);
+    return out.toString();
   }
   static String unsigned(JsonNode node,String key){
     ObjectNode copy=node.deepCopy();
@@ -136,15 +152,12 @@ final class LotContract {
         CodelistV2Profiles.validate("handoff","lot-outcome.v1.codelist-v1",body,third);
         return;
       }
-      var doc=CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1");
-      var profile=JSON.createObjectNode().put("$ref","#/$defs/lotHandoff");
-      profile.set("$defs",doc.get("$defs"));
-      validator.validateDocument(profile,body);
-    }else validator.validateLocal(handoff,body);
+      codedHandoff.validate(body);
+    }else handoff.validate(body);
   }
 
   void storedItem(JsonNode item){
-    validator.validateLocal(handoff.at("/properties/item"),item);
+    this.item.validate(item);
   }
 
   private JsonNode outcomeShape(JsonNode body){
@@ -192,7 +205,7 @@ final class LotContract {
     if(!delivery){
       if(body.has("pendingSummary"))
         validator.validateDocument(CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1"),outcomeShape(body));
-      else validator.validateLocal(outcome,body);
+      else outcome.validate(body);
       check(unsigned(body,"outcomeHash").equals(str(body,"outcomeHash")));
       return;
     }

@@ -116,6 +116,8 @@ class LotBulkContractTest {
       assertThat(canonical(element.payload()).getBytes(StandardCharsets.UTF_8))
           .isEqualTo(canonical(payload).getBytes(StandardCharsets.UTF_8));
       assertThat(hash(element.payload())).isEqualTo(messages.get(i).at("/item/payloadHash").textValue());
+      assertThat(element.payloadText()).isEqualTo(canonical(payload));
+      assertThat(element.itemText()).isEqualTo(canonical(messages.get(i).get("item")));
     }
   }
 
