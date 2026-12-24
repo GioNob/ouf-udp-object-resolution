@@ -112,6 +112,18 @@ final class CodelistV2Cache {
     }));
   }
 
+  /** The key of a reader names its practice, rule and receipt. Building it again compares every name of the list. */
+  private boolean proved(JsonNode published,CodelistArtifacts.Fetch source){
+    String receipt=str(published.get("verification"),"receiptHash");
+    if(!files.stored(receipt))return false;
+    String evidence=str(files.artifact(receipt),"evidenceHash");
+    Entry entry;
+    synchronized(this){entry=indexes.get(str(published.get("rule"),"indexHash"));}
+    if(entry==null || !files.stored(evidence) || !stored(entry,source))return false;
+    if(source!=null)for(var digest:List.of(receipt,evidence))source.installed(digest);
+    return true;
+  }
+
   private boolean stored(Entry entry,CodelistArtifacts.Fetch source){
     var digests=new ArrayList<String>();
     digests.add(str(entry.index.manifest,"indexHash"));
@@ -150,7 +162,7 @@ final class CodelistV2Cache {
       require(files.identity!=null && files.identity.approved(b.get("scope"),policy),"CODELIST_IDENTITY_NOT_AUTHORIZED");
     }
     var cached=cached(leaf,key);
-    if(!fresh && cached!=null)return cached;
+    if(cached!=null && (!fresh || proved(leaf.get("codelist"),source)))return cached;
     ObjectNode published=leaf.get("codelist").deepCopy();
     same(published.remove("approval"),b.at("/model/approval"),"channel","receiptRef","basisHash","rulesHash");
     schema("published",published);
