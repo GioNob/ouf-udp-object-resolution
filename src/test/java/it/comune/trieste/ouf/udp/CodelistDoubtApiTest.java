@@ -172,7 +172,13 @@ class CodelistDoubtApiTest extends LotPostgresContext {
         Map.of("activatedAt","2026-10-01T00:00:00Z"),
         new UdpPorts.ResolutionProfile("CANONICAL_KEY","1","policy://fixture","record","code","code"),profile,null));
     var gate=mock(MaterializationReferenceGate.class);
-    when(gate.verify(any())).thenReturn(true);
+    // The database is shared: work left by other tests may be claimed first and must stay untouched.
+    var reached=new java.util.concurrent.atomic.AtomicBoolean();
+    when(gate.verify(any())).thenAnswer(call->{
+      boolean own=handoff.equals(call.<ResolutionRepository.Claim>getArgument(0).handoffId());
+      if(own)reached.set(true);
+      return own;
+    });
     var proven=row0.deepCopy();
     proven.putObject("codeResolutions").set(source.iri(),source.proof(row));
     var delta=mock(CodelistDelta.class);
@@ -182,7 +188,7 @@ class CodelistDoubtApiTest extends LotPostgresContext {
     var loop=new PublishedResolutionLoop(jobs,config,gate,resolver,materializer,spatial,db,tx,relationships);
     org.springframework.test.util.ReflectionTestUtils.setField(loop,"tenant",source.tenant);
     loop.codelists=delta;
-    loop.tick();
+    for(int i=0;i<500 && !reached.get();i++)loop.tick();
     return db.sql("select urban_object_id from ouf_udp.api_source_object where source_id=:s and source_object_id=:o")
         .param("s",source.source).param("o",row.object().toString()).query(UUID.class).single();
   }
