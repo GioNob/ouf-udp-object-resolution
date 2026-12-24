@@ -387,7 +387,7 @@ final class LotBuild {
     /** Numbers the rows from the last one taken to this, excluded, and divides them. */
     private void take(long until){
       tx.executeWithoutResult(status->{
-        planned();
+        byKey();
         var range=Map.<String,Object>of("id",key.id(),"from",from,"until",until);
         if(numbers!=null)timed(Stage.IDENTITY,()->{
           var contents=new TreeMap<Long,String>();
@@ -499,22 +499,34 @@ final class LotBuild {
   private String content(String record,String hash){return CodelistPendingRepository.content(elements.bundle,LotRow.read(record,hash));}
 
   private List<Element> read(Part part){
-    var rows=timed(Stage.READ,()->arrivals==null?texts(part):tx.execute(status->{
-      planned();
-      return texts(part);
+    var rows=timed(Stage.READ,()->arrivals==null?texts(part,WHOLE):tx.execute(status->{
+      byKey();
+      return texts(part,FILLING);
     }));
     check(rows.size()==part.handoffs().size());
     return timed(Stage.VERIFY,()->verified(rows));
   }
-  private List<Map<String,Object>> texts(Part part){
+  private static final String WHOLE="""
+      from ouf_udp.lot_delivery d join ouf_udp.lot_row r on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
+      where d.candidate_id=:id and d.handoff_id=any(:h)
+      """;
+  /**
+   * The same rows while the tables fill up. What the database knows of their size is old, and a plan chosen on it may go
+   * through the whole lot for each part: here every element, and its row, can only be found by its own key.
+   */
+  private static final String FILLING="""
+      from unnest(cast(:h as text[])) k(id)
+        cross join lateral (select * from ouf_udp.lot_delivery where handoff_id=k.id offset 0) d
+        cross join lateral (select * from ouf_udp.lot_row where candidate_id=d.candidate_id and ordinal=d.row_ordinal offset 0) r
+      where d.candidate_id=:id
+      """;
+  private List<Map<String,Object>> texts(Part part,String from){
     return db.sql("""
         select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id,r.record,r.record_hash
-        from ouf_udp.lot_delivery d join ouf_udp.lot_row r on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
-        where d.candidate_id=:id and d.handoff_id=any(:h) order by d.handoff_id
-        """).param("id",key.id()).param("h",part.handoffs().all()).query().listOfRows();
+        """+from+"order by d.handoff_id").param("id",key.id()).param("h",part.handoffs().all()).query().listOfRows();
   }
-  // The tables grow while the groups arrive: a plan kept since the first ones would read them whole each time.
-  private void planned(){db.sql("select set_config('plan_cache_mode','force_custom_plan',true)").query().singleRow();}
+  /** Until the end of the transaction, no table is read whole as long as an index leads to its rows. */
+  private void byKey(){db.sql("set local enable_seqscan=off").update();}
   private List<Element> verified(List<Map<String,Object>> rows){
     var records=new HashMap<String,JsonNode>();
     var found=new ArrayList<Element>(rows.size());

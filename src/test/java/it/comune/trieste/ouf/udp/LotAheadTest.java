@@ -45,7 +45,8 @@ class LotAheadTest extends LotPostgresContext {
   // --- Helpers ---
 
   /** A process of its own, that tells each statement before it runs. */
-  private LotPromotion promotion(Consumer<String> before){
+  private LotPromotion promotion(Consumer<String> before){return promotion(before,tx);}
+  private LotPromotion promotion(Consumer<String> before,TransactionTemplate tx){
     var other=new LotPromotion(BulkLot.tapped(db,before),tx,runtime.contract,runtime.owner,runtime.nativeIntake,runtime.materializer);
     other.head=runtime.worker.head;
     other.runs=runtime.worker.runs;
@@ -183,6 +184,44 @@ class LotAheadTest extends LotPostgresContext {
     }
     assertThat(seen.get(0).keySet()).isEqualTo(seen.get(1).keySet());
     seen.get(1).forEach((view,rows)->assertThat(seen.get(0).get(view)).as(view).isEqualTo(rows));
+  }
+
+  /** What the database believes about a table that is filling up is old: no plan may depend on it. */
+  @Test void aPartTouchesOnlyItsRowsAlsoWhenTheTablesWereMeasuredEmpty() throws Exception {
+    db.sql("vacuum analyze ouf_udp.lot_row,ouf_udp.lot_delivery").update();
+    var most=new java.util.concurrent.atomic.AtomicLong();
+    var reading=ThreadLocal.withInitial(()->false);
+    var counting=new TransactionTemplate(tx.getTransactionManager()){
+      @Override public <T> T execute(org.springframework.transaction.support.TransactionCallback<T> work){
+        return super.execute(status->{
+          long before=touched();
+          var result=work.doInTransaction(status);
+          if(reading.get())most.accumulateAndGet(touched()-before,Math::max);
+          reading.remove();
+          return result;
+        });
+      }
+    };
+    Consumer<String> heard=sql->{if(sql.contains("d.payload::text"))reading.set(true);};
+    var ahead=new LotAhead(BulkLot.tapped(db,heard),tx,promotion(heard,counting));
+    ahead.enabled=true;
+    groups().stream().limit(groups().size()-1).forEach(this::send);
+    try(var pool=Executors.newSingleThreadExecutor()){
+      var preparing=cycle(pool,ahead);
+      await(()->count("lot_build_part")>0);
+      send(groups().getLast());
+      preparing.get(30,TimeUnit.SECONDS);
+    }
+    assertThat(built()).isEqualTo("COMPLETE");
+    // Eight elements, and for each one its row.
+    assertThat(most.get()).isBetween(1L,16L);
+  }
+  // By this transaction.
+  private long touched(){
+    return db.sql("""
+        select sum(seq_tup_read+coalesce(idx_tup_fetch,0))::bigint from pg_stat_xact_user_tables
+        where relid in('ouf_udp.lot_row'::regclass,'ouf_udp.lot_delivery'::regclass)
+        """).query(Long.class).single();
   }
 
   @Test void theRowsBeforeAMissingGroupAreWrittenAndNoOther() throws Exception {
