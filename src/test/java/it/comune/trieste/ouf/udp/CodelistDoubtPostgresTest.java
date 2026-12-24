@@ -393,7 +393,7 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
 
   @Test void readingDecidingAndCountingAreSeparatePermissions()throws Exception{
     var source=source();
-    source.load(List.of(row("007","x","2024-01-01")));
+    source.load(List.of(row("zz7","x","2024-01-01")));
     var doubts=doubts();
     var reader=person(source.tenant,"p",CodelistDoubts.READ);
     var page=open(doubts,reader);
@@ -408,7 +408,7 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     var summary=doubts.summary(counter);
     assertEquals(1,summary.get("rows").intValue());
     assertEquals("code",str(summary.at("/columns/0"),"column"));
-    assertFalse(summary.toString().contains("007") || summary.toString().contains(A));
+    assertFalse(summary.toString().contains("zz7") || summary.toString().contains(A));
   }
 
   @Test void eachPersonIsToldOnceADayAndOnlyWhileSomethingWaitsForThem()throws Exception{
@@ -417,14 +417,14 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     var counter=person(source.tenant,"p",CodelistDoubts.COUNT);
     var day=java.time.LocalDate.of(2099,1,1);
     assertEquals("{\"contract\":\"ouf.codelist-doubts.v1\",\"notice\":false}",doubts.notice(counter,day).toString());
-    source.load(List.of(row("007","x","2024-01-01")));
+    source.load(List.of(row("zz7","x","2024-01-01")));
     // A person who can see none of it is not told, and does not use up the notice of the others.
     var blind=new ServingAuthorizationContext("HUMAN","blind",source.tenant,Set.of(CodelistDoubts.COUNT),Set.of("RESTRICTED"),"d","c");
     assertFalse(doubts.notice(blind,day).get("notice").booleanValue());
     var told=doubts.notice(counter,day);
     assertTrue(told.get("notice").booleanValue());
     assertEquals(1,told.get("values").intValue());
-    assertFalse(told.toString().contains("007") || told.toString().contains(A));
+    assertFalse(told.toString().contains("zz7") || told.toString().contains(A));
     assertEquals(2,doubts.notice(counter,day).size());
     assertFalse(doubts.notice(counter,day.minusDays(1)).get("notice").booleanValue());
     assertTrue(doubts.notice(person(source.tenant,"q",CodelistDoubts.COUNT),day).get("notice").booleanValue());
