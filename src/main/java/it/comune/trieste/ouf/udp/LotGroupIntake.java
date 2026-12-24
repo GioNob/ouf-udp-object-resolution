@@ -98,6 +98,9 @@ final class LotGroupIntake {
     try{
       return tx.execute(status->{
         db.sql("set local lock_timeout='5s'").update();
+        // Everything here is looked for by its key. A connection keeps the plan of a foreign key: made while the table is
+        // small it would read the whole table, for each element, also when it has grown.
+        db.sql("set local enable_seqscan=off").update();
         return work.apply(status);
       });
     }catch(org.springframework.dao.DataAccessException failure){

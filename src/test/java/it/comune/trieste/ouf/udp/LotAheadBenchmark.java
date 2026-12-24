@@ -24,6 +24,29 @@ class LotAheadBenchmark extends LotBuildBenchmark {
     return Arrays.stream(Objects.requireNonNullElse(System.getenv("OUF_AHEAD_"+name),otherwise).split(",")).map(Integer::valueOf).toList();
   }
 
+  /**
+   * Only the receipt of a file that comes after a small one, with the plans of the foreign keys as they were (kept) or as
+   * LotGroupIntake asks for them. Nobody measures the table again in the meantime: the worst case of the minute between
+   * two rounds of the database.
+   */
+  @Test void receiptAfterASmallFile() throws Exception {
+    int rows=setting("ROWS","30000").getFirst(),senders=setting("SENDERS","6").getFirst();
+    var arriving=arriving(rows,true,8_000,1_000,Integer.MAX_VALUE);
+    say("--- receipt after a small file rows=%d groups=%d senders=%d",rows,arriving.groups().size(),senders);
+    earlier=60;
+    db.sql("alter table ouf_udp.lot_row set (autovacuum_enabled=false)").update();
+    try{
+      for(int turn=0;turn<=setting("TURNS","3").getFirst();turn++)for(boolean kept:new boolean[]{true,false}){
+        sending=sql->{if(kept && sql.contains("insert into ouf_udp.lot_"))db.sql("set local enable_seqscan=on").update();};
+        once(arriving,(turn==0?"warm":"turn "+turn)+(kept?" kept":" asked"),0,0,senders);
+      }
+    }finally{
+      sending=sql->{};
+      earlier=100_000;
+      db.sql("alter table ouf_udp.lot_row reset (autovacuum_enabled)").update();
+    }
+  }
+
   /** Where the time goes, as the service writes it. */
   private static void stages(){
     var log=(ch.qos.logback.classic.Logger)org.slf4j.LoggerFactory.getLogger(LotBuild.class);
@@ -110,13 +133,14 @@ class LotAheadBenchmark extends LotBuildBenchmark {
    * The rows of an earlier file. On empty tables the plan of a foreign key, kept by each connection, reads the whole table
    * until somebody measures it again: seconds for a group, whatever is being compared here.
    */
+  private int earlier=100_000;
   private void another(){
     tx.executeWithoutResult(status->{
       db.sql("set local session_replication_role=replica").update();
       db.sql("""
           insert into ouf_udp.lot_row(candidate_id,ordinal,part,group_id,record_hash,record)
-          select 'another',n,0,'another','sha256:'||repeat('0',64),repeat('x',200) from generate_series(1,100000) n
-          """).update();
+          select 'another',n,0,'another','sha256:'||repeat('0',64),repeat('x',200) from generate_series(1,:rows) n
+          """).param("rows",earlier).update();
     });
   }
   /** As a sender does: what fails for a moment is sent again. */

@@ -170,6 +170,8 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
       say("    ms=%d %s",one.getKey()/1_000_000,one.getValue().substring(0,Math.min(160,one.getValue().length())));
   }
 
+  /** Hears each statement of a group before it runs. */
+  volatile java.util.function.Consumer<String> sending=sql->{};
   /** A lot whose groups are ready to be sent. */
   record Arriving(CsvLotFixture csv,BulkLot lot,LotGroupApi api,List<ObjectNode> groups){}
   private Arriving arriving(int rows,boolean coded) throws Exception {return arriving(rows,coded,8_000,1_000,Integer.MAX_VALUE);}
@@ -184,7 +186,7 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
     csv.commonRaw=runtime.lake.store("{}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
         OffsetDateTime.now().plusDays(365),"benchmark");
     installOwner(csv,configureOwner());
-    var intake=new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,lakes,BulkLot.originals(runtime),runtime.validator);
+    var intake=new LotGroupIntake(BulkLot.tapped(db,sql->sending.accept(sql)),tx,runtime.intake,runtime.contract,runtime.nativeIntake,lakes,BulkLot.originals(runtime),runtime.validator);
     if(coded){
       csv.coded(CsvLotFixture.vocabulary(entries));
       csv.deliveries.clear();
