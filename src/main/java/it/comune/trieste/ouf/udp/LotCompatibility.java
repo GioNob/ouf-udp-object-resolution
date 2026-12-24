@@ -415,6 +415,9 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       check(request.getHeader("Idempotency-Key")==null);
       var model=candidate.at("/evidence/model");
       LotOccurrence.verifyProfile(model.get("source"),csvMaxRows);
+      int rows=candidate.at("/asset/rowHashes").size();
+      var declared=candidate.at("/publication/extractionProfile/runtime/execution/maxRows");
+      check(rows<=csvMaxRows && (declared.isMissingNode() || rows<=declared.intValue()));
       boolean observed=false,passed=false;
       for(var evidence:model.get("evidence"))observed|="OBSERVED".equals(str(evidence,"kind"));
       for(var rule:model.at("/result/rules")){

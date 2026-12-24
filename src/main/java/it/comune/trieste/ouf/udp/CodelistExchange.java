@@ -13,7 +13,7 @@ enum CodelistExchange {
   CHECK_U, READ, PROBE_READ, RECHECK, PROBE_RECHECK, MANIFEST_U, PAGE_U,
   ARTIFACT_U_receipt, ARTIFACT_U_evidence, ARTIFACT_U_localMap;
 
-  private static final JsonNode SCHEMA=resource("exchange.schema.json");
+  private static final JsonNode SCHEMA=manyRows(resource("exchange.schema.json"));
   private static final JsonNode ROUTES=resource("routes.json").get("routes");
   private static final FrozenContractValidator VALIDATOR=new FrozenContractValidator(JSON);
 
@@ -21,6 +21,20 @@ enum CodelistExchange {
     try(var stream=CodelistExchange.class.getResourceAsStream("/contracts/ouf.codelist-exchange.v1/"+file)){
       return JSON.readTree(Objects.requireNonNull(stream));
     }catch(java.io.IOException e){throw invalid();}
+  }
+
+  /**
+   * The frozen document describes files of 10000 rows. Larger ones differ only in the two lists of rows and in the
+   * limit declared by Onboarding, up to the physical bound. The limit of the installation is checked by the caller.
+   */
+  private static JsonNode manyRows(JsonNode document){
+    var defs=document.required("$defs");
+    for(String list:List.of("rowHashes","rowGroups"))
+      ((ObjectNode)defs.at("/asset/properties/"+list)).put("maxItems",LotOccurrence.MAX_ROWS);
+    var declared=(ObjectNode)defs.at("/nativeCsv/properties/extractionProfile/properties/runtime/properties/execution/properties/maxRows");
+    int usual=declared.remove("const").intValue();
+    declared.put("type","integer").put("minimum",usual).put("maximum",LotOccurrence.MAX_ROWS);
+    return document;
   }
 
   static void validate(String schema,JsonNode body){VALIDATOR.validateFragment(SCHEMA,schema,body);}
@@ -43,8 +57,10 @@ enum CodelistExchange {
   byte[] request(JsonNode body){
     byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     boolean v2=v2(body);
-    if(v2 && bytes.length>limit(false,body))throw new CodelistV2.Limit();
-    check(bytes.length<=limit(false,body));
+    // A candidate carries a hash and a group for every row of its file.
+    int limit=v2 && this==CHECK_U?LotOccurrence.bodyLimit(body.at("/asset/rowHashes").size()):limit(false,body);
+    if(v2 && bytes.length>limit)throw new CodelistV2.Limit();
+    check(bytes.length<=limit);
     boolean choice=this==CHECK_U && body.path("mapping").has(CsvColumnAccess.CHOICE);
     if(v2){
       check(this==CHECK_U || this==MANIFEST_U || this==PAGE_U || this==ARTIFACT_U_evidence || this==ARTIFACT_U_receipt);
