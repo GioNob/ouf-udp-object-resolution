@@ -114,7 +114,8 @@ final class CodelistDoubts {
           select id,size from ouf_udp.codelist_doubt_list where tenant_id=:t and subject=:u order by created_at desc,id limit 1
           """).param("t",auth.tenantId()).param("u",auth.subject())
           .query((r,i)->new DoubtList(r.getObject(1,UUID.class),r.getLong(2))).optional();
-      if(latest.isPresent()){
+      // An open tab keeps its list. The link of a person who comes back must show also what has arrived since.
+      if(latest.isPresent() && arrived(access,latest.get())==0){
         var resumed=resume(access,latest.get());
         if(resumed.isPresent())return page(access,latest.get(),resumed.get());
       }
@@ -142,6 +143,12 @@ final class CodelistDoubts {
       if(!approved.contains(page))unseen=page;
     }
     return left==null?Optional.empty():Optional.of(unseen==null?left:unseen);
+  }
+
+  private int arrived(Access access,DoubtList list){
+    var later=new HashSet<>(access.open());
+    items(list,1,list.size()).forEach(later::remove);
+    return later.size();
   }
 
   private DoubtList photograph(Access access,Optional<DoubtList> latest){
@@ -213,9 +220,7 @@ final class CodelistDoubts {
   private ObjectNode page(Access access,DoubtList list,long page){
     var out=JSON.createObjectNode().put("contract",CONTRACT).put("listId",list.id().toString())
         .put("page",page).put("values",list.size());
-    var later=new HashSet<>(access.open());
-    items(list,1,list.size()).forEach(later::remove);
-    out.put("arrivedLater",later.size());
+    out.put("arrivedLater",arrived(access,list));
     var items=out.putArray("items");
     var ids=items(list,page);
     var cards=cards(access,ids);

@@ -124,8 +124,7 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     assertEquals(10,top.size());
     assertEquals("[{\"column\":\"title\",\"value\":\"x\"}]",top.get("context").toString());
     assertEquals(List.of(A,B),top.get("options").valueStream().map(o->str(o,"iri")).toList());
-    // A new load adds a doubt and more rows to one already listed: positions stay, the number grows.
-    rows.add(row("late","x","2024-01-01"));
+    // More rows of a doubt already listed: positions stay, the number grows.
     rows.add(row("v59","x","2024-02-04"));
     source.load(rows);
     var again=open(doubts,who);
@@ -133,7 +132,7 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     assertEquals(first.get("items").valueStream().map(o->str(o,"doubtId")).toList(),
         again.get("items").valueStream().map(o->str(o,"doubtId")).toList());
     assertEquals(5,again.at("/items/0/rows").intValue());
-    assertEquals(1,again.get("arrivedLater").intValue());
+    assertEquals(0,again.get("arrivedLater").intValue());
     // One value is left open on the first page: the second page still comes first, then the open one, then a new list.
     var choices=all(first,A);
     choices.remove(str(first.at("/items/3"),"doubtId"));
@@ -145,14 +144,24 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     var left=open(doubts,who);
     assertEquals(1,left.get("page").intValue());
     assertEquals(1,left.get("items").valueStream().filter(o->"OPEN".equals(str(o,"state"))).count());
-    approve(doubts,who,left,UUID.randomUUID(),Map.of(str(first.at("/items/3"),"doubtId"),B));
+    // A new load adds a doubt. The open tab keeps its list, the link shows all that is waiting and nothing decided.
+    rows.add(row("late","x","2024-01-01"));
+    rows.add(row("late","x","2024-01-02"));
+    source.load(rows);
+    var tab=doubts.read(who,UUID.fromString(str(left,"listId")),1L);
+    assertEquals(1,tab.get("arrivedLater").intValue());
+    assertEquals(left.get("items").size(),tab.get("items").size());
     var next=open(doubts,who);
     assertNotEquals(first.get("listId"),next.get("listId"));
-    assertEquals(1,next.get("values").intValue());
-    assertEquals("late",str(next.at("/items/0"),"value"));
+    assertEquals(0,next.get("arrivedLater").intValue());
+    assertEquals(List.of("late",str(first.at("/items/3"),"value")),next.get("items").valueStream().map(o->str(o,"value")).toList());
+    approve(doubts,who,left,UUID.randomUUID(),Map.of(str(first.at("/items/3"),"doubtId"),B));
+    assertEquals(next.get("listId"),open(doubts,who).get("listId"));
+    approve(doubts,who,next,UUID.randomUUID(),Map.of(str(next.at("/items/0"),"doubtId"),A));
+    assertEquals(0,open(doubts,who).get("values").intValue());
     assertEquals(404,status(()->doubts.read(person(source.tenant,"other"),UUID.fromString(str(next,"listId")),1L)));
     applyAll();
-    assertEquals(53,links(source,A));
+    assertEquals(55,links(source,A));
     assertEquals(1,links(source,B));
   }
 
