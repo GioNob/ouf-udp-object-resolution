@@ -463,29 +463,42 @@ final class LotPromotion {
         values(:h,:id,:p,:seq,cast(:doc as jsonb))
         """).param("h",visible).param("id",key.id()).param("p",key.partition()).param("seq",seq)
         .param("doc",serialized).update();
+    // Materialized: read from the table, each part would open the whole document again for every object and edge.
     int objectCount=db.sql("""
+        with g as materialized (
+          select visible_hash,document->'objects' as objects,jsonb_build_object('datatypes',document->'datatypes')||
+            case when jsonb_exists(document,'columnAccess')
+              then jsonb_build_object('columnAccess',document->'columnAccess') else '{}'::jsonb end as shared
+          from ouf_udp.lot_generation where visible_hash=:h)
         insert into ouf_udp.lot_object(visible_hash,urban_object_id,revision_id,canonical_type,body)
         select g.visible_hash,o.key::uuid,coalesce((o.value->>'revisionId')::uuid,gen_random_uuid()),o.value->>'classIri',
-          o.value||jsonb_build_object('datatypes',g.document->'datatypes')||
-            case when jsonb_exists(g.document,'columnAccess')
-              then jsonb_build_object('columnAccess',g.document->'columnAccess') else '{}'::jsonb end
-        from ouf_udp.lot_generation g cross join lateral jsonb_each(g.document->'objects') o
-        where g.visible_hash=:h
+          o.value||g.shared
+        from g cross join lateral jsonb_each(g.objects) o
         """).param("h",visible).update();
     int edgeCount=db.sql("""
+        with g as materialized (
+          select visible_hash,document->'edges' as edges,document->'dependencies' as dependencies
+          from ouf_udp.lot_generation where visible_hash=:h)
         insert into ouf_udp.lot_edge(visible_hash,source_object_id,relation_iri,target_object_id)
         select g.visible_hash,(e->>0)::uuid,e->>1,(e->>2)::uuid
-        from ouf_udp.lot_generation g cross join lateral jsonb_array_elements(g.document->'edges') e
-        where g.visible_hash=:h and not jsonb_exists(g.document->'dependencies',e->>0)
-          and not jsonb_exists(g.document->'dependencies',e->>2)
+        from g cross join lateral jsonb_array_elements(g.edges) e
+        where not jsonb_exists(g.dependencies,e->>0) and not jsonb_exists(g.dependencies,e->>2)
         """).param("h",visible).update();
     edgeCount+=db.sql("""
+        with g as materialized (
+          select visible_hash,document->'edges' as edges,document->'dependencies' as dependencies
+          from ouf_udp.lot_generation where visible_hash=:h),
+        anchored as materialized (
+          select g.visible_hash,coalesce(g.dependencies->>(e->>0),g.dependencies->>(e->>2)) as dependency,
+            e->>0 as source,e->>1 as relation,e->>2 as target
+          from g cross join lateral jsonb_array_elements(g.edges) e),
+        d as materialized (
+          select visible_hash,document->'objects' as objects from ouf_udp.lot_current
+          where tenant_id=:t and source_id=:s and visible_hash in (select dependency from anchored))
         insert into ouf_udp.lot_reference(visible_hash,dependency_hash,source_object_id,relation_iri,target_object_id)
-        select g.visible_hash,d.visible_hash,(e->>0)::uuid,e->>1,(e->>2)::uuid
-        from ouf_udp.lot_generation g cross join lateral jsonb_array_elements(g.document->'edges') e
-        join ouf_udp.lot_current d on d.visible_hash=coalesce(g.document->'dependencies'->>(e->>0),g.document->'dependencies'->>(e->>2))
-        where g.visible_hash=:h and d.tenant_id=:t and d.source_id=:s and
-          (jsonb_exists(d.document->'objects',e->>0) or jsonb_exists(d.document->'objects',e->>2))
+        select a.visible_hash,d.visible_hash,a.source::uuid,a.relation,a.target::uuid
+        from anchored a join d on d.visible_hash=a.dependency
+        where jsonb_exists(d.objects,a.source) or jsonb_exists(d.objects,a.target)
         """).param("h",visible).param("t",key.tenant()).param("s",key.source()).update();
     check(objectCount==prepared.document().get("objects").size() && edgeCount==prepared.document().get("edges").size());
     if(CodelistValueVerifier.present(claim.bundle()))check(pending!=null);
@@ -560,6 +573,7 @@ final class LotPromotion {
         on conflict(candidate_id) do update set reason=excluded.reason,resolved_at=null
         """).param("due",LotRetry.next(claim.attempt(),failure)).param("reason",reason)
         .param("id",claim.scope().id()).param("f",claim.fence()).update();
+    LOG.info("UDP_LOT_RETRY candidate={} reason={} attempt={}",claim.scope().id(),reason,claim.attempt());
     if(overdue==1)LOG.warn("UDP_LOT_RETRY_OVERDUE candidate={} reason={} attempt={}",claim.scope().id(),reason,claim.attempt());
   }
   private void stop(Claim claim,String reason){
