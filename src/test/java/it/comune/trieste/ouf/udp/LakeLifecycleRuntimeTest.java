@@ -35,6 +35,47 @@ class LakeLifecycleRuntimeTest {
   @Test void compactionPreservesLogicalIdentityAndRejectsLabelCrossing(){var a=store("a","OPEN");var b=store("b","OPEN");var restricted=store("c","RESTRICTED");assertThatThrownBy(()->lake.compact(List.of(a.id(),restricted.id()),"corr-invalid")).hasMessageContaining("BOUNDARY");UUID manifest=lake.compact(List.of(a.id(),b.id()),"corr-compact");assertThat(catalog.get(a.id()).state()).isEqualTo("COMPACTED");assertThat(catalog.get(a.id()).hash()).isEqualTo(a.hash());assertThat(db.sql("select count(*) from ouf_udp.compaction_manifest_entry where manifest_id=:id").param("id",manifest).query(Long.class).single()).isEqualTo(2);}
   @Test void reconciliationQuarantinesMismatchAndReportsOrphanWithoutDeleting(){var object=store("scan","OPEN");storage.corrupt(object.locator());storage.orphan("lake/orphan");var scan=lake.reconcile();assertThat(scan.checksumMismatch()).isOne();assertThat(scan.orphan()).isOne();assertThat(catalog.get(object.id()).state()).isEqualTo("QUARANTINED");assertThat(storage.inventory()).extracting(LakeObjectStoragePort.StoredObject::locator).contains("lake/orphan");}
 
+  @Test void aCopyStoredWhileTheStorageIsBeingListedIsNeitherLostNorOrphan(){
+    var before=store("before","OPEN");
+    var during=new java.util.concurrent.atomic.AtomicReference<LakeCatalogRepository.LakeObject>();
+    storage.listed=()->during.set(store("during","OPEN"));
+    var scan=lake.reconcile();
+    assertThat(List.of(scan.missing(),scan.checksumMismatch(),scan.orphan())).containsOnly(0);
+    assertThat(List.of(catalog.get(before.id()),catalog.get(during.get().id())))
+        .allSatisfy(copy->assertThat(copy.state()).isEqualTo("VERIFIED"));
+  }
+
+  @Test void anIncompleteListIsNotEnoughForAQuarantine(){
+    var object=store("listed","OPEN");
+    storage.hidden.add(object.locator());
+    assertThat(lake.reconcile().missing()).isZero();
+    assertThat(catalog.get(object.id())).isEqualTo(object);
+    storage.headFailure=new IllegalStateException("storage down");
+    assertThatThrownBy(()->lake.reconcile()).hasMessage("storage down");
+    assertThat(catalog.get(object.id())).isEqualTo(object);
+  }
+
+  @Test void aCopyReturnsByItselfOnlyWhenTheSameBytesAreBack(){
+    var object=store("back","OPEN");
+    byte[] content=storage.data.remove(object.locator());
+    assertThat(lake.reconcile().missing()).isOne();
+    assertThat(catalog.get(object.id()).state()).isEqualTo("QUARANTINED");
+    storage.corrupt(object.locator());
+    assertThat(lake.reconcile().checksumMismatch()).isOne();
+    assertThat(catalog.get(object.id()).state()).isEqualTo("QUARANTINED");
+    storage.data.put(object.locator(),content);
+    var scan=lake.reconcile();
+    assertThat(List.of(scan.missing(),scan.checksumMismatch(),scan.orphan())).containsOnly(0);
+    assertThat(catalog.get(object.id()).state()).isEqualTo("VERIFIED");
+  }
+
+  @Test void aQuarantineDecidedElsewhereDoesNotEndByItself(){
+    var object=store("elsewhere","OPEN");
+    catalog.transition(object.id(),object.version(),"VERIFIED","QUARANTINED","SYSTEM","","corr",Map.of("originalPart",1));
+    assertThat(lake.reconcile().missing()).isZero();
+    assertThat(catalog.get(object.id()).state()).isEqualTo("QUARANTINED");
+  }
+
   @ParameterizedTest
   @ValueSource(strings={"NORMALIZED","CURATED"})
   void failedWriteRestagesTheSameObjectAndLocator(String tier){
@@ -378,12 +419,14 @@ class LakeLifecycleRuntimeTest {
     volatile boolean failDurability;
     RuntimeException headFailure;
     volatile Runnable beforePut=()->{};
+    volatile Runnable listed=()->{};
+    final Set<String> hidden=ConcurrentHashMap.newKeySet();
     public StoredObject put(String key,byte[] content,String media,String expected){puts.incrementAndGet();beforePut.run();data.put(key,content.clone());return new StoredObject(key,expected,content.length,!failDurability);}
     public Optional<StoredObject> head(String locator){if(headFailure!=null)throw headFailure;byte[] value=data.get(locator);return value==null?Optional.empty():Optional.of(new StoredObject(locator,hash(value),value.length,true));}
     public byte[] read(String locator){return data.get(locator).clone();}
-    public Collection<StoredObject> inventory(){return data.entrySet().stream().map(e->new StoredObject(e.getKey(),hash(e.getValue()),e.getValue().length,true)).toList();}
+    public Collection<StoredObject> inventory(){var found=data.entrySet().stream().filter(e->!hidden.contains(e.getKey())).map(e->new StoredObject(e.getKey(),hash(e.getValue()),e.getValue().length,true)).toList();listed.run();return found;}
     public void delete(String locator){data.remove(locator);}
-    void corrupt(String locator){data.put(locator,"tampered".getBytes(StandardCharsets.UTF_8));}void orphan(String locator){data.put(locator,"orphan".getBytes(StandardCharsets.UTF_8));}void clear(){data.clear();puts.set(0);failDurability=false;headFailure=null;beforePut=()->{};}
+    void corrupt(String locator){data.put(locator,"tampered".getBytes(StandardCharsets.UTF_8));}void orphan(String locator){data.put(locator,"orphan".getBytes(StandardCharsets.UTF_8));}void clear(){data.clear();puts.set(0);failDurability=false;headFailure=null;beforePut=()->{};listed=()->{};hidden.clear();}
     private static String hash(byte[] bytes){try{return "sha256:"+HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));}catch(Exception e){throw new IllegalStateException(e);}}
   }
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}
