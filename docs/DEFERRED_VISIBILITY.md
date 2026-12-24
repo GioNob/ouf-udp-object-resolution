@@ -142,8 +142,11 @@ Tutto il calcolo avviene prima del lock; permesso, profilo e stato si rileggono 
 diventa 503 e il mittente ripete lo stesso messaggio.
 
 La chiusura parte solo dal ciclo di promozione, mai dalla richiesta dell'ultimo gruppo: due ultimi gruppi insieme e un
-arresto dopo l'ultimo commit non richiedono casi speciali. Funziona anche a rotte spente. Per ora la promozione non
-prende i lotti BULK, che restano READY.
+arresto dopo l'ultimo commit non richiedono casi speciali. Funziona anche a rotte spente.
+
+La promozione prende anche i lotti BULK. Il contenuto di un elemento è il record della sua riga (`lot_row`), verificato con
+la propria impronta e, per un file, con quella approvata. L'originale prova la provenienza e non viene mai letto al posto
+della riga. A parità di dati ciò che si vede è identico al percorso singolo.
 
 L'annuncio prende l'[originale](ORIGINAL_CUSTODY.md) già conservato, una volta per parte e nella propria transazione: un
 arresto fra originale e annuncio non lascia riferimenti, e la ripetizione identica prosegue da dove si era fermata.

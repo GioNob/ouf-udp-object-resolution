@@ -672,7 +672,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
           .param("p",p.toString()).param("raw",raw.id()).param("token",token).param("digest",hash(List.of(TENANT,SOURCE,token)))
           .param("row",proof.row()).param("key",proof.key()).param("root",proof.root()).update();
     }
-    return new LotPromotion.Claim(scope,1,1,csv.mapping,csv.outcome,true);
+    return new LotPromotion.Claim(scope,1,1,csv.mapping,csv.outcome,true,false);
   }
 
   @Test void technicalOrMissingCanonicalPropertyCannotReserveManifestSlot() throws Exception {

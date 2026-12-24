@@ -131,9 +131,8 @@ class LotGroupPostgresTest extends LotPostgresContext {
     // One reference to the original for the whole lot, not one for each element.
     assertThat(db.sql("select blocking_lineage_refs from ouf_udp.lake_object where lake_object_id=:id")
         .param("id",lot.parts().getFirst().lake()).query(Integer.class).single()).isOne();
-    // The publication cannot read lot_row yet: it leaves the lot alone.
     runtime.worker.tick();
-    assertThat(state(lot)).isEqualTo("READY");
+    assertThat(state(lot)).isEqualTo("PROMOTED");
     assertThat(lot.send(api,groups.getFirst()).body().get("duplicate").booleanValue()).isTrue();
   }
 

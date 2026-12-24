@@ -121,7 +121,7 @@ class LotDatabaseRecoveryTest {
     when(sql.update()).thenThrow(failure);
     var worker=spy(new LotPromotion(db,null,null,null,null,null));
     var scope=new LotIntake.Scope("tenant","source","partition","candidate","bundle");
-    var claim=new LotPromotion.Claim(scope,7,2,null,null,true);
+    var claim=new LotPromotion.Claim(scope,7,2,null,null,true,false);
     doReturn(claim).doReturn(null).when(worker).claim();
     doThrow(new IllegalArgumentException()).when(worker).prepare(claim);
     var nanos=new java.util.concurrent.atomic.AtomicLong();
@@ -189,7 +189,7 @@ class LotDatabaseRecoveryTest {
     when(db.sql(anyString())).thenReturn(sql);
     var worker=spy(new LotPromotion(db,null,null,null,null,null));
     var scope=new LotIntake.Scope("tenant","source","partition","candidate","bundle");
-    var claim=new LotPromotion.Claim(scope,7,2,LotContractTest.vector("esempi/bundle-liste"),null,true);
+    var claim=new LotPromotion.Claim(scope,7,2,LotContractTest.vector("esempi/bundle-liste"),null,true,false);
     doReturn(claim).doReturn(null).when(worker).claim();
     doThrow(failure).when(worker).prepare(claim);
     var start=OffsetDateTime.now();

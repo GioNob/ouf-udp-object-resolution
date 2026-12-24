@@ -112,11 +112,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
       check(fileHash==null);
       return;
     }
-    check(!payload.has("apiObservation") && raw.isObject() && raw.size()==bundle.path("include").size());
-    for(var leaf:bundle.path("include")){
-      var cell=raw.path(str(leaf,"field"));
-      check(cell.isNull() || cell.isTextual() && !cell.textValue().isEmpty());
-    }
+    cells(bundle,payload,raw);
     long ordinal=parse(payload).ordinal();
     rowPin(bundle,ordinal<10000 && fileHash!=null && fileHash.matches("sha256:[0-9a-f]{64}") && db.sql("""
         select exists(select from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
@@ -134,6 +130,21 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
           .param("run",UUID.fromString(str(payload,"ingestionRunId"))).param("key","raw:"+key.substring(7))
           .param("raw",UUID.fromString(str(payload,"rawObjectRef").substring(7))).query(Boolean.class).single());
     }
+  }
+
+  private static void cells(JsonNode bundle,JsonNode payload,JsonNode raw){
+    check(!payload.has("apiObservation") && raw.isObject() && raw.size()==bundle.path("include").size());
+    for(var leaf:bundle.path("include")){
+      var cell=raw.path(str(leaf,"field"));
+      check(cell.isNull() || cell.isTextual() && !cell.textValue().isEmpty());
+    }
+  }
+
+  /** The row of a grouped lot against the ordered hashes approved for the file. No copy of its own exists in the lake. */
+  static void verifyRow(JsonNode bundle,JsonNode payload,JsonNode raw,JsonNode attested){
+    cells(bundle,payload,raw);
+    long ordinal=parse(payload).ordinal();
+    rowPin(bundle,ordinal<attested.size() && hash(raw).equals(attested.get((int)ordinal).textValue()));
   }
 
   static void rowPin(JsonNode bundle,boolean valid){

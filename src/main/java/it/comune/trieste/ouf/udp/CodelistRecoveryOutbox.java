@@ -206,27 +206,32 @@ final class CodelistRecoveryOutbox {
       if(!work.ticket.probe() && (complete || csv))return work.context;
     }
     var payload=db.sql("""
-        select coalesce(d.payload,h.payload_json)::text, c.lot::text, origin.bundle::text
+        select coalesce(d.payload,h.payload_json)::text, c.lot::text, origin.bundle::text,
+          case when e.row_ordinal is not null then 'BULK' end, w.record, w.record_hash
         from ouf_udp.codelist_target t
         join ouf_udp.codelist_recovery_operation r on r.occurrence_id=t.occurrence_id
         left join ouf_udp.lot_readable_delivery d on t.visible_hash is not null and d.handoff_id=t.handoff_id
+        left join ouf_udp.lot_delivery e on e.handoff_id=d.handoff_id
+        left join ouf_udp.lot_row w on w.candidate_id=e.candidate_id and w.ordinal=e.row_ordinal
         left join ouf_udp.lot_candidate c on c.id=d.candidate_id and c.bundle_ref=t.bundle_ref
         left join ouf_udp.lot_profile origin on origin.bundle_ref=c.bundle_ref
         left join ouf_udp.handoff_intake h on t.visible_hash is null and h.handoff_id=t.handoff_id
         where r.id=:id and r.fence=:f and r.state in ('RUNNING','PROBING') and t.target_ref=r.target_ref
           and t.version=r.expected_version and r.lease_until>clock_timestamp()
-        """).param("id",work.id).param("f",work.fence).query((r,i)->new String[]{r.getString(1),r.getString(2),r.getString(3)})
+        """).param("id",work.id).param("f",work.fence).query((r,i)->new String[]{r.getString(1),r.getString(2),r.getString(3),r.getString(4),
+            r.getString(5),r.getString(6)})
         .optional().orElse(null);
     if(payload==null || payload[0]==null || csv && payload[1]==null)
       throw csv?PublicationAccessFailure.network().at(missingDependency(work)):PublicationAccessFailure.network();
     var p=read(payload[0]);
     check(p.path("rawObjectRef").equals(work.request.get("originalRef")));
-    var lake=intake.sourceRaw(LotIntake.map(p),LotIntake.map(p.get("sourceIdentity")));
+    boolean bulk=payload[3]!=null;
+    var lake=intake.sourceRaw(LotIntake.map(p),LotIntake.map(p.get("sourceIdentity")),bulk);
     var origin=csv?read(payload[2]):null;
-    if(csv)check(CsvColumnAccess.rawAllowed(origin,lake.accessLabel()) && CsvColumnAccess.rawAllowed(work.target,lake.accessLabel()));
+    if(csv && !bulk)check(CsvColumnAccess.rawAllowed(origin,lake.accessLabel()) && CsvColumnAccess.rawAllowed(work.target,lake.accessLabel()));
     if(work.ticket.probe())confirmProbe(work);
     JsonNode raw;
-    try{raw=intake.lotRaw(lake);}
+    try{raw=bulk?LotRow.read(payload[4],payload[5]):intake.lotRaw(lake);}
     catch(RuntimeException failure){
       if(csv && "UDP_LAKE_CHECKSUM_MISMATCH".equals(failure.getMessage()))
         throw new CodelistV2Index.Integrity("UDP_LAKE_CHECKSUM_MISMATCH");
