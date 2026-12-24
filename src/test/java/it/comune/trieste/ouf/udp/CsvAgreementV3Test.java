@@ -90,6 +90,78 @@ class CsvAgreementV3Test {
     return contract;
   }
 
+  /** The same file with more rows, as Onboarding would describe it. Only the hashes that depend on them change. */
+  private static JsonNode enlarged(JsonNode original,int rows)throws Exception{
+    var fixture=(ObjectNode)original.deepCopy();
+    var candidate=(ObjectNode)fixture.required("candidate");
+    int before=candidate.at("/evidence/model/source/observed/rowCount").intValue();
+    var asset=(ObjectNode)candidate.required("asset");
+    String group=asset.at("/rowGroups/0").textValue();
+    var hashes=asset.putArray("rowHashes");
+    var groups=asset.putArray("rowGroups");
+    for(int row=0;row<rows;row++){
+      hashes.add("sha256:%064x".formatted(row));
+      groups.add(group);
+    }
+    ((ObjectNode)candidate.at("/evidence/model/source/observed")).put("rowCount",rows);
+    ((ObjectNode)candidate.at("/publication/extractionProfile/runtime/execution")).put("maxRows",Math.max(10_000,rows));
+    // The added rows repeat the first value, which has a term.
+    for(var proof:fixture.required("artifacts")){
+      if(proof.has("observations")){
+        var first=(ObjectNode)proof.at("/observations/0");
+        first.put("frequency",first.required("frequency").intValue()+rows-before);
+      }else{
+        var counts=(ObjectNode)proof.required("rows");
+        for(String count:List.of("positive","total"))counts.put(count,counts.required(count).intValue()+rows-before);
+      }
+    }
+    JsonNode changed=fixture;
+    var binding=candidate.at("/evidence/model/result/binding");
+    changed=replaced(changed,str(binding,"profileHash"),hash(candidate.at("/evidence/model/source")));
+    // Receipts are named by their content, which cites the profile.
+    for(boolean moved=true;moved;){
+      moved=false;
+      for(var receipt:changed.required("artifacts").properties())if(!receipt.getKey().equals(hash(receipt.getValue()))){
+        changed=replaced(changed,receipt.getKey(),hash(receipt.getValue()));
+        moved=true;
+        break;
+      }
+    }
+    changed=replaced(changed,str(binding,"planHash"),hash(changed.at("/candidate/evidence/model/plan")));
+    changed=replaced(changed,str(binding,"basisHash"),signature(changed.at("/candidate/evidence/model"),"result"));
+    var publication=changed.at("/candidate/publication");
+    changed=replaced(changed,str(publication,"checksum"),signature(publication,"checksum"));
+    var mapping=changed.at("/candidate/mapping");
+    return replaced(changed,str(mapping,"bundleHash"),signature(mapping,"bundleHash"));
+  }
+  private static String signature(JsonNode document,String without){
+    ObjectNode signed=document.deepCopy();
+    signed.remove(without);
+    return hash(signed);
+  }
+  private static JsonNode replaced(JsonNode fixture,String before,String after)throws Exception{
+    return decode(fixture.toString().replace(before,after).getBytes(StandardCharsets.UTF_8));
+  }
+
+  @ParameterizedTest @ValueSource(ints={10_000,10_001,100_000})
+  void theCheckAcceptsAFileOfManyRows(int rows)throws Exception{
+    for(String name:List.of("open-linked","dated-partial")){
+      var fixture=enlarged(read(name),rows);
+      var candidate=fixture.required("candidate");
+      var contract=contract();
+      CodelistExchange.CHECK_U.request(candidate);
+      LotOccurrence.verifyProfile(candidate.at("/evidence/model/source"),rows);
+      LotCompatibility.verifyCandidate(candidate,contract,source(read("index"),fixture.get("artifacts")));
+      var publications=resolver(candidate.get("publication"),candidate.get("mapping"));
+      publications.lotContract=contract;
+      LotCompatibility.nativePins(candidate.get("mapping"),publications.lotCandidate(candidate.get("mapping"),candidate.get("publication")));
+      LotCompatibility.verifyCandidate(candidate,contract());
+      // The declared limit covers the rows of the file.
+      ((ObjectNode)candidate.at("/publication/extractionProfile/runtime/execution")).put("maxRows",9_999);
+      assertThrows(RuntimeException.class,()->CodelistExchange.CHECK_U.request(candidate));
+    }
+  }
+
   @ParameterizedTest @MethodSource("cases")
   void everyLotCanBePromoted(String name)throws Exception{promotable(name);}
 
