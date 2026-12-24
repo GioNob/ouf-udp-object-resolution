@@ -502,29 +502,4 @@ class LotAheadTest extends LotPostgresContext {
     promotion(sql->{}).tick();
     assertThat(state()).isEqualTo("PROMOTED");
   }
-
-  @Test void equalRowsHaveTheSameNumberInBothWays(){
-    var random=new Random(447);
-    for(int turn=0;turn<50;turn++){
-      var whole=new LotIndex(id->id);
-      var arriving=new LotIndex(id->id);
-      var rows=new TreeMap<Long,String>();
-      // Rows without elements, and rows without a controlled value: neither are told apart.
-      var without=new HashSet<Long>();
-      int contents=1+random.nextInt(2_000);
-      for(long row=0;row<3_000;row++){
-        if(random.nextInt(10)==0)continue;
-        rows.put(row,LotContract.hash("row "+random.nextInt(contents)));
-        if(random.nextInt(3)==0)without.add(row);
-      }
-      rows.forEach((row,content)->whole.occurrence(content,row));
-      whole.repeated().stream().filter(row->without.contains((long)row)).forEach(whole::single);
-      whole.settle(k->null);
-      for(long from=0,until;from<3_000;from=until){
-        until=Math.min(3_000,from+1+random.nextInt(900));
-        arriving.following(rows.subMap(from,until),asked->asked.stream().filter(row->!without.contains(row)).collect(Collectors.toSet()));
-      }
-      for(long row:rows.keySet())if(!without.contains(row))assertThat(arriving.number(row)).as("row "+row).isEqualTo(whole.number(row));
-    }
-  }
 }

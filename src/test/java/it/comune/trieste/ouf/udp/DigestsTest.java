@@ -5,7 +5,7 @@ import static org.assertj.core.api.Assertions.*;
 import it.comune.trieste.ouf.udp.Digests.Digest;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.stream.IntStream;
+import java.util.stream.*;
 import org.junit.jupiter.api.Test;
 
 class DigestsTest {
@@ -97,5 +97,31 @@ class DigestsTest {
     for(long row=4_999;row>=0;row--)index.occurrence(LotContract.hash(row%3==0?"same":"row "+row),row);
     index.settle(k->null);
     for(long row=0;row<5_000;row++)assertThat(index.number(row)).isEqualTo(row%3==0?(int)(row/3)+1:1);
+  }
+
+  /** The rows of a file still arriving, some at a time. */
+  @Test void equalRowsHaveTheSameNumberInBothWays(){
+    var random=new Random(447);
+    for(int turn=0;turn<50;turn++){
+      var whole=new LotIndex(id->id);
+      var arriving=new LotIndex(id->id);
+      var rows=new TreeMap<Long,String>();
+      // Rows without elements, and rows without a controlled value: neither are told apart.
+      var without=new HashSet<Long>();
+      int contents=1+random.nextInt(2_000);
+      for(long row=0;row<3_000;row++){
+        if(random.nextInt(10)==0)continue;
+        rows.put(row,LotContract.hash("row "+random.nextInt(contents)));
+        if(random.nextInt(3)==0)without.add(row);
+      }
+      rows.forEach((row,content)->whole.occurrence(content,row));
+      whole.repeated().stream().filter(row->without.contains((long)row)).forEach(whole::single);
+      whole.settle(k->null);
+      for(long from=0,until;from<3_000;from=until){
+        until=Math.min(3_000,from+1+random.nextInt(900));
+        arriving.following(rows.subMap(from,until),asked->asked.stream().filter(row->!without.contains(row)).collect(Collectors.toSet()));
+      }
+      for(long row:rows.keySet())if(!without.contains(row))assertThat(arriving.number(row)).as("row "+row).isEqualTo(whole.number(row));
+    }
   }
 }

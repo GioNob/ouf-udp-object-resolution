@@ -75,9 +75,9 @@ final class CsvLotFixture {
   static CsvLotFixture manyCoded(LotRuntimeTest runtime,String partition,int count,int linked) throws Exception {
     return manyCoded(runtime,partition,count,linked,Integer.MAX_VALUE);
   }
-  /** @param distinct after as many rows the same ones come again */
+  /** @param distinct after as many rows the same ones come again: nothing names them, so their links cannot be open */
   static CsvLotFixture manyCoded(LotRuntimeTest runtime,String partition,int count,int linked,int distinct) throws Exception {
-    return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo",CODED),null,true,linked,distinct);
+    return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo",CODED),null,distinct>=count,linked,distinct);
   }
   private static final String CODED="collaudo";
   /** Rows whose cell is not in the vocabulary: one in 143, 0.7%. */
