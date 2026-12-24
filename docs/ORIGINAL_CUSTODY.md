@@ -36,7 +36,8 @@ anche per pratiche finite da tempo, e un membro in più fermerebbe tutti i caric
   "originals": [ { "part": 1, "contentHash": "sha256:…", "bytes": 9134211 } ] }
 ```
 
-- `SAFE`: ogni parte è `STORED`, è usata dal suo lotto e i suoi byte sono stati verificati nel deposito **durante la risposta**.
+- `SAFE`: ogni parte è `STORED`, è usata dal suo lotto e il deposito ne ha confermato **durante la risposta** presenza,
+  dimensione e impronta (quella calcolata alla scrittura; se il deposito non la conserva, i byte si rileggono).
   Il riferimento del lotto impedisce la cancellazione.
 - `PENDING`: ogni altro caso, anche un'esecuzione sconosciuta. Un deposito irraggiungibile o una politica assente danno 503.
 - Onboarding cancella la propria copia solo con `SAFE`, una sola parte, e `contentHash` e `bytes` uguali a quelli del file
