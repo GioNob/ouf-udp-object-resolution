@@ -154,7 +154,7 @@ che nessuno può ancora leggere (`lot_build`). Sotto il lock restano i controlli
 | Da | Evento | A |
 |---|---|---|
 | assente | primo tentativo | BUILDING |
-| BUILDING | arresto o guasto passeggero | BUILDING, il tentativo seguente riparte da solo |
+| BUILDING | arresto o guasto passeggero | BUILDING, il tentativo seguente scrive solo i pezzi che mancano (`lot_build_part`) |
 | BUILDING, COMPLETE | tentativo nuovo con ingressi diversi | BUILDING, svuotata |
 | BUILDING | tutti i pezzi scritti e verificati | COMPLETE |
 | COMPLETE | tentativo nuovo con gli stessi ingressi | COMPLETE, nessuna riscrittura |
@@ -162,7 +162,14 @@ che nessuno può ancora leggere (`lot_build`). Sotto il lock restano i controlli
 
 Ogni pezzo ha la propria transazione e vale solo se il numero del tentativo (`fence`) è ancora il suo: di due promotori
 insieme quello superato non scrive più nulla. Chi legge passa sempre da `lot_partition.visible_hash`, quindi vede la
-versione vecchia intera o la nuova intera. `ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme.
+versione vecchia intera o la nuova intera.
+
+La preparazione può durare più del permesso, che scade in 30 secondi: non scrive nulla di visibile, quindi prosegue. Si
+ferma se la prenotazione è persa, se il profilo è revocato o se la fonte risulta negata. Alla fine, a preparazione
+completa, si chiede un permesso nuovo, mai quello già in memoria, e lo si ricontrolla alla conferma. Anche il confronto fra
+gli elementi e i ritiri si fa nella preparazione: sotto il lock basta l'impronta dei ritiri, e se è cambiata il tentativo
+seguente trova COMPLETE e rifà solo il confronto. Nel log restano inizio, pezzi già scritti, fine, durata e motivo di ogni
+interruzione (`UDP_LOT_BUILD_*`), senza valori della fonte. `ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme.
 
 Le righe di un file ammesse a CHECK, installazione, promozione e lettura sono `csv-max-rows`. La strada singola resta a
 10.000 elementi: un file più grande passa solo dai gruppi. Chi legge scorre le radici a pagine dal database e risponde

@@ -244,6 +244,15 @@ final class CsvOwnerClient {
     });
   }
 
+  /** The next request asks the owner again: an answer about to expire is of no use to a transaction not yet begun. */
+  void forget(Proof proof){
+    synchronized(cache){
+      var reads=proof.generation().reads;
+      var entry=reads.get(proof.key());
+      if(entry!=null && entry.getNow(null)==proof && reads.remove(proof.key(),entry))entries--;
+    }
+  }
+
   private boolean expired(CompletableFuture<Proof> value){
     return value.isDone() && value.resultNow().until()<=clock.millis();
   }

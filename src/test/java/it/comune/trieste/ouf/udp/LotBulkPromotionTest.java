@@ -245,6 +245,68 @@ class LotBulkPromotionTest extends LotPostgresContext {
     same(visible(id,null),single);
   }
 
+  @Test void anAttemptThatGoesOnWritesOnlyWhatIsMissing() throws Exception {
+    var lot=ready(csv(30),1,null);
+    var written=new AtomicInteger();
+    var first=worker(sql->{if(sql.contains("insert into ouf_udp.lot_object") && written.incrementAndGet()==4)throw new Crash();},1);
+    assertThatThrownBy(()->first.prepare(first.claim())).isInstanceOf(Crash.class);
+    assertThat(count("lot_object")).isEqualTo(15);
+    due();
+    written.set(0);
+    var second=worker(sql->{if(sql.contains("insert into ouf_udp.lot_object"))written.incrementAndGet();},2);
+    var claim=second.claim();
+    publish(second,claim,second.prepare(claim));
+    assertThat(written.get()).isEqualTo(3);
+    assertThat(state(lot.id())).isEqualTo("PROMOTED");
+    assertThat(count("lot_visible_object")).isEqualTo(30);
+  }
+
+  @Test void theTransactionOfThePublicationNeverGoesThroughTheElements() throws Exception {
+    ready(csv(600),1,null);
+    // Something else was withdrawn from this partition: the elements must still not be compared under the lock.
+    db.sql("""
+        insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,handoff_id)
+        select c.partition_id,'other','other',1,(select min(handoff_id) from ouf_udp.lot_delivery) from ouf_udp.lot_candidate c
+        """).update();
+    var worker=worker(sql->{},2);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    db.sql("analyze").update();
+    tx.executeWithoutResult(status->{
+      long touched=touched(),opened=opened();
+      worker.publish(claim,prepared);
+      assertThat(touched()-touched).as("rows of the lot").isLessThan(100);
+      assertThat(opened()-opened).as("pieces of large columns").isBetween(1L,599L);
+    });
+    assertThat(count("lot_visible_object")).isEqualTo(600);
+  }
+
+  @Test void aReadingOpensTheLargeColumnsAFixedNumberOfTimes() throws Exception {
+    promoted(ready(csv(600),1,null).id());
+    db.sql("analyze").update();
+    tx.executeWithoutResult(status->{
+      long opened=opened();
+      assertThat(db.sql("select count(length(body::text)) from ouf_udp.codelist_visible_object").query(Integer.class).single()).isEqualTo(600);
+      db.sql("select count(*) from ouf_udp.codelist_visible_edge").query().singleRow();
+      db.sql("select count(*) from ouf_udp.lot_known_key").query().singleRow();
+      assertThat(opened()-opened).as("less than one for each object").isBetween(0L,599L);
+    });
+  }
+
+  // Of this connection only, including what it has not reported yet: compare two readings in one transaction.
+  private long touched(){
+    return db.sql("""
+        select sum(coalesce(seq_tup_read,0)+coalesce(idx_tup_fetch,0)) from pg_stat_xact_all_tables
+        where schemaname='ouf_udp' and relname in ('lot_delivery','lot_row','lot_object','lot_edge')
+        """).query(Long.class).single();
+  }
+  private long opened(){
+    return db.sql("""
+        select sum(coalesce(t.idx_tup_fetch,0)+coalesce(t.seq_tup_read,0)) from pg_stat_xact_all_tables t join pg_class c on c.reltoastrelid=t.relid
+        join pg_namespace n on n.oid=c.relnamespace where n.nspname='ouf_udp' and c.relname not in ('lot_delivery','lot_row','lot_object')
+        """).query(Long.class).single();
+  }
+
   // --- Two at a time ---
 
   @ParameterizedTest @ValueSource(strings={"select d.item::text","insert into ouf_udp.lot_generation","set state='COMPLETE'",""})
@@ -323,11 +385,17 @@ class LotBulkPromotionTest extends LotPostgresContext {
           """).update();
     }
     try{publish(worker,claim,prepared);}
-    catch(RuntimeException refused){assertThat(denial).isIn("SOURCE_BLOCK","WITHDRAWAL");}
+    catch(RuntimeException refused){assertThat(denial).isIn("SOURCE_BLOCK","WITHDRAWAL","TOMBSTONE");}
     finally{db.sql("delete from ouf_udp.api_source_block").update();}
     assertThat(state(lot.id())).isNotEqualTo("PROMOTED");
     assertThat(current()).isNull();
     assertThat(count("lot_visible_object")).isZero();
+    if(denial.equals("TOMBSTONE")){
+      // The comparison with the elements belongs to the preparation, repeated without writing anything again.
+      due();
+      worker(sql->{},2).tick();
+      assertThat(state(lot.id())).isEqualTo("HELD RETIRED_OR_REVOKED");
+    }
   }
 
   @Test void aRowRedactedAfterItsReceiptStopsTheLot() throws Exception {

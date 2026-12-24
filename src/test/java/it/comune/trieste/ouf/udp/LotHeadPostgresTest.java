@@ -1011,6 +1011,83 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(single.get("links").toString()).contains(kind.equals("linked")?"\"count\":2":"\"count\":0");
   }
 
+  // A proof of the owner lasts 30 seconds, by its contract. The clock below moves by itself, nobody waits.
+  private final java.util.concurrent.atomic.AtomicLong ahead=new java.util.concurrent.atomic.AtomicLong();
+
+  private BulkLot closed(boolean active) throws Exception {
+    when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
+    configureOwner();
+    var clock=new java.time.Clock(){
+      @Override public java.time.ZoneId getZone(){return java.time.ZoneOffset.UTC;}
+      @Override public java.time.Clock withZone(java.time.ZoneId zone){return this;}
+      @Override public java.time.Instant instant(){return java.time.Instant.ofEpochMilli(System.currentTimeMillis()+ahead.get());}
+    };
+    var client=new CsvOwnerClient(fixture.owner,clock);
+    fixture.gate.ownerClient=client;
+    var csv=installOwner(new CsvLotFixture(fixture,head.partitionKey,true),client);
+    fixture.worker.partSize=1;
+    fixture.worker.workers=1;
+    var lot=BulkLot.csv(csv);
+    var first=csv.outcome.get("lot");
+    var publication=db.sql("select event_id::text from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
+        .param("r",csv.ref).query(String.class).single();
+    when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(call->JSON.writeValueAsBytes(
+        call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1").put("mode","CSV")
+          .put("state",active || ahead.get()==0?"ACTIVE":"REVOKED").put("validUntil",clock.millis()+30000).put("publicationId",publication)
+          .put("lotId",str(first,"lotId")).put("grantHash",hash("grant")).put("bundleRef",csv.ref)));
+    if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
+    var bulk=new LotGroupApi(fixture.authorization,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
+        lakes,BulkLot.originals(fixture),fixture.validator),8);
+    fixture.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+    var groups=lot.groups(1);
+    assertThat(lot.announce(bulk,lot.manifest(true,groups)).status()).isEqualTo(200);
+    for(var group:groups)assertThat(lot.send(bulk,group).status()).isEqualTo(200);
+    new LotClosure(db,tx).run();
+    return lot;
+  }
+  private void beforeEach(String statement,Runnable action){
+    org.springframework.test.util.ReflectionTestUtils.setField(fixture.worker,"db",
+        BulkLot.tapped(db,sql->{if(sql.contains(statement))action.run();}));
+  }
+  private String candidate(){
+    return db.sql("select state||coalesce(' '||reason,'')||' '||total_attempts from ouf_udp.lot_candidate").query(String.class).single();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(ints={9_500,40_000})
+  void aPreparationLongerThanItsProofIsPublishedAtTheFirstAttempt(int each) throws Exception {
+    closed(true);
+    // Three parts: at the end the first proof has just a moment left, or has been over for a long time.
+    beforeEach("insert into ouf_udp.lot_object",()->ahead.addAndGet(each));
+    var moved=new java.util.concurrent.atomic.AtomicBoolean();
+    var slow=(JdbcClient)org.springframework.test.util.ReflectionTestUtils.getField(fixture.worker,"db");
+    org.springframework.test.util.ReflectionTestUtils.setField(fixture.worker,"db",BulkLot.tapped(slow,sql->{
+      if(sql.contains("set state='PUBLISHED'") && moved.compareAndSet(false,true))ahead.addAndGet(10_000);
+    }));
+    fixture.worker.tick();
+    assertThat(moved.get()).isTrue();
+    assertThat(ahead.get()).isEqualTo(3*each+10_000);
+    assertThat(candidate()).isEqualTo("PROMOTED 1");
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings={"OWNER","WITHDRAWAL"})
+  void aRevocationDuringThePreparationIsNeverPublished(String who) throws Exception {
+    closed(false);
+    var once=new java.util.concurrent.atomic.AtomicBoolean();
+    beforeEach("insert into ouf_udp.lot_object",()->{
+      if(!once.compareAndSet(false,true))return;
+      if(who.equals("OWNER"))ahead.set(1);
+      else db.sql("update ouf_udp.lot_profile set revoked=true").update();
+    });
+    for(int i=0;i<3;i++){
+      fixture.worker.tick();
+      assertThat(db.sql("select count(*) from ouf_udp.lot_current").query(Integer.class).single()).isZero();
+      db.sql("update ouf_udp.lot_candidate set due=clock_timestamp()-interval '1 second' where state='READY'").update();
+    }
+    assertThat(once.get()).isTrue();
+    assertThat(candidate()).doesNotStartWith("PROMOTED");
+    if(!who.equals("OWNER"))assertThat(candidate()).startsWith("HELD REVOKED");
+  }
+
   @Test void fromTheOriginalToOneElementWithAStopInBetween() throws Exception {
     when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
     var csv=ownerCsv(true);

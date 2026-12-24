@@ -77,6 +77,12 @@ create table ouf_udp.lot_suspended_edge (
   requires jsonb not null,
   primary key (visible_hash,id)
 );
+-- The parts already written, named after their first and last element. An attempt that goes on does not write them again.
+create table ouf_udp.lot_build_part (
+  visible_hash text not null references ouf_udp.lot_generation,
+  part uuid not null,
+  primary key (visible_hash,part)
+);
 -- Links to another partition. lot_reference withdraws a generation together with its dependency: it is written only by
 -- the publication, from here.
 create table ouf_udp.lot_external_edge (
@@ -198,11 +204,13 @@ where b.state is null or b.state='PUBLISHED';
 
 create view ouf_udp.lot_waiting_edge as
 select g.visible_hash,x.edge,x.requires,
-  coalesce(g.document->'dependencies'->>(x.edge->>0),a.dependency_hash) source_hash,
-  coalesce(g.document->'dependencies'->>(x.edge->>2),z.dependency_hash) target_hash
+  coalesce(once.dependencies->>(x.edge->>0),a.dependency_hash) source_hash,
+  coalesce(once.dependencies->>(x.edge->>2),z.dependency_hash) target_hash
 from ouf_udp.lot_generation g
+-- The document of a single lot is opened once, not again for each of its links.
+cross join lateral (select g.document->'dependencies' dependencies,g.document->'suspendedEdges' edges offset 0) once
 cross join lateral (
-  select s.edge,s.requires from jsonb_to_recordset(g.document->'suspendedEdges') as s(edge jsonb,requires jsonb)
+  select s.edge,s.requires from jsonb_to_recordset(once.edges) as s(edge jsonb,requires jsonb)
   union all
   select s.edge,s.requires from ouf_udp.lot_suspended_edge s where s.visible_hash=g.visible_hash
 ) x

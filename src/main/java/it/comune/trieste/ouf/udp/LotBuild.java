@@ -16,7 +16,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  *
  * <pre>
  * (absent) -- begin --> BUILDING -- complete --> COMPLETE -- LotPromotion, pointer moved --> PUBLISHED
- *              BUILDING -- begin, same inputs --> BUILDING: equal rows, those already written stay
+ *              BUILDING -- begin, same inputs --> BUILDING: the parts already written stay, only the others are written
  *              BUILDING, COMPLETE -- begin, other inputs --> BUILDING, empty
  *              COMPLETE -- begin, same inputs --> COMPLETE: nothing to write again
  * </pre>
@@ -34,9 +34,13 @@ final class LotBuild {
   static final class Lost extends RuntimeException {
     Lost(){super("UDP_LOT_ATTEMPT_LOST");}
   }
-  record Built(String visible,String inputs,long fence){}
+  /** @param withdrawals what the source had withdrawn when retired was computed: a cheap comparison for the publication */
+  record Built(String visible,String inputs,long fence,String withdrawals,boolean retired){}
   record Known(Map<String,UUID> base,Map<String,List<LotGraph.External>> external){}
-  private record Part(String[] handoffs){}
+  private record Part(String[] handoffs){
+    // The order of the elements is fixed: the ends and the number tell which they are.
+    UUID id(){return uuid(handoffs[0],handoffs[handoffs.length-1],Integer.toString(handoffs.length));}
+  }
   private record Edge(UUID from,String iri,UUID to){}
   private record Element(LotGraph.Contribution contribution,String root){}
 
@@ -51,6 +55,7 @@ final class LotBuild {
   private final JsonNode attested;
   private final Runnable alive;
   private final String visible;
+  private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(LotBuild.class);
 
   /**
    * @param size      elements of a part. The rows are never divided
@@ -80,7 +85,22 @@ final class LotBuild {
     return UUID.nameUUIDFromBytes(String.join("\n",parts).getBytes(StandardCharsets.UTF_8));
   }
 
+  /** Every attempt leaves its beginning, its end and the reason why it stopped. Never a value of the source. */
   Built run(){
+    long start=System.nanoTime();
+    LOG.info("UDP_LOT_BUILD_STARTED lot={} attempt={}",key.id(),fence);
+    try{
+      var built=build();
+      LOG.info("UDP_LOT_BUILD_COMPLETE lot={} attempt={} ms={}",key.id(),fence,(System.nanoTime()-start)/1_000_000);
+      return built;
+    }catch(RuntimeException stopped){
+      LOG.info("UDP_LOT_BUILD_STOPPED lot={} attempt={} ms={} reason={}",key.id(),fence,(System.nanoTime()-start)/1_000_000,
+          stopped instanceof Lost?stopped.getMessage():LotRetry.of(stopped).reason());
+      throw stopped;
+    }
+  }
+
+  private Built build(){
     var bundle=elements.bundle;
     var event=elements.event;
     boolean controlled=CodelistValueVerifier.present(bundle);
@@ -106,7 +126,10 @@ final class LotBuild {
     known.external().forEach((digest,found)->links.put(digest,
         found.stream().map(x->List.of(x.urban().toString(),x.visible())).sorted(Comparator.comparing(Object::toString)).toList()));
     String inputs=hash(List.of(VERSION,key.ref(),hash(elements.publication),shared,new TreeMap<>(known.base()),links));
-    if(begin(inputs,shared))return new Built(visible,inputs,fence);
+    if(begin(inputs,shared))return built(inputs);
+    var written=new HashSet<>(db.sql("select part from ouf_udp.lot_build_part where visible_hash=:h").param("h",visible)
+        .query(UUID.class).list());
+    LOG.info("UDP_LOT_BUILD_PARTS lot={} attempt={} parts={} already={}",key.id(),fence,parts.size(),written.size());
 
     var whole=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
     var crossing=new ConcurrentLinkedQueue<Edge>();
@@ -123,15 +146,19 @@ final class LotBuild {
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
       graph.part(items,elements.readers);
       graph.objects().values().forEach(elements::properties);
-      tx.executeWithoutResult(status->{
+      var observed=items.stream().filter(c->c.payload().has("apiObservation")).toList();
+      observed.forEach(c->epochs.add(String.valueOf(ApiObservation.parse(LotIntake.map(c.payload())).epoch())));
+      var found=links(graph);
+      crossing.addAll(found.outside());
+      // A part already written still counts in what the whole must prove.
+      if(!written.contains(part.id()))tx.executeWithoutResult(status->{
         guard();
-        crossing.addAll(write(graph));
+        write(graph,found.inside());
         if(controlled)pending.write(bundle,key.partition(),visible,items,c->elements.csv
             ?CodelistPendingRepository.numbered(CodelistPendingRepository.content(bundle,c.record()),index.number(c.position().ordinal()))
             :roots.get(c.handoff()));
-        var observed=items.stream().filter(c->c.payload().has("apiObservation")).toList();
-        observed.forEach(c->epochs.add(String.valueOf(ApiObservation.parse(LotIntake.map(c.payload())).epoch())));
         LotResults.stage(db,key,visible,observed);
+        db.sql("insert into ouf_udp.lot_build_part(visible_hash,part) values(:h,:part)").param("h",visible).param("part",part.id()).update();
       });
       whole.absorb(graph);
     });
@@ -146,7 +173,23 @@ final class LotBuild {
     });
     var proofs=whole.conclude(event.get("handoffCount").longValue(),elements.readers,List.of(event.get("outcomeHash"),inputs));
     complete(index,whole.counts(),proofs,epochs);
-    return new Built(visible,inputs,fence);
+    return built(inputs);
+  }
+
+  // The elements of the lot no longer change. The withdrawals can: read them first, so that one arriving now is noticed.
+  private Built built(String inputs){
+    String withdrawals=withdrawals(db,key);
+    return new Built(visible,inputs,fence,withdrawals,db.sql("""
+        select exists(select from ouf_udp.lot_tombstone t join ouf_udp.lot_delivery d on d.candidate_id=:id
+          and d.item->>'typeCode'=t.type_code and d.item->>'sourceObjectId'=t.object_id
+          where t.partition_id=:p and d.payload->>'operation'='UPSERT')
+        """).param("id",key.id()).param("p",key.partition()).query(Boolean.class).single());
+  }
+  static String withdrawals(JdbcClient db,LotIntake.Scope key){
+    return db.sql("""
+        select count(*)||' '||coalesce(md5(string_agg(jsonb_build_array(type_code,object_id,seq,handoff_id)::text,'' order by type_code,object_id)),'')
+        from ouf_udp.lot_tombstone where partition_id=:p
+        """).param("p",key.partition()).query(String.class).single();
   }
 
   // --- Reading ---
@@ -247,11 +290,13 @@ final class LotBuild {
         db.sql("update ouf_udp.lot_build set fence=:f where visible_hash=:h").param("f",fence).param("h",visible).update();
         return true;
       }
+      // The parts already written decided their results with those seen by the first attempt.
       db.sql("""
-          update ouf_udp.lot_build set state='BUILDING',fence=:f,inputs=:inputs,shared=cast(:shared as jsonb),results_seen=:seen
+          update ouf_udp.lot_build set state='BUILDING',fence=:f,inputs=:inputs,shared=cast(:shared as jsonb),
+            results_seen=case when inputs=:inputs then results_seen else :seen end
           where visible_hash=:h
           """).param("f",fence).param("inputs",inputs).param("shared",shared.toString()).param("seen",seen).param("h",visible).update();
-      if(!same)for(String table:List.of("lot_edge","lot_external_edge","lot_suspended_edge","lot_dependency","lot_stable_key",
+      if(!same)for(String table:List.of("lot_build_part","lot_edge","lot_external_edge","lot_suspended_edge","lot_dependency","lot_stable_key",
           "lot_local_concept","codelist_property_state","lot_object"))
         db.sql("delete from ouf_udp."+table+" where visible_hash=:h").param("h",visible).update();
       return false;
@@ -263,8 +308,23 @@ final class LotBuild {
         .param("h",visible).param("f",fence).query(Integer.class).optional().isEmpty())throw new Lost();
   }
 
-  /** @return the links that must wait for the objects of the other parts */
-  private List<Edge> write(LotGraph graph){
+  /** @param outside must wait for the objects of the other parts */
+  private record Links(List<Edge> inside,List<Edge> outside){}
+
+  private static Links links(LotGraph graph){
+    var objects=graph.objects();
+    var dependencies=graph.dependencies();
+    var links=new Links(new ArrayList<>(),new ArrayList<>());
+    for(var e:graph.edges()){
+      var edge=new Edge(UUID.fromString(e.get(0)),e.get(1),UUID.fromString(e.get(2)));
+      boolean ready=objects.containsKey(e.get(0)) && objects.containsKey(e.get(2))
+          || dependencies.containsKey(e.get(0)) || dependencies.containsKey(e.get(2));
+      (ready?links.inside():links.outside()).add(edge);
+    }
+    return links;
+  }
+
+  private void write(LotGraph graph,List<Edge> inside){
     var objects=graph.objects();
     var ids=objects.keySet().toArray(String[]::new);
     db.sql("""
@@ -291,16 +351,7 @@ final class LotBuild {
         """).param("h",visible).param("id",dependencies.keySet().toArray(String[]::new))
         .param("visible",dependencies.values().toArray(String[]::new)).update();
     suspended(graph.suspendedEdges());
-    var inside=new ArrayList<Edge>();
-    var outside=new ArrayList<Edge>();
-    for(var e:graph.edges()){
-      var edge=new Edge(UUID.fromString(e.get(0)),e.get(1),UUID.fromString(e.get(2)));
-      boolean ready=objects.containsKey(e.get(0)) && objects.containsKey(e.get(2))
-          || dependencies.containsKey(e.get(0)) || dependencies.containsKey(e.get(2));
-      (ready?inside:outside).add(edge);
-    }
     edges(inside,dependencies);
-    return outside;
   }
 
   private void suspended(List<Object> edges){
@@ -372,6 +423,12 @@ final class LotBuild {
           """).param("h",visible).query().singleRow();
       check((Long)written.get("objects")==index.objects() && (Long)written.get("edges")==index.edges()
           && (Long)written.get("keys")==index.stableKeys.size());
+      // The objects of a generation never change: the publication only looks whether the generation is still current.
+      if(!db.sql("""
+          select not exists(select from ouf_udp.lot_dependency d where d.visible_hash=:h and not exists(
+            select from ouf_udp.lot_object o where o.visible_hash=d.dependency_hash and o.urban_object_id=d.urban_object_id))
+          """).param("h",visible).query(Boolean.class).single())
+        throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT,"UDP_LOT_DEPENDENCY_CHANGED");
       db.sql("""
           update ouf_udp.lot_build set state='COMPLETE',objects=:objects,edges=:edges,aggregates=cast(:counts as jsonb),
             proofs=cast(:proofs as jsonb),epochs=cast(:epochs as jsonb) where visible_hash=:h

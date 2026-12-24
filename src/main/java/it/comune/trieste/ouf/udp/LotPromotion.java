@@ -61,7 +61,9 @@ final class LotPromotion {
     if(claim==null)return;
     try{
       var prepared=prepare(claim);
-      tx.executeWithoutResult(status->publish(claim,prepared));
+      long start=System.nanoTime();
+      try{tx.executeWithoutResult(status->publish(claim,prepared));}
+      finally{if(claim.bulk())published(claim,(System.nanoTime()-start)/1_000_000);}
     }catch(LotBuild.Lost another){
       // The lot is no longer of this attempt: who took it has already written why.
       return;
@@ -76,6 +78,17 @@ final class LotPromotion {
       var verdict=LotRetry.of(failure);
       if(verdict.temporary())pause(claim,failure,verdict.reason());
       else stop(claim,verdict.reason());
+    }
+  }
+
+  /** What a grouped lot has become, also when nothing was published. Never a value of the source. */
+  private void published(Claim claim,long ms){
+    try{
+      var now=db.sql("select state,reason from ouf_udp.lot_candidate where id=:id").param("id",claim.scope().id()).query().singleRow();
+      LOG.info("UDP_LOT_BUILD_PUBLICATION lot={} attempt={} ms={} state={} reason={}",claim.scope().id(),claim.fence(),ms,
+          now.get("state"),now.get("reason"));
+    }catch(RuntimeException unavailable){
+      LOG.info("UDP_LOT_BUILD_PUBLICATION lot={} attempt={} ms={} state=UNKNOWN",claim.scope().id(),claim.fence(),ms);
     }
   }
 
@@ -175,6 +188,13 @@ final class LotPromotion {
         where x.candidate_id=%s and a.action='TERMINAL_DISCARD' and a.outcome='APPROVED'))
       """;
 
+  // From the decisions of the persons, few, to the elements of the lot: offset 0 keeps this direction.
+  private static final String DISCARDED_GROUPED="""
+      exists(select from ouf_udp.lot_human_approval u join ouf_udp.governance_audit a on a.audit_id=u.decision_ref
+        where a.action='TERMINAL_DISCARD' and a.outcome='APPROVED'
+          and exists(select from ouf_udp.lot_delivery x where x.handoff_id=u.handoff_id and x.candidate_id=:id offset 0))
+      """;
+
   private static final String HELD=" "+"""
       from ouf_udp.lot_candidate c join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref and p.enabled and not p.revoked
       where c.state='HELD' and c.reason in (:reasons) and c.refused_hash is null
@@ -225,16 +245,17 @@ final class LotPromotion {
         ?LotRecheck.resolve(db,publications,b,"PROMOTE:"+str(event,"outcomeHash"),hash(profiles.bundle())):null;
     var elements=new LotElements(b,event,profiles,columns,groups,contract,types);
     if(claim.bulk()){
-      var current=new CsvOwnerClient.Proof[]{permission};
+      var granted=permission;
       var originals=new java.util.concurrent.ConcurrentHashMap<String,LakeCatalogRepository.LakeObject>();
       var built=new LotBuild(db,tx,pending,elements,claim.scope(),claim.fence(),workers,partSize,
           // A whole acquisition is always RESTRICTED and says nothing about the label of a single value.
           p->originals.computeIfAbsent(str(p,"rawObjectRef"),ref->intake.sourceRaw(map(p),map(p.get("sourceIdentity")),true)),
+          // Nothing written here is visible, so it needs no permission: only a denial already known stops it.
           attested,()->{
             keep(claim);
-            if(current[0]!=null)current[0]=current(event,current[0]);
+            if(granted!=null && runs.client.state(granted)==CsvOwnerClient.State.DENIED)throw LotHead.denied();
           }).run();
-      return prepared(claim,profiles,current[0],renewal,null,null,built);
+      return prepared(claim,profiles,permission,renewal,null,null,built);
     }
     var items=new ArrayList<LotGraph.Contribution>();
     var manifest=new ArrayList<JsonNode>();
@@ -293,6 +314,8 @@ final class LotPromotion {
     var refreshed=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     if(CsvColumnAccess.enabled(b))LotCompatibility.nativePins(b,refreshed);
     check(refreshed.bundle().equals(profiles.bundle()));
+    // The proof lasts seconds, whatever the preparation took: ask for it last, never one from the cache.
+    if(claim.bulk() && permission!=null)runs.client.forget(permission);
     var proof=claim.owner()?runs.promotion(claim.event().get("lot"),permission):null;
     return new Prepared(document,items,document==null?null:HistoricalContractCatalog.hash(document.toString()),proof,renewal,built);
   }
@@ -306,8 +329,9 @@ final class LotPromotion {
   /** The reservation of a long preparation. It ends by itself five minutes after the process that wrote it. */
   private void keep(Claim claim){
     if(db.sql("""
-        update ouf_udp.lot_candidate set due=clock_timestamp()+interval '5 minutes'
+        update ouf_udp.lot_candidate c set due=clock_timestamp()+interval '5 minutes'
         where id=:id and state='READY' and fence=:f and due>clock_timestamp()
+          and exists(select from ouf_udp.lot_profile p where p.bundle_ref=c.bundle_ref and p.enabled and not p.revoked)
         """).param("id",claim.scope().id()).param("f",claim.fence()).update()!=1)throw new LotBuild.Lost();
   }
 
@@ -398,11 +422,11 @@ final class LotPromotion {
       hold(db,key.id(),"STALE_BASE");
       return;
     }
+    // LotBuild has already compared the elements with the withdrawals it saw. Here only whether they are still those.
+    if(claim.bulk() && !prepared.built().withdrawals().equals(LotBuild.withdrawals(db,key)))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_WITHDRAWALS_CHANGED");
     String retired=claim.bulk()?"""
         select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq>:seq)
-        or exists(select from ouf_udp.lot_tombstone t join ouf_udp.lot_delivery d on d.candidate_id=:id
-            and d.item->>'typeCode'=t.type_code and d.item->>'sourceObjectId'=t.object_id
-            where t.partition_id=:p and d.payload->>'operation'='UPSERT')
         or\s""":"""
         select exists(select from ouf_udp.lot_tombstone t where t.partition_id=:p and
           (t.seq>:seq or exists(select from ouf_udp.lot_delivery d where d.candidate_id=:id
@@ -411,8 +435,9 @@ final class LotPromotion {
         or exists(select from ouf_udp.lot_delivery d join ouf_udp.lake_object l on l.lake_object_id=d.raw_id
             where d.candidate_id=:id and l.state not in ('VERIFIED','COMPACTED'))
         or\s""";
-    boolean forbidden=db.sql(retired+DISCARDED.formatted(":id")).param("p",key.partition()).param("seq",seq).param("id",key.id())
-        .query(Boolean.class).single();
+    boolean forbidden=claim.bulk() && prepared.built().retired()
+        || db.sql(retired+(claim.bulk()?DISCARDED_GROUPED:DISCARDED.formatted(":id"))).param("p",key.partition()).param("seq",seq)
+            .param("id",key.id()).query(Boolean.class).single();
     if(forbidden){hold(db,key.id(),"RETIRED_OR_REVOKED");return;}
     check(!db.sql("select exists(select from ouf_udp.api_source_block where tenant_id=:t and source_id=:s)")
         .param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
@@ -445,9 +470,9 @@ final class LotPromotion {
     }
     if(claim.bulk()){
       if(db.sql("""
-          select exists(select from ouf_udp.lot_dependency d where d.visible_hash=:h
-            and not exists(select from ouf_udp.lot_current c join ouf_udp.lot_object o using(visible_hash)
-              where c.visible_hash=d.dependency_hash and c.tenant_id=:t and c.source_id=:s and o.urban_object_id=d.urban_object_id))
+          select exists(select from (select distinct dependency_hash from ouf_udp.lot_dependency where visible_hash=:h) d
+            where not exists(select from ouf_udp.lot_current c
+              where c.visible_hash=d.dependency_hash and c.tenant_id=:t and c.source_id=:s))
           """).param("h",prepared.built().visible()).param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single())
         throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_DEPENDENCY_CHANGED");
     }else if(periodic || csv){
