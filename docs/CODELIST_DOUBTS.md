@@ -50,6 +50,12 @@ Non è conservato: si ricava dalle righe attuali, quindi non può restare indiet
 
 Una decisione risponde alle righe che in quel momento pongono la domanda. Righe arrivate dopo la riaprono.
 
+## Voci proposte
+
+Al massimo cinque, nell'ordine della prova, dalla più plausibile. `detail` riporta codici e voci superiori e, se oggi la voce
+è cessata, inizia con la data da cui non è più in vigore. `complete` è falso con cinque voci e per le regole di un motore
+precedente: i loro dubbi restano leggibili, ma sono nati con meno voci. Quelle nuove arrivano con il caricamento successivo.
+
 ## La stessa riga in un nuovo caricamento
 
 La scelta resta se la riga è la stessa e non cambiano valore, contesto e voci proposte. La riga si riconosce dal record del

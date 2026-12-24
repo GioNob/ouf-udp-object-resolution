@@ -132,6 +132,27 @@ class CodelistV3Test {
     assertThrows(IllegalArgumentException.class,()->LotParts.build(rows,readers,b,event));
   }
 
+  @Test void offeredEntriesSayWhenTheyAreNoLongerInForce()throws Exception{
+    var offered=JSON.createArrayNode();
+    for(String id:List.of("a","b","c","l"))offered.add("urn:fixture:"+id);
+    var index=VocabularyMemory.index(vector("04-label"));
+    java.util.function.Function<String,List<String>> details=day->CodelistDoubts.options(index,offered,java.time.LocalDate.parse(day))
+        .valueStream().map(o->o.get("detail").textValue()).toList();
+    assertEquals(List.of("007","002","non più in vigore dal 01/03/2020 · 007","non più in vigore dal 01/03/2020 · 012"),
+        details.apply("2026-01-01"));
+    assertEquals(List.of("007","002","007","012"),details.apply("2020-02-29"));
+    // The note stays when only the identifier tells two entries apart.
+    var twins=JSON.createArrayNode().add("urn:fixture:c").add("urn:fixture:c");
+    for(var twin:CodelistDoubts.options(index,twins,java.time.LocalDate.parse("2026-01-01")))
+      assertEquals("non più in vigore dal 01/03/2020 · urn:fixture:c",str(twin,"detail"));
+  }
+
+  @Test void onlyTheCurrentEngineOffersACompleteList()throws Exception{
+    assertTrue(CodelistV3.current(vector("04-label").at("/published/rule")));
+    assertFalse(CodelistV3.current(vector("13-earlier-engine").at("/published/rule")));
+    assertTrue(CodelistV3.current(CodelistV2Test.vector("08-intersection").at("/published/rule")));
+  }
+
   @Test void sharedDocuments()throws Exception{
     try(var files=Files.list(ROOT.resolve("vectors"))){
       for(var file:files.toList()){
