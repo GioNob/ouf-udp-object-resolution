@@ -51,13 +51,11 @@ final class LotBulk {
     String handoff(){return item.get("handoffId").textValue();}
   }
 
-  private final FrozenContractValidator validator;
-  private final JsonNode manifest,group;
+  private final SchemaRules manifest,group;
 
   LotBulk(FrozenContractValidator validator){
-    this.validator=validator;
-    manifest=schema("ouf.lot-manifest.v1.schema.json");
-    group=schema("ouf.lot-handoff-group.v1.schema.json");
+    manifest=validator.document(schema("ouf.lot-manifest.v1.schema.json"));
+    group=validator.document(schema("ouf.lot-handoff-group.v1.schema.json"));
   }
 
   private static JsonNode schema(String name){
@@ -104,10 +102,10 @@ final class LotBulk {
         && headers.run().equals(lot.path("ingestionRunId").textValue()),SCOPE);
   }
 
-  private JsonNode decoded(byte[] body,JsonNode schema){
+  private JsonNode decoded(byte[] body,SchemaRules schema){
     try{
       var node=decode(body);
-      validator.validateDocument(schema,node);
+      schema.validate(node);
       return node;
     }catch(IllegalArgumentException | FrozenContractValidator.ContractViolation malformed){throw new Refused(422,INVALID);}
   }
@@ -172,18 +170,24 @@ final class LotBulk {
 
   private static final ObjectReader RECORD=JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
 
-  private static String member(String name,JsonNode value){
-    var out=new StringBuilder();
+  private static void member(String name,JsonNode value,StringBuilder out){
     ApiObservation.appendString(name,out);
     ApiObservation.appendCanonical(value,out.append(':'));
-    return out.toString();
   }
 
   /** Canonical text of common and own together. The members of common are written once for the whole group. */
   private static String canonical(Map<String,String> common,ObjectNode own){
-    var members=new TreeMap<>(common);
-    own.properties().forEach(e->members.put(e.getKey(),member(e.getKey(),e.getValue())));
-    return "{"+String.join(",",members.values())+"}";
+    var names=new ArrayList<>(common.keySet());
+    own.fieldNames().forEachRemaining(names::add);
+    Collections.sort(names);
+    var out=new StringBuilder(4096);
+    for(String name:names){
+      out.append(out.isEmpty()?'{':',');
+      String written=common.get(name);
+      if(written!=null)out.append(written);
+      else member(name,own.get(name),out);
+    }
+    return out.append('}').toString();
   }
 
   /**
@@ -219,8 +223,12 @@ final class LotBulk {
       var item=e.get("item");
       String text=canonical(shared.computeIfAbsent(row.part(),part->{
         var members=new HashMap<String,String>();
-        common.properties().forEach(m->members.put(m.getKey(),member(m.getKey(),m.getValue())));
-        members.put("rawObjectRef",member("rawObjectRef",payload.get("rawObjectRef")));
+        var fixed=common.deepCopy().put("rawObjectRef",originals.get(part).ref());
+        for(var m:fixed.properties()){
+          var out=new StringBuilder();
+          member(m.getKey(),m.getValue(),out);
+          members.put(m.getKey(),out.toString());
+        }
         return members;
       }),own);
       need(HistoricalContractCatalog.hash(text).equals(str(item,"payloadHash")),HASH);

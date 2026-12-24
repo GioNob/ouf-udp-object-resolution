@@ -17,7 +17,8 @@ final class LotContract {
       .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
   private final FrozenContractValidator validator;
-  private final JsonNode bundle, outcome, handoff, localBundle, localModel;
+  private final JsonNode bundle, localBundle, localModel;
+  private final SchemaRules outcome, handoff, item, codedHandoff;
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistIndexCache codes;
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
@@ -51,8 +52,13 @@ final class LotContract {
     localBundle=enabled?schema("mapping-bundle.v1.csv-key-128.schema.json"):null;
     localModel=enabled?schema("row-model.v2.csv-key-128.schema.json"):null;
     var doc=schema("lot-outcome.v1.schema.json");
-    outcome=expand(doc,doc);
-    handoff=expand(doc,doc.at("/$defs/lotHandoff"));
+    outcome=validator.local(expand(doc,doc));
+    var delivery=expand(doc,doc.at("/$defs/lotHandoff"));
+    handoff=validator.local(delivery);
+    item=validator.local(delivery.at("/properties/item"));
+    var coded=JSON.createObjectNode().put("$ref","#/$defs/lotHandoff");
+    coded.set("$defs",CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1").get("$defs"));
+    codedHandoff=validator.document(coded);
     var mapping=schema("mapping-bundle.v1.schema.json");
     bundle=expand(mapping,mapping);
   }
@@ -146,15 +152,12 @@ final class LotContract {
         CodelistV2Profiles.validate("handoff","lot-outcome.v1.codelist-v1",body,third);
         return;
       }
-      var doc=CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1");
-      var profile=JSON.createObjectNode().put("$ref","#/$defs/lotHandoff");
-      profile.set("$defs",doc.get("$defs"));
-      validator.validateDocument(profile,body);
-    }else validator.validateLocal(handoff,body);
+      codedHandoff.validate(body);
+    }else handoff.validate(body);
   }
 
   void storedItem(JsonNode item){
-    validator.validateLocal(handoff.at("/properties/item"),item);
+    this.item.validate(item);
   }
 
   private JsonNode outcomeShape(JsonNode body){
@@ -202,7 +205,7 @@ final class LotContract {
     if(!delivery){
       if(body.has("pendingSummary"))
         validator.validateDocument(CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1"),outcomeShape(body));
-      else validator.validateLocal(outcome,body);
+      else outcome.validate(body);
       check(unsigned(body,"outcomeHash").equals(str(body,"outcomeHash")));
       return;
     }
