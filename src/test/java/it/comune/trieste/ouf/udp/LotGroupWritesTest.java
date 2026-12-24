@@ -78,6 +78,28 @@ class LotGroupWritesTest extends LotPostgresContext {
     assertThat(List.of(count("lot_row"),count("lot_delivery"))).containsExactly(3L,3L);
   }
 
+  /**
+   * Every element is checked against its row by a foreign key, whose plan a connection keeps. A plan made while the table
+   * is small would read it all, for each element, also when it has grown.
+   */
+  @Test void theRowOfAnElementIsNeverLookedForInTheWholeTable() throws Exception {
+    var lot=lot(40);
+    var groups=lot.groups(10);
+    assertThat(lot.announce(api,lot.manifest(true,groups)).status()).isEqualTo(200);
+    tx.executeWithoutResult(status->{
+      assertThat(lot.send(api,groups.get(0)).status()).isEqualTo(200);
+      // From here every plan is made again, for few rows.
+      db.sql("analyze ouf_udp.lot_row").update();
+      long before=read();
+      for(var group:groups.subList(1,groups.size()))assertThat(lot.send(api,group).status()).isEqualTo(200);
+      assertThat(read()-before).isZero();
+    });
+  }
+  // By this transaction.
+  private long read(){
+    return db.sql("select seq_tup_read from pg_stat_xact_all_tables where relid='ouf_udp.lot_row'::regclass").query(Long.class).single();
+  }
+
   @Test void aGroupOfTheSameLotDoesNotWaitForAnotherOneInside() throws Exception {
     var lot=lot(4);
     var groups=lot.groups(2);
