@@ -20,7 +20,7 @@ class CodelistV2Test {
   }
 
   static CodelistV2 reader(JsonNode base){
-    var r=new CodelistV2(base.get("published"),new CodelistV2Index(base.get("manifest"),base.get("pages")));
+    var r=VocabularyMemory.compile(base);
     r.verifyEvidence(base.get("receipt"),base.get("evidence"));
     return r;
   }

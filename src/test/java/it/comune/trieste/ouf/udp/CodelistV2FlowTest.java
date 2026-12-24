@@ -189,8 +189,9 @@ class CodelistV2FlowTest {
     restart.v2.prepare(c,source);
     assertEquals(141,source.pages);
     assertTrue(Files.exists(lost));
-    var small=cache(weight-1);
-    assertThrows(IllegalArgumentException.class,()->small.v2.prepare(c,null));
+    var small=cache(weight/2);
+    assertThrows(CodelistV2.MemoryLimit.class,()->small.v2.prepare(c,source));
+    assertThrows(CodelistWait.class,()->small.v2.prepare(c,null));
     assertEquals(0,small.v2.bytes());
   }
 
@@ -256,7 +257,7 @@ class CodelistV2FlowTest {
   @Test void v2LabelsReadBundleOnceIncludingUncontrolledProperties()throws Exception{
     var v=vector("01-lexical");
     var c=candidate(v);
-    var files=cache(1000000);
+    var files=cache(1<<24);
     files.v2.prepare(c,new Source(v));
     var db=CsvColumnAccessTest.database();
     var query=org.mockito.Mockito.mock(org.springframework.jdbc.core.simple.JdbcClient.MappedQuerySpec.class);
@@ -290,11 +291,12 @@ class CodelistV2FlowTest {
       ((ObjectNode)next.at(path)).put("generation",generation);
     ((ObjectNode)next.get("receipt")).put("evidenceHash",hash(next.get("evidence")));
     resize(next,m.get("conceptCount").intValue());
-    var initial=cache(1000000);
+    var initial=cache(1<<24);
     var a=candidate(old);
     var b=candidate(next);
     initial.v2.prepare(a,new Source(old));
     var files=cache(initial.v2.bytes()+512);
+    files.memory=new CodelistMemory(files::limit,java.time.Duration.ZERO);
     files.v2.prepare(a,null);
     files.v2.prepare(b,new Source(next));
     assertFalse(files.compiled(a.get("mapping")));
@@ -395,7 +397,7 @@ class CodelistV2FlowTest {
     assertEquals(0,source.manifests);
     contract.codes=new CodelistIndexCache(directory.toString(),false);
     contract.codes.v3Enabled=third;
-    contract.codes.configureV2(!third,1000000);
+    contract.codes.configureV2(!third,1<<24);
     var wire=decode(CodelistExchange.CHECK_U.request(c));
     assertTrue(wire.equals(c));
     ObjectNode answer=CodelistExchangeTest.vectors().at("/CHECK_U/response/body").deepCopy();
@@ -405,7 +407,7 @@ class CodelistV2FlowTest {
     LotCompatibility.verifyCandidate(c,contract,source);
     contract.codes=new CodelistIndexCache(directory.toString(),false);
     contract.codes.v3Enabled=third;
-    contract.codes.configureV2(!third,1000000);
+    contract.codes.configureV2(!third,1<<24);
     var install=JSON.createObjectNode().put("eventId",UUID.randomUUID().toString());
     for(var k:List.of("tenant","sourceId","bundleRef"))install.set(k,b.get("scope").get(k));
     install.set("asset",c.get("asset"));
@@ -430,7 +432,7 @@ class CodelistV2FlowTest {
     var v=vector("01-lexical");
     var c=candidate(v);
     var b=(ObjectNode)c.get("mapping");
-    var files=cache(1000000);
+    var files=cache(1<<24);
     files.v2.prepare(c,new Source(v));
     var readers=files.readers(b);
     var rule=v.at("/published/rule");
@@ -466,7 +468,7 @@ class CodelistV2FlowTest {
       assertThrows(IllegalArgumentException.class,()->reader.verify(c.get("input"),proof,proof.get("ruleId")));
     }
     var policy=vector("10-time");
-    var files=cache(1000000);
+    var files=cache(1<<24);
     assertEquals("CODELIST_IDENTITY_NOT_AUTHORIZED",assertThrows(IllegalArgumentException.class,
         ()->files.v2.prepare(candidate(policy),new Source(policy))).getMessage());
   }

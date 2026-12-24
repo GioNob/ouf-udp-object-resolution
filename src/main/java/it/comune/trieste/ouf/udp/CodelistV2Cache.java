@@ -7,36 +7,49 @@ import static it.comune.trieste.ouf.udp.CodelistV2.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
-import java.util.function.Supplier;
+import java.util.function.*;
 
-/** Content-addressed files survive restart. The LRU charges the serialized UTF-8 bytes
- * of each shared index once, including its manifest. Eviction drops all its readers. */
+/** Content-addressed files survive restart. What is compiled from them is lent by CodelistMemory: one index for each
+ * content, one search for each different question, one small reader for each practice and rule. */
 final class CodelistV2Cache {
-  private record Entry(CodelistV2Index index,long bytes,Map<String,CodelistValueVerifier> readers){}
-  private final LinkedHashMap<String,Entry> indexes=new LinkedHashMap<>(16,.75f,true);
+  private record IndexKey(String digest){}
+  private record SearchKey(String digest,String request){}
+  private record ReaderKey(String digest,String key){}
   private final CodelistIndexCache files;
-  private final long limit;
-  private long bytes;
-  CodelistV2Cache(CodelistIndexCache files,long limit){
-    this.files=files;
-    this.limit=limit;
+  CodelistV2Cache(CodelistIndexCache files){this.files=files;}
+  long bytes(){return files.memory.bytes();}
+
+  CodelistValueVerifier cached(String digest,String key){return files.memory.get(new ReaderKey(digest,key));}
+  /** The rule is verified and its vocabulary is in memory: nothing has to be read before using it. */
+  boolean compiled(JsonNode leaf,String key){
+    String digest=str(leaf.at("/codelist/rule"),"indexHash");
+    return cached(digest,key)!=null && files.memory.resident(new IndexKey(digest));
   }
-  synchronized long bytes(){return bytes;}
-  private synchronized Entry remember(Entry entry){
-    String key=str(entry.index.manifest,"indexHash");
-    var prior=indexes.get(key);
-    if(prior!=null)return prior;
-    while(bytes>limit-entry.bytes)bytes-=indexes.pollFirstEntry().getValue().bytes;
-    indexes.put(key,entry);
-    bytes+=entry.bytes;
-    return entry;
+
+  private CodelistV2Index read(String digest,CodelistMemory.Charge charge){
+    var data=files.artifact(digest);
+    check(data.isObject() && !data.has("indexHash"));
+    return new CodelistV2Index(((ObjectNode)data).put("indexHash",digest),(n,page)->files.artifact(page),charge);
   }
-  CodelistValueVerifier cached(JsonNode leaf,String key){
-    return cached(str(leaf.at("/codelist/rule"),"indexHash"),key);
+  /** Reads the files when the vocabulary is not in memory. A missing or altered one is told as it is. */
+  void ready(String digest){
+    files.memory.<CodelistV2Index,Object>use(new IndexKey(digest),charge->read(digest,charge),index->null);
   }
-  synchronized CodelistValueVerifier cached(String digest,String key){
-    var entry=indexes.get(digest);
-    return entry==null?null:entry.readers.get(key);
+  // A value being read is not wrong because the file has changed after its rule was verified.
+  <R> R lend(String digest,Function<CodelistV2Index,R> call){
+    return files.memory.use(new IndexKey(digest),charge->{
+      try{return read(digest,charge);}
+      catch(IllegalArgumentException damaged){throw new CodelistIndexCache.Unavailable(digest);}
+    },call);
+  }
+  private Vocabulary vocabulary(String digest){
+    return new Vocabulary(){
+      public <R> R index(Function<CodelistV2Index,R> call){return lend(digest,call);}
+      public <R> R search(String hash,JsonNode request,Function<CodelistV3.Search,R> call){
+        return files.memory.use(new SearchKey(digest,hash),
+            charge->index(vocabulary->new CodelistV3.Search(request,vocabulary,charge)),call);
+      }
+    };
   }
 
   private static JsonNode fetch(CodelistArtifacts.Fetch source,CodelistExchange route,ObjectNode query,JsonNode pin,String profile){
@@ -65,22 +78,10 @@ final class CodelistV2Cache {
         CodelistArtifacts.request(bundle,kind,digest),null,profile(bundle)));
   }
 
-  private long size(JsonNode value){
-    try{return JSON.writeValueAsBytes(value).length;}
-    catch(java.io.IOException failure){throw invalid();}
-  }
-
-  // Names need only the content-addressed index, not the receipt that verifies a column.
-  CodelistV2Index vocabulary(JsonNode rule){return load(rule,null,false).index;}
-
-  private Entry load(JsonNode rule,CodelistArtifacts.Fetch source,boolean fresh){
+  /** Gets what is missing on disk, so that the next restart does not need Semantic. */
+  private void obtain(JsonNode rule,CodelistArtifacts.Fetch source){
     String profile=rule.has("engineHash")?V3:V2;
     String digest=str(rule,"indexHash");
-    Entry known;
-    synchronized(this){known=indexes.get(digest);}
-    // The digest names the content, so what this process has proved stays true. A new check only makes sure
-    // that every file is still there for the next restart: reading a national list again takes many seconds.
-    if(known!=null && (!fresh || stored(known,source)))return known;
     var data=get(digest,source,()->{
       ObjectNode manifest=fetch(source,MANIFEST_U,CodelistArtifacts.indexRequest(rule,-1),null,profile).deepCopy();
       manifest.remove("indexHash");
@@ -91,49 +92,45 @@ final class CodelistV2Cache {
     CodelistV2Index.manifest(manifest);
     same(rule,manifest,"indexRef","generation","revisionId","edition","snapshotHash","publicationSetId");
     same(rule.get("target"),manifest,"schemeIri");
-    long weight=size(manifest);
-    require(weight<=limit,"CODELIST_INDEX_CAPACITY");
-    var pages=JSON.createArrayNode();
-    for(var pin:manifest.get("pages")){
-      var page=get(str(pin,"pageHash"),source,()->{
-        var q=CodelistArtifacts.indexRequest(rule,pin.get("number").intValue());
-        var reply=fetch(source,PAGE_U,q,pin,profile);
-        CodelistV2Index.page(pin,reply);
-        same(manifest,reply,"indexRef","revisionId","generation");
-        return reply;
-      });
-      weight+=size(page);
-      require(weight<=limit,"CODELIST_INDEX_CAPACITY");
-      pages.add(page);
-    }
-    var index=new CodelistV2Index(manifest,pages);
-    return remember(new Entry(index,weight,new LinkedHashMap<>(16,.75f,true){
-      protected boolean removeEldestEntry(Map.Entry<String,CodelistValueVerifier> e){return size()>32;}
-    }));
+    for(var pin:manifest.get("pages"))if(!files.stored(str(pin,"pageHash")))get(str(pin,"pageHash"),source,()->{
+      var q=CodelistArtifacts.indexRequest(rule,pin.get("number").intValue());
+      var reply=fetch(source,PAGE_U,q,pin,profile);
+      CodelistV2Index.page(pin,reply);
+      same(manifest,reply,"indexRef","revisionId","generation");
+      return reply;
+    });
   }
 
   /** The key of a reader names its practice, rule and receipt. Building it again compares every name of the list. */
-  private boolean proved(JsonNode published,CodelistArtifacts.Fetch source){
+  private boolean proved(JsonNode leaf,String key,CodelistArtifacts.Fetch source){
+    var published=leaf.get("codelist");
     String receipt=str(published.get("verification"),"receiptHash");
     if(!files.stored(receipt))return false;
     String evidence=str(files.artifact(receipt),"evidenceHash");
-    Entry entry;
-    synchronized(this){entry=indexes.get(str(published.get("rule"),"indexHash"));}
-    if(entry==null || !files.stored(evidence) || !stored(entry,source))return false;
+    if(!compiled(leaf,key) || !files.stored(evidence) || !stored(str(published.get("rule"),"indexHash"),source))return false;
     if(source!=null)for(var digest:List.of(receipt,evidence))source.installed(digest);
     return true;
   }
 
-  private boolean stored(Entry entry,CodelistArtifacts.Fetch source){
-    var digests=new ArrayList<String>();
-    digests.add(str(entry.index.manifest,"indexHash"));
-    for(var pin:entry.index.manifest.get("pages"))digests.add(str(pin,"pageHash"));
+  // The digest names the content, so what this process has proved stays true. A new check only makes sure
+  // that every file is still there for the next restart: reading a national list again takes many seconds.
+  private boolean stored(String digest,CodelistArtifacts.Fetch source){
+    Set<String> digests=lend(digest,index->Set.copyOf(index.digests));
     if(!digests.stream().allMatch(files::stored))return false;
     if(source!=null)digests.forEach(source::installed);
     return true;
   }
 
   void prepare(JsonNode candidate,CodelistArtifacts.Fetch source){
+    try{verify(candidate,source);}
+    catch(CodelistWait wait){
+      // Only CHECK has a source, and nobody has approved its candidate yet.
+      if(source!=null && CodelistMemory.tooLarge(wait))throw new MemoryLimit();
+      throw wait;
+    }
+  }
+
+  private void verify(JsonNode candidate,CodelistArtifacts.Fetch source){
     var b=candidate.get("mapping");
     if(source!=null)source=source.scoped(b.get("scope"));
     var planned=index(candidate.at("/evidence/model/plan/leaves"),"field");
@@ -161,8 +158,12 @@ final class CodelistV2Cache {
       schema("identityPolicy",policy);
       require(files.identity!=null && files.identity.approved(b.get("scope"),policy),"CODELIST_IDENTITY_NOT_AUTHORIZED");
     }
-    var cached=cached(leaf,key);
-    if(cached!=null && (!fresh || proved(leaf.get("codelist"),source)))return cached;
+    String digest=str(leaf.at("/codelist/rule"),"indexHash");
+    var cached=cached(digest,key);
+    if(cached!=null){
+      if(!fresh)ready(digest);
+      if(!fresh || proved(leaf,key,source))return cached;
+    }
     ObjectNode published=leaf.get("codelist").deepCopy();
     same(published.remove("approval"),b.at("/model/approval"),"channel","receiptRef","basisHash","rulesHash");
     schema("published",published);
@@ -192,11 +193,13 @@ final class CodelistV2Cache {
         && receipt.get("profileHash").equals(b.at("/model/binding/profileHash"))
         && ("CSV".equals(b.at("/source/mode").asText())?"CSV_FILE":"FIRST_API_LOT").equals(str(receipt,"basis")));
     var evidence=artifact(b,"evidence",str(receipt,"evidenceHash"),source);
-    var entry=load(rule,source,fresh);
-    var v2=new CodelistV2(published,entry.index);
+    if(source!=null && fresh)obtain(rule,source);
+    ready(digest);
+    if(source!=null && fresh)stored(digest,source);
+    var v2=new CodelistV2(published,vocabulary(digest));
     v2.verifyEvidence(receipt,evidence);
     var reader=new CodelistValueVerifier(v2);
-    synchronized(this){entry.readers.put(key,reader);}
+    files.memory.keep(new ReaderKey(digest,key),reader,3*HeapWeight.tree(published));
     return reader;
   }
 }

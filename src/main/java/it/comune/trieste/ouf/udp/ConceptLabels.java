@@ -125,11 +125,12 @@ final class ConceptLabels {
   private Function<String,JsonNode> vocabulary(JsonNode bundle,JsonNode leaf){
     try{
       if(CodelistV2.leaf(leaf)){
-        var index=cache.v2.vocabulary(leaf.at("/codelist/rule"));
-        return iri->{
+        String digest=str(leaf.at("/codelist/rule"),"indexHash");
+        cache.v2.ready(digest);
+        return iri->cache.v2.lend(digest,index->{
           var concept=index.concept(iri);
           return concept==null?null:concept.data();
-        };
+        });
       }
       var descriptor=index(bundle.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"));
       return cache.load(bundle,leaf,descriptor)::concept;
@@ -232,7 +233,11 @@ final class ConceptLabels {
     if(bundle==null)return;
     var reader=reader(new Rule(tenant,row.get("_policy_source").toString(),bundle,node,property));
     if(reader==null)return;
-    var label=reader.preferred(iri);
-    if(label!=null)labels.put(property,label);
+    try{
+      var label=reader.preferred(iri);
+      if(label!=null)labels.put(property,label);
+    }catch(RuntimeException unavailable){
+      log.warn("UDP_CODELIST_LABEL_UNAVAILABLE");
+    }
   }
 }

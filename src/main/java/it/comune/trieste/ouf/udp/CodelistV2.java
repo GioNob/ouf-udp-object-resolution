@@ -4,10 +4,13 @@ import static it.comune.trieste.ouf.udp.LotContract.*;
 import static it.comune.trieste.ouf.udp.CodelistV2Index.*;
 import static it.comune.trieste.ouf.udp.CodelistValueVerifier.same;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.*;
 import java.net.URI;
+import java.time.LocalDate;
 import ouf.codelist.bounds.CellBounds;
 import java.util.*;
+import java.util.function.Function;
+import ouf.codelist.v3.Projection.*;
 
 /** Independent interpreter. Inputs and evidence never leave the provenance boundary. */
 final class CodelistV2 {
@@ -39,6 +42,10 @@ final class CodelistV2 {
   static final class Unsupported extends IllegalArgumentException {
     Unsupported(){super(UNSUPPORTED);}
   }
+  /** Before the approval the reason is an answer. The approved work waits instead, see CodelistMemory. */
+  static final class MemoryLimit extends IllegalArgumentException {
+    MemoryLimit(){super(CodelistMemory.TOO_LARGE);}
+  }
   static void require(boolean valid,String reason){
     if(!valid && UNSUPPORTED.equals(reason))throw new Unsupported();
     if(!valid)throw new IllegalArgumentException(reason);
@@ -69,29 +76,36 @@ final class CodelistV2 {
   private final Map<String,List<Route>> fields=new LinkedHashMap<>();
   private final Set<String> optional=new HashSet<>();
   private final Set<String> inputs=new HashSet<>();
-  final CodelistV2Index index;
+  /** The compiled vocabulary, lent for one call. Whoever is called must not keep it. */
+  interface Vocabulary {
+    <R> R index(Function<CodelistV2Index,R> call);
+    <R> R search(String key,JsonNode request,Function<CodelistV3.Search,R> call);
+  }
+  private final Vocabulary vocabulary;
   final CodelistV3 engine;
 
-  private record Route(int number,String criterion,JsonNode config,Set<String> placeholders){
-    boolean accepts(JsonNode term){
-      if("IDENTIFIER".equals(criterion))return config.get("identifierType").equals(term.get("identifierType"));
-      if(!"LABEL".equals(criterion))return true;
-      return contains(config.at("/labelPolicy/languages"),term.get("language"))
-          && contains(config.at("/labelPolicy/kinds"),term.get("kind"));
+  private record Route(int number,String criterion,IdentifierType type,List<String> languages,List<String> kinds,
+      Set<String> placeholders){
+    boolean accepts(Object term){
+      if(term instanceof Identifier found)return found.type().equals(type);
+      return !(term instanceof Label found) || languages.contains(found.language()) && kinds.contains(found.kind());
     }
     int rank(){return switch(criterion){case "NOTATION"->0;case "IDENTIFIER"->1;default->2;};}
   }
 
   private final JsonNode published;
-  CodelistV2(JsonNode published,CodelistV2Index index){
+  CodelistV2(JsonNode published,Vocabulary vocabulary){
     schema("published",published);
-    check(third(published)==third(index.manifest));
     this.published=published.deepCopy();
-    this.index=index;
+    this.vocabulary=vocabulary;
     rule=this.published.get("rule");
     require(hash(rule).equals(str(published,"ruleHash")),"CODELIST_RULE_HASH");
-    same(rule,index.manifest,"publicationSetId","indexHash","snapshotHash","revisionId","edition","generation","indexRef");
-    same(rule.get("target"),index.manifest,"schemeIri");
+    vocabulary.index(index->{
+      check(third(published)==third(index.manifest));
+      same(rule,index.manifest,"publicationSetId","indexHash","snapshotHash","revisionId","edition","generation","indexRef");
+      same(rule.get("target"),index.manifest,"schemeIri");
+      return null;
+    });
     check(str(rule,"valueMapRef").endsWith("@"+str(rule,"publicationSetId")));
     header.set("ruleHash",published.get("ruleHash"));
     for(var k:List.of("ruleId","ruleVersion","indexHash","revisionId","target","dependsOn"))header.set(k,rule.get(k));
@@ -100,7 +114,9 @@ final class CodelistV2 {
       var criterion=str(route,"criterion");
       Set<String> placeholders=new HashSet<>();
       for(var p:route.get("placeholders"))placeholders.add(normalize(criterion,p.textValue()));
-      fields.computeIfAbsent(str(route,"field"),k->new ArrayList<>()).add(new Route(n++,criterion,route,placeholders));
+      fields.computeIfAbsent(str(route,"field"),k->new ArrayList<>()).add(new Route(n++,criterion,
+          CodelistV3.type(route.path("identifierType")),CodelistV3.list(route.at("/labelPolicy/languages")),
+          CodelistV3.list(route.at("/labelPolicy/kinds")),placeholders));
     }
     String main=str(rule,"field");
     check(fields.containsKey(main));
@@ -117,12 +133,19 @@ final class CodelistV2 {
     deps.add(main);
     for(var dep:rule.get("dependsOn"))check(deps.add(dep.textValue()));
     check(deps.equals(inputs));
-    engine=third(published)?new CodelistV3(rule,index.concepts(),optional):null;
+    engine=third(published)?new CodelistV3(rule,vocabulary,optional,clock()):null;
     if(engine!=null)header.put("contract","ouf.codelist.value.v3");
     if(rule.has("identityPolicy")){
       var authority=str(rule.get("identityPolicy"),"authority");
       check(authority.equals(origin(authority)));
     }
+  }
+
+  // The interval of a fixed date. With the date in a column every source reads its own days.
+  private String clock(){
+    if(validity.has("field"))return published.at("/verification/receiptHash").textValue();
+    var day=LocalDate.parse(validity.path("date").asText(validity.path("observedDate").textValue()));
+    return vocabulary.index(index->Objects.toString(index.interval(day),null));
   }
 
   /** The v3 proof cannot carry an original beyond the contract. The lake record is then the only source. */
@@ -169,13 +192,18 @@ final class CodelistV2 {
     out.putNull("referenceDate");
     if(engine!=null){
       engine.resolve(out,values,day);
-      if(out.has("iri") && rule.has("identityPolicy"))identity(out,rule.get("identityPolicy"),index.concept(str(out,"iri")).data());
+      if(out.has("iri") && rule.has("identityPolicy"))
+        identity(out,rule.get("identityPolicy"),vocabulary.index(index->index.concept(str(out,"iri")).identities()));
       return out;
     }
     if(day==null || day.isEmpty())return unresolved(out,"REFERENCE_DATE_MISSING",dateField);
     if(!date(day))return unresolved(out,"REFERENCE_DATE_INVALID",dateField);
     out.put("referenceDate",day);
     if(!covers(validity,day))return unresolved(out,"RULE_OUT_OF_PERIOD",null);
+    return vocabulary.index(index->match(out,used,values,LocalDate.parse(day),index));
+  }
+
+  private ObjectNode match(ObjectNode out,ArrayNode used,Map<String,JsonNode> values,LocalDate day,CodelistV2Index index){
     var evidence=new LinkedHashMap<String,Map<String,Route>>();
     Set<String> intersection=null;
     for(var field:fields.entrySet()){
@@ -192,7 +220,7 @@ final class CodelistV2 {
           var c=hit.concept();
           if(!route.accepts(hit.term()) || !c.eligible(rule.get("target")))continue;
           if(c.invalid(validity.get("requireInterval").booleanValue()))failures.add(Failure.INVALID_INTERVAL);
-          else if(!covers(c.interval(),day))failures.add(Failure.OUT_OF_PERIOD);
+          else if(!c.covers(day))failures.add(Failure.OUT_OF_PERIOD);
           else matches.merge(c.iri(),route,(a,b)->a.rank()<=b.rank()?a:b);
         }
       }
@@ -212,7 +240,7 @@ final class CodelistV2 {
       var route=matches.get(iri);
       used.addObject().put("field",field).put("route",route.number).put("criterion",route.criterion);
     });
-    if(rule.has("identityPolicy"))identity(out,rule.get("identityPolicy"),index.concept(iri).data());
+    if(rule.has("identityPolicy"))identity(out,rule.get("identityPolicy"),index.concept(iri).identities());
     return out.put("status","RESOLVED").put("iri",iri);
   }
 
@@ -222,11 +250,11 @@ final class CodelistV2 {
       return u.getHost()==null || u.getRawUserInfo()!=null?null:u.getScheme()+"://"+u.getRawAuthority();
     }catch(IllegalArgumentException invalid){return null;}
   }
-  private static void identity(ObjectNode out,JsonNode policy,JsonNode concept){
+  private static void identity(ObjectNode out,JsonNode policy,List<Identity> identities){
     var choices=new HashSet<String>();
-    for(var item:concept.get("identities"))
-      if(policy.get("predicate").equals(item.get("predicate")) && policy.get("source").equals(item.get("source")))
-        choices.add(str(item,"iri"));
+    for(var item:identities)
+      if(str(policy,"predicate").equals(item.predicate()) && str(policy,"source").equals(item.source()))
+        choices.add(item.iri());
     if(choices.size()!=1)return;
     String iri=choices.iterator().next();
     if(str(policy,"authority").equals(origin(iri)))
@@ -241,6 +269,8 @@ final class CodelistV2 {
       check(canonical==null && actual.equals(proof));
     }
   }
+
+  <R> R index(Function<CodelistV2Index,R> call){return vocabulary.index(call);}
 
   static final class Limit extends IllegalArgumentException {
     Limit(){super("LIMIT");}
