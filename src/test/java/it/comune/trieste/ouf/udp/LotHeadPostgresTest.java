@@ -440,17 +440,21 @@ class LotHeadPostgresTest extends LotPostgresContext {
           .param("r",csv.ref).query(Integer.class).single()).isOne();
     }else fixture.gate.installNext();
     csv.prepare(1,null);
-    var lot=csv.outcome.get("lot");
-    var pub=db.sql("select event_id from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
-        .param("r",csv.ref).query(UUID.class).single();
-    when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(call->JSON.writeValueAsBytes(
-        call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1").put("mode","CSV")
-          .put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+25000).put("publicationId",pub.toString())
-          .put("lotId",str(lot,"lotId")).put("grantHash",hash("grant")).put("bundleRef",csv.ref)));
+    when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(ownerRun(csv));
     fixture.intake.runs=new CsvRunAuthority(db,tx,head,client);
     fixture.worker.runs=fixture.intake.runs;
     if(CsvLocalKey.present(csv.mapping))csv.outcome.setAll(pinRaw(csv,"COMPLETE"));
     return csv;
+  }
+
+  private org.mockito.stubbing.Answer<byte[]> ownerRun(CsvLotFixture csv){
+    var lot=csv.outcome.get("lot");
+    var pub=db.sql("select event_id from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
+        .param("r",csv.ref).query(UUID.class).single();
+    return call->JSON.writeValueAsBytes(
+        call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1").put("mode","CSV")
+          .put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+25000).put("publicationId",pub.toString())
+          .put("lotId",str(lot,"lotId")).put("grantHash",hash("grant "+str(lot,"lotId"))).put("bundleRef",csv.ref));
   }
 
   private CsvLotFixture localCsv(int vector,int revision) throws Exception {
@@ -1039,6 +1043,58 @@ class LotHeadPostgresTest extends LotPostgresContext {
     var single=LotVisible.of(db,lot.id(),csv.search);
     single.forEach((view,rows)->assertThat(grouped.get(view)).as(view).isEqualTo(rows));
     assertThat(single.get("links").toString()).contains(kind.equals("linked")?"\"count\":2":"\"count\":0");
+  }
+
+  /** The messages of a real run in their real order, with more elements than the single route accepts. */
+  @Test void theHeadNeverRefusesAGroupedLotWhateverItsSizeAndStep() throws Exception {
+    when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
+    fixture.contract.linksChoice=true;
+    fixture.intake.grouped=true;
+    var csv=CsvLotFixture.manyLinked(fixture,head.partitionKey,2_501,3);
+    csv.commonRaw=fixture.lake.store("{}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
+        java.time.OffsetDateTime.now().plusDays(365),"many");
+    installOwner(csv,configureOwner());
+    var bulk=new LotGroupApi(fixture.authorization,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
+        lakes,BulkLot.originals(fixture),fixture.validator),8);
+    var closure=new LotClosure(db,tx);
+    JsonNode published=null;
+    for(int sequence=1;sequence<=2;sequence++){
+      if(sequence>1){
+        csv.deliveries.clear();
+        csv.prepare(sequence,visible(published));
+        when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(ownerRun(csv));
+      }
+      assertCsvHead(csv,published);
+      var lot=BulkLot.csv(csv);
+      if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
+      assertThat(lot.messages).hasSizeGreaterThan(10_000);
+      assertCsvHead(csv,published);
+      fixture.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+      assertCsvHead(csv,published);
+      closure.run();
+      assertThat(fixture.worker.claim()).isNull();
+      var groups=lot.groups(1_000);
+      assertThat(lot.announce(bulk,lot.manifest(true,groups)).status()).isEqualTo(200);
+      for(var group:groups){
+        assertCsvHead(csv,published);
+        assertThat(lot.send(bulk,group).status()).isEqualTo(200);
+      }
+      assertCsvHead(csv,published);
+      closure.run();
+      assertThat(candidate(lot)).isEqualTo("READY");
+      assertCsvHead(csv,published);
+      var claim=fixture.worker.claim();
+      var prepared=fixture.worker.prepare(claim);
+      assertCsvHead(csv,published);
+      tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared));
+      assertThat(candidate(lot)).isEqualTo("PROMOTED");
+      published=lot.outcome;
+      assertCsvHead(csv,published);
+    }
+  }
+  private String candidate(BulkLot lot){
+    return db.sql("select state||coalesce(' '||reason,'') from ouf_udp.lot_candidate where id=:id").param("id",lot.id())
+        .query(String.class).single();
   }
 
   // A proof of the owner lasts 30 seconds, by its contract. The clock below moves by itself, nobody waits.
