@@ -323,6 +323,9 @@ final class CsvLotFixture {
     assertThat(ack.path("bodyHash").asText()).isEqualTo(hash(install));
   }
 
+  /** Set by a test that replaces the references: thousands of copies in the lake would only cost time. */
+  LakeCatalogRepository.LakeObject commonRaw;
+
   void prepare(int sequence,String base) throws Exception {
     var lot=query.deepCopy().put("lotId",UUID.randomUUID().toString()).put("ingestionRunId",UUID.randomUUID().toString())
         .put("sequenceNo",sequence).put("baseVisibleHash",base);
@@ -363,7 +366,7 @@ final class CsvLotFixture {
       payload.putObject("sourceIdentity").put("sourceId",SOURCE).put("typeCode",type).put("sourceObjectId",key);
       for(String kind:List.of("handoff","lineage","ingestion"))
         payload.put(kind+"Id",UUID.nameUUIDFromBytes(JSON.writeValueAsBytes(List.of(key,kind))).toString());
-      var raw=runtime.lake.store(JSON.writeValueAsBytes(new TreeMap<>(LotIntake.map(row))),TENANT,SOURCE,type,"RAW",
+      var raw=commonRaw!=null?commonRaw:runtime.lake.store(JSON.writeValueAsBytes(new TreeMap<>(LotIntake.map(row))),TENANT,SOURCE,type,"RAW",
           "application/json","AUDIT",columns?"RESTRICTED":"OPEN",OffsetDateTime.now().plusDays(365),str(payload,"lineageId"));
       payload.put("rawObjectRef","lake://"+raw.id());
       var envelope=JSON.createObjectNode().put("contract","ouf.lot-handoff.v1");

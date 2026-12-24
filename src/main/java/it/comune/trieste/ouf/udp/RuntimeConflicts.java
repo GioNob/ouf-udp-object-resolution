@@ -11,7 +11,7 @@ import org.springframework.web.server.ResponseStatusException;
  * 409 answers of the RAW and row routes: same status, same other fields as the standard error page.
  * Temporary: UDP_RAW_REFERENCE_CHANGED, UDP_LOT_PREDECESSOR_PENDING. Every other code is definitive.
  */
-@RestControllerAdvice(assignableTypes={RuntimeLakeApi.class,LotApi.class,HandoffApi.class})
+@RestControllerAdvice(assignableTypes={RuntimeLakeApi.class,LotApi.class,LotGroupApi.class,HandoffApi.class})
 final class RuntimeConflicts {
   @ExceptionHandler(ResponseStatusException.class)
   ResponseEntity<Map<String,Object>> conflict(ResponseStatusException failure,HttpServletRequest request){

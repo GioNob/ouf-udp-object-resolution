@@ -378,6 +378,14 @@ public class ApiQuarantineService {
         """).param("t",tenant).param("s",source).query().singleRow();
   }
 
+  // Groups of one source advance together. Revocation, closing and publication take lockSource and wait for them.
+  // Never call both in one transaction: two holders of the shared lock would wait for each other.
+  static void shareSource(JdbcClient db, String tenant, String source) {
+    db.sql("""
+        select pg_advisory_xact_lock_shared(hashtextextended('api-source:'||jsonb_build_array(cast(:t as text),cast(:s as text))::text,0))
+        """).param("t",tenant).param("s",source).query().singleRow();
+  }
+
   static String currentEpoch(JdbcClient db, String tenant, String source) {
     return db.sql("""
         select coalesce(

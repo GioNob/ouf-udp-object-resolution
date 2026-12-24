@@ -118,6 +118,35 @@ fence e il budget del lotto. Il job di installazione passa da READY a
 INSTALLED o HELD. Una lettura INSTALLED sul job pendente e autorizzato
 restituisce 503 con Retry-After. Le letture non consumano tentativi del job.
 
+## Consegna massiva
+
+Contratto: `contracts/ouf.lot-bulk.v1`. Le rotte `POST /api/internal/v1/udp/lot-manifests` e
+`POST /api/internal/v1/udp/lot-handoff-groups` esistono solo con `ouf.udp.lot-bulk.enabled=true` (predefinito `false`) e
+richiedono `udp.candidate.write` sul run. L'esito resta sulla rotta singola. Il primo elemento o il primo annuncio sceglie
+la strada del lotto (`transport`, SINGLE o BULK), che poi non cambia: l'altra strada risponde 409.
+
+| Oggetto | Da | Evento | A |
+|---|---|---|---|
+| lotto | assente, oppure WAITING SINGLE senza elementi | annuncio | WAITING BULK |
+| lotto | HELD CAPACITY | annuncio | WAITING BULK |
+| gruppo | assente | annuncio | DECLARED |
+| gruppo | DECLARED | annuncio finale che non lo contiene | assente |
+| gruppo | DECLARED | commit di righe, elementi, scarti e ricevuta insieme | RECEIVED, immutabile |
+| lotto | WAITING, annuncio finale, tutti i gruppi RECEIVED | chiusura, conteggi e impronta uguali all'esito | READY |
+| lotto | come sopra | chiusura con elementi scartati | HELD ELEMENTS_REJECTED |
+| lotto | come sopra | chiusura con conteggi o impronta diversi | HELD MANIFEST_MISMATCH |
+
+Un gruppo di aggiornamenti tiene il lock della fonte in modo condiviso: più gruppi procedono insieme, una revoca aspetta
+quelli già dentro e ferma quelli dopo. Annuncio, ritiri, revoca, chiusura e promozione lo tengono in modo esclusivo.
+Tutto il calcolo avviene prima del lock; permesso, profilo e stato si rileggono sotto il lock. Un'attesa oltre 5 secondi
+diventa 503 e il mittente ripete lo stesso messaggio.
+
+La chiusura parte solo dal ciclo di promozione, mai dalla richiesta dell'ultimo gruppo: due ultimi gruppi insieme e un
+arresto dopo l'ultimo commit non richiedono casi speciali. Funziona anche a rotte spente. Per ora la promozione non
+prende i lotti BULK, che restano READY.
+
+Prova di carico, fuori dalla suite: `-Dtest=LotGroupBenchmark`.
+
 ## Ripresa e limiti
 
 Il tentativo di verifica è prenotato in DB prima delle letture. Lease di cinque

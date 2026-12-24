@@ -17,13 +17,13 @@ import static org.mockito.Mockito.*;
 
 /** A real server, because the plain body of a refused request comes from its error page. */
 @SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.RANDOM_PORT,classes=RuntimeConflictsTest.Config.class,
-    properties={"ouf.udp.deferred-visibility.enabled=true","spring.autoconfigure.exclude="
+    properties={"ouf.udp.deferred-visibility.enabled=true","ouf.udp.lot-bulk.enabled=true","spring.autoconfigure.exclude="
         +"org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration,"
         +"org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration"})
 class RuntimeConflictsTest {
   // Not annotated as a configuration, otherwise the scans of the other tests would find it.
   @EnableAutoConfiguration
-  @Import({RuntimeLakeApi.class,LotApi.class,CsvOwnerFailures.class,RuntimeConflicts.class})
+  @Import({RuntimeLakeApi.class,LotApi.class,LotGroupApi.class,CsvOwnerFailures.class,RuntimeConflicts.class})
   static class Config {
     @Bean org.springframework.security.web.SecurityFilterChain open(
         org.springframework.security.config.annotation.web.builders.HttpSecurity security) throws Exception {
@@ -35,12 +35,15 @@ class RuntimeConflictsTest {
   @MockitoBean LakeLifecycleService lake;
   @MockitoBean LotIntake intake;
   @MockitoBean LotContract contract;
+  @MockitoBean LotGroupIntake groups;
 
   @ParameterizedTest @CsvSource({
       "/api/internal/v1/lake/objects,409,UDP_RAW_REFERENCE_CHANGED,UDP_RAW_REFERENCE_CHANGED",
       "/api/internal/v1/lake/objects,409,UDP_RAW_KEY_CONFLICT,UDP_RAW_KEY_CONFLICT",
       "/api/internal/v1/udp/lot-handoffs,409,UDP_RAW_REFERENCE_CHANGED,UDP_RAW_REFERENCE_CHANGED",
       "/api/internal/v1/udp/lot-outcomes,409,,UDP_CONFLICT",
+      "/api/internal/v1/udp/lot-manifests,409,UDP_LOT_STALE_BASE,UDP_LOT_STALE_BASE",
+      "/api/internal/v1/udp/lot-handoff-groups,403,UDP_OTHER,",
       "/api/internal/v1/udp/lot-outcomes,409,row value 7,UDP_CONFLICT",
       "/api/internal/v1/udp/lot-handoffs,403,UDP_OTHER,"})
   void onlyConflictsGainACodeAndKeepEveryOtherField(String path,int status,String reason,String code) throws Exception {

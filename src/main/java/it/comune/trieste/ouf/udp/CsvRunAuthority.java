@@ -83,12 +83,22 @@ final class CsvRunAuthority {
   }
 
   Proof confirm(JsonNode lot,Operation operation,Runnable authorize){
+    return confirm(lot,operation,authorize,false);
+  }
+
+  /** For a group: no other writer waits, and the run must already be pinned by its original or outcome. */
+  Proof confirmGroup(JsonNode lot,Runnable authorize){
+    return confirm(lot,Operation.HANDOFF,authorize,true);
+  }
+
+  private Proof confirm(JsonNode lot,Operation operation,Runnable authorize,boolean shared){
     var scope=lot.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId");
     var proof=client.run(tenant,source,str(lot,"ingestionRunId"),operation);
     // Check before protected evidence reads. Repeat after all slow work in the write transaction.
     tx.executeWithoutResult(status->{
-      ApiQuarantineService.lockSource(db,tenant,source);
+      if(shared)ApiQuarantineService.shareSource(db,tenant,source);
+      else ApiQuarantineService.lockSource(db,tenant,source);
       client.protectCommit(proof,authorize);
       authorize.run();
       var mapping=head.csvInstalled(tenant,source,str(scope,"bundleRef"),null,null);
@@ -98,7 +108,8 @@ final class CsvRunAuthority {
         // A technical handoff must already have the run pinned by RAW. An outcome
         // can be first (no RAW), so bind it only in the validated intake transaction.
         if(operation!=Operation.OUTCOME)bind(proof,str(scope,"typeCode"),false);
-      }else verify(proof,lot,operation);
+      }else if(shared)verifyGroup(proof,lot);
+      else verify(proof,lot,operation);
     });
     return proof;
   }
@@ -106,6 +117,11 @@ final class CsvRunAuthority {
   void verify(Proof proof,JsonNode lot,Operation operation){
     verifyIdentity(proof,lot,operation);
     bind(proof,str(lot.get("scope"),"typeCode"),operation!=Operation.PROMOTE);
+  }
+
+  void verifyGroup(Proof proof,JsonNode lot){
+    verifyIdentity(proof,lot,Operation.HANDOFF);
+    bind(proof,str(lot.get("scope"),"typeCode"),false);
   }
 
   private static void verifyIdentity(Proof proof,JsonNode lot,Operation operation){

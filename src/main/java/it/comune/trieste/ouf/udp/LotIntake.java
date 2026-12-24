@@ -141,7 +141,7 @@ final class LotIntake {
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
       if(owner!=null)runs.client.protectCommit(owner,authorize);
       var previous=db.sql("""
-          select lot::text,outcome::text,receipt,state,reason,accepted,bytes,csv_manifest_verified,refused_hash
+          select lot::text,outcome::text,receipt,state,reason,accepted,bytes,csv_manifest_verified,refused_hash,transport
           from ouf_udp.lot_candidate where id=:id for update
           """).param("id",key.id()).query().listOfRows().stream().findFirst();
       var bundle=profile(key);
@@ -193,6 +193,9 @@ final class LotIntake {
       }
       if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))
         return csv && delivery?null:conflict(key,body);
+      // An announced lot takes its elements only in groups, from its first message to its last.
+      boolean bulk=previous.isPresent() && "BULK".equals(previous.get().get("transport"));
+      if(bulk && delivery)return null;
       // Ingestion already retries 202 independently of the outcome and sibling jobs.
       // An early CSV handoff cannot reserve the sequence or issue a receipt.
       if(csv && delivery && closing==null)return Ack.PENDING;
@@ -266,69 +269,10 @@ final class LotIntake {
       boolean positive=delivery?"UPSERT".equals(body.at("/payload/operation").asText()):"COMPLETE".equals(str(body,"status"));
       if(positive && previous.isPresent() && "DRAINING".equals(previous.get().get("reason")))
         throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_DRAINING");
-      if(periodic && !retirement && (previous.isEmpty() || positive)){
-        if(head==null || !head.partitionKey.equals(str(lot,"partitionKey")))throw LotHead.denied();
-        head.installed(key.tenant(),key.source(),key.ref(),null,null);
-      }
+      if(periodic && !retirement && (previous.isEmpty() || positive))periodicHead(key,lot);
       if(previous.isEmpty()){
-        if(draining && !retirement)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
-        var existing=db.sql("""
-            select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
-            """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
-        if(existing.isPresent()){
-          // A different CSV lot lost the sequence race. Its 409 must not quarantine
-          // the admitted lot. Changed replays of the same lot are fenced above.
-          if(csv && db.sql("""
-              select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
-                where c.id=:id and p.bundle#>>'{source,mode}'='CSV'
-                  and c.lot->>'ingestionRunId'<>:run)
-              """).param("id",existing.get()).param("run",LotCompatibility.uuid(lot,"ingestionRunId"))
-              .query(Boolean.class).single())return null;
-          return conflict(existing.get(),body);
-        }
-        if(periodic || csv){
-          String run=LotCompatibility.uuid(lot,"ingestionRunId");
-          if(LotCompatibility.uuid(lot,"lotId").equals(run))throw invalid();
-          // The final-outcomes feed is scoped to tenant, source and run, across bundle versions.
-          if(db.sql("""
-              select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
-                where p.tenant_id=:t and p.source_id=:s and c.lot->>'ingestionRunId'=:run)
-              """).param("t",key.tenant()).param("s",key.source()).param("run",run).query(Boolean.class).single())
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_RUN_REUSED");
-          var current=db.sql("select seq,visible_hash,denied from ouf_udp.lot_partition where id=:p for update")
-              .param("p",key.partition()).query().listOfRows();
-          if(current.isEmpty() && periodic && head.hasHistory(lot.get("scope")))throw LotHead.denied();
-          long previousSequence=0;
-          String previousHash=null;
-          if(!current.isEmpty()){
-            var pointer=current.getFirst();
-            previousSequence=(Long)pointer.get("seq");
-            previousHash=(String)pointer.get("visible_hash");
-            if(previousSequence<=0 || csv && (previousHash==null || Boolean.TRUE.equals(pointer.get("denied"))))
-              throw LotHead.denied();
-          }
-          // The predecessor can still be promoted. Anything else never fits this sequence again.
-          if(lot.path("sequenceNo").asLong()>previousSequence+1)
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_PREDECESSOR_PENDING");
-          if(lot.path("sequenceNo").asLong()!=previousSequence+1
-              || csv && !Objects.equals(previousHash,lot.path("baseVisibleHash").textValue()))
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_STALE_BASE");
-        }
-        if(!delivery || "UPSERT".equals(body.at("/payload/operation").asText())){
-          boolean full=db.sql("""
-              select count(*)>=128 or coalesce(sum(c.bytes),0)>=1073741824
-              from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
-              where p.tenant_id=:t and p.source_id=:s and c.state<>'PROMOTED'
-              """).param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single();
-          if(full)throw new ResponseStatusException(HttpStatus.INSUFFICIENT_STORAGE);
-        }
-        db.sql("insert into ouf_udp.lot_partition(id) values(:p) on conflict do nothing")
-            .param("p",key.partition()).update();
-        db.sql("""
-            insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:id,:p,:r,cast(:lot as jsonb))
-            """).param("id",key.id()).param("p",key.partition()).param("r",key.ref()).param("lot",lot.toString()).update();
-        // Keep the withdrawal and its ACK without opening a slot for later positives.
-        if(draining)hold(db,key.id(),"DRAINING");
+        var refusal=open(key,lot,csv,periodic,retirement);
+        if(refusal!=null)return refusal.candidate()==null?null:conflict(refusal.candidate(),body);
       }else if("PROMOTED".equals(previous.get().get("state")))return conflict(key,body);
 
       UUID receipt=UUID.randomUUID();
@@ -359,7 +303,10 @@ final class LotIntake {
           .param("verified",csv && delivery).param("outcome",delivery?null:body.toString(),java.sql.Types.VARCHAR)
           .param("receipt",delivery?null:receipt.toString(),java.sql.Types.VARCHAR).param("id",key.id())
           .query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.INSUFFICIENT_STORAGE));
-      if(state.get("outcome")!=null){
+      if(bulk){
+        // LotClosure counts the groups once, after the last one.
+        if("BLOCKED".equals(str(body,"status")))hold(db,key.id(),"BLOCKED");
+      }else if(state.get("outcome")!=null){
         JsonNode event=read((String)state.get("outcome"));
         int count=(Integer)state.get("accepted");
         long expected=event.get("handoffCount").longValue();
@@ -381,6 +328,77 @@ final class LotIntake {
       }
       return new Ack(receipt.toString(),false);
     });
+  }
+
+  /** A null candidate means a refusal without evidence against the lot already admitted. */
+  record Refusal(String candidate){}
+
+  void periodicHead(Scope key,JsonNode lot){
+    if(head==null || !head.partitionKey.equals(str(lot,"partitionKey")))throw LotHead.denied();
+    head.installed(key.tenant(),key.source(),key.ref(),null,null);
+  }
+
+  // Under the exclusive source lock, for a lot not present yet. Returns null when admitted.
+  Refusal open(Scope key,JsonNode lot,boolean csv,boolean periodic,boolean retirement){
+    if(draining && !retirement)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    var existing=db.sql("""
+        select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
+        """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
+    if(existing.isPresent()){
+      // A different CSV lot lost the sequence race. Its 409 must not quarantine
+      // the admitted lot. Changed replays of the same lot are fenced above.
+      if(csv && db.sql("""
+          select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+            where c.id=:id and p.bundle#>>'{source,mode}'='CSV'
+              and c.lot->>'ingestionRunId'<>:run)
+          """).param("id",existing.get()).param("run",LotCompatibility.uuid(lot,"ingestionRunId"))
+          .query(Boolean.class).single())return new Refusal(null);
+      return new Refusal(existing.get());
+    }
+    if(periodic || csv){
+      String run=LotCompatibility.uuid(lot,"ingestionRunId");
+      if(LotCompatibility.uuid(lot,"lotId").equals(run))throw invalid();
+      // The final-outcomes feed is scoped to tenant, source and run, across bundle versions.
+      if(db.sql("""
+          select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+            where p.tenant_id=:t and p.source_id=:s and c.lot->>'ingestionRunId'=:run)
+          """).param("t",key.tenant()).param("s",key.source()).param("run",run).query(Boolean.class).single())
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_RUN_REUSED");
+      var current=db.sql("select seq,visible_hash,denied from ouf_udp.lot_partition where id=:p for update")
+          .param("p",key.partition()).query().listOfRows();
+      if(current.isEmpty() && periodic && head.hasHistory(lot.get("scope")))throw LotHead.denied();
+      long previousSequence=0;
+      String previousHash=null;
+      if(!current.isEmpty()){
+        var pointer=current.getFirst();
+        previousSequence=(Long)pointer.get("seq");
+        previousHash=(String)pointer.get("visible_hash");
+        if(previousSequence<=0 || csv && (previousHash==null || Boolean.TRUE.equals(pointer.get("denied"))))
+          throw LotHead.denied();
+      }
+      // The predecessor can still be promoted. Anything else never fits this sequence again.
+      if(lot.path("sequenceNo").asLong()>previousSequence+1)
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_PREDECESSOR_PENDING");
+      if(lot.path("sequenceNo").asLong()!=previousSequence+1
+          || csv && !Objects.equals(previousHash,lot.path("baseVisibleHash").textValue()))
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_STALE_BASE");
+    }
+    if(!retirement){
+      boolean full=db.sql("""
+          select count(*)>=128 or coalesce(sum(c.bytes),0)>=1073741824
+          from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+          where p.tenant_id=:t and p.source_id=:s and c.state<>'PROMOTED'
+          """).param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single();
+      if(full)throw new ResponseStatusException(HttpStatus.INSUFFICIENT_STORAGE);
+    }
+    db.sql("insert into ouf_udp.lot_partition(id) values(:p) on conflict do nothing")
+        .param("p",key.partition()).update();
+    db.sql("""
+        insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:id,:p,:r,cast(:lot as jsonb))
+        """).param("id",key.id()).param("p",key.partition()).param("r",key.ref()).param("lot",lot.toString()).update();
+    // Keep the withdrawal and its ACK without opening a slot for later positives.
+    if(draining)hold(db,key.id(),"DRAINING");
+    return null;
   }
 
   // Called under the source lock and candidate FOR UPDATE. Only the transaction
@@ -421,7 +439,7 @@ final class LotIntake {
   }
 
   // Only the installed CHECK can supply these values. Older attestations fail closed.
-  private JsonNode technicalPins(Scope key,JsonNode lot,JsonNode payload){
+  JsonNode technicalPins(Scope key,JsonNode lot,JsonNode payload){
     var pins=db.sql("""
         select a.capabilities->>'csvPartitionKey' as partition_key,
                (a.capabilities->'mappingRefs')::text as mapping_refs,
@@ -437,7 +455,7 @@ final class LotIntake {
     return read((String)pins.get("columns"));
   }
 
-  private JsonNode profile(Scope key){
+  JsonNode profile(Scope key){
     return db.sql("""
         select p.bundle::text from ouf_udp.lot_profile p
         where p.bundle_ref=:r and p.tenant_id=:t and p.source_id=:s and p.enabled and not p.revoked
@@ -453,7 +471,7 @@ final class LotIntake {
   }
 
   private Ack conflict(Scope key,JsonNode body){return conflict(key.id(),body);}
-  private Ack conflict(String id,JsonNode body){
+  Ack conflict(String id,JsonNode body){
     db.sql("""
         insert into ouf_udp.lot_conflict(candidate_id,digest) values(:id,:hash)
         on conflict(candidate_id) do update set occurrences=ouf_udp.lot_conflict.occurrences+1
@@ -470,10 +488,15 @@ final class LotIntake {
   }
 
   private void retire(Scope key,JsonNode lot,JsonNode item,JsonNode payload){
+    if(retirable(key,lot,item,payload))withdraw(key,lot,item);
+  }
+
+  /** False when a later lot is already visible. An observation that cannot retire the object is invalid. */
+  boolean retirable(Scope key,JsonNode lot,JsonNode item,JsonNode payload){
     long sequence=lot.get("sequenceNo").longValue();
     var partition=db.sql("select seq,visible_hash from ouf_udp.lot_partition where id=:p for update")
         .param("p",key.partition()).query().singleRow();
-    if(sequence<=(Long)partition.get("seq"))return;
+    if(sequence<=(Long)partition.get("seq"))return false;
     if(payload.has("apiObservation")){
       var obs=ApiObservation.parse(map(payload));
       String epoch=ApiQuarantineService.currentEpoch(db,key.tenant(),key.source());
@@ -488,13 +511,18 @@ final class LotIntake {
           .query(Long.class).optional();
       if(last.isPresent() && last.get()>=obs.revision())throw invalid();
     }
+    return true;
+  }
+
+  // Only after the delivery it refers to.
+  void withdraw(Scope key,JsonNode lot,JsonNode item){
     db.sql("""
         insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,handoff_id)
         values(:p,:t,:o,:seq,:h) on conflict(partition_id,type_code,object_id)
         do update set seq=excluded.seq,handoff_id=excluded.handoff_id
         where excluded.seq>ouf_udp.lot_tombstone.seq
         """).param("p",key.partition()).param("t",str(item,"typeCode")).param("o",str(item,"sourceObjectId"))
-        .param("seq",sequence).param("h",str(item,"handoffId")).update();
+        .param("seq",lot.get("sequenceNo").longValue()).param("h",str(item,"handoffId")).update();
     db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",key.partition()).update();
   }
 }

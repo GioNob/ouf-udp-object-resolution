@@ -196,6 +196,12 @@ final class LotContract {
       check(unsigned(body,"outcomeHash").equals(str(body,"outcomeHash")));
       return;
     }
+    delivery(body);
+    check(hash(body.get("payload")).equals(str(body.get("item"),"payloadHash")));
+  }
+
+  /** Every check of a single delivery except the payload hash, which a group verifies while rebuilding it. */
+  void delivery(JsonNode body){
     handoffShape(body);
     var item=body.get("item");
     var p=body.get("payload");
@@ -203,7 +209,7 @@ final class LotContract {
     var lot=body.get("lot");
     var scope=lot.get("scope");
     var identity=p.get("sourceIdentity");
-    check(hash(p).equals(str(item,"payloadHash")) && lot.get("ingestionRunId").equals(p.get("ingestionRunId"))
+    check(lot.get("ingestionRunId").equals(p.get("ingestionRunId"))
         && scope.get("sourceId").equals(identity.get("sourceId"))
         && scope.get("bundleRef").equals(p.at("/contractRefs/bundleRef"))
         && (!p.has("tenantId") || scope.get("tenant").equals(p.get("tenantId"))));

@@ -22,6 +22,7 @@ final class LotPromotion {
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) LotClosure closure;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final LotContract contract;
@@ -52,6 +53,7 @@ final class LotPromotion {
   }
 
   private void promoteNext(){
+    if(closure!=null)closure.run();
     var claim=claim();
     if(claim==null)return;
     try{
@@ -103,6 +105,8 @@ final class LotPromotion {
           join ouf_udp.lot_partition s on s.id=c.partition_id
           where (c.state='READY' or (c.state='WAITING' and c.reason='NO_MATCH' and v.generation>c.observed_generation))
             and c.due<=clock_timestamp() and p.enabled and not p.revoked
+            -- prepare() still expects one RAW copy for each element: a bulk lot stays READY until it can read lot_row.
+            and c.transport='SINGLE'
             and (c.lot->>'sequenceNo')::bigint<=s.seq+1
             and (:periodic or not exists(select from ouf_udp.lot_installation i
                 join ouf_udp.lot_attestation a using(attestation_ref)

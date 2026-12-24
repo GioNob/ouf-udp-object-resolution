@@ -28,7 +28,7 @@ public class RuntimeIntakeBoundary implements WebMvcConfigurer {
             ? LotApi.WRITE : "udp.candidate.write");
         return true;
       }
-    }).addPathPatterns(LotApi.HANDOFFS,LotApi.OUTCOMES,LotCompatibility.PATH,LotControl.PATH);
+    }).addPathPatterns(LotApi.HANDOFFS,LotApi.OUTCOMES,LotBulk.MANIFESTS,LotBulk.GROUPS,LotCompatibility.PATH,LotControl.PATH);
     registry.addInterceptor(new HandlerInterceptor(){@Override public boolean preHandle(HttpServletRequest request,HttpServletResponse response,Object handler){
       if(authorization.deferred && "GET".equals(request.getMethod()))response.setHeader("Cache-Control","no-store");
       String capability=request.getRequestURI().startsWith("/api/internal/v1/lake/")?"datalake.write":"udp.candidate.write";
