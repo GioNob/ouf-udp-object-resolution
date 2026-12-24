@@ -53,7 +53,7 @@ class CsvLocalKeyTest {
         LotContract.payload(csv.mapping,p);
         items.add(new LotGraph.Contribution(UUID.randomUUID(),p,csv.rows.get(items.size())));
       }
-      new LotGraph(csv.mapping,csv.outcome).build(items);
+      LotParts.build(items,Map.of(),csv.mapping,csv.outcome);
     }
   }
 
@@ -118,7 +118,7 @@ class CsvLocalKeyTest {
         .containsExactlyInAnyOrder(CsvColumnAccessTest.CODE,CsvColumnAccessTest.TITLE);
     assertThat(doc.get("stableKeys").size()).isZero();
     ((ObjectNode)event.at("/measures/1/coverage")).put("matchedRows",0);
-    assertThatThrownBy(()->new LotGraph(b,event).build(items)).hasMessage("UDP_LOT_INVALID");
+    assertThatThrownBy(()->LotParts.build(items,Map.of(),b,event)).hasMessage("UDP_LOT_INVALID");
   }
 
   @Test void fourMemberSourceRequiresEnabledVerifiedMapping() throws Exception {
@@ -445,7 +445,7 @@ class CsvLocalKeyTest {
     var doc=instance.build(items);
     assertThat(doc.get("objects").size()).isEqualTo(items.size());
     assertThat(doc.get("stableKeys").size()).isZero();
-    var replay=new LotGraph(b,event).build(items.reversed());
+    var replay=LotParts.build(items.reversed(),Map.of(),b,event);
     for(String k:List.of("objects","bindings"))assertThat(doc.get(k)).isEqualTo(replay.get(k));
     for(var c:items){
       var object=doc.get("objects").get(c.urban().toString());

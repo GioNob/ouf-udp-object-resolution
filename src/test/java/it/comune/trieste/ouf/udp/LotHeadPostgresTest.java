@@ -997,6 +997,18 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(lot.send(bulk,groups.getFirst()).status()).isEqualTo(200);
     new LotClosure(db,tx).run();
     assertThat(db.sql("select transport||' '||state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("BULK READY");
+
+    // What it shows is what the same rows show one by one.
+    fixture.worker.tick();
+    assertThat(db.sql("select state||coalesce(' '||reason,'') from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("PROMOTED");
+    assertThat(db.sql("select state from ouf_udp.lot_build").query(String.class).single()).isEqualTo("PUBLISHED");
+    var grouped=LotVisible.of(db,lot.id(),csv.search);
+    LotVisible.forget(db,tx);
+    completeOwner(csv);
+    fixture.worker.tick();
+    var single=LotVisible.of(db,lot.id(),csv.search);
+    single.forEach((view,rows)->assertThat(grouped.get(view)).as(view).isEqualTo(rows));
+    assertThat(single.get("links").toString()).contains(kind.equals("linked")?"\"count\":2":"\"count\":0");
   }
 
   @Test void fromTheOriginalToOneElementWithAStopInBetween() throws Exception {

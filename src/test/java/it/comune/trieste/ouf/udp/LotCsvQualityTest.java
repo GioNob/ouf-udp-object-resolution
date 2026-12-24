@@ -47,7 +47,7 @@ class LotCsvQualityTest {
   private void build(){
     event.put("outcomeHash",unsigned(event,"outcomeHash"));
     report(bundle,event);
-    new LotGraph(bundle,event).build(items.reversed());
+    LotParts.build(items.reversed(),Map.of(),bundle,event);
   }
 
   @ParameterizedTest @ValueSource(strings={"point","join","mixed","changed","missing"})

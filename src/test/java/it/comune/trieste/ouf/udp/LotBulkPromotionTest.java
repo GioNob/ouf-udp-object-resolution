@@ -6,9 +6,16 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.function.Consumer;
 import java.util.stream.*;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.AutowireCapableBeanFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -74,9 +81,394 @@ class LotBulkPromotionTest extends LotPostgresContext {
     single.forEach((view,rows)->assertThat(bulk.get(view)).as(view).isEqualTo(rows));
   }
 
+  /** A worker of its own, as after a restart or in a second process, that tells each statement before it runs. */
+  private LotPromotion worker(Consumer<String> before,int parallel){
+    var other=new LotPromotion(BulkLot.tapped(db,before),tx,runtime.contract,runtime.owner,runtime.nativeIntake,runtime.materializer);
+    other.head=runtime.worker.head;
+    other.workers=parallel;
+    other.partSize=5;
+    return other;
+  }
+  private void due(){
+    db.sql("update ouf_udp.lot_candidate set due=clock_timestamp()-interval '1 second' where state='READY'").update();
+  }
+  private int count(String table){return db.sql("select count(*) from ouf_udp."+table).query(Integer.class).single();}
+  private String current(){
+    return db.sql("select visible_hash from ouf_udp.lot_current").query(String.class).optional().orElse(null);
+  }
+  private void publish(LotPromotion worker,LotPromotion.Claim claim,LotPromotion.Prepared prepared){
+    tx.executeWithoutResult(status->worker.publish(claim,prepared));
+  }
+
+  private CsvLotFixture csv(int rows) throws Exception {
+    var csv=CsvLotFixture.manyRows(runtime,"bulk",rows);
+    install(csv);
+    return csv;
+  }
+  /** The next load of the same file, received and closed. */
+  private BulkLot ready(CsvLotFixture csv,int sequence,String base) throws Exception {
+    csv.deliveries.clear();
+    csv.prepare(sequence,base);
+    var lot=BulkLot.csv(csv);
+    receive(lot,7);
+    closure.run();
+    assertThat(state(lot.id())).isEqualTo("READY");
+    return lot;
+  }
+  private BulkLot api(ObjectNode outcome,List<ObjectNode> deliveries){
+    var lot=BulkLot.api(runtime,outcome,deliveries,List.of(deliveries.stream()
+        .map(d->d.at("/payload/lotOccurrence/ordinal").longValue()).distinct().sorted().toList()));
+    receive(lot,3);
+    closure.run();
+    return lot;
+  }
+
+  // --- Prepared outside, visible at once ---
+
+  @Test void theRowsAreWrittenBeforeAndAppearTogether() throws Exception {
+    var lot=ready(csv(30),1,null);
+    var worker=worker(sql->{},3);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    // Everything is there, and nobody can see it.
+    assertThat(count("lot_object")).isEqualTo(30);
+    assertThat(db.sql("select state from ouf_udp.lot_build").query(String.class).single()).isEqualTo("COMPLETE");
+    for(String view:List.of("lot_current","lot_visible_object","codelist_visible_object","codelist_object_history","lot_final"))
+      assertThat(count(view)).as(view).isZero();
+    publish(worker,claim,prepared);
+    assertThat(state(lot.id())).isEqualTo("PROMOTED");
+    assertThat(count("lot_visible_object")).isEqualTo(30);
+    // The generation does not grow with the lot.
+    assertThat(db.sql("select length(document::text) from ouf_udp.lot_generation").query(Integer.class).single()).isLessThan(100);
+  }
+
+  @Test void thePublicationNeverWritesTheObjects() throws Exception {
+    ready(csv(30),1,null);
+    var statements=new ConcurrentLinkedQueue<String>();
+    var worker=worker(statements::add,2);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    statements.clear();
+    publish(worker,claim,prepared);
+    assertThat(statements).isNotEmpty().noneMatch(sql->sql.contains("insert into ouf_udp.lot_object") || sql.contains("d.payload::text"));
+  }
+
+  @Test void aReaderSeesTheWholeOldVersionOrTheWholeNewOne() throws Exception {
+    var csv=csv(40);
+    var first=ready(csv,1,null);
+    promoted(first.id());
+    var seen=ConcurrentHashMap.<Set<String>>newKeySet();
+    var stop=new AtomicBoolean();
+    try(var pool=Executors.newFixedThreadPool(2)){
+      var readers=new ArrayList<Future<?>>();
+      for(int i=0;i<2;i++)readers.add(pool.submit(()->{
+        while(!stop.get())seen.add(Set.copyOf(db.sql("select visible_hash||' '||urban_object_id from ouf_udp.codelist_visible_object")
+            .query(String.class).list()));
+      }));
+      try{
+        var second=ready(csv,2,current());
+        var worker=worker(sql->{},2);
+        var claim=worker.claim();
+        publish(worker,claim,worker.prepare(claim));
+        assertThat(state(second.id())).isEqualTo("PROMOTED");
+        int turns=seen.size();
+        assertThat(turns).isPositive();
+        Thread.sleep(200);
+      }finally{stop.set(true);}
+      for(var reader:readers)reader.get(20,TimeUnit.SECONDS);
+    }
+    assertThat(seen).hasSize(2).allMatch(rows->rows.size()==40);
+  }
+
+  // --- Stops ---
+
+  private static final class Crash extends RuntimeException {}
+
+  /** Stops before the first statement, then before the second, until the work passes. Nothing is cleaned in between. */
+  private int crashAtEachStep(int parallel,Consumer<LotPromotion> work,Runnable unchanged){
+    for(int step=1;;step++){
+      var left=new AtomicInteger(step);
+      var stopped=new AtomicBoolean();
+      // A process that stops takes all its threads with it.
+      var worker=worker(sql->{if(stopped.get() || left.decrementAndGet()==0){stopped.set(true);throw new Crash();}},parallel);
+      try{
+        work.accept(worker);
+        return step-1;
+      }catch(Crash crash){
+        due();
+        unchanged.run();
+      }
+    }
+  }
+
+  private void stopsEverywhere(String id,int parallel){
+    String before=current();
+    Runnable unchanged=()->{
+      assertThat(current()).isEqualTo(before);
+      assertThat(state(id)).startsWith("READY");
+    };
+    int preparing=crashAtEachStep(parallel,worker->worker.prepare(Objects.requireNonNull(worker.claim())),unchanged);
+    due();
+    int publishing=crashAtEachStep(parallel,worker->{
+      var claim=Objects.requireNonNull(worker.claim());
+      publish(worker,claim,worker.prepare(claim));
+    },unchanged);
+    assertThat(preparing).isGreaterThan(20);
+    assertThat(publishing).isGreaterThan(20);
+    assertThat(state(id)).isEqualTo("PROMOTED");
+  }
+
+  @ParameterizedTest @ValueSource(ints={1,3})
+  void aStopAtAnyStatementOfAFileLeavesTheOldVersionAndResumesAlone(int parallel) throws Exception {
+    var csv=csv(24);
+    String id=single(csv);
+    var single=visible(id,csv);
+    LotVisible.forget(db,tx);
+    var lot=BulkLot.csv(csv);
+    receive(lot,7);
+    closure.run();
+    stopsEverywhere(id,parallel);
+    same(visible(id,csv),single);
+  }
+
+  @Test void aStopAtAnyStatementOfAnInterfaceLeavesNothingAndResumesAlone() throws Exception {
+    var outcome=runtime.event.deepCopy();
+    var deliveries=runtime.deliveries(outcome);
+    deliveries.forEach(d->runtime.intake.accept(d,true,str(d.get("item"),"handoffId"),null));
+    runtime.intake.outcome(outcome,List.of(str(outcome,"outcomeHash")));
+    String id=LotIntake.Scope.of(outcome.get("lot")).id();
+    promoted(id);
+    var single=visible(id,null);
+    LotVisible.forget(db,tx);
+    api(outcome,deliveries);
+    stopsEverywhere(id,1);
+    same(visible(id,null),single);
+  }
+
+  // --- Two at a time ---
+
+  @ParameterizedTest @ValueSource(strings={"select d.item::text","insert into ouf_udp.lot_generation","set state='COMPLETE'",""})
+  void theLaterOfTwoPromotersPublishesAndTheOtherWritesNothing(String place) throws Exception {
+    var lot=ready(csv(24),1,null);
+    var arrived=new CountDownLatch(1);
+    var go=new CountDownLatch(1);
+    var turns=new AtomicInteger();
+    var slow=worker(sql->{
+      if(place.isEmpty() || !sql.contains(place) || turns.incrementAndGet()>1)return;
+      arrived.countDown();
+      try{go.await(30,TimeUnit.SECONDS);}catch(InterruptedException e){throw new IllegalStateException(e);}
+    },2);
+    var old=slow.claim();
+    var other=new AtomicReference<Throwable>();
+    try(var pool=Executors.newSingleThreadExecutor()){
+      var running=pool.submit(()->{
+        try{
+          var prepared=slow.prepare(old);
+          arrived.countDown();
+          go.await(30,TimeUnit.SECONDS);
+          publish(slow,old,prepared);
+        }catch(Throwable refused){other.set(refused);}
+      });
+      assertThat(arrived.await(30,TimeUnit.SECONDS)).isTrue();
+      due();
+      var quick=worker(sql->{},2);
+      var claim=quick.claim();
+      assertThat(claim.fence()).isGreaterThan(old.fence());
+      if(place.contains("COMPLETE")){
+        // The old one is inside its last transaction: the new one waits for it, then has nothing to write again.
+        try(var second=Executors.newSingleThreadExecutor()){
+          var preparing=second.submit(()->quick.prepare(claim));
+          org.awaitility.Awaitility.await().until(()->db.sql(
+              "select exists(select from pg_locks where not granted)").query(Boolean.class).single());
+          go.countDown();
+          publish(quick,claim,preparing.get(30,TimeUnit.SECONDS));
+        }
+      }else publish(quick,claim,quick.prepare(claim));
+      go.countDown();
+      running.get(30,TimeUnit.SECONDS);
+    }
+    if(other.get()!=null)assertThat(other.get()).isInstanceOf(LotBuild.Lost.class);
+    assertThat(state(lot.id())).isEqualTo("PROMOTED");
+    assertThat(List.of(count("lot_generation"),count("lot_object"),count("lot_visible_object"))).containsExactly(1,24,24);
+  }
+
+  // --- Refusals between the preparation and the publication ---
+
+  @ParameterizedTest @ValueSource(strings={"PROFILE","WITHDRAWAL","SOURCE_BLOCK","CONFLICT","TOMBSTONE"})
+  void whatIsDeniedAfterThePreparationIsNeverPublished(String denial) throws Exception {
+    var csv=csv(12);
+    var lot=ready(csv,1,null);
+    var worker=worker(sql->{},2);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    switch(denial){
+      case "PROFILE" -> db.sql("update ouf_udp.lot_profile set revoked=true").update();
+      case "WITHDRAWAL" -> assertThat(csv.decide("ONBOARDING",2,true)).isEqualTo(200);
+      case "SOURCE_BLOCK" -> tx.executeWithoutResult(status->{
+        db.sql("set local session_replication_role=replica").update();
+        db.sql("insert into ouf_udp.api_source_block values(:t,:s,'other')").param("t",TENANT).param("s",SOURCE).update();
+      });
+      case "CONFLICT" -> db.sql("insert into ouf_udp.lot_conflict(candidate_id,digest) values(:id,'other')").param("id",lot.id()).update();
+      default -> db.sql("""
+          insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,handoff_id)
+          select c.partition_id,d.item->>'typeCode',d.item->>'sourceObjectId',1,d.handoff_id from ouf_udp.lot_candidate c
+          join ouf_udp.lot_delivery d on d.candidate_id=c.id limit 1
+          """).update();
+    }
+    try{publish(worker,claim,prepared);}
+    catch(RuntimeException refused){assertThat(denial).isIn("SOURCE_BLOCK","WITHDRAWAL");}
+    finally{db.sql("delete from ouf_udp.api_source_block").update();}
+    assertThat(state(lot.id())).isNotEqualTo("PROMOTED");
+    assertThat(current()).isNull();
+    assertThat(count("lot_visible_object")).isZero();
+  }
+
+  @Test void aRowRedactedAfterItsReceiptStopsTheLot() throws Exception {
+    var lot=ready(csv(12),1,null);
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("update ouf_udp.lot_row set record=null,redaction_ref=gen_random_uuid() where ordinal=5").update();
+    });
+    worker(sql->{},2).tick();
+    assertThat(state(lot.id())).isEqualTo("HELD UDP_LOT_INVALID");
+    assertThat(current()).isNull();
+  }
+
+  // --- The following lots ---
+
+  @Test void theNextLotReplacesTheWholeAndTheHistoryRemains() throws Exception {
+    var csv=csv(12);
+    promoted(ready(csv,1,null).id());
+    String first=current();
+    // A generation that nobody has seen does not count for the next ones.
+    var stale=ready(csv,2,first);
+    var worker=worker(sql->{},2);
+    var claim=worker.claim();
+    publish(worker,claim,worker.prepare(claim));
+    assertThat(state(stale.id())).isEqualTo("PROMOTED");
+    assertThat(current()).isNotEqualTo(first);
+    assertThat(count("lot_visible_object")).isEqualTo(12);
+    assertThat(count("codelist_object_history")).isEqualTo(24);
+    // A base already replaced is refused, as one by one.
+    var late=ready(csv,3,current());
+    db.sql("update ouf_udp.lot_partition set seq=3").update();
+    worker(sql->{},2).tick();
+    assertThat(state(late.id())).isEqualTo("HELD STALE_BASE");
+  }
+
+  private static final String FIRST=UUID.randomUUID().toString(),SECOND=UUID.randomUUID().toString();
+
+  /** Two lots of an interface: the second one repeats some records, and retires one. */
+  private Map<String,List<String>> twoLots(boolean grouped,boolean mixed) throws Exception {
+    var outcome=runtime.event.deepCopy();
+    ((ObjectNode)outcome.get("lot")).put("lotId",FIRST).put("ingestionRunId",FIRST).putNull("baseVisibleHash");
+    var deliveries=runtime.deliveries(outcome);
+    load(outcome,deliveries,grouped);
+    String base=current();
+    var next=runtime.event.deepCopy();
+    ((ObjectNode)next.get("lot")).put("lotId",SECOND).put("ingestionRunId",SECOND).put("sequenceNo",2).put("baseVisibleHash",base);
+    var all=runtime.deliveries(next);
+    var gone=runtime.tombstone(next);
+    all.removeIf(m->m.at("/payload/lotOccurrence/ordinal").equals(gone.at("/payload/lotOccurrence/ordinal")));
+    all.add(gone);
+    load(next,all,grouped!=mixed);
+    return visible(LotIntake.Scope.of(next.get("lot")).id(),null);
+  }
+
+  private void load(ObjectNode outcome,List<ObjectNode> deliveries,boolean grouped) throws Exception {
+    var items=new ArrayList<JsonNode>();
+    deliveries.forEach(d->items.add(d.get("item")));
+    items.sort(Comparator.comparing(i->str(i,"handoffId")));
+    outcome.put("handoffCount",items.size()).put("handoffsHash",hash(items));
+    outcome.put("outcomeHash",unsigned(outcome,"outcomeHash"));
+    String id=LotIntake.Scope.of(outcome.get("lot")).id();
+    if(grouped)api(outcome,deliveries);
+    else{
+      for(var d:deliveries)assertThat(runtime.intake.accept(d,true,str(d.get("item"),"handoffId"),null).ref()).isNotNull();
+      assertThat(runtime.intake.outcome(outcome,List.of(str(outcome,"outcomeHash"))).ref()).isNotNull();
+    }
+    promoted(id);
+  }
+
+  @Test void aRetiredRecordAndARepeatedOneHaveTheSameResultsWhateverTheRoute() throws Exception {
+    var single=twoLots(false,false);
+    assertThat(single.get("results").toString()).contains("RETIRED","DUPLICATE");
+    for(boolean[] route:new boolean[][]{{true,false},{true,true},{false,true}}){
+      LotVisible.forget(db,tx);
+      same(twoLots(route[0],route[1]),single);
+    }
+  }
+
+  @Test void aResultPublishedInTheMeantimeIsConsideredUnderTheLock() throws Exception {
+    var outcome=runtime.event.deepCopy();
+    ((ObjectNode)outcome.get("lot")).put("lotId",FIRST).put("ingestionRunId",FIRST);
+    var deliveries=runtime.deliveries(outcome);
+    api(outcome,deliveries);
+    var worker=worker(sql->{},1);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    assertThat(db.sql("select distinct outcome from ouf_udp.lot_build_result").query(String.class).list()).containsExactly("APPLIED");
+    // The same records in another partition, published while this lot was ready.
+    var other=runtime.event.deepCopy();
+    ((ObjectNode)other.get("lot")).put("lotId",SECOND).put("ingestionRunId",SECOND).put("partitionKey","other");
+    load(other,runtime.deliveries(other),false);
+    publish(worker,claim,prepared);
+    // Something new is available: the lot looks at it again, and finds its rows already written.
+    assertThat(state(claim.scope().id())).isEqualTo("WAITING NO_MATCH");
+    var statements=new ConcurrentLinkedQueue<String>();
+    var again=worker(statements::add,1);
+    var second=again.claim();
+    publish(again,second,again.prepare(second));
+    assertThat(statements).noneMatch(sql->sql.contains("insert into ouf_udp.lot_object"));
+    var results=db.sql("""
+        select f.outcome from ouf_udp.lot_final f join ouf_udp.lot_delivery d using(handoff_id) where d.candidate_id=:id
+        """).param("id",claim.scope().id()).query(String.class).list();
+    assertThat(results).hasSize(deliveries.size()).contains("DUPLICATE");
+  }
+
+  // --- Inputs of the preparation ---
+
+  @Test void anotherConfigurationOfThePublicationBuildsAgainFromTheStart() throws Exception {
+    var lot=ready(csv(12),1,null);
+    var worker=worker(sql->{},2);
+    worker.prepare(worker.claim());
+    // As if an earlier version of the service had written them.
+    db.sql("update ouf_udp.lot_build set state='BUILDING'").update();
+    db.sql("update ouf_udp.lot_build set inputs='earlier'").update();
+    var before=Set.copyOf(db.sql("select ctid::text from ouf_udp.lot_object").query(String.class).list());
+    due();
+    promoted(lot.id());
+    assertThat(db.sql("select ctid::text from ouf_udp.lot_object").query(String.class).list()).hasSize(12).doesNotContainAnyElementsOf(before);
+    // What has been published can no longer be touched.
+    for(String table:List.of("lot_object","lot_build","lot_generation"))
+      assertThatThrownBy(()->db.sql("delete from ouf_udp."+table).update()).as(table).isInstanceOf(RuntimeException.class);
+  }
+
+  @Test void stableIdentitiesAreFoundInBothFormsOfAGeneration() throws Exception {
+    var lot=ready(csv(3),1,null);
+    promoted(lot.id());
+    var key=LotIntake.Scope.of(lot.lot());
+    String visible=current();
+    UUID one=UUID.randomUUID();
+    tx.executeWithoutResult(status->{
+      db.sql("insert into ouf_udp.lot_stable_key values(:h,'k1','b',:u)").param("h",visible).param("u",one).update();
+      var elsewhere=new LotIntake.Scope(key.tenant(),key.source(),"elsewhere",key.id(),key.ref());
+      assertThat(LotBuild.known(db,key,visible,Set.of("k1","k2"),Set.of("k1")))
+          .isEqualTo(new LotBuild.Known(Map.of("k1",one),Map.of()));
+      assertThat(LotBuild.known(db,elsewhere,null,Set.of("k1"),Set.of("k1","k2")))
+          .isEqualTo(new LotBuild.Known(Map.of(),Map.of("k1",List.of(new LotGraph.External(one,visible)))));
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("delete from ouf_udp.lot_stable_key").update();
+      db.sql("update ouf_udp.lot_generation set document=jsonb_build_object('stableKeys',jsonb_build_object('k1',jsonb_build_object('binding','b','urban',cast(:u as text))))")
+          .param("u",one.toString()).update();
+      assertThat(LotBuild.known(db,key,visible,Set.of("k1"),Set.of()).base()).isEqualTo(Map.of("k1",one));
+      status.setRollbackOnly();
+    });
+  }
+
   // --- Same rows, same result ---
 
-  private void compare(CsvLotFixture csv,int group) throws Exception {
+  private String single(CsvLotFixture csv) throws Exception {
     csv.prepare(1,null);
     assertThat(runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash"))).ref()).isNotNull();
     // The first round only proves the manifest.
@@ -84,6 +476,11 @@ class LotBulkPromotionTest extends LotPostgresContext {
     csv.deliveries.forEach(d->assertThat(csv.accept(d).ref()).isNotNull());
     String id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
     promoted(id);
+    return id;
+  }
+
+  private void compare(CsvLotFixture csv,int group) throws Exception {
+    String id=single(csv);
     var single=visible(id,csv);
     LotVisible.forget(db,tx);
     var lot=BulkLot.csv(csv);

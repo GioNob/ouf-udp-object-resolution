@@ -148,6 +148,22 @@ La promozione prende anche i lotti BULK. Il contenuto di un elemento è il recor
 la propria impronta e, per un file, con quella approvata. L'originale prova la provenienza e non viene mai letto al posto
 della riga. A parità di dati ciò che si vede è identico al percorso singolo.
 
+Oggetti, archi, valori controllati ed esiti si scrivono prima, a pezzi e fuori dal lock della fonte, sotto una generazione
+che nessuno può ancora leggere (`lot_build`). Sotto il lock restano i controlli di sempre e il cambio di puntatore:
+
+| Da | Evento | A |
+|---|---|---|
+| assente | primo tentativo | BUILDING |
+| BUILDING | arresto o guasto passeggero | BUILDING, il tentativo seguente riparte da solo |
+| BUILDING, COMPLETE | tentativo nuovo con ingressi diversi | BUILDING, svuotata |
+| BUILDING | tutti i pezzi scritti e verificati | COMPLETE |
+| COMPLETE | tentativo nuovo con gli stessi ingressi | COMPLETE, nessuna riscrittura |
+| COMPLETE | controlli superati sotto il lock, puntatore spostato | PUBLISHED, immutabile |
+
+Ogni pezzo ha la propria transazione e vale solo se il numero del tentativo (`fence`) è ancora il suo: di due promotori
+insieme quello superato non scrive più nulla. Chi legge passa sempre da `lot_partition.visible_hash`, quindi vede la
+versione vecchia intera o la nuova intera. `ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme.
+
 L'annuncio prende l'[originale](ORIGINAL_CUSTODY.md) già conservato, una volta per parte e nella propria transazione: un
 arresto fra originale e annuncio non lascia riferimenti, e la ripetizione identica prosegue da dove si era fermata.
 

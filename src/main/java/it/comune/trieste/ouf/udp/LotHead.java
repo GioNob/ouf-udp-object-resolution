@@ -219,7 +219,8 @@ final class LotHead {
                    and outcome->>'status'='BLOCKED' and outcome->'lot'=lot and receipt is not null
                    and not exists(select from ouf_udp.lot_conflict f where f.candidate_id=c.id)))
                 and (not :csv or (lot->>'sequenceNo'='1' and refused_hash is null)))
-              and not exists(select from ouf_udp.lot_generation where partition_id=:p)
+              and not exists(select from ouf_udp.lot_generation g where partition_id=:p
+                and not exists(select from ouf_udp.lot_build b where b.visible_hash=g.visible_hash and b.state<>'PUBLISHED'))
             """).param("p",partition).param("csv",csv).param("r",ref).query(Boolean.class).single();
         // CSV owners recheck the promoted base before each remaining handoff.
         if(csv && pending)return origin(proof);

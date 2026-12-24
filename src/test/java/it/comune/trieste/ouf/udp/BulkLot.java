@@ -138,7 +138,11 @@ final class BulkLot {
 
   List<ObjectNode> groups(int size){
     var result=new ArrayList<ObjectNode>();
-    for(int i=0;i<messages.size();i+=size)result.add(group(messages.subList(i,Math.min(messages.size(),i+size))));
+    // The contract keeps the withdrawals in groups of their own.
+    for(boolean upsert:List.of(true,false)){
+      var some=messages.stream().filter(m->"UPSERT".equals(m.at("/payload/operation").textValue())==upsert).toList();
+      for(int i=0;i<some.size();i+=size)result.add(group(some.subList(i,Math.min(some.size(),i+size))));
+    }
     return result;
   }
 

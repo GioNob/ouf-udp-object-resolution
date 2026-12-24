@@ -28,12 +28,36 @@ final class CodelistPendingRepository {
   }
 
   void promote(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items){
+    supersede(partition,visible);
+    if(CodelistValueVerifier.present(b))save(b,partition,visible,items);
+  }
+
+  /** The values of some rows of a grouped lot, before its publication. Nobody asks about them until publish(). */
+  void write(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items,
+      java.util.function.Function<LotGraph.Contribution,String> record){
+    store(b,partition,visible,states(b,true,items,item->rowKey(item,record.apply(item))));
+  }
+
+  /** The questions of a grouped lot whose values are already written. Under the source lock. */
+  void publish(JsonNode b,String partition,String visible){
+    supersede(partition,visible);
+    if(!CodelistValueVerifier.present(b))return;
+    lock(b);
+    questions(b,"s.visible_hash=:key",visible);
+  }
+
+  private void lock(JsonNode b){
+    var scope=b.get("scope");
+    db.sql("select pg_advisory_xact_lock(hashtextextended(:k,0))")
+        .param("k","codelist:"+hash(List.of(str(scope,"tenant"),str(scope,"sourceId")))).query().singleRow();
+  }
+
+  private void supersede(String partition,String visible){
     db.sql("""
         update ouf_udp.codelist_pending_occurrence o set status='SUPERSEDED',version=version+1
         from ouf_udp.codelist_property_state s where o.property_id=s.id and o.status='OPEN'
           and s.partition_id=:p and s.visible_hash<>:visible
         """).param("p",partition).param("visible",visible).update();
-    if(CodelistValueVerifier.present(b))save(b,partition,visible,items);
   }
 
   static CodelistRetry.Cause authority(JsonNode bundle){
@@ -100,17 +124,26 @@ final class CodelistPendingRepository {
   }
 
   private void save(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items){
+    boolean lot=visible!=null;
+    var batch=states(b,lot,items,new RowKeys(b,"CSV".equals(b.at("/source/mode").asText()),lot,items)::of);
+    if(batch.isEmpty())return;
+    lock(b);
+    store(b,partition,visible,batch);
+    questions(b,lot?"s.visible_hash=:key":"s.handoff_id=:key",lot?visible:items.getFirst().handoff());
+  }
+
+  private com.fasterxml.jackson.databind.node.ArrayNode states(JsonNode b,boolean lot,List<LotGraph.Contribution> items,
+      java.util.function.Function<LotGraph.Contribution,String> rows){
     var scope=b.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId"),unit=str(b.at("/source/unitProfileRef"),"unitRef");
     var fields=index(b.get("include"),"field");
     var batch=JSON.createArrayNode();
     boolean csv="CSV".equals(b.at("/source/mode").asText());
-    var rows=new RowKeys(b,csv,visible!=null,items);
     for(var item:items){
       var p=item.payload();
       if(!p.has("codeResolutions"))continue;
-      var indices=visible==null?List.<Integer>of():item.position().indices();
-      var path=visible==null?sourcePath(p):p.path("lotOccurrence");
+      var indices=!lot?List.<Integer>of():item.position().indices();
+      var path=!lot?sourcePath(p):p.path("lotOccurrence");
       String revision=csv?str(p,"ingestionRunId"):Long.toString(ApiObservation.parse(LotIntake.map(p)).revision());
       for(var entry:p.get("codeResolutions").properties()){
         var proof=CodelistPendingService.single(entry.getValue());
@@ -119,14 +152,14 @@ final class CodelistPendingRepository {
         String field=str(leaf,"field");
         boolean v2=CodelistV2.value(proof);
         String family=family(b,leaf);
-        var context=visible==null?item.record().required(iri):
+        var context=!lot?item.record().required(iri):
             v2?CodelistPendingService.originals(leaf,item.record(),indices,csv,proof):
             CodelistPendingService.input(leaf,item.record(),indices,csv,p);
         var originals=v2?CodelistV2.originals(context):null;
         if(v2 && !CodelistV2.third(proof) && CodelistPendingService.missing(originals.getOrDefault(field,JSON.nullNode())))continue;
         var row=batch.addObject().put("urban_id",item.urban().toString()).put("source_revision",revision)
             .put("handoff_id",item.handoff()).put("field",field).put("iri",iri).put("family",family);
-        String same=rows.of(item);
+        String same=rows.apply(item);
         if(same!=null)row.put("row_key",protect(List.of(tenant,source,unit,same)));
         row.set("path",path);
         row.set("context",context);
@@ -147,9 +180,12 @@ final class CodelistPendingRepository {
         }
       }
     }
+    return batch;
+  }
+
+  private void store(JsonNode b,String partition,String visible,JsonNode batch){
     if(batch.isEmpty())return;
-    db.sql("select pg_advisory_xact_lock(hashtextextended(:k,0))")
-        .param("k","codelist:"+hash(List.of(tenant,source))).query().singleRow();
+    var scope=b.get("scope");
     db.sql("""
         insert into ouf_udp.codelist_property_state(tenant_id,source_id,unit_ref,bundle_ref,partition_id,visible_hash,
           urban_id,source_revision,handoff_id,field,iri,family,path,context,proof,observation_key,code_key,row_key)
@@ -157,12 +193,14 @@ final class CodelistPendingRepository {
           urban_id uuid,source_revision text,handoff_id text,field text,iri text,family text,path jsonb,
           context jsonb,proof jsonb,observation_key text,code_key text,row_key text)
         on conflict(handoff_id,iri) do nothing
-        """).param("t",tenant).param("s",source).param("unit",unit).param("ref",str(scope,"bundleRef"))
+        """).param("t",str(scope,"tenant")).param("s",str(scope,"sourceId"))
+        .param("unit",str(b.at("/source/unitProfileRef"),"unitRef")).param("ref",str(scope,"bundleRef"))
         .param("partition",partition,java.sql.Types.VARCHAR).param("visible",visible,java.sql.Types.VARCHAR)
         .param("batch",batch.toString()).update();
-    String filter=" from ouf_udp.codelist_property_state s where s.code_key is not null and "+
-        (visible==null?"s.handoff_id=:key":"s.visible_hash=:key");
-    String key=visible==null?items.getFirst().handoff():visible;
+  }
+
+  private void questions(JsonNode b,String rows,String key){
+    String filter=" from ouf_udp.codelist_property_state s where s.code_key is not null and "+rows;
     db.sql("insert into ouf_udp.codelist_pending(code_key) select distinct s.code_key"+filter+
         " and s.proof->>'class' is distinct from 'NEGATIVE' on conflict do nothing")
         .param("key",key).update();
@@ -175,7 +213,8 @@ final class CodelistPendingRepository {
           question_version=excluded.question_version
         where o.property_id<>excluded.property_id and o.status='SUPERSEDED'
         """.formatted(filter)).param("key",key).update();
-    keepChoices(tenant,source,filter,key);
+    var scope=b.get("scope");
+    keepChoices(str(scope,"tenant"),str(scope,"sourceId"),filter,key);
   }
 
   /**
@@ -188,9 +227,12 @@ final class CodelistPendingRepository {
     db.sql("""
         with kept as (
           update ouf_udp.codelist_pending_occurrence o set decision_id=a.decision_id
-          from (select * %s) s cross join lateral (
-            select b.id from ouf_udp.codelist_property_state b
-            where b.row_key=s.row_key and b.iri=s.iri and b.position<s.position order by b.position desc limit 1) prior
+          from (select * %s) s left join ouf_udp.lot_build load on load.visible_hash=s.visible_hash cross join lateral (
+            -- The rows of a grouped lot are written before its publication: they count from the publication, together.
+            select b.id from ouf_udp.codelist_property_state b left join ouf_udp.lot_build w on w.visible_hash=b.visible_hash
+            where b.row_key=s.row_key and b.iri=s.iri and (w.state is null or w.state='PUBLISHED')
+              and coalesce(w.position,b.position)<coalesce(load.position,s.position)
+            order by coalesce(w.position,b.position) desc limit 1) prior
           join ouf_udp.codelist_pending_occurrence q on q.property_id=prior.id
           join ouf_udp.codelist_answer a on a.occurrence_id=q.id
           where o.property_id=s.id and o.status='OPEN' and o.decision_id is null
@@ -207,11 +249,10 @@ final class CodelistPendingRepository {
    * Positions in a file are not an identity. Equal rows without a key are told apart only by their number.
    */
   private final class RowKeys {
-    private final JsonNode bundle;
     private final boolean csv;
     private final Map<String,String> records=new HashMap<>();
     RowKeys(JsonNode bundle,boolean csv,boolean lot,List<LotGraph.Contribution> items){
-      this.bundle=bundle;this.csv=csv;
+      this.csv=csv;
       if(!csv && lot)db.sql("""
           select handoff_id,root_id from ouf_udp.lot_delivery
           where handoff_id in (select jsonb_array_elements_text(cast(:h as jsonb)))
@@ -222,26 +263,35 @@ final class CodelistPendingRepository {
         for(var item:items)if(item.payload().has("codeResolutions"))ordinals.put(item.position().ordinal(),item.record());
         var equal=new HashMap<String,Integer>();
         ordinals.forEach((ordinal,record)->{
-          var key=key(record);
-          String content=hash(key==null?List.of("CONTENT",record):List.of("KEY",key));
-          records.put(ordinal.toString(),hash(List.of(content,equal.merge(content,1,Integer::sum))));
+          String content=content(bundle,record);
+          records.put(ordinal.toString(),numbered(content,equal.merge(content,1,Integer::sum)));
         });
       }
-    }
-    private JsonNode key(JsonNode record){
-      if(bundle.path("groups").isEmpty())return null;
-      var group=LotGraph.group(bundle,record);
-      if(group.path("key").isEmpty())return null;
-      var cells=JSON.createArrayNode().add(group.get("id"));
-      for(var field:group.get("key"))cells.add(record.path(field.textValue()));
-      return cells;
     }
     String of(LotGraph.Contribution item){
       var p=item.payload();
       if(!p.has("lotOccurrence"))return hash(sourcePath(p));
-      var at=item.position();
-      String record=records.get(csv?Long.toString(at.ordinal()):item.handoff());
-      return record==null?null:hash(List.of(record,at.node(),at.step(),at.indices()));
+      return rowKey(item,records.get(csv?Long.toString(item.position().ordinal()):item.handoff()));
     }
+  }
+
+  private static String rowKey(LotGraph.Contribution item,String record){
+    var at=item.position();
+    return record==null?null:hash(List.of(record,at.node(),at.step(),at.indices()));
+  }
+
+  static String numbered(String content,int number){return hash(List.of(content,number));}
+
+  static String content(JsonNode bundle,JsonNode record){
+    var key=key(bundle,record);
+    return hash(key==null?List.of("CONTENT",record):List.of("KEY",key));
+  }
+  private static JsonNode key(JsonNode bundle,JsonNode record){
+    if(bundle.path("groups").isEmpty())return null;
+    var group=LotGraph.group(bundle,record);
+    if(group.path("key").isEmpty())return null;
+    var cells=JSON.createArrayNode().add(group.get("id"));
+    for(var field:group.get("key"))cells.add(record.path(field.textValue()));
+    return cells;
   }
 }

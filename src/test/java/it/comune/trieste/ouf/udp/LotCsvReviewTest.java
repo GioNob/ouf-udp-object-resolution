@@ -131,7 +131,7 @@ class LotCsvReviewTest {
     event.put("outcomeHash",unsigned(event,"outcomeHash"));
     contract.envelope(event,false);
     report(csv.mapping,event);
-    new LotGraph(csv.mapping,event).build(items);
+    LotParts.build(items,Map.of(),csv.mapping,event);
   }
 
   @Test void ownerCheckRequiresOneApprovedGroupPerFrozenRow(){
@@ -229,10 +229,10 @@ class LotCsvReviewTest {
     var field=str(csv.mapping.at("/include/0"),"field");
     var columns=JSON.createObjectNode();
     columns.putObject(field).put("type","string").putObject("enumHashes").put(hash(str(items.getFirst().record(),field)),true);
-    assertThatThrownBy(()->new LotGraph(csv.mapping,event,JSON.createObjectNode(),columns).build(items))
+    assertThatThrownBy(()->LotParts.build(items,Map.of(),csv.mapping,event,JSON.createObjectNode(),columns))
         .hasMessage("UDP_LOT_INVALID");
     event.withArray("anomalies").addObject().put("field",field).put("code","ENUM").put("count",1).put("evidenceRef","trace");
-    new LotGraph(csv.mapping,event,JSON.createObjectNode(),columns).build(items);
+    LotParts.build(items,Map.of(),csv.mapping,event,JSON.createObjectNode(),columns);
   }
 
   @Test void canonicalContentIsVerifiedBeforeRawAccessEvenForSupplementaryCharacters() throws Exception {

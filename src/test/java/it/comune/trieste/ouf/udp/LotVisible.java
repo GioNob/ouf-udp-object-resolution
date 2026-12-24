@@ -27,8 +27,12 @@ final class LotVisible {
     visible=db.sql("select visible_hash from ouf_udp.lot_generation where candidate_id=:c").param("c",candidate).query(String.class).single();
     names.put(visible,"VISIBLE");
     names.put(candidate,"CANDIDATE");
-    db.sql("select handoff_id,urban_id::text from ouf_udp.lot_delivery where candidate_id=:c").param("c",candidate)
-        .query(rs->{names.put(rs.getString(2),"object:"+rs.getString(1));});
+    db.sql("select handoff_id,urban_id::text,item->>'sourceObjectId' from ouf_udp.lot_delivery where candidate_id=:c").param("c",candidate)
+        .query(rs->{
+          names.put(rs.getString(2),"object:"+rs.getString(1));
+          // An occurrence is named after its lot, which names the version it replaces.
+          if(rs.getString(3).startsWith("sha256:"))names.put(rs.getString(3),"occurrence:"+rs.getString(1));
+        });
     db.sql("select revision_id::text,urban_object_id::text from ouf_udp.lot_object where visible_hash=:v").param("v",visible)
         .query(rs->{names.put(rs.getString(1),"revision of "+names.getOrDefault(rs.getString(2),rs.getString(2)));});
   }
@@ -138,7 +142,7 @@ final class LotVisible {
       for(String table:db.sql("""
           select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='ouf_udp' and c.relkind='r'
             and (c.relname in ('lot_partition','lot_candidate','lot_delivery','lot_generation','lot_object','lot_edge','lot_reference',
-                'lot_final','lot_tombstone','lot_availability','lot_csv_manifest','codelist_property_state','codelist_pending',
+                'lot_final','lot_tombstone','lot_group','lot_row','lot_original','lot_rejection','lot_stable_key','lot_local_concept','lot_dependency','lot_suspended_edge','lot_external_edge','lot_availability','lot_csv_manifest','codelist_property_state','codelist_pending',
                 'codelist_pending_occurrence') or c.relname like 'lot\\_build%')
           """).query(String.class).list())db.sql("delete from ouf_udp."+table).update();
     });

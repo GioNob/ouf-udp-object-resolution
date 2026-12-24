@@ -183,12 +183,12 @@ class LotAlignmentTest {
       items.add(item(raw,"M2","misura",2,i,JSON.createObjectNode()
           .put(str(plan.at("/leaves/1/target"),"propertyIri"),"2026-01-02T00:00:00Z")));
     }
-    var graph=new LotGraph(b,event(5)).build(items);
+    var graph=LotParts.build(items,Map.of(),b,event(5));
     assertThat(graph.get("objects").size()).isEqualTo(5);
     assertThat(graph.at("/edges/2/0").asText()).isEqualTo(items.get(2).urban().toString());
     assertThat(graph.at("/edges/2/2").asText()).isEqualTo(items.get(1).urban().toString());
     items.removeLast();
-    assertThatThrownBy(()->new LotGraph(b,event(4)).build(items)).hasMessage("NO_MATCH");
+    assertThatThrownBy(()->LotParts.build(items,Map.of(),b,event(4))).hasMessage("NO_MATCH");
   }
   // record -> indirizzo -> comune, and record -> nota. No node has a key.
   private static ObjectNode linkedCsv(){
@@ -230,7 +230,7 @@ class LotAlignmentTest {
         items.add(item);
       }
     }
-    return new LotGraph(b,event(items.size()).put("rows",rows.size()).put("represented",rows.size())).build(items.reversed());
+    return LotParts.build(items.reversed(),Map.of(),b,event(items.size()).put("rows",rows.size()).put("represented",rows.size()));
   }
   private static void size(JsonNode graph,int objects,int edges){
     assertThat(graph.get("objects").size()).isEqualTo(objects);
@@ -296,12 +296,12 @@ class LotAlignmentTest {
     var values=JSON.createObjectNode();
     for(var leaf:b.get("include"))values.put(str(leaf.get("target"),"propertyIri"),row.get(str(leaf,"field")).asText().strip());
     var one=item(row,"MOD","record",0,null,values);
-    var graph=new LotGraph(b,event(1)).build(List.of(one));
+    var graph=LotParts.build(List.of(one),Map.of(),b,event(1));
     assertThat(graph.get("nativeLists").size()).isEqualTo(2);
     assertThat(graph.get("nativeLists").findValuesAsText("notation")).containsExactly("01");
     assertThat(graph.get("objects").toString()).doesNotContain("dcterms:identifier");
     values.putArray(str(b.at("/include/2/target"),"propertyIri")).add("L").add("01");
-    assertThatThrownBy(()->new LotGraph(b,event(1)).build(List.of(one))).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(()->LotParts.build(List.of(one),Map.of(),b,event(1))).isInstanceOf(IllegalArgumentException.class);
   }
   @Test void deltaAndDuplicateListTargetsAreDeniedAtPreflight() throws Exception {
     var contract=new LotContract(new FrozenContractValidator(JSON));
@@ -384,7 +384,7 @@ class LotAlignmentTest {
     ((ObjectNode)b.payload().get("lotOccurrence")).put("group","specific").put("ordinal",1);
     ((ObjectNode)b.payload().get("sourceIdentity")).put("sourceObjectId","another");
     var closing=event(2).put("rows",2).put("represented",2);
-    assertThatThrownBy(()->new LotGraph(bundle,closing).build(List.of(a,b)))
+    assertThatThrownBy(()->LotParts.build(List.of(a,b),Map.of(),bundle,closing))
         .isInstanceOf(LotGraph.Unresolved.class).hasMessage("MULTIPLE_MATCHES");
     ObjectNode missing=row.deepCopy();
     missing.putNull(key);
@@ -410,11 +410,11 @@ class LotAlignmentTest {
       items.add(c);
     }
     var closing=event(3).put("rows",3).put("represented",3);
-    new LotGraph(bundle,closing).build(items);
+    LotParts.build(items,Map.of(),bundle,closing);
     // sigla alone is now unique. The duplicate X still requires Unicode trim.
     ((ObjectNode)items.get(1).record()).put("sigla","C");
     ((ObjectNode)items.get(1).payload().get("canonicalPayload")).put(str(bundle.at("/include/0/target"),"propertyIri"),"C");
-    assertThatThrownBy(()->new LotGraph(bundle,closing).build(items)).hasMessage("UDP_LOT_INVALID");
+    assertThatThrownBy(()->LotParts.build(items,Map.of(),bundle,closing)).hasMessage("UDP_LOT_INVALID");
   }
 
   private void buildDecimalCsvKey(boolean composite){
@@ -478,7 +478,7 @@ class LotAlignmentTest {
     var all=new ArrayList<>(List.of(p,child));
     source.prepareIdentities(all);
     String digest=source.build(all).get("stableKeys").fieldNames().next();
-    assertThatThrownBy(()->new LotGraph(b,event(1)).build(List.of(p))).hasMessage("NO_MATCH");
+    assertThatThrownBy(()->LotParts.build(List.of(p),Map.of(),b,event(1))).hasMessage("NO_MATCH");
     var late=new LotGraph(b,event(1));
     late.available(digest,child.urban(),"generation-a");
     assertThat(late.build(List.of(p)).get("dependencies").get(child.urban().toString()).textValue()).isEqualTo("generation-a");

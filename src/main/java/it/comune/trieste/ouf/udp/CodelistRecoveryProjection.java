@@ -59,8 +59,7 @@ final class CodelistRecoveryProjection {
     if(!linked.isEmpty() && !db.sql("""
         with item as materialized (select * from jsonb_to_recordset(cast(:items as jsonb)) x(u text)),
         touched as materialized (
-          select g.visible_hash,x.edge,x.requires from ouf_udp.lot_current g
-          cross join lateral jsonb_to_recordset(g.document->'suspendedEdges') x(edge jsonb,requires jsonb)
+          select g.visible_hash,x.edge,x.requires from ouf_udp.lot_current g join ouf_udp.lot_waiting_edge x using(visible_hash)
           cross join lateral jsonb_array_elements(x.requires) need
           where g.visible_hash=:h and need->>1=:iri and need->>0 in (select u from item))
         select not exists(select from touched x where x.edge is null or (

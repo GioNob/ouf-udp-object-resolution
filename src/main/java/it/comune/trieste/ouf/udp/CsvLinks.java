@@ -28,7 +28,7 @@ final class CsvLinks {
   private final Map<String,Set<String>> projected=new HashMap<>();
   private final Set<UUID> counted=new HashSet<>();
   private final LotServing.Scalars scalars;
-  private JsonNode dependencies;
+  private final Map<String,String> dependencies=new HashMap<>();
   private int total;
   private boolean restricted;
   private UUID root,after;
@@ -122,13 +122,13 @@ final class CsvLinks {
     if(pinned.represented()<1 || pinned.represented()>bound)throw invisible();
     var mapping=read(lots.db.sql("""
         select jsonb_build_object('include',p.bundle->'include','nodes',p.bundle->'nodes',
-          'projections',p.bundle->'projections','dependencies',g.document->'dependencies')::text
+          'projections',p.bundle->'projections','dependencies',coalesce(g.document->'dependencies','{}'))::text
         from ouf_udp.lot_profile p join ouf_udp.lot_candidate c using(bundle_ref)
         join ouf_udp.lot_generation g on g.candidate_id=c.id
         where p.bundle_ref=:ref and p.tenant_id=:tenant and g.visible_hash=:hash
         """).param("ref",str(selector,"publicationRef")).param("tenant",auth.tenantId()).param("hash",pinned.visibleHash())
         .query(String.class).optional().orElseThrow(LotServing::invisible));
-    dependencies=mapping.path("dependencies");
+    mapping.path("dependencies").properties().forEach(e->dependencies.put(e.getKey(),e.getValue().textValue()));
     for(var leaf:mapping.path("include")){
       if(CsvLocalKey.technical(leaf))continue;
       var target=leaf.get("target");
@@ -242,12 +242,16 @@ final class CsvLinks {
     var pending=new ArrayList<>(missing);
     for(int start=0;start<pending.size();start+=10000){
       var batch=pending.subList(start,Math.min(start+10000,pending.size()));
+      // A grouped lot keeps them as rows: read only those met.
+      lots.db.sql("""
+          select urban_object_id::text,dependency_hash from ouf_udp.lot_dependency where visible_hash=:h and urban_object_id in (:ids)
+          """).param("h",pinned.visibleHash()).param("ids",batch).query(rs->{dependencies.put(rs.getString(1),rs.getString(2));});
       var rows=lots.rows("""
            and bundle_ref=:ref and urban_object_id in (:ids)
           """,auth,false).param("ref",str(selector,"publicationRef")).param("ids",batch).query().listOfRows();
       for(var row:rows){
         var vertex=new Vertex(row,stored((String)row.get("lot_body")));
-        String expected=dependencies.path(vertex.id().toString()).asText(pinned.visibleHash());
+        String expected=dependencies.getOrDefault(vertex.id().toString(),pinned.visibleHash());
         if(expected.equals(row.get("visible_hash")))vertices.put(vertex.id(),vertex);
       }
     }

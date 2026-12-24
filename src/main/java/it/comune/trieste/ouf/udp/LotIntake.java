@@ -506,6 +506,7 @@ final class LotIntake {
           select max((d.payload#>>'{sourceIdentity,sourceRevision}')::bigint) from ouf_udp.lot_delivery d
           join ouf_udp.lot_generation g on g.candidate_id=d.candidate_id
           where g.partition_id=:p and d.item->>'typeCode'=:t and d.item->>'sourceObjectId'=:o
+            and not exists(select from ouf_udp.lot_build b where b.visible_hash=g.visible_hash and b.state<>'PUBLISHED')
             and d.payload->'apiObservation' is not null
           """).param("p",key.partition()).param("t",str(item,"typeCode")).param("o",str(item,"sourceObjectId"))
           .query(Long.class).optional();

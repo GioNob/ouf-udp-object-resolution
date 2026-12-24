@@ -27,8 +27,11 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
   }
   private CodelistDoubtFixture source()throws Exception{return source("OPEN","OPEN");}
   private CodelistDoubtFixture source(String label,String context)throws Exception{
-    return new CodelistDoubtFixture(db,tx,new CodelistPendingRepository(db,KEY),UUID.randomUUID().toString(),label,context);
+    var source=new CodelistDoubtFixture(db,tx,new CodelistPendingRepository(db,KEY),UUID.randomUUID().toString(),label,context);
+    source.grouped=grouped();
+    return source;
   }
+  boolean grouped(){return false;}
 
   @Autowired CanonicalMaterializer materializer;
   private static final String A="urn:fixture:a",B="urn:fixture:b";

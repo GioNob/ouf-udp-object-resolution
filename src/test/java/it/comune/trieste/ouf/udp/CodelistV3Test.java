@@ -114,22 +114,22 @@ class CodelistV3Test {
       ((ObjectNode)event.get("pendingSummary")).put("occurrences",3).put("codes",2);
       event.putArray("anomalies").addObject().put("field",field).put("code","REQUIRED").put("count",2);
       event.withArray("anomalies").addObject().put("field",field).put("code","UNRESOLVED_CODE").put("count",3);
-      new LotGraph(b,event).build(rows);
+      LotParts.build(rows,Map.of(),b,event);
       metric.put("missing",1);
-      assertThrows(IllegalArgumentException.class,()->new LotGraph(b,event).build(rows));
+      assertThrows(IllegalArgumentException.class,()->LotParts.build(rows,Map.of(),b,event));
       return;
     }
-    var result=new LotGraph(b,event).build(rows,readers);
+    var result=LotParts.build(rows,readers,b,event);
     for(int i=0;i<rows.size();i++){
       var object=result.get("objects").get(rows.get(i).urban().toString());
       assertEquals(i==0,object.path("properties").has(iri));
     }
     ((ObjectNode)summary.get("distinct")).put("missing",2).put("total",5);
-    assertThrows(IllegalArgumentException.class,()->new LotGraph(b,event).build(rows,readers));
+    assertThrows(IllegalArgumentException.class,()->LotParts.build(rows,readers,b,event));
     ((ObjectNode)summary.get("distinct")).put("missing",1).put("total",4);
     var doubt=(ObjectNode)rows.get(1).payload().get("codeResolutions").get(iri);
     doubt.putArray("alternatives").add("urn:other");
-    assertThrows(IllegalArgumentException.class,()->new LotGraph(b,event).build(rows,readers));
+    assertThrows(IllegalArgumentException.class,()->LotParts.build(rows,readers,b,event));
   }
 
   @Test void sharedDocuments()throws Exception{

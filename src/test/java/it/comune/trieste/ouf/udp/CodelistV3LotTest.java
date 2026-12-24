@@ -29,7 +29,7 @@ class CodelistV3LotTest {
       LotGraph.verifyProjection(bundle,message.required("lot"),p,record,JSON.createObjectNode(),readers);
       items.add(new LotGraph.Contribution(UUID.nameUUIDFromBytes(str(p,"handoffId").getBytes()),p,record));
     }
-    return new LotGraph(bundle,lot.required("outcome")).build(items.reversed(),readers);
+    return LotParts.build(items.reversed(),readers,bundle,lot.required("outcome"));
   }
 
   @ParameterizedTest @ValueSource(strings={"optional-key","no-key","long-cells"})

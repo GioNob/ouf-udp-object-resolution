@@ -236,15 +236,22 @@ final class LotServing {
   final class Scalars {
     final String tenant;
     private final Map<String,JsonNode> lists=new HashMap<>();
+    private final Map<List<String>,JsonNode> rows=new HashMap<>();
     Scalars(String tenant){this.tenant=tenant;}
 
     JsonNode scalar(JsonNode value,String visible){
       if(value.has("localConcept")){
         var concepts=lists.computeIfAbsent(visible,key->stored(db.sql("""
-            select (document->'nativeLists')::text from ouf_udp.lot_current
+            select coalesce(document->'nativeLists','{}')::text from ouf_udp.lot_current
             where tenant_id=:tenant and visible_hash=:hash
             """).param("tenant",tenant).param("hash",visible).query(String.class).optional().orElseThrow(LotServing::invisible)));
-        value=concepts.path(value.get("localConcept").asText()).path("notation");
+        String id=value.get("localConcept").asText();
+        // A grouped lot keeps its lists as rows: read only the entries shown.
+        value=(concepts.has(id)?concepts.get(id):rows.computeIfAbsent(List.of(visible,id),key->stored(db.sql("""
+            select c.body::text from ouf_udp.lot_local_concept c join ouf_udp.lot_current g using(visible_hash)
+            where g.tenant_id=:tenant and c.visible_hash=:hash and c.concept_id=:id
+            """).param("tenant",tenant).param("hash",visible).param("id",id).query(String.class).optional()
+            .orElseThrow(LotServing::invisible)))).path("notation");
       }
       if(value.has("geoJson"))value=value.path("geoJson").path("coordinates");
       if(value.isArray()){

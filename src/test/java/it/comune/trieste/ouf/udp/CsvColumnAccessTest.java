@@ -289,7 +289,7 @@ class CsvColumnAccessTest {
     var contributions=new ArrayList<LotGraph.Contribution>();
     for(int i=0;i<csv.rows.size();i++)contributions.add(new LotGraph.Contribution(UUID.randomUUID(),
         csv.deliveries.get(i).get("payload"),csv.rows.get(i)));
-    var document=new LotGraph(csv.mapping,csv.outcome).build(contributions);
+    var document=LotParts.build(contributions,Map.of(),csv.mapping,csv.outcome);
     assertThat(document.get("objects").size()).isEqualTo(2);
     for(var object:document.get("objects"))assertThat(object.get("properties").size()).isEqualTo(2);
     var payload=(ObjectNode)csv.deliveries.getFirst().get("payload");
@@ -371,7 +371,7 @@ class CsvColumnAccessTest {
       items.add(new LotGraph.Contribution(UUID.randomUUID(),root,csv.rows.get(i)));
       items.add(new LotGraph.Contribution(UUID.randomUUID(),child,csv.rows.get(i)));
     }
-    var graph=new LotGraph(csv.mapping,csv.outcome.put("handoffCount",items.size())).build(items);
+    var graph=LotParts.build(items,Map.of(),csv.mapping,csv.outcome.put("handoffCount",items.size()));
     var rows=new ArrayList<Map<String,Object>>();
     for(var item:items){
       ObjectNode body=(ObjectNode)graph.get("objects").get(item.urban().toString());
@@ -555,7 +555,7 @@ class CsvColumnAccessTest {
         assertThatThrownBy(()->LotContract.payload(csv.mapping,bad)).hasMessage("UDP_LOT_INVALID");
         items.add(new LotGraph.Contribution(UUID.randomUUID(),p,csv.rows.get(p.at("/lotOccurrence/ordinal").asInt())));
       }
-      var graph=new LotGraph(csv.mapping,csv.outcome).build(items);
+      var graph=LotParts.build(items,Map.of(),csv.mapping,csv.outcome);
       assertThat(graph.path("edges").size()).isEqualTo(2);
       assertThat(graph.path("objects").size()).isEqualTo(4);
     }

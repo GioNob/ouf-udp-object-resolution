@@ -566,7 +566,7 @@ class LotRuntimeTest {
     ((ObjectNode)doc.at("/suspendedEdges/0")).putArray("requires").addArray().add(from).add(iri);
     tx.executeWithoutResult(status->{
       status.setRollbackOnly();
-      worker.publish(claim,new LotPromotion.Prepared(doc,plan.items(),HistoricalContractCatalog.hash(doc.toString()),plan.proof(),plan.renewal()));
+      worker.publish(claim,new LotPromotion.Prepared(doc,plan.items(),HistoricalContractCatalog.hash(doc.toString()),plan.proof(),plan.renewal(),null));
       // Synthetic installed rule, scoped to this rolled-back fixture.
       var bundle=BUNDLE.deepCopy().put("generation",request.at("/target/generation").asText());
       var leaf=bundle.withArray("include").addObject().put("field",str(request,"field")).put("dataAccessLabel","OPEN");
@@ -906,7 +906,7 @@ class LotRuntimeTest {
         ((ObjectNode)payload.get("canonicalPayload")).set(str(BUNDLE.at("/include/0/target"),"propertyIri"),raw.get("sigla"));
       repeated.add(new LotGraph.Contribution(contribution.urban(),payload,raw));
     }
-    assertThatThrownBy(()->new LotGraph(BUNDLE,event).build(repeated)).hasMessage("MULTIPLE_MATCHES");
+    assertThatThrownBy(()->LotParts.build(repeated,Map.of(),BUNDLE,event)).hasMessage("MULTIPLE_MATCHES");
     var blocked=outcome("esito-bloccato");
     ((ObjectNode)blocked.get("lot")).put("baseVisibleHash",hash(List.of("visible",str(event,"outcomeHash"))));
     blocked.put("outcomeHash",unsigned(blocked,"outcomeHash"));
@@ -947,15 +947,15 @@ class LotRuntimeTest {
     var early=new ArrayList<>(prepared.items());
     early.remove(early.stream().filter(c->c.position().step()>0).findFirst().orElseThrow());
     var incomplete=event.deepCopy().put("handoffCount",early.size());
-    assertThatThrownBy(()->new LotGraph(keyed,incomplete).build(early)).hasMessage("NO_MATCH");
-    assertThat(new LotGraph(keyed,event).build(prepared.items().reversed()).get("edges").size()).isEqualTo(2);
+    assertThatThrownBy(()->LotParts.build(early,Map.of(),keyed,incomplete)).hasMessage("NO_MATCH");
+    assertThat(LotParts.build(prepared.items().reversed(),Map.of(),keyed,event).get("edges").size()).isEqualTo(2);
     String codeProperty=str(keyed.at("/include/2/target"),"propertyIri");
     for(var item:prepared.items()){
       ((ObjectNode)item.record()).put("codice","E01");
       var values=(ObjectNode)item.payload().get("canonicalPayload");
       if(values.has(codeProperty))values.put(codeProperty,"E01");
     }
-    assertThatThrownBy(()->new LotGraph(keyed,event).build(prepared.items())).hasMessage("MULTIPLE_MATCHES");
+    assertThatThrownBy(()->LotParts.build(prepared.items(),Map.of(),keyed,event)).hasMessage("MULTIPLE_MATCHES");
     assertThat(current()).isZero();
   }
 

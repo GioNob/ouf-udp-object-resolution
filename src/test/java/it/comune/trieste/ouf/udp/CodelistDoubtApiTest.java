@@ -32,6 +32,7 @@ class CodelistDoubtApiTest extends LotPostgresContext {
 
   @BeforeEach void setup()throws Exception{
     source=new CodelistDoubtFixture(db,tx,new CodelistPendingRepository(db,KEY),LotRuntimeTest.TENANT,"OPEN","OPEN",true);
+    source.grouped=grouped();
     var contract=mock(LotContract.class);
     contract.codes=mock(CodelistIndexCache.class);
     when(contract.codes.load(any(),any(),any()))
@@ -40,6 +41,7 @@ class CodelistDoubtApiTest extends LotPostgresContext {
     who=new ServingAuthorizationContext("HUMAN",UUID.randomUUID().toString(),source.tenant,
         Set.of(CodelistDoubts.READ,CodelistDoubts.DECIDE),Set.of("OPEN"),"decision","correlation");
   }
+  boolean grouped(){return false;}
   // The tenant is shared: doubts left open would keep a place in the lists of the next test.
   @AfterEach void revoke(){source.revoke();}
   private static Row row(UUID object,String code,String title){return new Row(object,code,title,"2024-01-01",AB);}

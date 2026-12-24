@@ -121,6 +121,24 @@ final class CodelistDoubtFixture {
 
   void revoke(){control("ONBOARDING","withdrawal",1L);}
 
+  /** The values are written in parts before the publication, as LotBuild does. */
+  boolean grouped;
+
+  private void publishGrouped(String h,List<LotGraph.Contribution> items){
+    db.sql("insert into ouf_udp.lot_build(visible_hash,candidate_id,fence,inputs,shared) values(:h,:h,1,'inputs','{}')").param("h",h).update();
+    var index=new LotIndex(id->id);
+    for(var item:items)index.occurrence(CodelistPendingRepository.content(bundle,item.record()),item.position().ordinal());
+    index.settle(java.util.Map.of());
+    for(var item:items.reversed())pending.write(bundle,partition,h,List.of(item),c->api?hash(c.urban().toString()):
+        CodelistPendingRepository.numbered(CodelistPendingRepository.content(bundle,c.record()),index.number(c.position().ordinal())));
+    db.sql("update ouf_udp.lot_build set state='COMPLETE' where visible_hash=:h").param("h",h).update();
+    db.sql("""
+        update ouf_udp.lot_build set state='PUBLISHED',published_at=transaction_timestamp(),position=nextval('ouf_udp.codelist_position')
+        where visible_hash=:h
+        """).param("h",h).update();
+    pending.publish(bundle,partition,h);
+  }
+
   /** Same order as LotPromotion: source lock, objects, occurrences, then the visible pointer. */
   String load(List<Row> rows){
     return tx.execute(status->{
@@ -154,7 +172,8 @@ final class CodelistDoubtFixture {
         }
         items.add(new LotGraph.Contribution(row.object(),p,record(row)));
       }
-      pending.promote(bundle,partition,h,items);
+      if(grouped)publishGrouped(h,items);
+      else pending.promote(bundle,partition,h,items);
       db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h where id=:p")
           .param("n",sequence).param("h",h).param("p",partition).update();
       return visible=h;

@@ -55,7 +55,7 @@ class CodelistV2LotTest {
         assertTrue(reader.resolve(proof.required("originals")).equals(resolution));
       }
     }
-    new LotGraph(b,event).build(rows.reversed());
+    LotParts.build(rows.reversed(),Map.of(),b,event);
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
@@ -115,16 +115,16 @@ class CodelistV2LotTest {
         .put("unmatched",4).put("ambiguous",2).put("ambiguousRows",3);
     var readers=Map.of(field,new CodelistValueVerifier(resolver));
     for(var row:rows)CodelistPendingService.verify(b,row.payload(),row.record(),readers);
-    var result=new LotGraph(b,event).build(rows.reversed());
+    var result=LotParts.build(rows.reversed(),Map.of(),b,event);
     for(var row:rows.subList(0,2))assertFalse(result.get("objects").get(row.urban().toString()).has("conceptStatus"));
     for(var key:List.of("unmatched","ambiguous")){
       var coverage=(ObjectNode)metric.get("coverage");
       int n=coverage.get(key).asInt();
       coverage.put(key,n-1);
-      assertThrows(IllegalArgumentException.class,()->new LotGraph(b,event).build(rows));
+      assertThrows(IllegalArgumentException.class,()->LotParts.build(rows,Map.of(),b,event));
       coverage.put(key,n);
     }
     ((ObjectNode)event.get("pendingSummary")).put("codes",2);
-    assertThrows(IllegalArgumentException.class,()->new LotGraph(b,event).build(rows));
+    assertThrows(IllegalArgumentException.class,()->LotParts.build(rows,Map.of(),b,event));
   }
 }

@@ -174,7 +174,7 @@ class LotGiro25Test {
     }
     int count=contributions.size();
     event.put("rows",count).put("represented",count).put("handoffCount",count);
-    var graph=new LotGraph(b,event).build(contributions);
+    var graph=LotParts.build(contributions,Map.of(),b,event);
     assertThat(graph.get("objects").size()).isEqualTo(count);
     assertThat(graph.get("edges").size()).isZero();
     String rdf=version.equals("v1")?"http://www.w3.org/1999/02/22-rdf-syntax-ns#":"urn:ns:rdf:";

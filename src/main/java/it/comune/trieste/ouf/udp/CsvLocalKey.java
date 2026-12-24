@@ -6,7 +6,7 @@ import java.util.*;
 
 /** Invariants shared by the approved plan, installed mapping and verified RAW. */
 final class CsvLocalKey {
-  static final String INVALID="CSV_LOCAL_KEY_INVALID", USAGE="CSV_LOCAL_KEY_USAGE",
+  static final String NOT_MINIMAL="KEY_NOT_MINIMAL", INVALID="CSV_LOCAL_KEY_INVALID", USAGE="CSV_LOCAL_KEY_USAGE",
       MATERIALIZED="CSV_LOCAL_KEY_MATERIALIZED", MISMATCH="CSV_LOCAL_KEY_MISMATCH",
       PINS="ROW_EXECUTION_PINS", RESOLUTION="CSV_LOCAL_KEY_RESOLUTION";
 
@@ -181,7 +181,7 @@ final class CsvLocalKey {
       for(var entries:groups.values()){
         var tuples=new HashSet<List<String>>();
         for(var entry:entries.values())tuples.add(entry.tuple());
-        require(LotGraph.minimal(tuples),"KEY_NOT_MINIMAL");
+        require(LotGraph.minimal(tuples),NOT_MINIMAL);
       }
     }
   }
