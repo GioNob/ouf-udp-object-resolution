@@ -53,7 +53,7 @@ public class ApiQuarantineService {
         where d.tenant_id=:t and d.source_id=:s and d.handoff_id=:h and d.payload->>'ingestionRunId'=:run
           and d.payload#>>'{contractRefs,bundleRef}'=:r and d.payload#>>'{apiObservation,itemSha256}'=:sha
           and p.occurrence_ref=:o and p.item_sha256=:sha
-          and ((:act='APPLIED' and exists(select from ouf_udp.lot_final f
+          and ((:act='APPLIED' and exists(select from ouf_udp.lot_result f
                  where f.handoff_id=d.handoff_id and f.outcome<>'CONFLICT')) or (:act<>'APPLIED' and d.state='HELD'))
         for update of c
         """).param("t",tenant).param("s",source).param("h",handoff).param("run",run)

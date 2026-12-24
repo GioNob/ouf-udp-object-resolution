@@ -52,7 +52,7 @@ final class LotVisible {
     out.put("recovered edges",v.rows("""
         select jsonb_build_array(source_object_id,relation_iri,target_object_id)::text from ouf_udp.codelist_visible_edge where visible_hash=:v"""));
     out.put("references",v.rows("""
-        select jsonb_build_array(source_object_id,relation_iri,target_object_id)::text from ouf_udp.lot_reference where visible_hash=:v"""));
+        select jsonb_build_array(source_object_id,relation_iri,target_object_id)::text from ouf_udp.lot_link where visible_hash=:v"""));
     out.put("values",v.rows("""
         select jsonb_build_array(s.urban_id,s.handoff_id,s.field,s.iri,s.family,s.path,s.context,s.proof,s.row_key is null,
           o.status,o.reason,o.checked_hash,o.question_version,o.pending_id is null,o.decision_id,o.version)::text
@@ -60,7 +60,7 @@ final class LotVisible {
         where s.visible_hash=:v"""));
     out.put("results",v.rows("""
         select jsonb_build_array(f.handoff_id,f.source_object_id,f.revision,f.outcome,f.urban_object_id)::text
-        from ouf_udp.lot_final f join ouf_udp.lot_generation g on g.visible_hash=:v
+        from ouf_udp.lot_result f join ouf_udp.lot_generation g on g.visible_hash=:v
         join ouf_udp.lot_delivery d on d.handoff_id=f.handoff_id and d.candidate_id=g.candidate_id"""));
     v.serving(out,selector);
     return out;
@@ -143,7 +143,7 @@ final class LotVisible {
           select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='ouf_udp' and c.relkind='r'
             and (c.relname in ('lot_partition','lot_candidate','lot_delivery','lot_generation','lot_object','lot_edge','lot_reference',
                 'lot_final','lot_tombstone','lot_group','lot_row','lot_original','lot_rejection','lot_stable_key','lot_local_concept','lot_dependency','lot_suspended_edge','lot_external_edge','lot_availability','lot_csv_manifest','codelist_property_state','codelist_pending',
-                'codelist_pending_occurrence') or c.relname like 'lot\\_build%')
+                'codelist_pending_occurrence','lot_question_work') or c.relname like 'lot\\_build%')
           """).query(String.class).list())db.sql("delete from ouf_udp."+table).update();
     });
   }

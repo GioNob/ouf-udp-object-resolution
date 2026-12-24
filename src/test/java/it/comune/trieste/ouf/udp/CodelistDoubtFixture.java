@@ -123,6 +123,8 @@ final class CodelistDoubtFixture {
 
   /** The values are written in parts before the publication, as LotBuild does. */
   boolean grouped;
+  // Fewer than the values of nearly every load: the questions are written in more than one transaction.
+  int batch=2;
 
   private void publishGrouped(String h,List<LotGraph.Contribution> items){
     db.sql("insert into ouf_udp.lot_build(visible_hash,candidate_id,fence,inputs,shared) values(:h,:h,1,'inputs','{}')").param("h",h).update();
@@ -136,11 +138,17 @@ final class CodelistDoubtFixture {
         update ouf_udp.lot_build set state='PUBLISHED',published_at=transaction_timestamp(),position=nextval('ouf_udp.codelist_position')
         where visible_hash=:h
         """).param("h",h).update();
+    pending.batch=batch;
     pending.publish(bundle,partition,h);
   }
 
   /** Same order as LotPromotion: source lock, objects, occurrences, then the visible pointer. */
   String load(List<Row> rows){
+    String loaded=publish(rows);
+    if(grouped)while(Boolean.TRUE.equals(tx.execute(status->pending.step(loaded))));
+    return loaded;
+  }
+  String publish(List<Row> rows){
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
       String h=UUID.randomUUID().toString();

@@ -596,7 +596,7 @@ final class LotServing {
           select visible_hash,relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.codelist_visible_edge
           union all
           select v.h,r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id
-          from ouf_udp.lot_reference r join ouf_udp.lot_current live on live.visible_hash=r.visible_hash
+          from ouf_udp.lot_link r join ouf_udp.lot_current live on live.visible_hash=r.visible_hash
           cross join lateral (values(r.visible_hash),(r.dependency_hash)) v(h)
         ) e join ouf_udp.lot_current g using(visible_hash)
         where g.visible_hash=:h and g.tenant_id=:tenant and e.%s=:id

@@ -169,7 +169,22 @@ ferma se la prenotazione è persa, se il profilo è revocato o se la fonte risul
 completa, si chiede un permesso nuovo, mai quello già in memoria, e lo si ricontrolla alla conferma. Anche il confronto fra
 gli elementi e i ritiri si fa nella preparazione: sotto il lock basta l'impronta dei ritiri, e se è cambiata il tentativo
 seguente trova COMPLETE e rifà solo il confronto. Nel log restano inizio, pezzi già scritti, fine, durata e motivo di ogni
-interruzione (`UDP_LOT_BUILD_*`), senza valori della fonte. `ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme.
+interruzione (`UDP_LOT_BUILD_*`), senza valori della fonte.
+
+Sotto il lock non si scrive nulla per ogni elemento. Gli esiti di un'interfaccia restano in `lot_build_result` con il loro
+posto, e la pubblicazione riserva insieme le posizioni del feed; i collegamenti verso altre partizioni restano in
+`lot_external_edge`. Chi legge usa le viste `lot_result` e `lot_link`, che uniscono le due strade. Le domande sui valori
+controllati si scrivono a gruppi di 5.000: i primi due con la pubblicazione, gli altri subito dopo, ognuno nella propria
+transazione. Fino alla fine l'elenco delle domande del nuovo lotto è incompleto e la partizione non pubblica altro:
+
+| Da | Evento | A |
+|---|---|---|
+| assente | pubblicazione | CLOSING: si chiudono le domande dei lotti precedenti |
+| CLOSING | nessuna domanda precedente aperta | ASKING: si scrivono quelle del nuovo lotto |
+| CLOSING, ASKING | arresto o guasto passeggero | invariato, riprende da solo dall'ultimo gruppo (`lot_question_work`) |
+| ASKING | tutte scritte | assente |
+
+`ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme.
 
 Le righe di un file ammesse a CHECK, installazione, promozione e lettura sono `csv-max-rows`. La strada singola resta a
 10.000 elementi: un file più grande passa solo dai gruppi. Chi legge scorre le radici a pagine dal database e risponde

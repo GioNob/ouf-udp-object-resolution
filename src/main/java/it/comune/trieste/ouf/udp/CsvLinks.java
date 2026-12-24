@@ -241,7 +241,7 @@ final class CsvLinks {
           union all
           select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.codelist_visible_edge where visible_hash=:h
           union all
-          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_reference where visible_hash=:h
+          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_link where visible_hash=:h
         ) e where source_object_id in (:ids) or target_object_id in (:ids)
         """).param("h",pinned.visibleHash()).param("ids",batch).query().listOfRows();
       var anchors=new HashSet<>(batch);

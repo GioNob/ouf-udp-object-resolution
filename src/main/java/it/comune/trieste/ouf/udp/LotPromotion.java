@@ -57,6 +57,7 @@ final class LotPromotion {
 
   private void promoteNext(){
     if(closure!=null)closure.run();
+    questions();
     var claim=claim();
     if(claim==null)return;
     try{
@@ -64,6 +65,7 @@ final class LotPromotion {
       long start=System.nanoTime();
       try{tx.executeWithoutResult(status->publish(claim,prepared));}
       finally{if(claim.bulk())published(claim,(System.nanoTime()-start)/1_000_000);}
+      if(claim.bulk())questions();
     }catch(LotBuild.Lost another){
       // The lot is no longer of this attempt: who took it has already written why.
       return;
@@ -78,6 +80,21 @@ final class LotPromotion {
       var verdict=LotRetry.of(failure);
       if(verdict.temporary())pause(claim,failure,verdict.reason());
       else stop(claim,verdict.reason());
+    }
+  }
+
+  /** Completes the questions of the lots already published. One that fails is taken up again and holds only its partition. */
+  void questions(){
+    if(pending==null)return;
+    for(String visible:pending.unfinished()){
+      long start=System.nanoTime();
+      try{
+        int batches=0;
+        do batches++;while(Boolean.TRUE.equals(tx.execute(status->pending.step(visible))));
+        LOG.info("UDP_LOT_QUESTIONS_COMPLETE generation={} batches={} ms={}",visible,batches,(System.nanoTime()-start)/1_000_000);
+      }catch(RuntimeException failure){
+        LOG.warn("UDP_LOT_QUESTIONS_RETRY generation={} ms={} reason={}",visible,(System.nanoTime()-start)/1_000_000,LotRetry.of(failure).reason());
+      }
     }
   }
 
@@ -417,6 +434,9 @@ final class LotPromotion {
         order by l.lake_object_id for share of l
         """).param("id",key.id()).param("tenant",key.tenant()).param("source",key.source())
         .param("classified",CsvColumnAccess.enabled(claim.bundle())).query(UUID.class).list().size()==prepared.items().size());
+    // The questions of this lot follow those of the previous one, also when a person has already answered.
+    if(CodelistPendingRepository.asking(db,key.partition()))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_QUESTIONS_UNFINISHED");
     long seq=event.at("/lot/sequenceNo").longValue();
     if(seq!=(Long)state.get("seq")+1 || !Objects.equals(state.get("visible_hash"),event.at("/lot/baseVisibleHash").textValue())){
       hold(db,key.id(),"STALE_BASE");
@@ -525,20 +545,17 @@ final class LotPromotion {
   /** The rows are already there. What depends on the other lots of the source is decided now, under its lock. */
   private void publishBuild(Claim claim,LotBuild.Built built){
     var key=claim.scope();
-    // Before the questions: the values of this lot count from here.
+    LotResults.settle(db,key,built.visible());
+    // Before the questions: the values of this lot count from here. The results take their positions together: all above
+    // those already given to this source, whose lock is held. Another source may use a number in between, and no reader
+    // compares the positions of two sources.
     if(db.sql("""
-        update ouf_udp.lot_build set state='PUBLISHED',published_at=transaction_timestamp(),position=nextval('ouf_udp.codelist_position')
+        update ouf_udp.lot_build set state='PUBLISHED',published_at=transaction_timestamp(),position=nextval('ouf_udp.codelist_position'),
+          results_from=(select min(p) from (select nextval(pg_get_serial_sequence('ouf_udp.api_handoff_outcome','position')) p
+            from generate_series(1,results)) x)
         where visible_hash=:h and state='COMPLETE' and fence=:f and inputs=:inputs
         """).param("h",built.visible()).param("f",built.fence()).param("inputs",built.inputs()).update()!=1)throw new LotBuild.Lost();
-    int links=db.sql("""
-        insert into ouf_udp.lot_reference(visible_hash,dependency_hash,source_object_id,relation_iri,target_object_id)
-        select e.visible_hash,e.dependency_hash,e.source_object_id,e.relation_iri,e.target_object_id from ouf_udp.lot_external_edge e
-        join ouf_udp.lot_current d on d.visible_hash=e.dependency_hash and d.tenant_id=:t and d.source_id=:s where e.visible_hash=:h
-        """).param("h",built.visible()).param("t",key.tenant()).param("s",key.source()).update();
-    check(links==db.sql("select count(*) from ouf_udp.lot_external_edge where visible_hash=:h").param("h",built.visible())
-        .query(Integer.class).single());
     if(pending!=null)pending.publish(claim.bundle(),key.partition(),built.visible());
-    LotResults.publish(db,key,built.visible());
   }
 
   private void write(Claim claim,Prepared prepared,String visible,String serialized){
@@ -599,7 +616,7 @@ final class LotPromotion {
     check(!db.sql("select "+ApiConflictOccurrences.BLOCKED_BY_OCCURRENCE.formatted(":t",":s",":h"))
         .param("t",key.tenant()).param("s",key.source()).param("h",item.handoff()).query(Boolean.class).single());
     var prior=db.sql("""
-        select d.payload::text,f.urban_object_id from ouf_udp.lot_final f
+        select d.payload::text,f.urban_object_id from ouf_udp.lot_result f
           join ouf_udp.lot_delivery d using(handoff_id)
         where f.tenant_id=:t and f.source_id=:s and f.source_object_id=:o and d.item->>'typeCode'=:type
         order by position desc limit 1

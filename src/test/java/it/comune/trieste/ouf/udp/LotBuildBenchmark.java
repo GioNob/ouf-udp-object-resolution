@@ -54,15 +54,21 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
     }
   }
 
-  /** What else grows under the lock, on synthetic rows: results of an interface, questions, links to other partitions. */
+  /** What a lot of other kinds adds under the lock, on synthetic rows: results of an interface and questions. */
   private void others(LotPromotion.Claim claim){
     var key=claim.scope();
     String visible=LotBuild.visible(claim.event());
     synthetic("results of an interface, one for each element","""
-        insert into ouf_udp.lot_build_result(visible_hash,handoff_id,ingestion_run_id,source_object_id,type_code,revision,outcome,urban_object_id)
-        select '%1$s',handoff_id,'run',handoff_id,'row',1,'APPLIED',urban_id from ouf_udp.lot_delivery;
+        insert into ouf_udp.lot_build_result(visible_hash,ordinal,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,
+          revision,outcome,urban_object_id)
+        select '%1$s',row_number() over(order by handoff_id),handoff_id,'%2$s','%3$s','run',handoff_id,1,'APPLIED',urban_id
+        from ouf_udp.lot_delivery;
         update ouf_udp.lot_build set epochs='["epoch"]'
-        """.formatted(visible),()->LotResults.publish(db,key,visible));
+        """.formatted(visible,key.tenant(),key.source()),()->{
+      LotResults.settle(db,key,visible);
+      db.sql("select min(p) from (select nextval(pg_get_serial_sequence('ouf_udp.api_handoff_outcome','position')) p from generate_series(1,:n)) x")
+          .param("n",claim.event().get("handoffCount").longValue()).query(Long.class).single();
+    });
     synthetic("a question for each row, and those of the previous load closed","""
         insert into ouf_udp.codelist_property_state(tenant_id,source_id,unit_ref,bundle_ref,partition_id,visible_hash,urban_id,
           source_revision,handoff_id,field,iri,family,path,context,proof,observation_key,code_key,row_key)
@@ -79,14 +85,6 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
       bundle.putArray("include").addObject().putObject("codelist").putObject("rule");
       new CodelistPendingRepository(db,"").publish(bundle,key.partition(),visible);
     });
-    synthetic("a link to another partition for each element","""
-        insert into ouf_udp.lot_external_edge(visible_hash,dependency_hash,source_object_id,relation_iri,target_object_id)
-        select '%1$s','other',urban_object_id,'iri',urban_object_id from ouf_udp.lot_object;
-        insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document) values('other','other','other',1,'{}')
-        """.formatted(visible),()->db.sql("""
-        insert into ouf_udp.lot_reference(visible_hash,dependency_hash,source_object_id,relation_iri,target_object_id)
-        select visible_hash,dependency_hash,source_object_id,relation_iri,target_object_id from ouf_udp.lot_external_edge
-        """).update());
   }
   // The rows of the setting skip the constraints, the measured statements do not. Nothing stays.
   private void synthetic(String name,String setting,Runnable work){

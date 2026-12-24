@@ -133,7 +133,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     // Everything is there, and nobody can see it.
     assertThat(count("lot_object")).isEqualTo(30);
     assertThat(db.sql("select state from ouf_udp.lot_build").query(String.class).single()).isEqualTo("COMPLETE");
-    for(String view:List.of("lot_current","lot_visible_object","codelist_visible_object","codelist_object_history","lot_final"))
+    for(String view:List.of("lot_current","lot_visible_object","codelist_visible_object","codelist_object_history","lot_result"))
       assertThat(count(view)).as(view).isZero();
     publish(worker,claim,prepared);
     assertThat(state(lot.id())).isEqualTo("PROMOTED");
@@ -474,6 +474,92 @@ class LotBulkPromotionTest extends LotPostgresContext {
     }
   }
 
+  /** The feed of two loads as a reader pages it: each result with the number of its page. */
+  private List<String> feed(int size){
+    var out=new ArrayList<String>();
+    for(String run:List.of(FIRST,SECOND)){
+      long after=0;
+      for(int page=0;;page++){
+        var answer=runtime.nativeIntake.outcomes(TENANT,SOURCE,run,after,size);
+        for(var item:(List<?>)answer.get("items")){
+          var row=(Map<?,?>)item;
+          long position=((Number)row.get("position")).longValue();
+          assertThat(position).isGreaterThan(after);
+          after=position;
+          out.add(run+" "+page+" "+row.get("handoffId")+" "+row.get("outcome")+" "+row.get("sourceRevision"));
+        }
+        if(!(Boolean)answer.get("hasMore"))break;
+      }
+    }
+    return out;
+  }
+
+  @Test void theFeedOfTheResultsIsTheSameInOrderAndPagesWithoutARowForEachOneUnderTheLock() throws Exception {
+    org.springframework.test.util.ReflectionTestUtils.setField(runtime.nativeIntake,"deferred",true);
+    twoLots(false,false);
+    var single=feed(2);
+    // The feed hides what a later lot has withdrawn.
+    int results=count("lot_final");
+    assertThat(single).hasSizeGreaterThan(4).hasSizeLessThan(results);
+    LotVisible.forget(db,tx);
+    twoLots(true,false);
+    assertThat(feed(2)).isEqualTo(single);
+    assertThat(count("lot_final")).isZero();
+    assertThat(count("lot_result")).isEqualTo(results);
+    assertThatThrownBy(()->db.sql("update ouf_udp.lot_build_result set outcome='SEEN'").update()).hasMessageContaining("immutable");
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aLotIsWithdrawnTogetherWithTheOneItsLinksPointTo(boolean grouped) throws Exception {
+    var one=runtime.event.deepCopy();
+    ((ObjectNode)one.get("lot")).put("lotId",FIRST).put("ingestionRunId",FIRST).putNull("baseVisibleHash");
+    load(one,runtime.deliveries(one),grouped);
+    String first=current();
+    var two=runtime.event.deepCopy();
+    ((ObjectNode)two.get("lot")).put("lotId",SECOND).put("ingestionRunId",SECOND).put("partitionKey","other").putNull("baseVisibleHash");
+    load(two,runtime.deliveries(two),grouped);
+    String second=db.sql("select visible_hash from ouf_udp.lot_current where visible_hash<>:h").param("h",first).query(String.class).single();
+    // The same link in the form of each route.
+    UUID from=object(second),to=object(first);
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      if(grouped)db.sql("insert into ouf_udp.lot_build_dependency values(:v,:d)").param("v",second).param("d",first).update();
+      db.sql("""
+          insert into ouf_udp.%s(visible_hash,dependency_hash,relationship_id,source_object_id,relation_iri,target_object_id)
+          values(:v,:d,gen_random_uuid(),:a,'urn:link',:b)
+          """.formatted(grouped?"lot_external_edge":"lot_reference")).param("v",second).param("d",first).param("a",from).param("b",to).update();
+    });
+    var lots=new LotServing(db);
+    var origin=lots.current(from,LotVisible.READER).orElseThrow();
+    assertThat(lots.relationships(origin,false,null,50,LotVisible.READER).items()).anyMatch(e->"urn:link".equals(e.get("relation_iri")));
+    int readable=count("lot_readable_delivery");
+    db.sql("update ouf_udp.lot_partition set denied=true where visible_hash=:h").param("h",first).update();
+    assertThat(count("lot_current")).isZero();
+    assertThat(count("lot_readable_delivery")).isLessThan(readable).isZero();
+    db.sql("update ouf_udp.lot_partition set denied=false").update();
+    assertThat(count("lot_current")).isEqualTo(2);
+  }
+  private UUID object(String visible){
+    return db.sql("select urban_object_id from ouf_udp.lot_object where visible_hash=:h order by 1 limit 1").param("h",visible).query(UUID.class).single();
+  }
+
+  @Test void thePartitionWaitsForTheQuestionsOfItsLastLot() throws Exception {
+    var csv=csv(13);
+    promoted(ready(csv,1,null).id());
+    var next=ready(csv,2,current());
+    db.sql("insert into ouf_udp.lot_question_work(visible_hash,partition_id) select visible_hash,id from ouf_udp.lot_partition").update();
+    var worker=worker(sql->{},1);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    assertThatThrownBy(()->publish(worker,claim,prepared)).hasMessageContaining("UDP_LOT_QUESTIONS_UNFINISHED");
+    due();
+    // The worker finishes them by itself, then goes on with the lot.
+    worker.pending=new CodelistPendingRepository(db,"");
+    worker.tick();
+    assertThat(count("lot_question_work")).isZero();
+    assertThat(state(next.id())).isEqualTo("PROMOTED");
+  }
+
   @Test void aResultPublishedInTheMeantimeIsConsideredUnderTheLock() throws Exception {
     var outcome=runtime.event.deepCopy();
     ((ObjectNode)outcome.get("lot")).put("lotId",FIRST).put("ingestionRunId",FIRST);
@@ -496,7 +582,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     publish(again,second,again.prepare(second));
     assertThat(statements).noneMatch(sql->sql.contains("insert into ouf_udp.lot_object"));
     var results=db.sql("""
-        select f.outcome from ouf_udp.lot_final f join ouf_udp.lot_delivery d using(handoff_id) where d.candidate_id=:id
+        select f.outcome from ouf_udp.lot_result f join ouf_udp.lot_delivery d using(handoff_id) where d.candidate_id=:id
         """).param("id",claim.scope().id()).query(String.class).list();
     assertThat(results).hasSize(deliveries.size()).contains("DUPLICATE");
   }

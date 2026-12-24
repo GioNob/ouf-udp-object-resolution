@@ -169,7 +169,15 @@ public class HandoffIntakeService {
         (select * from ouf_udp.api_handoff_outcome_feed
          union all select position,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id
            from ouf_udp.lot_final x where exists(
-             select from ouf_udp.lot_readable_delivery d where d.handoff_id=x.handoff_id)) f
+             select from ouf_udp.lot_readable_delivery d where d.handoff_id=x.handoff_id)
+         -- A grouped lot has a contiguous block: its page is read by place, never by a scan of the lot.
+         union all select b.results_from+x.ordinal,x.handoff_id,x.tenant_id,x.source_id,x.ingestion_run_id,x.source_object_id,
+             x.revision,x.outcome,x.urban_object_id
+           from ouf_udp.lot_build b join ouf_udp.lot_candidate c on c.id=b.candidate_id cross join lateral (
+             select * from ouf_udp.lot_build_result r where r.visible_hash=b.visible_hash and r.ordinal>:after-b.results_from
+               and exists(select from ouf_udp.lot_readable_delivery d where d.handoff_id=r.handoff_id)
+             order by r.ordinal limit :lim) x
+           where b.state='PUBLISHED' and b.results>0 and c.lot->>'ingestionRunId'=:run) f
         """ : "ouf_udp.api_handoff_outcome_feed";
     var rows=db.sql("""
         select position,handoff_id as "handoffId",outcome,source_object_id as "sourceObjectId",
@@ -193,7 +201,7 @@ public class HandoffIntakeService {
             d.receipt::text as receipt_ref,case when d.state='HELD' then 'QUARANTINED'
               when f.outcome is not null then 'PROCESSED' else 'DURABLE' end as state,
             d.reason as failure_code,f.outcome
-          from ouf_udp.lot_readable_delivery d left join ouf_udp.lot_final f using(handoff_id)
+          from ouf_udp.lot_readable_delivery d left join ouf_udp.lot_result f using(handoff_id)
           where d.handoff_id=:h and d.tenant_id=:t and jsonb_exists(d.payload,'apiObservation')
           """).param("h",id).param("t",tenantId).query().listOfRows();
       if(!lot.isEmpty()){
@@ -208,7 +216,7 @@ public class HandoffIntakeService {
             join ouf_udp.lot_control ctl on ctl.decision_ref=c.decision_ref and ctl.kind='decision'
             where c.handoff_id=:h and a.tenant_id=:t and a.actor_type='HUMAN' and a.outcome='APPROVED'
               and a.capability=:approval and a.action=c.disposition
-              and (c.disposition<>'APPLIED' or exists(select from ouf_udp.lot_final f
+              and (c.disposition<>'APPLIED' or exists(select from ouf_udp.lot_result f
                 where f.handoff_id=c.handoff_id and f.outcome<>'CONFLICT'))
             order by ctl.received_at,c.decision_ref
             """).param("h",id).param("t",tenantId).param("approval",ApiQuarantineService.APPROVE).query().listOfRows());

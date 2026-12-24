@@ -54,6 +54,8 @@ final class LotBuild {
   private final java.util.function.Function<JsonNode,LakeCatalogRepository.LakeObject> originals;
   private final JsonNode attested;
   private final Runnable alive;
+  // Every handoff of the lot in order: the place of its result.
+  private String[] ordered;
   private final String visible;
   private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(LotBuild.class);
 
@@ -157,7 +159,7 @@ final class LotBuild {
         if(controlled)pending.write(bundle,key.partition(),visible,items,c->elements.csv
             ?CodelistPendingRepository.numbered(CodelistPendingRepository.content(bundle,c.record()),index.number(c.position().ordinal()))
             :roots.get(c.handoff()));
-        LotResults.stage(db,key,visible,observed);
+        LotResults.stage(db,key,visible,observed,handoff->Arrays.binarySearch(ordered,handoff));
         db.sql("insert into ouf_udp.lot_build_part(visible_hash,part) values(:h,:part)").param("h",visible).param("part",part.id()).update();
       });
       whole.absorb(graph);
@@ -200,6 +202,7 @@ final class LotBuild {
     var places=db.sql("select row_ordinal,handoff_id from ouf_udp.lot_delivery where candidate_id=:id order by 1,2")
         .param("id",key.id()).query((rs,i)->new Place(rs.getLong(1),rs.getString(2))).list();
     check(places.size()==elements.event.get("handoffCount").longValue());
+    ordered=places.stream().map(Place::handoff).sorted().toArray(String[]::new);
     boolean whole=LotGraph.indivisible(elements.bundle);
     var parts=new ArrayList<Part>();
     var open=new ArrayList<String>();
@@ -275,7 +278,7 @@ final class LotBuild {
           .param("seq",elements.event.at("/lot/sequenceNo").longValue()).param("format",VERSION).update();
       // Under the lock of the source nothing is being published: all its results up to this position are committed.
       ApiQuarantineService.shareSource(db,key.tenant(),key.source());
-      long seen=db.sql("select coalesce(max(position),0) from ouf_udp.lot_final").query(Long.class).single();
+      long seen=LotResults.last(db);
       if(db.sql("""
           insert into ouf_udp.lot_build(visible_hash,candidate_id,fence,inputs,shared,results_seen)
           values(:h,:id,:f,:inputs,cast(:shared as jsonb),:seen) on conflict do nothing
@@ -296,7 +299,7 @@ final class LotBuild {
             results_seen=case when inputs=:inputs then results_seen else :seen end
           where visible_hash=:h
           """).param("f",fence).param("inputs",inputs).param("shared",shared.toString()).param("seen",seen).param("h",visible).update();
-      if(!same)for(String table:List.of("lot_build_part","lot_edge","lot_external_edge","lot_suspended_edge","lot_dependency","lot_stable_key",
+      if(!same)for(String table:List.of("lot_build_part","lot_build_result","lot_build_dependency","lot_edge","lot_external_edge","lot_suspended_edge","lot_dependency","lot_stable_key",
           "lot_local_concept","codelist_property_state","lot_object"))
         db.sql("delete from ouf_udp."+table+" where visible_hash=:h").param("h",visible).update();
       return false;
@@ -377,14 +380,17 @@ final class LotBuild {
         insert into ouf_udp.lot_edge(visible_hash,relationship_id,source_object_id,relation_iri,target_object_id)
         select :h,x.id,x.a,x.iri,x.b from unnest(cast(cast(:id as text[]) as uuid[]),cast(cast(:a as text[]) as uuid[]),
           cast(:iri as text[]),cast(cast(:b as text[]) as uuid[])) as x(id,a,iri,b) on conflict do nothing
-        """).param("id",own.stream().map(e->uuid("relationship",visible,e.from().toString(),e.iri(),e.to().toString()).toString())
-            .toArray(String[]::new)),own).update();
+        """).param("id",relationships(own)),own).update();
     if(!external.isEmpty())columns(db.sql("""
-        insert into ouf_udp.lot_external_edge(visible_hash,dependency_hash,source_object_id,relation_iri,target_object_id)
-        select :h,x.d,x.a,x.iri,x.b from unnest(cast(:d as text[]),cast(cast(:a as text[]) as uuid[]),cast(:iri as text[]),
-          cast(cast(:b as text[]) as uuid[])) as x(d,a,iri,b) on conflict do nothing
-        """).param("d",external.stream().map(e->dependencies.getOrDefault(e.from().toString(),dependencies.get(e.to().toString())))
+        insert into ouf_udp.lot_external_edge(visible_hash,relationship_id,dependency_hash,source_object_id,relation_iri,target_object_id)
+        select :h,x.id,x.d,x.a,x.iri,x.b from unnest(cast(cast(:id as text[]) as uuid[]),cast(:d as text[]),
+          cast(cast(:a as text[]) as uuid[]),cast(:iri as text[]),cast(cast(:b as text[]) as uuid[])) as x(id,d,a,iri,b)
+        on conflict do nothing
+        """).param("id",relationships(external)).param("d",external.stream().map(e->dependencies.getOrDefault(e.from().toString(),dependencies.get(e.to().toString())))
             .toArray(String[]::new)),external).update();
+  }
+  private String[] relationships(List<Edge> edges){
+    return edges.stream().map(e->uuid("relationship",visible,e.from().toString(),e.iri(),e.to().toString()).toString()).toArray(String[]::new);
   }
   private JdbcClient.StatementSpec columns(JdbcClient.StatementSpec sql,List<Edge> edges){
     return sql.param("h",visible).param("a",edges.stream().map(e->e.from().toString()).toArray(String[]::new))
@@ -430,9 +436,14 @@ final class LotBuild {
           """).param("h",visible).query(Boolean.class).single())
         throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT,"UDP_LOT_DEPENDENCY_CHANGED");
       db.sql("""
-          update ouf_udp.lot_build set state='COMPLETE',objects=:objects,edges=:edges,aggregates=cast(:counts as jsonb),
+          insert into ouf_udp.lot_build_dependency(visible_hash,dependency_hash)
+          select distinct visible_hash,dependency_hash from ouf_udp.lot_external_edge where visible_hash=:h
+          """).param("h",visible).update();
+      db.sql("""
+          update ouf_udp.lot_build set state='COMPLETE',objects=:objects,edges=:edges,results=:results,aggregates=cast(:counts as jsonb),
             proofs=cast(:proofs as jsonb),epochs=cast(:epochs as jsonb) where visible_hash=:h
-          """).param("objects",index.objects()).param("edges",index.edges()).param("counts",JSON.valueToTree(counts).toString())
+          """).param("objects",index.objects()).param("edges",index.edges())
+          .param("results",epochs.isEmpty()?0:ordered.length).param("counts",JSON.valueToTree(counts).toString())
           .param("proofs",JSON.valueToTree(proofs).toString()).param("epochs",observed.toString()).param("h",visible).update();
     });
   }

@@ -7,20 +7,22 @@ import java.util.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 /**
- * The result of each element of an interface in a grouped lot. Decided by the parts of the build, then written under the
- * source lock with one statement. Only the elements touched in the meantime are decided again there.
+ * The result of each element of an interface in a grouped lot. Decided and written by the parts of the build, it becomes
+ * readable with the publication of the lot. Only the elements touched in the meantime are decided again under the lock.
  */
 final class LotResults {
   private LotResults(){}
 
-  static void stage(JdbcClient db,LotIntake.Scope key,String visible,List<LotGraph.Contribution> items){
+  /** @param ordinal the place of a handoff in the order of the results */
+  static void stage(JdbcClient db,LotIntake.Scope key,String visible,List<LotGraph.Contribution> items,
+      java.util.function.ToIntFunction<String> ordinal){
     if(items.isEmpty())return;
     var prior=new HashMap<Integer,Map<String,Object>>();
     db.sql("""
         select x.n::int as n,f.urban_object_id,d.payload::text as payload
         from unnest(cast(:o as text[]),cast(:t as text[])) with ordinality as x(o,t,n)
         cross join lateral (
-          select f.handoff_id,f.urban_object_id from ouf_udp.lot_final f join ouf_udp.lot_delivery e using(handoff_id)
+          select f.handoff_id,f.urban_object_id from ouf_udp.lot_result f join ouf_udp.lot_delivery e using(handoff_id)
           where f.tenant_id=:tenant and f.source_id=:source and f.source_object_id=x.o and e.item->>'typeCode'=x.t
           order by f.position desc limit 1) f
         join ouf_udp.lot_delivery d using(handoff_id)
@@ -38,15 +40,17 @@ final class LotResults {
       revisions[i]=observation.revision();
     }
     db.sql("""
-        insert into ouf_udp.lot_build_result(visible_hash,handoff_id,ingestion_run_id,source_object_id,type_code,revision,outcome,urban_object_id)
-        select :h,x.h,x.run,x.o,x.t,x.r,x.outcome,cast(x.urban as uuid) from unnest(cast(:handoff as text[]),cast(:run as text[]),
-          cast(:o as text[]),cast(:t as text[]),cast(:r as bigint[]),cast(:outcome as text[]),cast(:urban as text[]))
-          as x(h,run,o,t,r,outcome,urban)
+        insert into ouf_udp.lot_build_result(visible_hash,ordinal,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,
+          revision,outcome,urban_object_id)
+        select :h,x.n,x.h,:tenant,:source,x.run,x.o,x.r,x.outcome,cast(x.urban as uuid) from unnest(cast(:n as int[]),
+          cast(:handoff as text[]),cast(:run as text[]),cast(:o as text[]),cast(:r as bigint[]),cast(:outcome as text[]),
+          cast(:urban as text[])) as x(n,h,run,o,r,outcome,urban)
         on conflict(visible_hash,handoff_id) do update set outcome=excluded.outcome,urban_object_id=excluded.urban_object_id
-        """).param("h",visible).param("handoff",items.stream().map(LotGraph.Contribution::handoff).toArray(String[]::new))
+        """).param("h",visible).param("tenant",key.tenant()).param("source",key.source())
+        .param("n",items.stream().map(c->ordinal.applyAsInt(c.handoff())).toArray(Integer[]::new))
+        .param("handoff",items.stream().map(LotGraph.Contribution::handoff).toArray(String[]::new))
         .param("run",items.stream().map(c->str(c.payload(),"ingestionRunId")).toArray(String[]::new))
         .param("o",items.stream().map(LotGraph.Contribution::sourceObject).toArray(String[]::new))
-        .param("t",items.stream().map(LotGraph.Contribution::type).toArray(String[]::new))
         .param("r",revisions).param("outcome",outcomes)
         .param("urban",items.stream().map(c->c.deleted()?null:c.urban().toString()).toArray(String[]::new)).update();
   }
@@ -70,7 +74,7 @@ final class LotResults {
   }
 
   /** Under the source lock: from here on nobody else publishes for this source. */
-  static void publish(JdbcClient db,LotIntake.Scope key,String visible){
+  static void settle(JdbcClient db,LotIntake.Scope key,String visible){
     var build=db.sql("select results_seen,epochs::text as epochs from ouf_udp.lot_build where visible_hash=:h").param("h",visible)
         .query().singleRow();
     var epochs=read((String)build.get("epochs"));
@@ -80,19 +84,29 @@ final class LotResults {
     check(!db.sql("select exists(select from ouf_udp.lot_build_result mine where mine.visible_hash=:v and "
         +ApiConflictOccurrences.BLOCKED_BY_OCCURRENCE.formatted(":t",":s","mine.handoff_id")+")")
         .param("v",visible).param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
+    var ordinals=new HashMap<String,Integer>();
     var changed=db.sql("""
-        select d.urban_id,d.payload::text as payload,r.urban_object_id from ouf_udp.lot_build_result r
+        select r.ordinal,r.handoff_id,d.urban_id,d.payload::text as payload,r.urban_object_id from ouf_udp.lot_build_result r
         join ouf_udp.lot_delivery d using(handoff_id)
-        where r.visible_hash=:v and r.source_object_id in (select f.source_object_id from ouf_udp.lot_final f
-          where f.position>:seen and f.tenant_id=:t and f.source_id=:s)
+        where r.visible_hash=:v and r.source_object_id in (
+          select f.source_object_id from ouf_udp.lot_final f where f.position>:seen and f.tenant_id=:t and f.source_id=:s
+          union all
+          select f.source_object_id from ouf_udp.lot_build b join ouf_udp.lot_build_result f using(visible_hash)
+          where b.state='PUBLISHED' and b.results_from>:seen and f.tenant_id=:t and f.source_id=:s)
         """).param("v",visible).param("seen",build.get("results_seen")).param("t",key.tenant()).param("s",key.source())
-        .query().listOfRows().stream().map(row->new LotGraph.Contribution(
-            (UUID)Objects.requireNonNullElse(row.get("urban_object_id"),row.get("urban_id")),read((String)row.get("payload")),null)).toList();
-    stage(db,key,visible,changed);
-    db.sql("""
-        insert into ouf_udp.lot_final(handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id)
-        select handoff_id,:t,:s,ingestion_run_id,source_object_id,revision,outcome,urban_object_id
-        from ouf_udp.lot_build_result where visible_hash=:v order by handoff_id collate "C"
-        """).param("t",key.tenant()).param("s",key.source()).param("v",visible).update();
+        .query().listOfRows().stream().map(row->{
+          ordinals.put((String)row.get("handoff_id"),(Integer)row.get("ordinal"));
+          return new LotGraph.Contribution((UUID)Objects.requireNonNullElse(row.get("urban_object_id"),row.get("urban_id")),
+              read((String)row.get("payload")),null);
+        }).toList();
+    stage(db,key,visible,changed,ordinals::get);
+  }
+
+  /** The last position given to a source, whatever the form of its lots. */
+  static long last(JdbcClient db){
+    return db.sql("""
+        select greatest((select coalesce(max(position),0) from ouf_udp.lot_final),
+          (select coalesce(max(results_from+results-1),0) from ouf_udp.lot_build where results_from is not null))
+        """).query(Long.class).single();
   }
 }

@@ -38,12 +38,71 @@ final class CodelistPendingRepository {
     store(b,partition,visible,states(b,true,items,item->rowKey(item,record.apply(item))));
   }
 
-  /** The questions of a grouped lot whose values are already written. Under the source lock. */
+  // Occurrences written by one transaction under the source lock.
+  int batch=5_000;
+
+  /**
+   * The questions of a grouped lot whose values are already written. Under the source lock, in the publication.
+   *
+   * <pre>
+   * (absent) -- publication --> CLOSING -- no question of the earlier loads is open --> ASKING -- every value asked --> (absent)
+   * </pre>
+   *
+   * Two batches at most belong to the publication, enough for nearly every lot. The others follow at once, each in its
+   * own transaction, and the partition publishes nothing else until they are written.
+   */
   void publish(JsonNode b,String partition,String visible){
-    supersede(partition,visible);
-    if(!CodelistValueVerifier.present(b))return;
-    lock(b);
-    questions(b,"s.visible_hash=:key",visible);
+    db.sql("insert into ouf_udp.lot_question_work(visible_hash,partition_id) values(:h,:p)")
+        .param("h",visible).param("p",partition).update();
+    for(int i=0;i<2 && step(b,visible);i++);
+  }
+
+  static boolean asking(JdbcClient db,String partition){
+    return db.sql("select exists(select from ouf_udp.lot_question_work where partition_id=:p)").param("p",partition)
+        .query(Boolean.class).single();
+  }
+  List<String> unfinished(){
+    return db.sql("select visible_hash from ouf_udp.lot_question_work order by visible_hash").query(String.class).list();
+  }
+  /** One batch of an interrupted publication, in a transaction of the caller. False when nothing is left. */
+  boolean step(String visible){
+    var bundle=db.sql("""
+        select p.bundle::text from ouf_udp.lot_question_work w join ouf_udp.lot_generation g using(visible_hash)
+        join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile p using(bundle_ref) where w.visible_hash=:h
+        """).param("h",visible).query(String.class).optional().map(LotContract::read);
+    if(bundle.isEmpty())return false;
+    var scope=bundle.get().get("scope");
+    ApiQuarantineService.lockSource(db,str(scope,"tenant"),str(scope,"sourceId"));
+    return step(bundle.get(),visible);
+  }
+
+  private boolean step(JsonNode b,String visible){
+    // Another process may have finished it while this one was waiting for the source.
+    var work=db.sql("select partition_id,closed,after from ouf_udp.lot_question_work where visible_hash=:h for update")
+        .param("h",visible).query().listOfRows();
+    if(work.isEmpty())return false;
+    var at=work.getFirst();
+    int left=batch;
+    if(!Boolean.TRUE.equals(at.get("closed"))){
+      left-=supersede((String)at.get("partition_id"),visible,batch);
+      if(left==0)return true;
+      db.sql("update ouf_udp.lot_question_work set closed=true where visible_hash=:h").param("h",visible).update();
+    }
+    var ids=!CodelistValueVerifier.present(b)?List.<String>of():db.sql("""
+        select id::text from ouf_udp.codelist_property_state
+        where visible_hash=:h and code_key is not null and id>:after order by id limit :n
+        """).param("h",visible).param("after",at.get("after")).param("n",left).query(String.class).list();
+    if(!ids.isEmpty()){
+      lock(b);
+      questions(b,"s.id=any(cast(cast(:key as text[]) as uuid[]))",ids.toArray(String[]::new));
+    }
+    if(ids.size()<left){
+      db.sql("delete from ouf_udp.lot_question_work where visible_hash=:h").param("h",visible).update();
+      return false;
+    }
+    db.sql("update ouf_udp.lot_question_work set after=cast(:id as uuid) where visible_hash=:h")
+        .param("id",ids.getLast()).param("h",visible).update();
+    return true;
   }
 
   private void lock(JsonNode b){
@@ -58,6 +117,14 @@ final class CodelistPendingRepository {
         from ouf_udp.codelist_property_state s where o.property_id=s.id and o.status='OPEN'
           and s.partition_id=:p and s.visible_hash<>:visible
         """).param("p",partition).param("visible",visible).update();
+  }
+
+  private int supersede(String partition,String visible,int limit){
+    return db.sql("""
+        update ouf_udp.codelist_pending_occurrence o set status='SUPERSEDED',version=version+1
+        where o.id in (select p.id from ouf_udp.codelist_pending_occurrence p join ouf_udp.codelist_property_state s on s.id=p.property_id
+          where p.status='OPEN' and s.partition_id=:p and s.visible_hash<>:visible limit :n)
+        """).param("p",partition).param("visible",visible).param("n",limit).update();
   }
 
   static CodelistRetry.Cause authority(JsonNode bundle){
@@ -199,7 +266,7 @@ final class CodelistPendingRepository {
         .param("batch",batch.toString()).update();
   }
 
-  private void questions(JsonNode b,String rows,String key){
+  private void questions(JsonNode b,String rows,Object key){
     String filter=" from ouf_udp.codelist_property_state s where s.code_key is not null and "+rows;
     db.sql("insert into ouf_udp.codelist_pending(code_key) select distinct s.code_key"+filter+
         " and s.proof->>'class' is distinct from 'NEGATIVE' on conflict do nothing")
@@ -221,7 +288,7 @@ final class CodelistPendingRepository {
    * D-190: the same source row keeps the choice while value, context and entries offered do not change.
    * Only the preceding load of that row counts. Any other row with the same value asks again.
    */
-  private void keepChoices(String tenant,String source,String filter,String key){
+  private void keepChoices(String tenant,String source,String filter,Object key){
     if(!db.sql("select exists(select from ouf_udp.codelist_decision where tenant_id=:t and source_id=:s)")
         .param("t",tenant).param("s",source).query(Boolean.class).single())return;
     db.sql("""

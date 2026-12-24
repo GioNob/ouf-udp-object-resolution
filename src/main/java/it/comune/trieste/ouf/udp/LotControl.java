@@ -414,7 +414,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
           and d.payload#>>'{contractRefs,bundleRef}'=:r and d.payload#>>'{apiObservation,itemSha256}'=:sha
           and a.audit_id=:decision and a.actor_type='HUMAN' and a.outcome='APPROVED' and a.capability=:cap
           and a.evidence_hash=:digest and a.action=:disp
-          and ((:disp='APPLIED' and exists(select from ouf_udp.lot_final f where f.handoff_id=d.handoff_id
+          and ((:disp='APPLIED' and exists(select from ouf_udp.lot_result f where f.handoff_id=d.handoff_id
                  and f.outcome<>'CONFLICT')) or (:disp<>'APPLIED' and d.state='HELD'))
           and not exists(select from ouf_udp.lot_conclusion c where c.handoff_id=d.handoff_id and c.occurrence_ref=:o and c.disposition<>'RETRY_AUTHORIZED')
         on conflict do nothing

@@ -25,10 +25,14 @@ create table ouf_udp.lot_build (
   epochs jsonb,
   -- Every result of this source up to here was considered by lot_build_result.
   results_seen bigint not null default 0,
+  -- How many lot_build_result there are, and the position of the first one in the feed.
+  results bigint not null default 0,
+  results_from bigint,
   published_at timestamptz,
   -- Order of publication among the loads of controlled values, whatever the time the rows were written.
   position bigint,
-  check ((state='PUBLISHED')=(published_at is not null and position is not null))
+  check ((state='PUBLISHED')=(published_at is not null and position is not null)),
+  check ((results_from is not null)=(state='PUBLISHED' and results>0))
 );
 create index lot_build_open on ouf_udp.lot_build(visible_hash) where state<>'PUBLISHED';
 
@@ -39,8 +43,8 @@ begin
     raise exception 'UDP_LOT_BUILD_IMMUTABLE';
   end if;
   if new.state='PUBLISHED' and old.state<>'COMPLETE' or old.state='COMPLETE' and new.state<>'BUILDING'
-      and (old.inputs,old.shared,old.objects,old.edges,old.aggregates,old.proofs,old.epochs) is distinct from
-          (new.inputs,new.shared,new.objects,new.edges,new.aggregates,new.proofs,new.epochs) then
+      and (old.inputs,old.shared,old.objects,old.edges,old.results,old.aggregates,old.proofs,old.epochs) is distinct from
+          (new.inputs,new.shared,new.objects,new.edges,new.results,new.aggregates,new.proofs,new.epochs) then
     raise exception 'UDP_LOT_BUILD_TRANSITION_INVALID';
   end if;
   return new;
@@ -83,10 +87,10 @@ create table ouf_udp.lot_build_part (
   part uuid not null,
   primary key (visible_hash,part)
 );
--- Links to another partition. lot_reference withdraws a generation together with its dependency: it is written only by
--- the publication, from here.
+-- Links to another partition: what lot_reference is for a single lot.
 create table ouf_udp.lot_external_edge (
   visible_hash text not null references ouf_udp.lot_generation,
+  relationship_id uuid not null,
   dependency_hash text not null references ouf_udp.lot_generation,
   source_object_id uuid not null,
   relation_iri text not null,
@@ -94,19 +98,65 @@ create table ouf_udp.lot_external_edge (
   primary key (visible_hash,source_object_id,relation_iri,target_object_id)
 );
 
--- Results decided before the publication. The feed is read by position, hence lot_final is written only under the source
--- lock, from here: a position assigned earlier could appear behind the cursor of a reader.
+-- The generations it depends on, once each. It is withdrawn together with any of them.
+create table ouf_udp.lot_build_dependency (
+  visible_hash text not null references ouf_udp.lot_generation,
+  dependency_hash text not null references ouf_udp.lot_generation,
+  primary key (visible_hash,dependency_hash)
+);
+create index lot_build_dependency_target on ouf_udp.lot_build_dependency(dependency_hash);
+
+-- What lot_final is for a single lot. The feed is read by position: a position assigned before the publication could
+-- appear behind the cursor of a reader, hence here only the place, and lot_build says where the block begins.
 create table ouf_udp.lot_build_result (
   visible_hash text not null references ouf_udp.lot_generation,
+  ordinal integer not null,
   handoff_id text not null,
+  tenant_id text not null,
+  source_id text not null,
   ingestion_run_id text not null,
   source_object_id text not null,
-  type_code text not null,
   revision bigint not null,
   outcome text not null,
   urban_object_id uuid,
   primary key (visible_hash,handoff_id)
 );
+create unique index lot_build_result_place on ouf_udp.lot_build_result(visible_hash,ordinal);
+create index lot_build_result_handoff on ouf_udp.lot_build_result(handoff_id);
+create index lot_build_result_object on ouf_udp.lot_build_result(tenant_id,source_id,source_object_id);
+create function ouf_udp.keep_published_result() returns trigger language plpgsql as $$
+begin
+  if exists(select from ouf_udp.lot_build b where b.visible_hash=old.visible_hash and b.state='PUBLISHED') then
+    raise exception 'lot_build_result is immutable after the publication';
+  end if;
+  if tg_op='DELETE' then return old; end if;
+  return new;
+end $$;
+create trigger lot_build_result_immutable before update or delete on ouf_udp.lot_build_result
+  for each row execute function ouf_udp.keep_published_result();
+create view ouf_udp.lot_result as
+select handoff_id,position,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id from ouf_udp.lot_final
+union all
+select r.handoff_id,b.results_from+r.ordinal,r.tenant_id,r.source_id,r.ingestion_run_id,r.source_object_id,r.revision,r.outcome,r.urban_object_id
+from ouf_udp.lot_build_result r join ouf_udp.lot_build b using(visible_hash) where b.state='PUBLISHED';
+
+-- Questions of a published lot still to be written: absent -> CLOSING (closed=false) -> ASKING -> absent.
+create table ouf_udp.lot_question_work (
+  visible_hash text primary key references ouf_udp.lot_generation,
+  partition_id text not null references ouf_udp.lot_partition,
+  closed boolean not null default false,
+  after uuid not null default '00000000-0000-0000-0000-000000000000'
+);
+create index lot_question_partition on ouf_udp.lot_question_work(partition_id);
+
+create view ouf_udp.lot_link as
+select visible_hash,dependency_hash,relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_reference
+union all
+select visible_hash,dependency_hash,relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_external_edge;
+create view ouf_udp.lot_generation_dependency as
+select visible_hash,dependency_hash from ouf_udp.lot_reference
+union all
+select visible_hash,dependency_hash from ouf_udp.lot_build_dependency;
 create index lot_final_object on ouf_udp.lot_final(tenant_id,source_id,source_object_id,position desc);
 
 -- How many rows a file may have is decided by csv-max-rows. This is only the physical bound (LotOccurrence.MAX_ROWS).
@@ -142,7 +192,7 @@ begin
       ('codelist_property_state','codelist_proof_history'),
       ('lot_stable_key','lot_stable_key_immutable'),('lot_local_concept','lot_local_concept_immutable'),
       ('lot_dependency','lot_dependency_immutable'),('lot_suspended_edge','lot_suspended_edge_immutable'),
-      ('lot_external_edge','lot_external_edge_immutable')) x(name,trigger) loop
+      ('lot_external_edge','lot_external_edge_immutable'),('lot_build_dependency','lot_build_dependency_immutable')) x(name,trigger) loop
     execute format('create trigger %I before update or delete on ouf_udp.%I for each row execute function ouf_udp.keep_visible_lot()',
       t.trigger,t.name);
   end loop;
@@ -165,12 +215,28 @@ with recursive eligible as (
     and not exists(select from ouf_udp.lot_original o join ouf_udp.lake_object l using(lake_object_id)
       where o.candidate_id=c.id and l.state not in ('VERIFIED','COMPACTED'))
 ), invalid(h) as (
-  select r.visible_hash from ouf_udp.lot_reference r
+  select r.visible_hash from ouf_udp.lot_generation_dependency r
     where not exists(select from eligible e where e.visible_hash=r.dependency_hash)
   union
-  select r.visible_hash from ouf_udp.lot_reference r join invalid d on d.h=r.dependency_hash
+  select r.visible_hash from ouf_udp.lot_generation_dependency r join invalid d on d.h=r.dependency_hash
 )
 select e.* from eligible e where not exists(select from invalid where h=e.visible_hash);
+
+create or replace view ouf_udp.lot_readable_delivery with (security_barrier=true) as
+select d.handoff_id,d.candidate_id,d.receipt,d.item,d.payload,d.raw_id,d.urban_id,d.idempotency_key,d.key_digest,d.row_ref,
+  d.occurrence_key,d.root_id,p.tenant_id,p.source_id,c.state,c.reason
+from ouf_udp.lot_delivery d join ouf_udp.lot_candidate c on c.id=d.candidate_id
+join ouf_udp.lot_authorized p on p.bundle_ref=c.bundle_ref
+join ouf_udp.lot_partition s on s.id=c.partition_id
+where d.occurrence_key is not null
+  and exists(select from ouf_udp.lake_object l where l.lake_object_id=d.raw_id and l.state in ('VERIFIED','COMPACTED'))
+  and (c.state<>'PROMOTED' or not exists(
+    select from ouf_udp.lot_generation_dependency r join ouf_udp.lot_generation g on g.visible_hash=r.visible_hash
+    where g.candidate_id=c.id and not exists(select from ouf_udp.lot_current live where live.visible_hash=r.dependency_hash)))
+  and (not s.denied or d.payload->>'operation'='TOMBSTONE')
+  and not exists(select from ouf_udp.lot_tombstone t where t.partition_id=c.partition_id
+    and t.type_code=d.item->>'typeCode' and t.object_id=d.item->>'sourceObjectId'
+    and t.handoff_id<>d.handoff_id);
 
 create or replace view ouf_udp.lot_visible_object with (security_barrier=true) as
   select o.visible_hash,o.urban_object_id,o.revision_id,o.canonical_type,
