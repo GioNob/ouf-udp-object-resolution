@@ -879,7 +879,13 @@ final class LotGraph {
             && metric.at("/coverage/unmatched").asLong(-1)==unmatchedValues.getOrDefault(f,Set.of()).size()
             && metric.at("/coverage/matchedRows").asLong(-1)==representedValues.getOrDefault(f,0L));
       }else if(csv){
-        verifyDistribution(f,metric);
+        if(!metric.get("distribution").isEmpty() || leaf.has("codelist"))verifyDistribution(f,metric);
+        else{
+          // Not listed. Every row was proven against the approved file: its counts must be those of these rows.
+          var values=observations.getOrDefault(f,Map.of());
+          check(metric.get("distinct").longValue()==values.size()
+              && metric.get("observations").longValue()==values.values().stream().mapToLong(Long::longValue).sum());
+        }
         if(!leaf.has("constructor") && !leaf.has("transformations") && "IDENTITY".equals(str(leaf,"reader")))
           check(representedValues.getOrDefault(f,0L)==metric.at("/coverage/matchedRows").asLong());
         check(metric.at("/coverage/unmatchedRows").asLong()==unmatchedRows.getOrDefault(f,0L)
