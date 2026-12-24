@@ -55,11 +55,17 @@ final class CodelistRecheck {
 
   /** At most BATCH looks, each in its own transaction, until BATCH occurrences have been read. */
   void cycle(){
-    verify();
-    var suspended=db.sql("""
-        (select id from ouf_udp.codelist_recheck where state='WAITING' and id>:last order by id limit 1)
-        union all (select id from ouf_udp.codelist_recheck where state='WAITING' order by id limit 1) limit 1
-        """).param("last",waiting).query(UUID.class).optional();
+    tx.executeWithoutResult(status->{
+      plan(db);
+      verify();
+    });
+    Optional<UUID> suspended=tx.execute(status->{
+      plan(db);
+      return db.sql("""
+          (select id from ouf_udp.codelist_recheck where state='WAITING' and id>:last order by id limit 1)
+          union all (select id from ouf_udp.codelist_recheck where state='WAITING' order by id limit 1) limit 1
+          """).param("last",waiting).query(UUID.class).optional();
+    });
     if(suspended.isPresent()){
       waiting=suspended.get();
       tx.executeWithoutResult(status->lock("id=:id and state='WAITING'",waiting).ifPresent(this::look));
@@ -85,9 +91,10 @@ final class CodelistRecheck {
       db.sql("update ouf_udp.codelist_recheck set signalled=true where id=:id").param("id",verified).update();
   }
 
-  /** For the transaction only: a session would keep the plan made when these tables were nearly empty, and read them whole. */
+  /** For the transaction only. A session would keep the plan made when these tables were nearly empty, and read them whole;
+   * so would a new plan until the database measures them again. Every row here is looked for by an index. */
   static void plan(JdbcClient db){
-    db.sql("select set_config('plan_cache_mode','force_custom_plan',true)").query().singleRow();
+    db.sql("select set_config('plan_cache_mode','force_custom_plan',true),set_config('enable_seqscan','off',true)").query().singleRow();
   }
 
   private Optional<Map<String,Object>> lock(String which,UUID id){
