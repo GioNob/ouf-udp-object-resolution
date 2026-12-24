@@ -56,6 +56,21 @@ class LotCsvQualityTest {
     build();
   }
 
+  // In a free column the list of hashes is as long as the file. The counts are compared with the rows received.
+  @Test void freeColumnsCanOmitTheirBucketsButNotTheirCounts() throws Exception {
+    load("point");
+    for(var metric:event.get("measures"))((ObjectNode)metric).putArray("distribution");
+    build();
+    var metric=(ObjectNode)event.at("/measures/0");
+    long distinct=metric.get("distinct").longValue();
+    for(long wrong:List.of(0L,distinct-1,metric.get("observations").longValue()+1)){
+      ((ObjectNode)metric.put("distinct",wrong).get("coverage")).put("matched",wrong);
+      assertThatThrownBy(this::build).hasMessage("UDP_LOT_INVALID");
+    }
+    ((ObjectNode)metric.put("distinct",distinct).get("coverage")).put("matched",distinct);
+    build();
+  }
+
   @Test void cannotOmitFormatsForMissingPrimaryCoordinates() throws Exception {
     load("point");
     ((ObjectNode)event.at("/anomalies/0")).put("count",3);

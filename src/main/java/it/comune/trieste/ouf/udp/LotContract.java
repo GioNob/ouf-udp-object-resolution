@@ -525,8 +525,10 @@ final class LotContract {
         last=digest;
       }
       long unmatched=c.get("unmatched").longValue(),rows=c.get("unmatchedRows").longValue();
-      boolean redacted=CodelistValueVerifier.controlled(fields.get(f)) && m.get("distribution").isEmpty();
-      check((redacted?distinct<=observations:left==0 && distinct==m.get("distribution").size())
+      // In a free column of a file the list grows with the file. Omitted, LotGraph compares the counts with the rows.
+      boolean redacted=(CodelistValueVerifier.controlled(fields.get(f)) || csv && !fields.get(f).has("codelist"))
+          && m.get("distribution").isEmpty();
+      check((redacted?distinct<=observations && (distinct==0)==(observations==0):left==0 && distinct==m.get("distribution").size())
           && c.get("matched").longValue()+unmatched==distinct
           && c.get("matchedRows").longValue()+rows==observations && c.get("ambiguous").longValue()<=unmatched
           && c.get("ambiguousRows").longValue()<=rows && unmatched<=rows
