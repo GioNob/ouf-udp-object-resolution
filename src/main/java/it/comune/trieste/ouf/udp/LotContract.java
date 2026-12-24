@@ -87,7 +87,10 @@ final class LotContract {
   static void check(boolean ok){if(!ok)throw invalid();}
   static JsonNode decode(byte[] body){
     try{
-      var node=JSON.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString());
+      var text=new String(body,StandardCharsets.UTF_8);
+      // Malformed bytes always become U+FFFD: only a text that contains it needs the strict decoder.
+      if(text.indexOf('\uFFFD')>=0)text=StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString();
+      var node=JSON.readTree(text);
       safe(node,0);
       return node;
     } catch(IOException | IllegalArgumentException malformed){throw invalid();}
@@ -102,14 +105,21 @@ final class LotContract {
     n.forEach(v->safe(v,depth+1));
   }
   private static void unicode(String s){
-    check(s.codePoints().noneMatch(c->c>=0xd800 && c<=0xdfff));
+    for(int i=0;i<s.length();i++)if(Character.isSurrogate(s.charAt(i))){
+      check(Character.isHighSurrogate(s.charAt(i)) && i+1<s.length() && Character.isLowSurrogate(s.charAt(i+1)));
+      i++;
+    }
   }
   static String hash(Object value){
     JsonNode n=value instanceof JsonNode node?node:JSON.valueToTree(value);
     safe(n,0);
+    return HistoricalContractCatalog.hash(canonicalText(n));
+  }
+  /** Only for a node that came from {@link #decode}, which has already checked every number and text of it. */
+  static String canonicalText(JsonNode decoded){
     var out=new StringBuilder();
-    ApiObservation.appendCanonical(n,out);
-    return HistoricalContractCatalog.hash(out.toString());
+    ApiObservation.appendCanonical(decoded,out);
+    return out.toString();
   }
   static String unsigned(JsonNode node,String key){
     ObjectNode copy=node.deepCopy();
