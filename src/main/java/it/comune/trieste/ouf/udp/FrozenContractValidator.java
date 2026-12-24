@@ -9,6 +9,13 @@ import org.springframework.stereotype.Component;
 
 @Component
 public final class FrozenContractValidator {
+  // The patterns come only from the packaged schemas, never from data. A national list applies them to 35,000 entries.
+  private static final Map<String,java.util.regex.Pattern> PATTERNS=new java.util.concurrent.ConcurrentHashMap<>();
+  private static final Map<String,com.fasterxml.jackson.core.JsonPointer> POINTERS=new java.util.concurrent.ConcurrentHashMap<>();
+  private static java.util.regex.Pattern pattern(String text){
+    return PATTERNS.computeIfAbsent(text,java.util.regex.Pattern::compile);
+  }
+
   private final ObjectMapper json;
   private final JsonNode document;
   private final boolean fragment;
@@ -34,13 +41,16 @@ public final class FrozenContractValidator {
   public void validate(String resource,Object value){
     try(InputStream in=getClass().getResourceAsStream(resource)){
       if(in==null)throw new IOException("missing");validateNode(json.readTree(in),json.valueToTree(value),"$",Path.of(resource.substring(1)).getParent());
+    }catch(ContractViolation e){throw e.traced();
     }catch(IOException e){throw new ContractViolation("UDP_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
   }
   private void validateNode(JsonNode schema,JsonNode value,String path,Path base){
     if(document!=null && schema.has("$ref")){
       String pointer=schema.path("$ref").asText();
-      if(!pointer.startsWith("#/$defs/") || document.at(pointer.substring(1)).isMissingNode())fail(path);
-      validateNode(document.at(pointer.substring(1)),value,path,base);
+      if(!pointer.startsWith("#/$defs/"))fail(path);
+      var definition=document.at(POINTERS.computeIfAbsent(pointer,p->com.fasterxml.jackson.core.JsonPointer.compile(p.substring(1))));
+      if(definition.isMissingNode())fail(path);
+      validateNode(definition,value,path,base);
       if(schema.size()==1)return;
     }
     else if(schema.has("$ref")){String raw=schema.get("$ref").asText();Path ref=base.resolve(raw).normalize();try(InputStream in=getClass().getResourceAsStream("/"+ref.toString().replace('\\','/'))){if(in==null)throw new IOException();validateNode(json.readTree(in),value,path,ref.getParent());return;}catch(IOException e){throw new ContractViolation("UDP_CONTRACT_REF_UNAVAILABLE",List.of(path));}}
@@ -55,7 +65,7 @@ public final class FrozenContractValidator {
       int length=text.codePointCount(0,text.length());
       if(schema.has("minLength")&&length<schema.get("minLength").intValue()
           ||schema.has("maxLength")&&length>schema.get("maxLength").intValue()
-          ||schema.has("pattern")&&!java.util.regex.Pattern.compile(schema.get("pattern").asText()).matcher(text).find())fail(path);
+          ||schema.has("pattern")&&!pattern(schema.get("pattern").asText()).matcher(text).find())fail(path);
     }
     if(value.isNumber()&&schema.has("minimum")&&value.decimalValue().compareTo(schema.get("minimum").decimalValue())<0)fail(path);
     if(value.isTextual()&&"date-time".equals(schema.path("format").asText()))try{OffsetDateTime.parse(value.textValue());}catch(Exception e){fail(path);}
@@ -73,7 +83,8 @@ public final class FrozenContractValidator {
     if(schema.has("anyOf")){boolean valid=false;for(JsonNode option:schema.get("anyOf"))valid|=isValid(option,value,path,base);if(!valid)fail(path);}
   }
   void validateLocal(JsonNode expandedSchema,JsonNode value){
-    validateNode(expandedSchema,value,"$",Path.of(""));
+    try{validateNode(expandedSchema,value,"$",Path.of(""));}
+    catch(ContractViolation e){throw e.traced();}
   }
   private void validateObject(JsonNode schema,JsonNode value,String path,Path base){
     var props=schema.path("properties");
@@ -89,7 +100,7 @@ public final class FrozenContractValidator {
         validateNode(schema.get("propertyNames"),json.getNodeFactory().textNode(name),path,base);
       boolean matched=props.has(name);
       if(document!=null)for(var pattern:schema.path("patternProperties").properties()){
-        if(java.util.regex.Pattern.compile(pattern.getKey()).matcher(name).find()){
+        if(pattern(pattern.getKey()).matcher(name).find()){
           validateNode(pattern.getValue(),field.getValue(),path,base);
           matched=true;
         }
@@ -113,6 +124,11 @@ public final class FrozenContractValidator {
   private boolean isValid(JsonNode schema,JsonNode value,String path,Path base){try{validateNode(schema,value,path,base);return true;}catch(ContractViolation e){return false;}}
   private boolean matchesType(JsonNode type,JsonNode value){if(type.isArray()){for(JsonNode t:type)if(matches(t.asText(),value))return true;return false;}return matches(type.asText(),value);}
   private boolean matches(String t,JsonNode v){return switch(t){case "object"->v.isObject();case "array"->v.isArray();case "string"->v.isTextual();case "number"->v.isNumber();case "integer"->v.isIntegralNumber();case "boolean"->v.isBoolean();case "null"->v.isNull();default->false;};}
-  private static void fail(String path){throw new ContractViolation("UDP_CONTRACT_INVALID",List.of(path));}
-  public static final class ContractViolation extends RuntimeException {private final String safeCode;private final List<String> paths;public ContractViolation(String safeCode,List<String> paths){super(safeCode);this.safeCode=safeCode;this.paths=List.copyOf(paths);}public String safeCode(){return safeCode;}public List<String> paths(){return paths;}}
+  // Most violations only answer no to one alternative of a schema. The trace, the costly part, belongs to those that leave.
+  private static void fail(String path){throw new ContractViolation(List.of(path));}
+  public static final class ContractViolation extends RuntimeException {
+    private boolean silent;
+    private ContractViolation(List<String> paths){super("UDP_CONTRACT_INVALID",null,false,false);safeCode="UDP_CONTRACT_INVALID";this.paths=List.copyOf(paths);silent=true;}
+    private ContractViolation traced(){return silent?new ContractViolation(safeCode,paths):this;}
+    private final String safeCode;private final List<String> paths;public ContractViolation(String safeCode,List<String> paths){super(safeCode);this.safeCode=safeCode;this.paths=List.copyOf(paths);}public String safeCode(){return safeCode;}public List<String> paths(){return paths;}}
 }
