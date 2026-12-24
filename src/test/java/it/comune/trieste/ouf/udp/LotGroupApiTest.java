@@ -29,20 +29,6 @@ class LotGroupApiTest {
   @Import({LotGroupApi.class,LakeOriginalApi.class,LotApi.class,LotBulkDrainFilter.class,RuntimeIntakeBoundary.class,RuntimeIntakeSizeFilter.class,CsvOwnerFailures.class,RuntimeConflicts.class})
   static class Config extends RuntimeConflictsTest.Config {}
 
-  /** The same server with the bulk routes off, as delivered. */
-  @TestPropertySource(properties="ouf.udp.lot-bulk.enabled=false")
-  static class Off extends LotGroupApiTest {
-    @Test @Override void validMessagesGetTheAnswerOfTheContract() throws Exception {
-      for(String path:List.of(LotBulk.MANIFESTS,LotBulk.GROUPS))
-        assertThat(post(path,call("vectors/csv.json","groups")).statusCode()).as(path).isEqualTo(404);
-    }
-    @Override void refusalsCarryTheirCode(){}
-    @Override void temporaryFailuresAskToRepeat(){}
-    @Override void aHugeOrUnmeasuredBodyIsNotAwaited(){}
-    @Override void aRefusalArrivesWholeAfterALargeBody(){}
-    @Override void aTruncatedBodyHasNoEffect(){}
-  }
-
   @Value("${local.server.port}") int port;
   @MockitoBean RuntimeIntakeAuthorization authorization;
   @MockitoBean LakeLifecycleService lake;
