@@ -147,10 +147,10 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
   }
 
   /** The row of a grouped lot against the ordered hashes approved for the file. No copy of its own exists in the lake. */
-  static void verifyRow(JsonNode bundle,JsonNode payload,JsonNode raw,JsonNode attested){
+  static void verifyRow(JsonNode bundle,JsonNode payload,JsonNode raw,RowHashes attested){
     cells(bundle,payload,raw);
     long ordinal=parse(payload).ordinal();
-    rowPin(bundle,ordinal<attested.size() && hash(raw).equals(attested.get((int)ordinal).textValue()));
+    rowPin(bundle,attested.proves(ordinal,hash(raw)));
   }
 
   static void rowPin(JsonNode bundle,boolean valid){

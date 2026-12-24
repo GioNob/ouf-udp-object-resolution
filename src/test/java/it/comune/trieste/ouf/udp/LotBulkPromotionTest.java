@@ -74,7 +74,10 @@ class LotBulkPromotionTest extends LotPostgresContext {
     }
   }
 
-  private Map<String,List<String>> visible(String id,CsvLotFixture csv){return LotVisible.of(db,id,csv==null?null:csv.search);}
+  private Map<String,List<String>> visible(String id,CsvLotFixture csv){
+    if(csv!=null)assertThat(LotReadings.same(db,tx,csv.search,"")).isPositive();
+    return LotVisible.of(db,id,csv==null?null:csv.search);
+  }
 
   private static void same(Map<String,List<String>> bulk,Map<String,List<String>> single){
     assertThat(bulk.keySet()).isEqualTo(single.keySet());
@@ -626,16 +629,24 @@ class LotBulkPromotionTest extends LotPostgresContext {
         """).update()).hasMessageContaining("lot_asset_row_hashes_check");
   }
 
+  private void withoutClasses(){
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      for(String table:List.of("lot_presence","lot_link_class","lot_class"))db.sql("delete from ouf_udp."+table).update();
+    });
+  }
+
   @Test void aReadingInPagesIsTheSameWhateverTheirSize() throws Exception {
     var csv=csv(23);
     promoted(ready(csv,1,null).id());
     var request=((ObjectNode)csv.search.deepCopy()).put("contract","ouf.published-data.v1").put("pageSize",7);
     request.remove("limit");
     var seen=new ArrayList<JsonNode>();
-    for(int size:new int[]{1_000,1,7,23}){
+    for(int size:new int[]{1_000,1,7,23,-1_000,-1,-7,-23}){
+      if(size==-1_000)withoutClasses();
       var lots=new LotServing(db);
       lots.linksChoice=true;
-      lots.roots=size;
+      lots.roots=Math.abs(size);
       seen.add(JSON.valueToTree(List.of(lots.csvReceipt(csv.search,LotVisible.READER),lots.published(request,LotVisible.READER),
           lots.publishedV2(request.deepCopy().put("contract",CsvLinks.CONTRACT),LotVisible.READER),lots.relatedCount(csv.search,LotVisible.READER))));
     }
@@ -643,20 +654,24 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(seen).allMatch(seen.getFirst()::equals);
   }
 
-  @Test void aFileReplacedWhileItIsReadIsNeverMixed() throws Exception {
+  /** With the counts of its classes, and row by row as for a generation written before them. */
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void aFileReplacedWhileItIsReadIsNeverMixed(boolean classes) throws Exception {
     var csv=csv(23);
     promoted(ready(csv,1,null).id());
+    if(!classes)withoutClasses();
     ready(csv,2,current());
     var worker=worker(sql->{},2);
     var claim=worker.claim();
     var prepared=worker.prepare(claim);
     var pages=new AtomicInteger();
     var lots=new LotServing(BulkLot.tapped(db,sql->{
-      if(sql.contains("codelist_visible_object") && pages.incrementAndGet()==3)publish(worker,claim,prepared);
+      if(sql.contains(classes?"from ouf_udp.lot_class":"codelist_visible_object") && pages.incrementAndGet()==(classes?1:3))
+        publish(worker,claim,prepared);
     }));
     lots.roots=5;
     assertThatThrownBy(()->lots.csvReceipt(csv.search,LotVisible.READER)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
-    assertThat(pages.get()).isEqualTo(3);
+    assertThat(pages.get()).isEqualTo(classes?1:3);
     assertThat(lots.csvReceipt(csv.search,LotVisible.READER).count()).isEqualTo(23);
   }
 
@@ -678,24 +693,32 @@ class LotBulkPromotionTest extends LotPostgresContext {
       assertThatThrownBy(()->db.sql("delete from ouf_udp."+table).update()).as(table).isInstanceOf(RuntimeException.class);
   }
 
+  /** The object of each key in the previous generation, or the external one. */
+  private List<Map.Entry<String,Object>> known(LotIntake.Scope key,String base,List<String> scoped,List<String> wanted){
+    var index=new LotIndex(id->id);
+    for(String one:scoped)index.canonical(hash("binding "+one),UUID.randomUUID(),one,true,false);
+    wanted.forEach(index::wanted);
+    var found=new ArrayList<Map.Entry<String,Object>>();
+    LotBuild.known(db,key,base,index,(digest,urban)->found.add(Map.entry(digest,urban)),(digest,other)->found.add(Map.entry(digest,other)));
+    return found;
+  }
   @Test void stableIdentitiesAreFoundInBothFormsOfAGeneration() throws Exception {
     var lot=ready(csv(3),1,null);
     promoted(lot.id());
     var key=LotIntake.Scope.of(lot.lot());
     String visible=current();
     UUID one=UUID.randomUUID();
+    String k1=hash("k1");
     tx.executeWithoutResult(status->{
-      db.sql("insert into ouf_udp.lot_stable_key values(:h,'k1','b',:u)").param("h",visible).param("u",one).update();
+      db.sql("insert into ouf_udp.lot_stable_key values(:h,:k,'b',:u)").param("h",visible).param("k",k1).param("u",one).update();
       var elsewhere=new LotIntake.Scope(key.tenant(),key.source(),"elsewhere",key.id(),key.ref());
-      assertThat(LotBuild.known(db,key,visible,Set.of("k1","k2"),Set.of("k1")))
-          .isEqualTo(new LotBuild.Known(Map.of("k1",one),Map.of()));
-      assertThat(LotBuild.known(db,elsewhere,null,Set.of("k1"),Set.of("k1","k2")))
-          .isEqualTo(new LotBuild.Known(Map.of(),Map.of("k1",List.of(new LotGraph.External(one,visible)))));
+      assertThat(known(key,visible,List.of(k1,hash("k2")),List.of(k1))).containsExactly(Map.entry(k1,one));
+      assertThat(known(elsewhere,null,List.of(k1),List.of(k1,hash("k2")))).containsExactly(Map.entry(k1,new LotGraph.External(one,visible)));
       db.sql("set local session_replication_role=replica").update();
       db.sql("delete from ouf_udp.lot_stable_key").update();
-      db.sql("update ouf_udp.lot_generation set document=jsonb_build_object('stableKeys',jsonb_build_object('k1',jsonb_build_object('binding','b','urban',cast(:u as text))))")
-          .param("u",one.toString()).update();
-      assertThat(LotBuild.known(db,key,visible,Set.of("k1"),Set.of()).base()).isEqualTo(Map.of("k1",one));
+      db.sql("update ouf_udp.lot_generation set document=jsonb_build_object('stableKeys',jsonb_build_object(cast(:k as text),jsonb_build_object('binding','b','urban',cast(:u as text))))")
+          .param("k",k1).param("u",one.toString()).update();
+      assertThat(known(key,visible,List.of(k1),List.of())).containsExactly(Map.entry(k1,one));
       status.setRollbackOnly();
     });
   }

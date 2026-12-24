@@ -448,17 +448,21 @@ class LotHeadPostgresTest extends LotPostgresContext {
           .param("r",csv.ref).query(Integer.class).single()).isOne();
     }else fixture.gate.installNext();
     csv.prepare(1,null);
-    var lot=csv.outcome.get("lot");
-    var pub=db.sql("select event_id from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
-        .param("r",csv.ref).query(UUID.class).single();
-    when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(call->JSON.writeValueAsBytes(
-        call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1").put("mode","CSV")
-          .put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+25000).put("publicationId",pub.toString())
-          .put("lotId",str(lot,"lotId")).put("grantHash",hash("grant")).put("bundleRef",csv.ref)));
+    when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(ownerRun(csv));
     fixture.intake.runs=new CsvRunAuthority(db,tx,head,client);
     fixture.worker.runs=fixture.intake.runs;
     if(CsvLocalKey.present(csv.mapping))csv.outcome.setAll(pinRaw(csv,"COMPLETE"));
     return csv;
+  }
+
+  org.mockito.stubbing.Answer<byte[]> ownerRun(CsvLotFixture csv){
+    var lot=csv.outcome.get("lot");
+    var pub=db.sql("select event_id from ouf_udp.lot_control where bundle_ref=:r and kind='authority' and producer='ONBOARDING'")
+        .param("r",csv.ref).query(UUID.class).single();
+    return call->JSON.writeValueAsBytes(
+        call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1").put("mode","CSV")
+          .put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+25000).put("publicationId",pub.toString())
+          .put("lotId",str(lot,"lotId")).put("grantHash",hash("grant "+str(lot,"lotId"))).put("bundleRef",csv.ref));
   }
 
   private CsvLotFixture localCsv(int vector,int revision) throws Exception {
@@ -1041,12 +1045,66 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(db.sql("select state||coalesce(' '||reason,'') from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("PROMOTED");
     assertThat(db.sql("select state from ouf_udp.lot_build").query(String.class).single()).isEqualTo("PUBLISHED");
     var grouped=LotVisible.of(db,lot.id(),csv.search);
+    LotReadings.same(db,tx,csv.search,kind+", grouped");
     LotVisible.forget(db,tx);
     completeOwner(csv);
     fixture.worker.tick();
     var single=LotVisible.of(db,lot.id(),csv.search);
+    LotReadings.same(db,tx,csv.search,kind+", single");
     single.forEach((view,rows)->assertThat(grouped.get(view)).as(view).isEqualTo(rows));
     assertThat(single.get("links").toString()).contains(kind.equals("linked")?"\"count\":2":"\"count\":0");
+  }
+
+  /** The messages of a real run in their real order, with more elements than the single route accepts. */
+  @Test void theHeadNeverRefusesAGroupedLotWhateverItsSizeAndStep() throws Exception {
+    when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
+    fixture.contract.linksChoice=true;
+    fixture.intake.grouped=true;
+    var csv=CsvLotFixture.manyLinked(fixture,head.partitionKey,2_501,3);
+    csv.commonRaw=fixture.lake.store("{\"many\":true}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
+        java.time.OffsetDateTime.now().plusDays(365),"many");
+    installOwner(csv,configureOwner());
+    var bulk=new LotGroupApi(fixture.authorization,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
+        lakes,BulkLot.originals(fixture),fixture.validator),8);
+    var closure=new LotClosure(db,tx);
+    JsonNode published=null;
+    for(int sequence=1;sequence<=2;sequence++){
+      if(sequence>1){
+        csv.deliveries.clear();
+        csv.prepare(sequence,visible(published));
+        when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(ownerRun(csv));
+      }
+      assertCsvHead(csv,published);
+      var lot=BulkLot.csv(csv);
+      if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
+      assertThat(lot.messages).hasSizeGreaterThan(10_000);
+      assertCsvHead(csv,published);
+      fixture.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+      assertCsvHead(csv,published);
+      closure.run();
+      assertThat(fixture.worker.claim()).isNull();
+      var groups=lot.groups(1_000);
+      assertThat(lot.announce(bulk,lot.manifest(true,groups)).status()).isEqualTo(200);
+      for(var group:groups){
+        assertCsvHead(csv,published);
+        assertThat(lot.send(bulk,group).status()).isEqualTo(200);
+      }
+      assertCsvHead(csv,published);
+      closure.run();
+      assertThat(candidate(lot)).isEqualTo("READY");
+      assertCsvHead(csv,published);
+      var claim=fixture.worker.claim();
+      var prepared=fixture.worker.prepare(claim);
+      assertCsvHead(csv,published);
+      tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared));
+      assertThat(candidate(lot)).isEqualTo("PROMOTED");
+      published=lot.outcome;
+      assertCsvHead(csv,published);
+    }
+  }
+  private String candidate(BulkLot lot){
+    return db.sql("select state||coalesce(' '||reason,'') from ouf_udp.lot_candidate where id=:id").param("id",lot.id())
+        .query(String.class).single();
   }
 
   // A proof of the owner lasts 30 seconds, by its contract. The clock below moves by itself, nobody waits.
@@ -1072,7 +1130,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(call->JSON.writeValueAsBytes(
         call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1").put("mode","CSV")
           .put("state",active || ahead.get()==0?"ACTIVE":"REVOKED").put("validUntil",clock.millis()+30000).put("publicationId",publication)
-          .put("lotId",str(first,"lotId")).put("grantHash",hash("grant")).put("bundleRef",csv.ref)));
+          .put("lotId",str(first,"lotId")).put("grantHash",hash("grant "+str(first,"lotId"))).put("bundleRef",csv.ref)));
     if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
     var bulk=new LotGroupApi(fixture.authorization,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
         lakes,BulkLot.originals(fixture),fixture.validator),8);
@@ -1124,6 +1182,66 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(once.get()).isTrue();
     assertThat(candidate()).doesNotStartWith("PROMOTED");
     if(!who.equals("OWNER"))assertThat(candidate()).startsWith("HELD REVOKED");
+  }
+
+  /** The first pass only numbers equal rows and places the elements: their proofs are verified once, by the second. */
+  @Test void theElementsOfAFileWithAVocabularyAreVerifiedOnlyOnce() throws Exception {
+    var statements=new java.util.concurrent.ConcurrentLinkedQueue<String>();
+    coded(150,1,statements::add);
+    assertThat(statements).filteredOn(sql->sql.contains("d.payload::text")).hasSize(300/50);
+    // One proof and one identity of its own for each row.
+    assertThat(db.sql("select count(distinct row_key) from ouf_udp.codelist_property_state").query(Integer.class).single()).isEqualTo(150);
+  }
+
+  /** Whatever a reader may see, and whatever the objects have: counted by class it is the same as object by object. */
+  @Test void theCountsOfAGenerationShowWhatItsObjectsShow() throws Exception {
+    var csv=coded(20,3,sql->{});
+    String visible=db.sql("select visible_hash from ouf_udp.lot_current").query(String.class).single();
+    assertThat(LotReadings.same(db,tx,csv.search,"as written")).isPositive();
+    int shown=0;
+    for(int seed=0;seed<40;seed++){
+      int state=seed;
+      shown+=tx.execute(status->{
+        status.setRollbackOnly();
+        db.sql("set local session_replication_role=replica").update();
+        var random=new java.util.Random(state);
+        LotReadings.change(db,visible,csv.mapping.get("include"),random);
+        if(random.nextInt(3)==0)LotReadings.project(db,visible,csv.mapping.get("include"),random);
+        return LotReadings.same(db,nested(),csv.search,"state "+state,random);
+      });
+    }
+    assertThat(shown).isGreaterThan(200);
+  }
+  private org.springframework.transaction.support.TransactionTemplate nested(){
+    var nested=new org.springframework.transaction.support.TransactionTemplate(tx.getTransactionManager());
+    nested.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_NESTED);
+    return nested;
+  }
+
+  private CsvLotFixture coded(int rows,int linked,java.util.function.Consumer<String> before) throws Exception {
+    when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
+    fixture.contract.linksChoice=true;
+    var csv=CsvLotFixture.manyCoded(fixture,head.partitionKey,rows,linked);
+    installOwner(csv,configureOwner());
+    csv.coded(CsvLotFixture.vocabulary(300));
+    csv.deliveries.clear();
+    csv.prepare(1,null);
+    when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(ownerRun(csv));
+    var intake=new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,lakes,BulkLot.originals(fixture),fixture.validator);
+    intake.codelistRecovery=csv.recovery();
+    var bulk=new LotGroupApi(fixture.authorization,intake,8);
+    var lot=BulkLot.csv(csv);
+    if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
+    fixture.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+    var groups=lot.groups(100);
+    assertThat(lot.announce(bulk,lot.manifest(true,groups)).status()).isEqualTo(200);
+    for(var group:groups)assertThat(lot.send(bulk,group).status()).isEqualTo(200);
+    new LotClosure(db,tx).run();
+    org.springframework.test.util.ReflectionTestUtils.setField(fixture.worker,"db",BulkLot.tapped(db,before));
+    fixture.worker.partSize=50;
+    fixture.worker.tick();
+    assertThat(candidate()).isEqualTo("PROMOTED 1");
+    return csv;
   }
 
   @Test void fromTheOriginalToOneElementWithAStopInBetween() throws Exception {
@@ -1435,7 +1553,8 @@ class LotHeadPostgresTest extends LotPostgresContext {
     }
     doAnswer(call->JSON.writeValueAsBytes(call.<ObjectNode>getArgument(1).deepCopy().put("contract","ouf.lot-run.v1")
         .put("mode","CSV").put("state","ACTIVE").put("validUntil",System.currentTimeMillis()+25000)
-        .put("publicationId",pub.toString()).put("lotId",str(csv.outcome.get("lot"),"lotId")).put("grantHash",hash("grant"))
+        .put("publicationId",pub.toString()).put("lotId",str(csv.outcome.get("lot"),"lotId"))
+        .put("grantHash",hash("grant "+str(csv.outcome.get("lot"),"lotId")))
         .put("bundleRef",csv.ref))).when(fixture.owner).ownerRead(eq("lot-runs"),any());
     fixture.worker.tick();
     assertThat(new LotServing(db).csvReceipt(csv.search,human()).state()).isEqualTo("VISIBLE");
@@ -1479,7 +1598,9 @@ class LotHeadPostgresTest extends LotPostgresContext {
       AuthorizationPolicy.Grant... grants){
     return new LocalAuthorization.PolicySnapshot(
         new AuthorizationPolicy.PolicyBundle("policy",1,Instant.now(),List.of(new AuthorizationPolicy.CapabilityDescriptor(
-            "ouf.onboarding.configuration.read","READ","read",Set.of(PrincipalContext.ActorType.SERVICE))),List.of(grants)),
+            "ouf.onboarding.configuration.read","READ","read",Set.of(PrincipalContext.ActorType.SERVICE)),
+            new AuthorizationPolicy.CapabilityDescriptor("urban.object.search","READ","read",Set.of(PrincipalContext.ActorType.HUMAN))),
+            List.of(grants)),
         "0".repeat(64),Instant.now());
   }
 
@@ -1969,7 +2090,13 @@ class LotHeadPostgresTest extends LotPostgresContext {
     var visibleObject=db.sql("select urban_object_id from ouf_udp.lot_visible_object order by urban_object_id limit 1")
         .query(UUID.class).single();
     when(partial.permits(eq("urban.object.search"),eq("object"),eq(visibleObject),eq("OPEN"),anyMap())).thenReturn(true);
+    // The permission of a single object is written in the policy: the objects are then judged one by one.
+    when(partial.owner()).thenReturn(mock(OwnerAuthorization.class));
+    when(serving.policy.currentSnapshot()).thenReturn(policy(new AuthorizationPolicy.Grant("one-object","urban.object.search",TENANT,null,
+        "reader",null,Instant.now().minusSeconds(60),Instant.now().plusSeconds(600),new AuthorizationPolicy.GrantConstraints(
+            "ALLOW",null,"object",visibleObject.toString(),Map.of(),null,null,null,null,null))));
     assertThat(serving.csvReceipt(first.search,partial).count()).isOne();
+    when(serving.policy.currentSnapshot()).thenReturn(policy());
     var restricted=mock(ServingAuthorizationContext.class);
     when(restricted.tenantId()).thenReturn(TENANT);
     when(restricted.principalType()).thenReturn("HUMAN");

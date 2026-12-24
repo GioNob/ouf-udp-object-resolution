@@ -169,7 +169,18 @@ ferma se la prenotazione è persa, se il profilo è revocato o se la fonte risul
 completa, si chiede un permesso nuovo, mai quello già in memoria, e lo si ricontrolla alla conferma. Anche il confronto fra
 gli elementi e i ritiri si fa nella preparazione: sotto il lock basta l'impronta dei ritiri, e se è cambiata il tentativo
 seguente trova COMPLETE e rifà solo il confronto. Nel log restano inizio, pezzi già scritti, fine, durata e motivo di ogni
-interruzione (`UDP_LOT_BUILD_*`), senza valori della fonte.
+interruzione (`UDP_LOT_BUILD_*`), senza valori della fonte. La riga finale dice anche dove è andato il tempo, in millisecondi
+sommati sui lavoratori: `places` divisione in pezzi, `identity` prima passata, `read` lettura, `verify` impronte, contratto e
+vocabolari, `graph` oggetti e collegamenti, `objects`, `values` e `links` scritture, `keys` chiavi stabili, `close` chiusura,
+`wait` attesa di posto in memoria. Con quattro lavoratori la somma arriva a quattro volte `ms`.
+
+Ogni elemento si verifica per intero una volta sola, nella passata che lo scrive. La prima passata serve soltanto a sapere
+dove stanno le chiavi che uniscono righe diverse e a numerare le righe uguali con un valore di vocabolario: consegne e righe
+sono immutabili, quindi la seconda legge gli stessi dati e il lotto non diventa COMPLETE senza la sua verifica.
+
+La generazione, il profilo e i due capi di un collegamento si controllano una volta per istruzione (V69), con le stesse
+risposte delle chiavi esterne che prima li cercavano riga per riga. Un collegamento e la cancellazione del suo oggetto si
+aspettano sulla riga di `lot_build` e chiedono `read committed`.
 
 Sotto il lock non si scrive nulla per ogni elemento. Gli esiti di un'interfaccia restano in `lot_build_result` con il loro
 posto, e la pubblicazione riserva insieme le posizioni del feed; i collegamenti verso altre partizioni restano in
@@ -184,11 +195,27 @@ transazione. Fino alla fine l'elenco delle domande del nuovo lotto è incompleto
 | CLOSING, ASKING | arresto o guasto passeggero | invariato, riprende da solo dall'ultimo gruppo (`lot_question_work`) |
 | ASKING | tutte scritte | assente |
 
-`ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme.
+`ouf.udp.lot-bulk.publish-workers` dice quanti pezzi procedono insieme, ma mai più di quanti ne entrano in un sesto della
+heap. Della preparazione restano in memoria solo impronte e identificativi in tabelle compatte: circa 200 byte per riga di
+file, mai le righe. Con 1 GiB di heap e 300 MB di vocabolari, 100.000 righe con quattro oggetti ciascuna ne tengono vivi circa
+420 MB in tutto. La condizione è che l'esito conti i valori delle colonne libere senza elencarli.
 
 Le righe di un file ammesse a CHECK, installazione, promozione e lettura sono `csv-max-rows`. La strada singola resta a
-10.000 elementi: un file più grande passa solo dai gruppi. Chi legge scorre le radici a pagine dal database e risponde
-soltanto se ne ha viste tante quante il lotto ne rappresenta; il conteggio dei collegamenti procede allo stesso modo.
+10.000 elementi: un file più grande passa solo dai gruppi.
+
+La lettura di un lotto costa quanto ciò che mostra (V70). Ritiri, dinieghi e dipendenze si seguono a partire dalla
+generazione chiesta, mai da tutte. Insieme agli oggetti si scrivono i loro conteggi per classe (`lot_class`,
+`lot_presence`, `lot_link_class`): una classe riunisce gli oggetti che un permesso non può distinguere, cioè stesso tipo,
+stesse etichette, stesse geometrie e stessi ingressi. Chi legge applica le regole di sempre una volta per classe e ne
+ricava righe, colonne e collegamenti visibili; dal database prende soltanto le righe della pagina, cercate per chiave.
+
+I conteggi non si usano quando un permesso nomina singoli oggetti o collegamenti, né per le generazioni scritte prima di
+V70: in questi casi si scorrono tutte le radici, e si risponde soltanto se ne sono state viste tante quante il lotto ne
+rappresenta. Anche il numero dei collegamenti torna a contarli uno per uno se dipendono da un dubbio ancora aperto, se
+arrivano in un'altra partizione o se chi legge vede solo una parte degli oggetti di una classe.
+
+La ricerca degli oggetti di un tipo, che attraversa i lotti, prende gli identificativi dall'indice e applica le regole
+soltanto a quelli della pagina.
 
 L'annuncio prende l'[originale](ORIGINAL_CUSTODY.md) già conservato, una volta per parte e nella propria transazione: un
 arresto fra originale e annuncio non lascia riferimenti, e la ripetizione identica prosegue da dove si era fermata.
@@ -198,7 +225,9 @@ questo, un rifiuto durante l'invio chiude la connessione e il mittente non ricev
 lunghezza dichiarata, la connessione si chiude subito.
 
 Prove di carico, fuori dalla suite: `-Dtest=LotGroupBenchmark` per la ricezione e
-`-Dtest=LotBuildBenchmark#hundredThousandRows` per pubblicazione e lettura.
+`-Dtest=LotBuildBenchmark#hundredThousandRows` per pubblicazione e lettura. Con un valore di vocabolario per riga
+(`#hundredThousandRowsWithAVocabulary`), 400.000 oggetti e 300.000 collegamenti si preparano in circa 43 secondi con quattro
+lavoratori, quattro processori per PostgreSQL e 1 GiB di heap.
 
 ## Ripresa e limiti
 

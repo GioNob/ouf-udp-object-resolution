@@ -56,9 +56,9 @@ final class LotParts {
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),columns,index);
       part.forEach(graph::identify);
     }
-    var before=new HashMap<String,UUID>();
-    base.path("stableKeys").properties().forEach(e->before.put(e.getKey(),UUID.fromString(str(e.getValue(),"urban"))));
-    index.settle(before);
+    var before=new HashMap<Digests.Digest,UUID>();
+    base.path("stableKeys").properties().forEach(e->before.put(Digests.Digest.of(e.getKey()),UUID.fromString(str(e.getValue(),"urban"))));
+    index.settle(before::get);
     var whole=new LotGraph(bundle,event,JSON.createObjectNode(),columns,index);
     var objects=new TreeMap<String,JsonNode>();
     var edges=new TreeSet<String>();
@@ -69,17 +69,20 @@ final class LotParts {
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),columns,index);
       graph.part(new ArrayList<>(part.stream().map(c->new LotGraph.Contribution(index.urban(c.binding(),c.urban()),c.payload(),c.record()))
           .toList()),readers);
-      graph.objects().forEach((id,object)->assertThat(objects.put(id,object)).isNull());
-      graph.edges().forEach(e->assertThat(edges.add(e.toString())).isTrue());
+      // Both are primary keys in the database.
+      objects.putAll(graph.objects());
+      graph.edges().forEach(e->edges.add(e.toString()));
       graph.suspendedEdges().forEach(e->suspended.add(named(JSON.valueToTree(e))));
       lists.putAll(graph.localLists());
       dependencies.putAll(graph.dependencies());
       whole.absorb(graph);
     }
     whole.conclude(items.size(),readers,List.of("evidence"));
-    assertThat(index.objects()).isEqualTo(objects.size());
-    assertThat(index.edges()).isEqualTo(edges.size());
-    return content(objects,edges,suspended,lists,dependencies,index.stableKeys,whole.counts());
+    var stable=new TreeMap<String,Object>();
+    index.stable((key,binding,urban)->assertThat(stable.put(key,Map.of("binding",binding,"urban",urban.toString()))).isNull());
+    // As LotBuild.complete does on what was written.
+    check(index.objects()==objects.size() && index.edges()==edges.size() && index.stable()==stable.size());
+    return content(objects,edges,suspended,lists,dependencies,stable,whole.counts());
   }
 
   private static Map<String,Object> content(JsonNode document){

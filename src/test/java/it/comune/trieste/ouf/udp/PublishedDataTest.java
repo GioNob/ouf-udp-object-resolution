@@ -112,6 +112,10 @@ class PublishedDataTest {
     var results=mock(JdbcClient.ResultQuerySpec.class);
     when(sql.query()).thenReturn(results);
     when(results.listOfRows()).thenReturn(rows);
+    // The identifiers of the roots, then their rows.
+    JdbcClient.MappedQuerySpec<UUID> ids=mock(JdbcClient.MappedQuerySpec.class);
+    when(ids.list()).thenAnswer(call->rows.stream().map(row->(UUID)row.get("urban_object_id")).toList());
+    when(sql.query(UUID.class)).thenReturn(ids);
     return new LotServing(db);
   }
 

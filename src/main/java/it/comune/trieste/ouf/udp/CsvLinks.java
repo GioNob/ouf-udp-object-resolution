@@ -5,6 +5,7 @@ import static it.comune.trieste.ouf.udp.LotServing.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.udp.LotOverview.*;
 import java.nio.ByteBuffer;
 import java.util.*;
 import org.springframework.http.HttpStatus;
@@ -29,7 +30,7 @@ final class CsvLinks {
   private final Set<UUID> counted=new HashSet<>();
   private final LotServing.Scalars scalars;
   private final Map<String,String> dependencies=new HashMap<>();
-  private int total;
+  private long total,linked;
   private boolean restricted;
   private UUID root,after;
   private String pathHash,previous;
@@ -100,16 +101,7 @@ final class CsvLinks {
     }catch(IllegalArgumentException malformed){throw badCursor();}
   }
 
-  private boolean property(Vertex v,String capability,String iri){
-    if(v.body.has("columnAccess"))return readable(v.row,v.body,auth,capability,iri);
-    // Older, unclassified CSV roots use the same whole-object labels as v1.
-    var labels=v.body.path("labels");
-    var scope=Map.of("propertyIri",iri,"revisionRef",v.row.get("current_revision_id").toString());
-    return allowed(v.row,labels,auth,capability,"object",v.id(),Map.of("canonicalType",v.row.get("canonical_type").toString()))
-        && allowed(v.row,labels,auth,capability,"object",v.id(),scope)
-        && (!v.body.path("properties").path(iri).has("geoJson")
-            || allowed(v.row,labels,auth,"urban.geometry.read","object",v.id(),scope));
-  }
+  private boolean property(Vertex v,String capability,String iri){return LotServing.property(v.row,v.body,auth,capability,iri);}
 
   private boolean visibleRoot(Vertex v){
     var names=v.body.path("properties").fieldNames();
@@ -134,21 +126,40 @@ final class CsvLinks {
       projected.computeIfAbsent(str(target,"node"),k->new HashSet<>()).add(str(target,"propertyIri"));
     }
     int size=Math.min(50,selector.path("pageSize").asInt(50));
+    var plan=plan(mapping);
+    var overview=LotOverview.of(lots,selector,pinned,auth);
     JsonNode rules=null;
-    var all=lots.roots(selector,auth,pinned,false).iterator();
-    while(more(all)){
+    LotServing.Seek seek=null;
+    if(overview!=null){
+      rules=overview.access().path("relations");
+      total=overview.rows(aggregate?RELATED:SEARCH);
+      if(aggregate && total>0){
+        var links=overview.links(plan,RELATED);
+        if(links.isPresent()){
+          linked=links.getAsLong();
+          return;
+        }
+      }
+      // Only the rows of the page, or the one whose path goes on.
+      if(!aggregate)seek=pathHash==null?new LotServing.Seek(root,size+1):new LotServing.Seek(before(root),1);
+    }
+    var all=lots.roots(selector,auth,pinned,false,seek).iterator();
+    boolean open=overview==null || total>0;
+    while(open && more(all)){
       var row=all.next();
       var v=new Vertex(row,stored((String)row.get("lot_body")));
       if(rules==null)rules=v.body.path("columnAccess").path("relations");
+      open=seek==null || pathHash==null;
       if(!visibleRoot(v))continue;
-      total++;
+      if(overview==null)total++;
       if(aggregate || (pathHash!=null?root.equals(v.id()):
           (root==null || ORDER.compare(v.id(),root)>0) && roots.size()<=size)){
         vertices.put(v.id(),v);
         roots.add(v.id());
       }
       // The links are counted a page at a time: only their identifiers remain.
-      if(aggregate && roots.size()==lots.roots)follow(mapping,rules);
+      if(aggregate && roots.size()==lots.roots)follow(plan,rules);
+      open&=seek==null || roots.size()<=size;
     }
     if(total==0 || pathHash!=null && roots.isEmpty()){fence();throw invisible();}
     // A reader who can never open a link is told so: an empty cell would look like missing data.
@@ -156,8 +167,8 @@ final class CsvLinks {
     for(var node:mapping.path("nodes"))for(var hop:node.path("path")){
       restricted|=denied || !"OPEN".equals(rules.path(str(hop,"propertyIri")).path("label").textValue());
     }
-    if(aggregate)follow(mapping,rules);
-    else if(!roots.isEmpty() && !rules.isEmpty())traverse(mapping,roots.subList(0,Math.min(size,roots.size())));
+    if(aggregate)follow(plan,rules);
+    else if(!roots.isEmpty() && !rules.isEmpty())traverse(plan,roots.subList(0,Math.min(size,roots.size())));
   }
 
   /** A generation replaced while it is read is a change, not an absence. */
@@ -169,17 +180,21 @@ final class CsvLinks {
     }
   }
 
-  private void follow(JsonNode mapping,JsonNode rules){
-    if(!roots.isEmpty() && !rules.isEmpty())traverse(mapping,roots);
+  /** The identifier just before this one, in the order of PostgreSQL. Null before the first. */
+  private static UUID before(UUID id){
+    long low=id.getLeastSignificantBits(),high=id.getMostSignificantBits();
+    return low==0 && high==0?null:new UUID(low==0?high-1:high,low-1);
+  }
+
+  private void follow(Map<Position,List<Step>> plan,JsonNode rules){
+    if(!roots.isEmpty() && !rules.isEmpty())traverse(plan,roots);
     roots.clear();
     vertices.clear();
   }
 
-  private record Step(String node,int step,String type,String iri,boolean inverse,boolean terminal){}
-  private record Position(String node,int step){}
   private record Visit(UUID root,Position position,UUID object){}
 
-  private void traverse(JsonNode mapping,List<UUID> selected){
+  private Map<Position,List<Step>> plan(JsonNode mapping){
     var nodes=index(mapping.get("nodes"),"id");
     var children=new HashMap<Position,List<Step>>();
     for(var projection:mapping.get("projections")){
@@ -193,7 +208,11 @@ final class CsvLinks {
       children.computeIfAbsent(parent,k->new ArrayList<>()).add(new Step(node,step,type,
           str(hop,"propertyIri"),"INVERSE".equals(str(hop,"direction")),step==plan.get("path").size()));
     }
-    var start=new Position("record",0);
+    return children;
+  }
+
+  private void traverse(Map<Position,List<Step>> children,List<UUID> selected){
+    var start=LotOverview.START;
     if(!children.containsKey(start))return;
     var frontier=new LinkedHashSet<Visit>();
     for(UUID id:selected)frontier.add(new Visit(id,start,id));
@@ -206,20 +225,19 @@ final class CsvLinks {
         var from=vertices.get(visit.object);
         for(var edge:edges.getOrDefault(visit.object,List.of())){
           for(var step:children.get(visit.position)){
-            if(!step.iri.equals(edge.get("relation_iri")))continue;
-            var id=(UUID)edge.get(step.inverse?"source_object_id":"target_object_id");
+            if(!step.iri().equals(edge.get("relation_iri")))continue;
+            var id=(UUID)edge.get(step.inverse()?"source_object_id":"target_object_id");
             var to=vertices.get(id);
-            if(to==null || !step.type.equals(to.type())
-                || !lots.authorizedEdge(from.row,from.body,to.row,to.body,step.inverse,edge,auth))continue;
+            if(to==null || !step.type().equals(to.type())
+                || !lots.authorizedEdge(from.row,from.body,to.row,to.body,step.inverse(),edge,auth))continue;
             if(aggregate){
               if(!anyReadable(to.row,to.body,auth,RELATED))continue;
               counted.add((UUID)edge.get("relationship_id"));
-            }else if(step.terminal && (pathHash==null || pathHash.equals(hash(step.node)))){
+            }else if(step.terminal() && (pathHash==null || pathHash.equals(hash(step.node())))){
               groups.computeIfAbsent(visit.root,k->new TreeMap<>())
-                  .computeIfAbsent(step.node,k->new TreeSet<>(ORDER)).add(id);
+                  .computeIfAbsent(step.node(),k->new TreeSet<>(ORDER)).add(id);
             }
-            var position=new Position(step.node,step.terminal?0:step.step);
-            if(children.containsKey(position))next.add(new Visit(aggregate?id:visit.root,position,id));
+            if(children.containsKey(step.end()))next.add(new Visit(aggregate?id:visit.root,step.end(),id));
           }
         }
       }
@@ -257,11 +275,11 @@ final class CsvLinks {
       var batch=pending.subList(start,Math.min(start+10000,pending.size()));
       // A grouped lot keeps them as rows: read only those met.
       lots.db.sql("""
-          select urban_object_id::text,dependency_hash from ouf_udp.lot_dependency where visible_hash=:h and urban_object_id in (:ids)
-          """).param("h",pinned.visibleHash()).param("ids",batch).query(rs->{dependencies.put(rs.getString(1),rs.getString(2));});
+          select urban_object_id::text,dependency_hash from ouf_udp.lot_dependency where visible_hash=:h and urban_object_id in (:met)
+          """).param("h",pinned.visibleHash()).param("met",batch).query(rs->{dependencies.put(rs.getString(1),rs.getString(2));});
       var rows=lots.rows("""
-           and bundle_ref=:ref and urban_object_id in (:ids)
-          """,auth,false).param("ref",str(selector,"publicationRef")).param("ids",batch).query().listOfRows();
+           and bundle_ref=:ref and urban_object_id in (:ids) and visible_hash=any(:homes)
+          """,auth,false).param("ref",str(selector,"publicationRef")).param("ids",batch).param("homes",homes(batch)).query().listOfRows();
       for(var row:rows){
         var vertex=new Vertex(row,stored((String)row.get("lot_body")));
         String expected=dependencies.getOrDefault(vertex.id().toString(),pinned.visibleHash());
@@ -271,10 +289,16 @@ final class CsvLinks {
     return adjacency;
   }
 
+  private String[] homes(List<UUID> objects){
+    var homes=new TreeSet<>(Set.of(pinned.visibleHash()));
+    for(UUID id:objects)if(dependencies.containsKey(id.toString()))homes.add(dependencies.get(id.toString()));
+    return homes.toArray(String[]::new);
+  }
+
   JsonNode count(){
     load();
     fence();
-    return JSON.createObjectNode().put("unit","LINKS").put("count",counted.size());
+    return JSON.createObjectNode().put("unit","LINKS").put("count",Math.toIntExact(linked+counted.size()));
   }
 
   private ObjectNode object(Vertex vertex,String node,boolean linked){

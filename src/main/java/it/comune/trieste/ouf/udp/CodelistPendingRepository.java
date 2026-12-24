@@ -206,6 +206,8 @@ final class CodelistPendingRepository {
     var fields=index(b.get("include"),"field");
     var batch=JSON.createArrayNode();
     boolean csv="CSV".equals(b.at("/source/mode").asText());
+    // The same for every value of a column.
+    var families=new HashMap<String,String>();
     for(var item:items){
       var p=item.payload();
       if(!p.has("codeResolutions"))continue;
@@ -218,7 +220,7 @@ final class CodelistPendingRepository {
         var leaf=CodelistPendingService.fieldLeaf(fields,iri,proof);
         String field=str(leaf,"field");
         boolean v2=CodelistV2.value(proof);
-        String family=family(b,leaf);
+        String family=families.computeIfAbsent(field,k->family(b,leaf));
         var context=!lot?item.record().required(iri):
             v2?CodelistPendingService.originals(leaf,item.record(),indices,csv,proof):
             CodelistPendingService.input(leaf,item.record(),indices,csv,p);
