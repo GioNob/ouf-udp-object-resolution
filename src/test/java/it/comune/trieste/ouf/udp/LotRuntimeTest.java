@@ -44,6 +44,7 @@ class LotRuntimeTest {
   @Autowired HandoffIntakeService nativeIntake;
   @Autowired CanonicalMaterializer materializer;
   @Autowired LakeLifecycleService lake;
+  @Autowired LakeCatalogRepository catalog;
   @Autowired FrozenContractValidator validator;
   LotIntake intake;
   LotContract contract;

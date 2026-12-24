@@ -145,6 +145,13 @@ La chiusura parte solo dal ciclo di promozione, mai dalla richiesta dell'ultimo 
 arresto dopo l'ultimo commit non richiedono casi speciali. Funziona anche a rotte spente. Per ora la promozione non
 prende i lotti BULK, che restano READY.
 
+L'annuncio prende l'[originale](ORIGINAL_CUSTODY.md) già conservato, una volta per parte e nella propria transazione: un
+arresto fra originale e annuncio non lascia riferimenti, e la ripetizione identica prosegue da dove si era fermata.
+
+Sulle tre rotte nessuna risposta parte prima che il corpo sia stato letto o scartato, fino a 16 MiB dichiarati. Senza
+questo, un rifiuto durante l'invio chiude la connessione e il mittente non riceve il motivo. Oltre 16 MiB, o senza
+lunghezza dichiarata, la connessione si chiude subito.
+
 Prova di carico, fuori dalla suite: `-Dtest=LotGroupBenchmark`.
 
 ## Ripresa e limiti

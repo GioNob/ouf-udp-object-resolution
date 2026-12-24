@@ -33,7 +33,8 @@ class LotGroupBenchmark extends LotPostgresContext {
     runtime.setup();
     when(runtime.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
     var api=new LotGroupApi(runtime.authorization,
-        new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,lake,runtime.validator),16);
+        new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,lake,
+            BulkLot.originals(runtime),runtime.validator),16);
     var csv=CsvLotFixture.manyRows(runtime,"bulk",ROWS);
     csv.checkAndGrant();
     csv.enqueue();

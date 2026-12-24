@@ -7,7 +7,6 @@ import static it.comune.trieste.ouf.udp.LotRuntimeTest.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
-import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.function.Consumer;
 import org.springframework.http.ResponseEntity;
@@ -22,7 +21,9 @@ final class BulkLot {
   final List<ObjectNode> messages=new ArrayList<>();
   private final Map<Long,String> records=new HashMap<>();
   private final Map<Long,long[]> ranges=new HashMap<>();
-  private final List<LakeCatalogRepository.LakeObject> parts=new ArrayList<>();
+  private final List<LotBulk.Original> parts=new ArrayList<>();
+  private final List<byte[]> contents=new ArrayList<>();
+  private final List<String> media=new ArrayList<>();
   private final Set<String> shared=new TreeSet<>(List.of("ingestionRunId","contractRefs","dataAccessLabels"));
   final boolean csv;
 
@@ -69,25 +70,55 @@ final class BulkLot {
   }
 
   private void original(String content,String media){
-    parts.add(runtime.lake.store(content.getBytes(StandardCharsets.UTF_8),TENANT,SOURCE,"original","RAW",media,"AUDIT",
-        "RESTRICTED",OffsetDateTime.now().plusDays(365),UUID.randomUUID().toString()));
+    contents.add(content.getBytes(StandardCharsets.UTF_8));
+    this.media.add(media);
+    int part=contents.size();
+    var receipt=receive(originals(runtime),part);
+    parts.add(new LotBulk.Original(part,receipt.lake(),RuntimeLakeApi.hash(contents.getLast()),contents.getLast().length));
   }
 
-  /** Some fixtures approve a file whose bytes nobody has. The catalogue gets its row, without content. */
-  void certified(JdbcClient db,LakeCatalogRepository lake,String fileHash){
+  /** The delivery of one part. The same call again is what a sender does after a stop. */
+  LakeOriginals.Receipt receive(LakeOriginals originals,int part){
+    var bytes=contents.get(part-1);
+    return originals.receive(new LakeOriginals.Part(TENANT,SOURCE,str(lot(),"ingestionRunId"),part,RuntimeLakeApi.hash(bytes),bytes.length,
+        media.get(part-1)),new java.io.ByteArrayInputStream(bytes),originals.runs!=null,()->{});
+  }
+
+  private static final LakeOriginalsTest.Deposit DEPOSIT=new LakeOriginalsTest.Deposit();
+
+  /** The service of the route, on the catalogue of the test and with a deposit in memory. */
+  @SuppressWarnings("unchecked") static LakeOriginals originals(LotRuntimeTest runtime){
+    var provider=(org.springframework.beans.factory.ObjectProvider<LakeObjectStoragePort>)org.mockito.Mockito.mock(
+        org.springframework.beans.factory.ObjectProvider.class);
+    org.mockito.Mockito.when(provider.getIfAvailable()).thenReturn(DEPOSIT);
+    var service=new LakeOriginals(runtime.db,runtime.tx,runtime.catalog,provider,365,"AUDIT",60);
+    service.runs=runtime.intake.runs;
+    return service;
+  }
+
+  /** Some fixtures approve a file whose bytes nobody has. The catalogue gets its rows, without content. */
+  void certified(String fileHash){
     var id=UUID.randomUUID();
-    db.sql("""
-        insert into ouf_udp.lake_object select (jsonb_populate_record(l,jsonb_build_object('lake_object_id',:id,'type_code',:id,
-          'content_hash',:hash))).*
+    var from=parts.getFirst();
+    runtime.db.sql("""
+        insert into ouf_udp.lake_object select (jsonb_populate_record(l,jsonb_build_object('lake_object_id',:id,'content_hash',:hash,
+          'copy_no',(select count(*) from ouf_udp.lake_object where content_hash=:hash)))).*
         from ouf_udp.lake_object l where lake_object_id=cast(:from as uuid)
-        """).param("id",id.toString()).param("hash",fileHash).param("from",parts.getFirst().id().toString()).update();
-    parts.set(0,lake.get(id));
+        """).param("id",id.toString()).param("hash",fileHash).param("from",from.lake().toString()).update();
+    runtime.db.sql("update ouf_udp.lake_original set state='ABANDONED' where lake_object_id=:id and run_id=cast(:run as uuid)")
+        .param("id",from.lake()).param("run",str(lot(),"ingestionRunId")).update();
+    runtime.db.sql("""
+        insert into ouf_udp.lake_original(id,tenant_id,source_id,run_id,part,content_hash,size_bytes,media_type,lake_object_id,state)
+        select cast(:id as uuid),tenant_id,source_id,run_id,part,:hash,size_bytes,media_type,cast(:id as uuid),'STORED'
+        from ouf_udp.lake_original where lake_object_id=:from and run_id=cast(:run as uuid)
+        """).param("id",id.toString()).param("hash",fileHash).param("from",from.lake()).param("run",str(lot(),"ingestionRunId")).update();
+    parts.set(0,new LotBulk.Original(1,id,fileHash,from.bytes()));
     refresh();
   }
 
   JsonNode lot(){return outcome.get("lot");}
   String id(){return LotIntake.Scope.of(lot()).id();}
-  List<LakeCatalogRepository.LakeObject> parts(){return parts;}
+  List<LotBulk.Original> parts(){return parts;}
 
   /** Recomputes every hash after a change of the messages. */
   void refresh(){
@@ -95,7 +126,7 @@ final class BulkLot {
     for(var message:messages){
       var payload=(ObjectNode)message.get("payload");
       var item=(ObjectNode)message.get("item");
-      payload.put("rawObjectRef","lake://"+parts.get(part(payload.at("/lotOccurrence/ordinal").longValue())-1).id());
+      payload.put("rawObjectRef",parts.get(part(payload.at("/lotOccurrence/ordinal").longValue())-1).ref());
       item.put("payloadHash",hash(payload));
       items.put(str(item,"handoffId"),item);
     }
@@ -133,8 +164,8 @@ final class BulkLot {
     if(csv)m.put("fileHash",parts.getFirst().hash());
     m.set("common",((ObjectNode)messages.getFirst().get("payload")).deepCopy().retain(shared));
     var list=m.putArray("originals");
-    for(int n=0;n<originals;n++)list.addObject().put("part",n+1).put("ref","lake://"+parts.get(n).id())
-        .put("contentHash",parts.get(n).hash()).put("bytes",parts.get(n).size());
+    for(int n=0;n<originals;n++)list.addObject().put("part",n+1).put("ref",parts.get(n).ref())
+        .put("contentHash",parts.get(n).hash()).put("bytes",parts.get(n).bytes());
     var declared=m.putArray("groups");
     for(var g:groups){
       boolean exclusive=!"UPSERT".equals(g.at("/elements/0/payload/operation").textValue());

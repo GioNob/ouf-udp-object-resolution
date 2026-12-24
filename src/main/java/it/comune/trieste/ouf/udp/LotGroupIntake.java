@@ -43,16 +43,18 @@ final class LotGroupIntake {
   private final LotContract contract;
   private final HandoffIntakeService evidence;
   private final LakeCatalogRepository lake;
+  private final LakeOriginals originals;
   final LotBulk bulk;
 
   LotGroupIntake(JdbcClient db,TransactionTemplate tx,LotIntake single,LotContract contract,HandoffIntakeService evidence,
-                 LakeCatalogRepository lake,FrozenContractValidator validator){
+                 LakeCatalogRepository lake,LakeOriginals originals,FrozenContractValidator validator){
     this.db=db;
     this.tx=tx;
     this.single=single;
     this.contract=contract;
     this.evidence=evidence;
     this.lake=lake;
+    this.originals=originals;
     bulk=new LotBulk(validator);
   }
 
@@ -113,7 +115,6 @@ final class LotGroupIntake {
     if(CodelistValueVerifier.present(pin))codelistRecovery.binding(pin,lot);
     else contract.binding(pin,lot);
     common(m,key,pin,csv,proof!=null);
-    originals(m,key,proof!=null);
     var response=write(()->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
       if(proof!=null)single.runs.client.protectCommit(proof,authorize);
@@ -147,8 +148,10 @@ final class LotGroupIntake {
         if(csv)need(m.groups().stream().allMatch(g->g.last()<row.outcome().path("rows").longValue()),"UDP_LOT_INVALID");
       }
       boolean reopened="HELD".equals(row.state()) && "CAPACITY".equals(row.reason());
-      var added=parts(key,m,row.complete());
-      boolean changed=groups(key,m,row,reopened) || !added.isEmpty() || m.complete() || !row.bulk();
+      // One reference for each part and lot. One for each element would put every group in a queue on the same row.
+      originals.retain(key.id(),key.tenant(),key.source(),str(lot,"ingestionRunId"),m.originals());
+      boolean added=parts(key,m,row.complete());
+      boolean changed=groups(key,m,row,reopened) || added || m.complete() || !row.bulk();
       // A late copy of an earlier partial manifest adds nothing and must not become the current one.
       if(!changed)return announced(key,m,true);
       db.sql("""
@@ -158,11 +161,6 @@ final class LotGroupIntake {
           where id=:id
           """).param("hash",m.hash()).param("final",m.complete()).param("common",m.common().toString())
           .param("reopened",reopened).param("id",key.id()).update();
-      // One reference for each part and lot. One for each element would put every group in a queue on the same row.
-      for(var part:added){
-        var raw=lake.get(part.lake());
-        evidence.retainEvidenceRaw(raw,evidence.compactedSegment(raw));
-      }
       return announced(key,m,false);
     });
     if(response==null)throw conflict();
@@ -218,28 +216,8 @@ final class LotGroupIntake {
         .query(Boolean.class).single(),"UDP_LOT_HASH_MISMATCH");
   }
 
-  // Received, verified and restricted by the lake. The run that holds a grant accepts only its own copy.
-  private void originals(Manifest m,LotIntake.Scope key,boolean owner){
-    var known=new HashMap<UUID,Map<String,Object>>();
-    db.sql("""
-        select l.lake_object_id,l.content_hash,l.logical_size_bytes,p.idempotency_key
-        from ouf_udp.lake_object l left join ouf_udp.lot_owner_raw p on p.lake_object_id=l.lake_object_id
-          and p.tenant_id=:t and p.run_id=:run and p.idempotency_key like 'raw:original:%'
-        where l.lake_object_id in (:ids) and l.tenant_id=:t and l.source_id=:s and l.tier='RAW'
-          and l.state in ('VERIFIED','COMPACTED') and l.access_label=:label
-        """).param("t",key.tenant()).param("run",UUID.fromString(str(m.lot(),"ingestionRunId")))
-        .param("ids",m.originals().stream().map(Original::lake).toList()).param("s",key.source())
-        .param("label",CsvColumnAccess.RESTRICTED).query().listOfRows()
-        .forEach(row->known.put((UUID)row.get("lake_object_id"),row));
-    for(var part:m.originals()){
-      var row=known.get(part.lake());
-      if(row==null || owner && !("raw:original:"+part.part()).equals(row.get("idempotency_key")))
-        throw new Refused(409,"UDP_LOT_ORIGINAL_REQUIRED");
-      need(part.hash().equals(row.get("content_hash")) && part.bytes()==(Long)row.get("logical_size_bytes"),"UDP_LOT_HASH_MISMATCH");
-    }
-  }
-
-  private List<Original> parts(LotIntake.Scope key,Manifest m,boolean complete){
+  /** True when the manifest adds a part. */
+  private boolean parts(LotIntake.Scope key,Manifest m,boolean complete){
     var present=new HashMap<Integer,Original>();
     parts(key.id(),List.of()).forEach(o->present.put(o.part(),o));
     var added=new ArrayList<Original>();
@@ -254,8 +232,7 @@ final class LotGroupIntake {
         insert into ouf_udp.lot_original(candidate_id,part,lake_object_id,content_hash,size_bytes) values(:id,:part,:lake,:hash,:bytes)
         """).param("id",key.id()).param("part",part.part()).param("lake",part.lake()).param("hash",part.hash())
         .param("bytes",part.bytes()).update();
-    added.sort(Comparator.comparing(Original::lake));
-    return added;
+    return !added.isEmpty();
   }
 
   private List<Original> parts(String candidate,Collection<Integer> only){

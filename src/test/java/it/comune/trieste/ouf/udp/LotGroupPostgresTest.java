@@ -49,7 +49,8 @@ class LotGroupPostgresTest extends LotPostgresContext {
     var single=new LotIntake(client,tx,runtime.nativeIntake,runtime.contract);
     single.head=runtime.intake.head;
     return new LotGroupApi(runtime.authorization,
-        new LotGroupIntake(client,tx,single,runtime.contract,runtime.nativeIntake,lake,runtime.validator),16);
+        new LotGroupIntake(client,tx,single,runtime.contract,runtime.nativeIntake,lake,
+            BulkLot.originals(runtime),runtime.validator),16);
   }
 
   private CsvLotFixture install(int rows) throws Exception {
@@ -129,7 +130,7 @@ class LotGroupPostgresTest extends LotPostgresContext {
     assertThat(db.sql("select accepted from ouf_udp.lot_candidate where id=:id").param("id",lot.id()).query(Integer.class).single()).isEqualTo(7);
     // One reference to the original for the whole lot, not one for each element.
     assertThat(db.sql("select blocking_lineage_refs from ouf_udp.lake_object where lake_object_id=:id")
-        .param("id",lot.parts().getFirst().id()).query(Integer.class).single()).isOne();
+        .param("id",lot.parts().getFirst().lake()).query(Integer.class).single()).isOne();
     // The publication cannot read lot_row yet: it leaves the lot alone.
     runtime.worker.tick();
     assertThat(state(lot)).isEqualTo("READY");
@@ -367,7 +368,7 @@ class LotGroupPostgresTest extends LotPostgresContext {
     assertThat(state(lot)).isEqualTo("READY");
     assertThat(List.of(announcing,receiving/2,closing)).allMatch(n->n>4);
     assertThat(db.sql("select blocking_lineage_refs from ouf_udp.lake_object where lake_object_id=:id")
-        .param("id",lot.parts().getFirst().id()).query(Integer.class).single()).isOne();
+        .param("id",lot.parts().getFirst().lake()).query(Integer.class).single()).isOne();
   }
 
   @Test void aClosureThatFailsIsTriedAgainAndDoesNotStopAnotherLot() throws Exception {
@@ -435,6 +436,28 @@ class LotGroupPostgresTest extends LotPostgresContext {
     closure.run();
     assertThat(state(lot)).isEqualTo("READY");
     assertThat(count("lot_delivery",lot)).isEqualTo(9);
+  }
+
+  // The groups change while the closure is hashing: the hash is of fewer elements than the lot has under the lock.
+  @Test void theClosureNeverUsesAHashOlderThanTheLastElement() throws Exception {
+    var lot=csv(3);
+    var two=lot.group(lot.messages.subList(0,2));
+    var one=lot.group(lot.messages.subList(0,1));
+    var last=lot.group(lot.messages.subList(2,3));
+    announced(lot,List.of(two,one));
+    accepted(lot,two);
+    accepted(lot,one);
+    var late=new AtomicBoolean();
+    var slow=new LotClosure(BulkLot.tapped(db,sql->{
+      if(!sql.contains("lock_timeout") || late.getAndSet(true))return;
+      announced(lot,List.of(two,last));
+      accepted(lot,last);
+    }),tx);
+    slow.close(lot.id());
+    assertThat(late).isTrue();
+    assertThat(state(lot)).isEqualTo("WAITING");
+    slow.run();
+    assertThat(state(lot)).isEqualTo("READY");
   }
 
   @Test void twoGroupsWithTheSameElementDoNotHideAMissingOne() throws Exception {
@@ -530,9 +553,9 @@ class LotGroupPostgresTest extends LotPostgresContext {
   @Test void aLotKeepsTheRouteOfItsFirstElement() throws Exception {
     var csv=install(3);
     csv.prepare(1,null);
+    var bulk=BulkLot.csv(csv);
     runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
     assertThat(csv.accept(csv.deliveries.getFirst()).pending()).isTrue();
-    var bulk=BulkLot.csv(csv);
     bulk.outcome.setAll(csv.outcome);
     assertThat(bulk.announce(api,bulk.manifest(true,bulk.groups(3))).code()).isEqualTo("UDP_LOT_CONFLICT");
     for(int turn=0;turn<2;turn++)csv.deliveries.forEach(csv::accept);
@@ -559,16 +582,16 @@ class LotGroupPostgresTest extends LotPostgresContext {
     assertThat(lot.send(api,lot.groups(2).getFirst()).code()).isEqualTo("UDP_LOT_CLOSED");
   }
 
-  @ParameterizedTest @ValueSource(strings={"absent","label","hash","size"})
+  @ParameterizedTest @ValueSource(strings={"absent","other","hash","size"})
   void theOriginalMustBeTheOneInTheLake(String what) throws Exception {
     var lot=csv(2);
     var m=lot.manifest(true,lot.groups(2));
     var part=(ObjectNode)m.at("/originals/0");
-    String expected=what.equals("absent") || what.equals("label")?"409 UDP_LOT_ORIGINAL_REQUIRED":"422 UDP_LOT_HASH_MISMATCH";
+    String expected=what.equals("absent")?"409 UDP_LOT_ORIGINAL_REQUIRED":what.equals("hash")?"422 UDP_LOT_HASH_MISMATCH":"409 UDP_LOT_CONFLICT";
     switch(what){
-      case "absent" -> part.put("ref","lake://"+UUID.randomUUID());
-      case "label" -> part.put("ref","lake://"+runtime.lake.store(UUID.randomUUID().toString().getBytes(),TENANT,SOURCE,"original",
-          "RAW","text/csv","AUDIT","OPEN",java.time.OffsetDateTime.now().plusDays(365),"open").id());
+      case "absent" -> db.sql("update ouf_udp.lake_original set state='ABANDONED' where lake_object_id=:id")
+          .param("id",lot.parts().getFirst().lake()).update();
+      case "other" -> part.put("ref","lake://"+UUID.randomUUID());
       case "hash" -> {part.put("contentHash",hash("other"));m.put("fileHash",hash("other"));}
       default -> part.put("bytes",1);
     }
@@ -580,7 +603,7 @@ class LotGroupPostgresTest extends LotPostgresContext {
   @Test void tooManyRequestsWaitWithoutReadingTheBody() throws Exception {
     var lot=csv(2);
     var one=new LotGroupApi(runtime.authorization,new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,
-        lake,runtime.validator),0);
+        lake,BulkLot.originals(runtime),runtime.validator),0);
     var answer=one.group(lot.request(LotBulk.GROUPS,lot.groups(2).getFirst()));
     assertThat(answer.getStatusCode().value()).isEqualTo(503);
     assertThat(answer.getHeaders().getFirst("Retry-After")).isEqualTo("1");

@@ -970,16 +970,12 @@ class LotHeadPostgresTest extends LotPostgresContext {
     };
     when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
     var bulk=new LotGroupApi(fixture.authorization,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
-        lakes,fixture.validator),8);
+        lakes,BulkLot.originals(fixture),fixture.validator),8);
     var lot=BulkLot.csv(csv);
-    if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(db,lakes,str(csv.asset,"fileHash"));
+    if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
     fixture.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
     var groups=lot.groups(1);
     var manifest=lot.manifest(true,groups);
-    // The run has never stored this object: it belongs to someone else.
-    assertThat(lot.announce(bulk,manifest).code()).isEqualTo("UDP_LOT_ORIGINAL_REQUIRED");
-    db.sql("insert into ouf_udp.lot_owner_raw values(:t,cast(:run as uuid),'raw:original:1',:hash,:id)").param("t",TENANT)
-        .param("run",str(lot.lot(),"ingestionRunId")).param("hash",hash("request")).param("id",lot.parts().getFirst().id()).update();
     var announced=lot.announce(bulk,manifest);
     assertThat(announced.status()).as(announced.toString()).isEqualTo(200);
     for(var g:groups.subList(1,groups.size())){
@@ -1001,6 +997,56 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(lot.send(bulk,groups.getFirst()).status()).isEqualTo(200);
     new LotClosure(db,tx).run();
     assertThat(db.sql("select transport||' '||state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("BULK READY");
+  }
+
+  @Test void fromTheOriginalToOneElementWithAStopInBetween() throws Exception {
+    when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
+    var csv=ownerCsv(true);
+    var lot=BulkLot.csv(csv);
+    var file=lot.parts().getFirst();
+    fixture.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+    var groups=lot.groups(2);
+    var manifest=lot.manifest(true,groups);
+    java.util.function.Supplier<Integer> references=()->db.sql("select blocking_lineage_refs from ouf_udp.lake_object where lake_object_id=:id")
+        .param("id",file.lake()).query(Integer.class).single();
+    int before=references.get(); // Other tests store the same bytes, and the same bytes are one object.
+    var stopping=new LotGroupApi(fixture.authorization,new LotGroupIntake(BulkLot.tapped(db,sql->{
+      if(sql.contains("insert into ouf_udp.lot_group"))throw new IllegalStateException("stop");
+    }),tx,fixture.intake,fixture.contract,fixture.nativeIntake,lakes,BulkLot.originals(fixture),fixture.validator),8);
+    assertThatThrownBy(()->lot.announce(stopping,manifest)).hasMessage("stop");
+    assertThat(references.get()).isEqualTo(before);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_original").query(Integer.class).single()).isZero();
+
+    restartOwner();
+    var bulk=new LotGroupApi(fixture.authorization,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
+        lakes,BulkLot.originals(fixture),fixture.validator),8);
+    // The sender starts again from the beginning, with the same bytes and after its own outcome.
+    assertThat(lot.receive(BulkLot.originals(fixture),1)).isEqualTo(new LakeOriginals.Receipt(file.lake(),true));
+    for(int turn=0;turn<2;turn++){
+      var answer=lot.announce(bulk,manifest);
+      assertThat(answer.status()).as(answer.toString()).isEqualTo(200);
+      assertThat(answer.body().get("duplicate").booleanValue()).isEqualTo(turn>0);
+      assertThat(references.get()).isEqualTo(before+1);
+      for(var g:groups)assertThat(lot.send(bulk,g).status()).isEqualTo(200);
+    }
+    new LotClosure(db,tx).run();
+    assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("READY");
+    assertThat(references.get()).isEqualTo(before+1);
+
+    // One element: its content is the record of its row, its origin the whole file, which no reader of elements may open.
+    var sent=lot.messages.get(1);
+    var stored=db.sql("""
+        select d.payload::text,r.record from ouf_udp.lot_delivery d join ouf_udp.lot_row r on r.candidate_id=d.candidate_id
+          and r.ordinal=d.row_ordinal where d.handoff_id=:h
+        """).param("h",str(sent.get("item"),"handoffId")).query().singleRow();
+    var payload=read((String)stored.get("payload"));
+    assertThat(payload).isEqualTo(read(sent.get("payload").toString()));
+    assertThat(read((String)stored.get("record"))).isEqualTo(csv.rows.get(1));
+    var raw=fixture.nativeIntake.sourceRaw(LotIntake.map(payload),LotIntake.map(payload.get("sourceIdentity")),true);
+    assertThat(raw.id()).isEqualTo(file.lake());
+    assertThatThrownBy(()->fixture.nativeIntake.sourceRaw(LotIntake.map(payload),LotIntake.map(payload.get("sourceIdentity"))))
+        .hasMessageContaining("UDP_RAW_REFERENCE_NOT_VERIFIED");
+    assertThatThrownBy(()->fixture.lake.readSourceRaw(raw,null)).hasMessageContaining("UDP_RAW_ORIGINAL_RESTRICTED");
   }
 
   private void reconcile(List<ObjectNode> deliveries,java.util.function.Function<ObjectNode,LotIntake.Ack> send){
