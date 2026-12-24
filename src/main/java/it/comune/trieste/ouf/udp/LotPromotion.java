@@ -551,8 +551,9 @@ final class LotPromotion {
     // compares the positions of two sources.
     if(db.sql("""
         update ouf_udp.lot_build set state='PUBLISHED',published_at=transaction_timestamp(),position=nextval('ouf_udp.codelist_position'),
-          results_from=(select min(p) from (select nextval(pg_get_serial_sequence('ouf_udp.api_handoff_outcome','position')) p
-            from generate_series(1,results)) x)
+          results_from=(select min(nextval(feed.sequence)) from
+            (select pg_get_serial_sequence('ouf_udp.api_handoff_outcome','position')::regclass sequence offset 0) feed
+            cross join generate_series(1,results))
         where visible_hash=:h and state='COMPLETE' and fence=:f and inputs=:inputs
         """).param("h",built.visible()).param("f",built.fence()).param("inputs",built.inputs()).update()!=1)throw new LotBuild.Lost();
     if(pending!=null)pending.publish(claim.bundle(),key.partition(),built.visible());

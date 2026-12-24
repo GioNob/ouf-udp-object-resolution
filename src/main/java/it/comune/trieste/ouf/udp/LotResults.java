@@ -86,13 +86,16 @@ final class LotResults {
         .param("v",visible).param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
     var ordinals=new HashMap<String,Integer>();
     var changed=db.sql("""
-        select r.ordinal,r.handoff_id,d.urban_id,d.payload::text as payload,r.urban_object_id from ouf_udp.lot_build_result r
-        join ouf_udp.lot_delivery d using(handoff_id)
-        where r.visible_hash=:v and r.source_object_id in (
+        -- From the results published in the meantime, nearly always none, to the elements of this lot: never the opposite.
+        with fresh as materialized (
           select f.source_object_id from ouf_udp.lot_final f where f.position>:seen and f.tenant_id=:t and f.source_id=:s
-          union all
+          union
           select f.source_object_id from ouf_udp.lot_build b join ouf_udp.lot_build_result f using(visible_hash)
           where b.state='PUBLISHED' and b.results_from>:seen and f.tenant_id=:t and f.source_id=:s)
+        select r.ordinal,r.handoff_id,d.urban_id,d.payload::text as payload,r.urban_object_id from fresh
+        cross join lateral (select * from ouf_udp.lot_build_result m where m.tenant_id=:t and m.source_id=:s
+          and m.source_object_id=fresh.source_object_id and m.visible_hash=:v offset 0) r
+        join ouf_udp.lot_delivery d using(handoff_id)
         """).param("v",visible).param("seen",build.get("results_seen")).param("t",key.tenant()).param("s",key.source())
         .query().listOfRows().stream().map(row->{
           ordinals.put((String)row.get("handoff_id"),(Integer)row.get("ordinal"));

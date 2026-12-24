@@ -64,10 +64,13 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
         select '%1$s',row_number() over(order by handoff_id),handoff_id,'%2$s','%3$s','run',handoff_id,1,'APPLIED',urban_id
         from ouf_udp.lot_delivery;
         update ouf_udp.lot_build set epochs='["epoch"]'
-        """.formatted(visible,key.tenant(),key.source()),()->{
+        """.formatted(visible,key.tenant(),key.source()),db->{
       LotResults.settle(db,key,visible);
-      db.sql("select min(p) from (select nextval(pg_get_serial_sequence('ouf_udp.api_handoff_outcome','position')) p from generate_series(1,:n)) x")
-          .param("n",claim.event().get("handoffCount").longValue()).query(Long.class).single();
+      db.sql("""
+          select min(nextval(feed.sequence)) from
+            (select pg_get_serial_sequence('ouf_udp.api_handoff_outcome','position')::regclass sequence offset 0) feed
+            cross join generate_series(1,:n)
+          """).param("n",claim.event().get("handoffCount").longValue()).query(Long.class).single();
     });
     synthetic("a question for each row, and those of the previous load closed","""
         insert into ouf_udp.codelist_property_state(tenant_id,source_id,unit_ref,bundle_ref,partition_id,visible_hash,urban_id,
@@ -80,25 +83,38 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
         insert into ouf_udp.codelist_pending_occurrence(pending_id,observation_key,property_id,reason,checked_hash)
         select p.id,s.observation_key,s.id,'UNRESOLVED','rule' from ouf_udp.codelist_property_state s
         join ouf_udp.codelist_pending p using(code_key) where s.visible_hash='previous'
-        """.formatted(visible,key.tenant(),key.source(),key.ref(),key.partition()),()->{
+        """.formatted(visible,key.tenant(),key.source(),key.ref(),key.partition()),db->{
       var bundle=(ObjectNode)claim.bundle().deepCopy();
       bundle.putArray("include").addObject().putObject("codelist").putObject("rule");
       new CodelistPendingRepository(db,"").publish(bundle,key.partition(),visible);
     });
   }
   // The rows of the setting skip the constraints, the measured statements do not. Nothing stays.
-  private void synthetic(String name,String setting,Runnable work){
+  private void synthetic(String name,String setting,java.util.function.Consumer<org.springframework.jdbc.core.simple.JdbcClient> work){
     tx.executeWithoutResult(status->{
       status.setRollbackOnly();
       db.sql("set local session_replication_role=replica").update();
       for(String one:setting.split(";\n"))db.sql(one).update();
       db.sql("set local session_replication_role=origin").update();
-      try{timed("  synthetic: "+name,()->{
-        work.run();
-        db.sql("set constraints all immediate").update();
-        return null;
-      });}catch(Exception failure){throw new IllegalStateException(failure);}
+      var statements=new ArrayList<Map.Entry<Long,String>>();
+      try{
+        timed("  synthetic: "+name,()->{
+          work.accept(BulkLot.tapped(db,sql->statements.add(Map.entry(System.nanoTime(),sql.strip().replaceAll("\\s+"," ")))));
+          return null;
+        });
+        longest(statements,"end");
+      }catch(Exception failure){throw new IllegalStateException(failure);}
     });
+  }
+
+  // The longest statements, each one up to the following.
+  private static void longest(List<Map.Entry<Long,String>> statements,String end) throws Exception {
+    statements.add(Map.entry(System.nanoTime(),end));
+    var longest=new TreeMap<Long,String>(Comparator.reverseOrder());
+    for(int i=1;i<statements.size();i++)
+      longest.put(statements.get(i).getKey()-statements.get(i-1).getKey(),statements.get(i-1).getValue());
+    for(var one:longest.entrySet().stream().limit(4).toList())
+      say("    ms=%d %s",one.getKey()/1_000_000,one.getValue().substring(0,Math.min(160,one.getValue().length())));
   }
 
   private void measure(int rows) throws Exception {
@@ -150,13 +166,7 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
       tx.executeWithoutResult(status->runtime.worker.publish(claim,prepared));
       return null;
     });
-    statements.add(Map.entry(System.nanoTime(),"commit"));
-    // The longest statements, each one up to the following.
-    var longest=new TreeMap<Long,String>(Comparator.reverseOrder());
-    for(int i=1;i<statements.size();i++)
-      longest.put(statements.get(i).getKey()-statements.get(i-1).getKey(),statements.get(i-1).getValue());
-    for(var one:longest.entrySet().stream().limit(4).toList())
-      say("  ms=%d %s",one.getKey()/1_000_000,one.getValue().substring(0,Math.min(160,one.getValue().length())));
+    longest(statements,"commit");
     assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("PROMOTED");
     say("objects=%d edges=%d document=%d bytes",db.sql("select count(*) from ouf_udp.lot_object").query(Long.class).single(),
         db.sql("select count(*) from ouf_udp.lot_edge").query(Long.class).single(),
