@@ -25,7 +25,7 @@ Senza originale, posizione e autorità occorre una rilettura autorizzata.
 | `codelist-v2-cache-bytes` | 536870912. Tetto in byte di heap: vale il minore fra questo e la parte precedente. |
 | `codelist-recheck-path` | Per il recupero impostare `/api/internal/v1/ingestion/codelist/recheck`. |
 | `execution.csv-token-directory` | Anche per gli scambi del vocabolario, file distinti con nome uguale allo scope esatto di ciascun POST uscente. |
-| `codelist-poll-ms` | 1000. Al massimo 16 nuove operazioni e una consegna per ciclo e istanza. |
+| `codelist-poll-ms` | 1000. Per ciclo e istanza, circa 16 occorrenze confrontate e una consegna. Un ciclo a riposo costa pochi millisecondi, con qualunque numero di dubbi aperti e di fonti installate. |
 
 Distribuire prima migrazione e lettori spenti. Prima del CHECK verificare
 le protezioni MCP e configurare chiave e directory. CHECK ottiene da Semantic
@@ -131,6 +131,29 @@ la revisione di proprietà in codelist_projection. La lettura corrente la compon
 solo con autorità valida. Lo storico del lotto continua a paginare per generazione
 di fonte. Il percorso API usa i normali checkpoint e delta ricostruibili, senza
 avanzamento del cursore. STILL_UNRESOLVED conclude il tentativo su quella regola.
+
+### Dove cercare i dubbi da riprendere
+
+`codelist_recheck` ha una riga per ogni gruppo di occorrenze aperte con la stessa
+pubblicazione, generazione, proprietà e regola confrontata. La riga dice solo dove
+guardare. Il permesso si legge da `codelist_target` e `lot_authorized` prima di ogni effetto.
+
+| Stato | Evento | Transizione persistente |
+|---|---|---|
+| Assente | Prima occorrenza aperta | SETTLED con segnale |
+| SETTLED | Segnale, stessa regola installata | SETTLED. La riga sparisce quando non resta nulla di aperto |
+| SETTLED | Segnale, altra regola installata | COMPARING dalla prima occorrenza |
+| COMPARING | Gruppo letto, ne restano altre | COMPARING, con il punto raggiunto salvato |
+| COMPARING | Segnale durante il confronto | COMPARING. Riparte subito se la pubblicazione è cambiata, altrimenti rifà un giro alla fine |
+| COMPARING | Ultima occorrenza | SETTLED se tutte permesse, altrimenti WAITING |
+| COMPARING | Nessun permesso | WAITING, le operazioni escono dalla coda (`suspended`) |
+| WAITING | Segnale oppure il proprio turno | Nuovo confronto |
+
+Il segnale lo scrive la stessa transazione che cambia qualcosa: installazione, revoca
+o disattivazione, controllo dell'autorità, sblocco della fonte, occorrenza aperta o cambiata.
+Un permesso può tornare anche solo con il tempo: perciò ogni ciclo riprova una riga WAITING, a turno.
+Ogni ciclo verifica inoltre una riga qualsiasi, a turno, contro la pubblicazione
+installata: un segnale perso si recupera così. La macchina è in `CodelistRecheck.java`.
 
 ### Ripresa D-174 · profilo v1
 

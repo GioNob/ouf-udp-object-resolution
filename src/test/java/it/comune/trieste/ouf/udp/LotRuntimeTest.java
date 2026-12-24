@@ -814,7 +814,7 @@ class LotRuntimeTest {
           """).param("old",old).update();
       operation(request,old);
       var outbox=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,CodelistExchange.RECHECK.path());
-      org.springframework.test.util.ReflectionTestUtils.invokeMethod(outbox,"schedule");
+      ((CodelistRecheck)org.springframework.test.util.ReflectionTestUtils.getField(outbox,"recheck")).cycle();
       assertThat(db.sql("""
           select r.target_ref from ouf_udp.codelist_recovery_operation r join ouf_udp.codelist_recovery_outbox b
           on b.operation_id=r.id where r.state='READY' and r.fence>7 and r.effect_key=:key
