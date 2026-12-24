@@ -74,6 +74,8 @@ final class LotBulk {
     try{
       byte[] body=request.getInputStream().readNBytes(limit+1);
       if(body.length>limit)throw large();
+      // The connection ended early: the sender repeats, and what arrived is not a message.
+      if(body.length<request.getContentLengthLong())throw PublicationAccessFailure.network();
       return body;
     }catch(IOException lost){throw PublicationAccessFailure.network();}
   }

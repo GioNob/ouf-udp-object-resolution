@@ -26,7 +26,7 @@ import org.springframework.web.server.ResponseStatusException;
     +"org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration,"
     +"org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration"})
 class LotGroupApiTest {
-  @Import({LotGroupApi.class,LotApi.class,RuntimeIntakeBoundary.class,RuntimeIntakeSizeFilter.class,CsvOwnerFailures.class,RuntimeConflicts.class})
+  @Import({LotGroupApi.class,LakeOriginalApi.class,LotApi.class,LotBulkDrainFilter.class,RuntimeIntakeBoundary.class,RuntimeIntakeSizeFilter.class,CsvOwnerFailures.class,RuntimeConflicts.class})
   static class Config extends RuntimeConflictsTest.Config {}
 
   /** The same server with the bulk routes off, as delivered. */
@@ -38,8 +38,9 @@ class LotGroupApiTest {
     }
     @Override void refusalsCarryTheirCode(){}
     @Override void temporaryFailuresAskToRepeat(){}
-    @Override void limitsApplyBeforeTheBodyIsRead(){}
-    @Override void anUnknownCallerNeverReachesTheBody(){}
+    @Override void aHugeOrUnmeasuredBodyIsNotAwaited(){}
+    @Override void aRefusalArrivesWholeAfterALargeBody(){}
+    @Override void aTruncatedBodyHasNoEffect(){}
   }
 
   @Value("${local.server.port}") int port;
@@ -48,6 +49,7 @@ class LotGroupApiTest {
   @MockitoBean LotIntake intake;
   @MockitoBean LotContract contract;
   @MockitoBean LotGroupIntake groups;
+  @MockitoBean LakeOriginals originals;
 
   @BeforeEach void setup(){
     org.springframework.test.util.ReflectionTestUtils.setField(groups,"bulk",new LotBulk(new FrozenContractValidator(LotContract.JSON)));
@@ -110,29 +112,57 @@ class LotGroupApiTest {
     assertThat(answer.body()).isEmpty();
   }
 
-  @Test void limitsApplyBeforeTheBodyIsRead() throws Exception {
-    assertThat(raw(LotBulk.GROUPS,"Content-Length: "+(LotBulk.GROUP_BYTES+1))).contains("413","UDP_LOT_TOO_LARGE");
-    assertThat(raw(LotBulk.MANIFESTS,"Content-Length: "+(LotBulk.MANIFEST_BYTES+1))).contains("413","UDP_LOT_TOO_LARGE");
-    assertThat(raw(LotBulk.GROUPS,"Transfer-Encoding: chunked")).contains("411","UDP_LOT_LENGTH_REQUIRED");
+  private static final String ORIGINAL="/api/internal/v1/lake/originals/00000000-0000-4000-8000-000000000001/parts/1";
+
+  @Test void aHugeOrUnmeasuredBodyIsNotAwaited() throws Exception {
+    for(String path:List.of(LotBulk.GROUPS,LotBulk.MANIFESTS,ORIGINAL))
+      assertThat(raw(path,"Content-Length: "+(1L<<30),0)).as(path).contains("413","UDP_LOT_TOO_LARGE");
+    for(String path:List.of(LotBulk.GROUPS,LotBulk.MANIFESTS))
+      assertThat(raw(path,"Transfer-Encoding: chunked",0)).as(path).contains("411","UDP_LOT_LENGTH_REQUIRED");
     verify(groups,never()).receive(any(),any(),anyLong(),any(),anyBoolean(),any());
   }
 
-  @Test void anUnknownCallerNeverReachesTheBody() throws Exception {
-    doThrow(new ResponseStatusException(HttpStatus.FORBIDDEN)).when(authorization).admitIngestion(any(),eq("udp.candidate.write"));
-    for(String path:List.of(LotBulk.MANIFESTS,LotBulk.GROUPS))assertThat(raw(path,"Content-Length: 5")).startsWith("HTTP/1.1 403");
+  // The sender reads only after its last byte, like a proxy that forwards the body: a connection closed earlier loses the answer.
+  @Test void aRefusalArrivesWholeAfterALargeBody() throws Exception {
+    int body=8*1024*1024;
+    for(String path:List.of(LotBulk.GROUPS,ORIGINAL))
+      assertWhole(path,raw(path,"Content-Length: "+body,body),"400","UDP_LOT_HEADER_INVALID");
+    assertWhole("too large",raw(LotBulk.MANIFESTS,"Content-Length: "+body,body),"413","UDP_LOT_TOO_LARGE");
+    assertWhole("too large",raw(LotBulk.GROUPS,"Content-Length: "+(body+1),body+1),"413","UDP_LOT_TOO_LARGE");
+    int original=LakeOriginalApi.BYTES+1;
+    assertWhole("too large",raw(ORIGINAL,"Content-Length: "+original,original),"413","UDP_LOT_TOO_LARGE");
+    doThrow(new ResponseStatusException(HttpStatus.FORBIDDEN)).when(authorization).admitIngestion(any(),anyString());
+    for(String path:List.of(LotBulk.GROUPS,LotBulk.MANIFESTS,ORIGINAL))
+      assertThat(raw(path,"Content-Length: "+body,body)).as(path).startsWith("HTTP/1.1 403").contains("\r\n\r\n");
+  }
+  private static void assertWhole(String name,String answer,String status,String code) throws Exception {
+    assertThat(answer).as(name).startsWith("HTTP/1.1 "+status);
+    String body=answer.substring(answer.indexOf("\r\n\r\n")+4),expected="{\"code\":\""+code+"\"}";
+    if(answer.contains("Transfer-Encoding: chunked"))assertThat(body).as(name).contains(expected).endsWith("\r\n0\r\n\r\n");
+    else assertThat(body).as(name).isEqualTo(expected);
   }
 
-  // Only the headers leave: an answer proves that the server did not wait for the body.
-  private String raw(String path,String length) throws Exception {
+  @Test void aTruncatedBodyHasNoEffect() throws Exception {
+    // The server answers to a sender already gone. No code of the contract: nothing tells the sender to stop.
+    for(String path:List.of(LotBulk.GROUPS,LotBulk.MANIFESTS))
+      assertThat(raw(path,"Content-Length: 2000000",1500000)).doesNotStartWith("HTTP/1.1 2").doesNotContain("\"code\"");
+    verify(groups,never()).receive(any(),any(),anyLong(),any(),anyBoolean(),any());
+    verify(groups,never()).announce(any(),any(),anyBoolean(),any());
+  }
+
+  private String raw(String path,String length,int sent) throws Exception {
     try(var socket=new Socket("127.0.0.1",port)){
-      socket.setSoTimeout(5000);
-      socket.getOutputStream().write(("POST "+path+" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n"
+      socket.setSoTimeout(3000);
+      var out=socket.getOutputStream();
+      out.write(((path.equals(ORIGINAL)?"PUT ":"POST ")+path+" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n"
           +length+"\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-      var out=new StringBuilder();
-      var in=new InputStreamReader(socket.getInputStream(),StandardCharsets.UTF_8);
-      try{for(int c=in.read();c>=0 && out.length()<4000;c=in.read())out.append((char)c);}
-      catch(SocketTimeoutException ended){}
-      return out.toString();
-    }
+      var block=new byte[65536];
+      for(int left=sent;left>0;left-=block.length)out.write(block,0,Math.min(left,block.length));
+      if(!length.endsWith(" "+sent) && sent>0)socket.shutdownOutput();
+      var answer=new ByteArrayOutputStream();
+      try{for(int c;(c=socket.getInputStream().read())>=0;)answer.write(c);}
+      catch(SocketTimeoutException kept){} // The answer is here, the connection still open.
+      return answer.toString(StandardCharsets.UTF_8);
+    }catch(SocketException reset){return "CONNECTION LOST "+reset.getMessage();}
   }
 }
