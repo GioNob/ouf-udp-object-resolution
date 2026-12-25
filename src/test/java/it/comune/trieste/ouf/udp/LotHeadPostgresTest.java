@@ -465,7 +465,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
           .put("lotId",str(lot,"lotId")).put("grantHash",hash("grant "+str(lot,"lotId"))).put("bundleRef",csv.ref));
   }
 
-  private CsvLotFixture localCsv(int vector,int revision) throws Exception {
+  CsvLotFixture localCsv(int vector,int revision) throws Exception {
     fixture.contract=new LotContract(fixture.validator,true);
     fixture.gate=new LotCompatibility(fixture.authorization,fixture.contract,fixture.owner,db,tx);
     fixture.gate.head=head;
