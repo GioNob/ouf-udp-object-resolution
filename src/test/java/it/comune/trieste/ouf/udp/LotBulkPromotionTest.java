@@ -28,6 +28,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
   @Autowired JdbcClient db;
   @Autowired TransactionTemplate tx;
   @Autowired LakeCatalogRepository lake;
+  @Autowired AcquisitionEvidenceService evidence;
   private LotRuntimeTest runtime;
   private LotGroupApi api;
   private LotClosure closure;
@@ -454,6 +455,43 @@ class LotBulkPromotionTest extends LotPostgresContext {
     publish(slow,claim,prepared);
     assertThat(count("lot_current")).isOne();
     assertThat(count("lot_recheck")).isOne();
+  }
+
+  // --- The list of the objects ---
+
+  @Test void theListGoesPastWhatItsReaderCannotSee() throws Exception {
+    promoted(ready(csv(30),1,null).id());
+    var row=db.sql("select canonical_type from ouf_udp.lot_visible_object limit 1").query(String.class).single();
+    var ids=db.sql("select urban_object_id from ouf_udp.lot_object order by 1").query(UUID.class).list();
+    var serving=new GovernedServingService(db,JSON,evidence);
+    org.springframework.test.util.ReflectionTestUtils.setField(serving,"lots",new LotServing(db));
+    // Nothing readable: more than a page at the beginning, some in the middle, and all of the last ones.
+    Consumer<List<UUID>> hide=hidden->tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("update ouf_udp.lot_object set body=jsonb_set(body,'{properties}','{}') where urban_object_id in (:ids)").param("ids",hidden).update();
+    });
+    var hidden=new ArrayList<>(ids.subList(0,12));
+    hidden.add(ids.get(14));
+    hidden.addAll(ids.subList(17,20));
+    hidden.addAll(ids.subList(24,30));
+    hide.accept(hidden);
+    var shown=new ArrayList<>(ids);
+    shown.removeAll(hidden);
+    var found=new ArrayList<Object>();
+    String cursor=null;
+    do{
+      var page=serving.search(row,4,cursor,LotVisible.READER);
+      // Nothing in the answer tells that something was passed over, not even an empty page.
+      assertThat(page.partial()).isFalse();
+      assertThat(page.items()).hasSize(Math.min(4,shown.size()-found.size()));
+      page.items().forEach(item->found.add(item.get("urbanObjectId")));
+      cursor=page.nextCursor();
+      if(cursor!=null)assertThat(new String(Base64.getUrlDecoder().decode(cursor))).isEqualTo(found.getLast().toString());
+      assertThat(page.outcome()).isEqualTo(cursor==null?SearchOutcome.COMPLETE:SearchOutcome.PARTIAL);
+    }while(cursor!=null);
+    assertThat(found).isEqualTo(shown);
+    hide.accept(ids);
+    assertThat(serving.search(row,4,null,LotVisible.READER)).isEqualTo(serving.search("urn:nothing",4,null,LotVisible.READER));
   }
 
   // --- The other periodic work ---
