@@ -44,6 +44,38 @@ class S3LakeObjectStorageAdapterTest {
     });
   }
 
+  @Test void onlyAnAnswerOfStorageRefuses(){
+    var client=(java.util.function.Function<Throwable,Throwable>)cause->
+        software.amazon.awssdk.core.exception.SdkClientException.builder().message("private detail").cause(cause).build();
+    var async=mock(software.amazon.awssdk.services.s3.S3AsyncClient.class);
+    var provider=mock(org.springframework.beans.factory.ObjectProvider.class);
+    when(provider.getObject()).thenReturn(async);
+    var adapter=new S3LakeObjectStorageAdapter(mock(S3Client.class),"bucket");
+    adapter.ownerRawClient=provider;
+    java.util.function.BiConsumer<Throwable,Boolean> check=(failure,wait)->{
+      org.assertj.core.api.ThrowingConsumer<PublicationAccessFailure> same=f->{
+        assertThat(f.retryable()).as(failure.toString()).isEqualTo(wait);
+        assertThat(f.getMessage()).doesNotContain("private detail");
+      };
+      when(async.putObject(any(PutObjectRequest.class),any(software.amazon.awssdk.core.async.AsyncRequestBody.class)))
+          .thenReturn(java.util.concurrent.CompletableFuture.failedFuture(failure));
+      var put=adapter.prepareRaw("key",new byte[]{1},"application/json","digest");
+      assertThatThrownBy(()->put.start().join()).cause().isInstanceOfSatisfying(PublicationAccessFailure.class,same);
+      if(failure instanceof RuntimeException thrown)
+        assertThatThrownBy(()->S3LakeObjectStorageAdapter.ownerStorage(()->{throw thrown;}))
+            .isInstanceOfSatisfying(PublicationAccessFailure.class,same);
+    };
+    for(var cause:new Throwable[]{new java.net.UnknownHostException("storage"),new java.io.IOException("closed"),new java.net.ConnectException(),
+        new javax.net.ssl.SSLHandshakeException("expired"),null}){
+      check.accept(client.apply(cause),true);
+      if(cause!=null)check.accept(cause,true);
+    }
+    var unreadable=software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder().errorCode("SlowDown")
+        .sdkHttpResponse(software.amazon.awssdk.http.SdkHttpResponse.builder().statusCode(503).putHeader("Retry-After","presto").build()).build();
+    check.accept(S3Exception.builder().statusCode(503).awsErrorDetails(unreadable).build(),true);
+    for(int refused:new int[]{400,403,404})check.accept(S3Exception.builder().statusCode(refused).build(),false);
+  }
+
   // The original travels in one conditional request with its checksum, and in blocks: the first bytes reach
   // storage while most of the file has not been read yet.
   @Test void originalIsNotCollectedInMemory() throws Exception {
