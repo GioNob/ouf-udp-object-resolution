@@ -262,6 +262,15 @@ class LotGroupWritesTest extends LotPostgresContext {
           .update()).isInstanceOf(DataAccessException.class);
       assertThat(old.sql(COPY).param("candidate",null,java.sql.Types.VARCHAR).param("raw",null,java.sql.Types.VARCHAR).update()).isEqualTo(3);
       old.sql("alter table ouf_udp.lot_row validate constraint lot_row_record_hash_check").update();
+      // V73 changes only where the next elements are written.
+      org.flywaydb.core.Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source).target("72").load().migrate();
+      filesBefore=old.sql(files).query(String.class).single();
+      contentBefore=old.sql(content).query(String.class).single();
+      org.flywaydb.core.Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source).target("73").load().migrate();
+      assertThat(old.sql(files).query(String.class).single()).isEqualTo(filesBefore);
+      assertThat(old.sql(content).query(String.class).single()).isEqualTo(contentBefore);
+      assertThat(old.sql("select reloptions::text from pg_class where oid='ouf_udp.lot_delivery'::regclass").query(String.class).single())
+          .contains("toast_tuple_target=8160");
     }finally{db.sql("drop database "+name+" with (force)").update();}
   }
 }
