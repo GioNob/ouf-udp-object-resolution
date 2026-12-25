@@ -456,6 +456,58 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(count("lot_recheck")).isOne();
   }
 
+  // --- A long preparation ---
+
+  /** The originals of a lot are read one by one: a slow storage must not make every attempt start again. */
+  @Test void aSlowReadingKeepsItsReservation() throws Exception {
+    var csv=csv(6);
+    csv.prepare(1,null);
+    runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
+    csv.deliveries.forEach(csv::accept);
+    String id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
+    assertThat(state(id)).isEqualTo("READY");
+    var minutes=new java.util.concurrent.atomic.AtomicLong();
+    var reads=new AtomicInteger();
+    var worker=worker(sql->{
+      // Four minutes pass at each row: one reservation lasts five.
+      if(sql.contains("x.row_hashes ->> :n")){
+        reads.incrementAndGet();
+        minutes.addAndGet(4);
+        db.sql("update ouf_udp.lot_candidate set due=due-interval '4 minutes' where id=:id").param("id",id).update();
+      }
+    },1);
+    worker.worker.nanos=()->TimeUnit.MINUTES.toNanos(minutes.get());
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    assertThat(reads).hasValue(6);
+    // Meanwhile another process finds nothing to take.
+    assertThat(worker(sql->{},1).claim()).isNull();
+    publish(worker,claim,prepared);
+    assertThat(state(id)).isEqualTo("PROMOTED");
+  }
+
+  @Test void aReadingLeftBehindStopsWhenAnotherProcessHasTheLot() throws Exception {
+    var csv=csv(6);
+    csv.prepare(1,null);
+    runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
+    csv.deliveries.forEach(csv::accept);
+    String id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
+    var minutes=new java.util.concurrent.atomic.AtomicLong();
+    var reads=new AtomicInteger();
+    var quick=worker(sql->{},1);
+    var slow=worker(sql->{
+      if(!sql.contains("x.row_hashes ->> :n") || reads.incrementAndGet()!=2)return;
+      minutes.addAndGet(6);
+      due();
+      quick.tick();
+    },1);
+    slow.worker.nanos=()->TimeUnit.MINUTES.toNanos(minutes.get());
+    slow.tick();
+    assertThat(reads).hasValue(2);
+    assertThat(state(id)).isEqualTo("PROMOTED");
+    assertThat(count("lot_current")).isOne();
+  }
+
   @Test void theTransactionOfThePublicationNeverGoesThroughTheElements() throws Exception {
     ready(csv(600),1,null);
     // Something else was withdrawn from this partition: the elements must still not be compared under the lock.

@@ -33,6 +33,7 @@ final class LotPromotion {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.lot-bulk.publish-workers:4}") int workers=4;
   /** Elements of a part, about. The smaller they are, the more of them fit together in the memory of the process. */
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.lot-bulk.publish-part-elements:1000}") int partSize=1_000;
+  private static final long RENEWAL=java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
   private static final long RESUME_PAUSE=java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
   final LotWorkerCycle worker=new LotWorkerCycle(LotPromotion.class);
   private volatile Long resumeFailedAt;
@@ -259,8 +260,13 @@ final class LotPromotion {
         from ouf_udp.lot_delivery d where d.candidate_id=:id
         """).param("id",claim.scope().id()).query().listOfRows();
     String approved=basis.fileHash();
-    long rawBytes=0;
+    long rawBytes=0,kept=worker.nanos.getAsLong();
     for(var row:rows){
+      // Each original is read from the storage: together they can take longer than one reservation.
+      if(worker.nanos.getAsLong()-kept>=RENEWAL){
+        keep(claim);
+        kept=worker.nanos.getAsLong();
+      }
       var item=read((String)row.get("item"));
       var p=read((String)row.get("payload"));
       manifest.add(item);
@@ -361,6 +367,7 @@ final class LotPromotion {
   private Prepared prepared(Claim claim,PublishedRuntimeConfiguration.Profiles profiles,CsvOwnerClient.Proof permission,
                             JsonNode document,List<LotGraph.Contribution> items,LotBuild.Built built){
     var b=claim.bundle();
+    keep(claim);
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
     var refreshed=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     if(CsvColumnAccess.enabled(b))LotCompatibility.nativePins(b,refreshed);
@@ -370,6 +377,7 @@ final class LotPromotion {
         ?LotRecheck.resolve(db,publications,b,"PROMOTE:"+str(claim.event(),"outcomeHash"),hash(refreshed.bundle())):null;
     if(claim.bulk() && permission!=null)runs.client.forget(permission);
     var proof=claim.owner()?runs.promotion(claim.event().get("lot"),permission):null;
+    keep(claim);
     return new Prepared(document,items,document==null?null:HistoricalContractCatalog.hash(document.toString()),proof,renewal,built);
   }
 
