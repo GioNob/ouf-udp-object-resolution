@@ -269,8 +269,9 @@ class LotGroupWritesTest extends LotPostgresContext {
       org.flywaydb.core.Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source).target("73").load().migrate();
       assertThat(old.sql(files).query(String.class).single()).isEqualTo(filesBefore);
       assertThat(old.sql(content).query(String.class).single()).isEqualTo(contentBefore);
-      assertThat(old.sql("select reloptions::text from pg_class where oid='ouf_udp.lot_delivery'::regclass").query(String.class).single())
-          .contains("toast_tuple_target=8160");
+      // A single column left behind would be moved out in place of the payload.
+      assertThat(old.sql("select attname from pg_attribute where attrelid='ouf_udp.lot_delivery'::regclass and attnum>0 and not attisdropped and attstorage not in ('p','m')")
+          .query(String.class).list()).isEmpty();
     }finally{db.sql("drop database "+name+" with (force)").update();}
   }
 }
