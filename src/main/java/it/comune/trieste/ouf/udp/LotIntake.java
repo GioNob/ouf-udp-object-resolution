@@ -133,7 +133,7 @@ final class LotIntake {
           LotGraph.verifyProjection(pin,lot,p,original,projection,contract.readers(pin));
         }
         check(idempotencyKey.equals("handoff:"+evidence.key().substring(7)));
-      }
+      }else check(idempotencyKey.equals(handoff));
     }
     final var proof=evidence;
     final var verifiedRaw=stored;
@@ -215,8 +215,8 @@ final class LotIntake {
       if(delivery){
         var prior=db.sql("""
             select receipt,candidate_id,item::text,payload::text,idempotency_key,raw_id,row_ref,occurrence_key,root_id from ouf_udp.lot_delivery
-            where handoff_id=:h or key_digest=:k order by handoff_id
-            """).param("h",handoff).param("k",token).query().listOfRows().stream().findFirst();
+            where handoff_id=:h
+            """).param("h",handoff).query().listOfRows().stream().findFirst();
         if(prior.isPresent()){
           var row=prior.get();
           if(idempotencyKey.equals(row.get("idempotency_key")) && key.id().equals(row.get("candidate_id"))

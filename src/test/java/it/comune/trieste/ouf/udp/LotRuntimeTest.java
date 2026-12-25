@@ -1022,7 +1022,9 @@ class LotRuntimeTest {
     assertThat(LotIntake.map(JSON.valueToTree(outcome.getBody()))).containsOnlyKeys("receiptRef","duplicate","outcomeHash");
     var bytes=JSON.writeValueAsBytes(messages.getFirst());
     assertThatThrownBy(()->api.handoff(bytes,request)).isInstanceOf(ResponseStatusException.class);
-    request.addHeader("Idempotency-Key","synthetic:key");
+    // The key of an observation is its handoff: any other one is not a delivery.
+    String key=str(messages.getFirst().get("item"),"handoffId");
+    request.addHeader("Idempotency-Key",key);
     var ack=api.handoff(bytes,request);
     assertThat(ack.getStatusCode().value()).isEqualTo(201);
     var receipt=LotIntake.map(JSON.valueToTree(ack.getBody()));
@@ -1031,8 +1033,8 @@ class LotRuntimeTest {
         .containsEntry("duplicate",true).containsEntry("receiptRef",receipt.get("receiptRef"));
     verify(auth).require(request,LotApi.WRITE,SOURCE,str(event.get("lot"),"ingestionRunId"));
     verify(auth,times(3)).require(request,"udp.candidate.write",SOURCE,str(event.get("lot"),"ingestionRunId"));
-    assertThat(intake.accept(messages.getFirst(),true,"another-key")).isNull();
-    assertThat(intake.accept(messages.getLast(),true,"synthetic:key")).isNull();
+    assertThatThrownBy(()->intake.accept(messages.getFirst(),true,"another-key")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(()->intake.accept(messages.getLast(),true,key)).isInstanceOf(IllegalArgumentException.class);
     assertThat(current()).isZero();
     assertThat(db.sql("select count(*) from ouf_udp.lot_final").query(Long.class).single()).isZero();
   }

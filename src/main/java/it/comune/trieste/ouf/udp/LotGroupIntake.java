@@ -430,7 +430,7 @@ final class LotGroupIntake {
             LotGraph.verifyProjection(pin,lot.lot(),p,element.record(),columns,readers);
           }
           check(element.key().equals("handoff:"+proof.key().substring(7)));
-        }
+        }else check(element.key().equals(element.handoff()));
         accepted.add(Accepted.of(element,proof,key,declared.exclusive()));
       }catch(CodelistV2.Unsupported unsupported){
         throw unsupported; // This version of the service, not the element.
