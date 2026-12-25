@@ -103,6 +103,7 @@ class PublishedDataTest {
     when(rs.getLong(2)).thenReturn(1L);
     when(rs.getString(3)).thenReturn(hash("v"));
     when(rs.getInt(4)).thenReturn(rows.size());
+    when(rs.getString(5)).thenReturn(hash("v"));
     when(sql.query(any(RowMapper.class))).thenAnswer(call->{
       var mapped=mock(JdbcClient.MappedQuerySpec.class);
       Object generation=call.<RowMapper<?>>getArgument(0).mapRow(rs,0);
@@ -256,6 +257,7 @@ class PublishedDataTest {
     var second=lots.publishedV2(request.deepCopy().put("cursor",first.get("nextCursor").textValue()),grant);
     assertThat(second.at("/items/0/id")).isNotEqualTo(first.at("/items/0/id"));
     when(rs.getString(3)).thenReturn(hash("v"),hash("changed"));
+    when(rs.getString(5)).thenReturn(hash("v"),hash("changed"));
     assertThatThrownBy(()->lots.publishedV2(more,grant)).hasMessageContaining("409");
     assertThatThrownBy(()->lots.publishedV2(more,grant)).hasMessageContaining("409");
   }
@@ -363,6 +365,7 @@ class PublishedDataTest {
     var otherTenant=new ServingAuthorizationContext("HUMAN","a","other",reader.capabilities(),reader.allowedDataLabels(),"d","r");
     assertThatThrownBy(()->lots.published(body,otherTenant)).hasMessageContaining("UDP_INVALID_SEARCH_REQUEST");
     when(rs.getString(3)).thenReturn(hash("changed"));
+    when(rs.getString(5)).thenReturn(hash("changed"));
     assertThatThrownBy(()->lots.published(body,reader)).hasMessageContaining("PUBLISHED_DATA_CHANGED");
   }
 }

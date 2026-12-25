@@ -107,6 +107,7 @@ class ObjectSearchReceiptFilterTest {
     when(rs.getString(1)).thenReturn(lot);
     when(rs.getLong(2)).thenReturn(2L);
     when(rs.getString(3)).thenReturn(visible);
+    when(rs.getString(5)).thenReturn(visible);
     when(rs.getInt(4)).thenReturn(1);
     when(statement.query(any(RowMapper.class))).thenAnswer(call->{
       RowMapper<?> mapper=call.getArgument(0);
@@ -152,6 +153,7 @@ class ObjectSearchReceiptFilterTest {
     when(rs.getString(1)).thenReturn(lot,next);
     when(rs.getLong(2)).thenReturn(2L,3L);
     when(rs.getString(3)).thenReturn(visible,nextHash);
+    when(rs.getString(5)).thenReturn(visible,nextHash);
     for(int status:List.of(404,200)){
       var reply=mvc.perform(post(ObjectSearchReceiptFilter.PATH).contentType("application/json").content(bytes)
           .header(ObjectSearchReceiptFilter.HEADER,signed(payload(bytes))).with(request->{

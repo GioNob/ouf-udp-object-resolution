@@ -71,13 +71,14 @@ final class LotOverview {
     type=str(selector,"canonicalType");
     var whole=lots.db.sql("""
         select (p.bundle->'include')::text include,p.source_id,c.lot->>'ingestionRunId' run_id,
-          -- The part of a body that is the same for every object.
-          coalesce(b.shared->'columnAccess',(select o.body->'columnAccess' from ouf_udp.lot_object o where o.visible_hash=g.visible_hash limit 1))::text access,
+          (first.body->'columnAccess')::text access,
           exists(select from ouf_udp.codelist_projection x where x.visible_hash=g.visible_hash) projected
         from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
-        join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref left join ouf_udp.lot_build b on b.visible_hash=g.visible_hash
+        join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
+        -- The same for every object of a generation: one of them tells what may be seen now.
+        cross join lateral (select o.body from ouf_udp.lot_visible_object o where o.visible_hash=g.visible_hash limit 1) first
         where g.visible_hash=:h
-        """).param("h",visible).query().singleRow();
+        """).param("h",visible).query().listOfRows().stream().findFirst().orElseThrow(LotServing::invisible);
     names=LotClasses.names(read((String)whole.get("include")));
     projected=(Boolean)whole.get("projected");
     var access=whole.get("access")==null?null:read((String)whole.get("access"));

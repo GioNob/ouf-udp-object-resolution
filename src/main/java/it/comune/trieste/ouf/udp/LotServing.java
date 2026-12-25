@@ -71,7 +71,9 @@ final class LotServing {
   }
 
   record CsvReceipt(String publicationRef,String lotId,long sequenceNo,String visibleHash,int count,String state){}
-  record Generation(String lotId,long sequence,String visibleHash,int represented){}
+  /** @param visibleHash the key of its rows, never shown
+   * @param shown what readers receive as visibleHash: it changes also with who may see the data */
+  record Generation(String lotId,long sequence,String visibleHash,int represented,String shown){}
 
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}")
   int csvMaxRows=10000;
@@ -87,7 +89,9 @@ final class LotServing {
   // The selector has no partition key. An ambiguous publication cannot attest a single lot.
   Generation generation(JsonNode selector,String tenant){
     var matches=db.sql("""
-        select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer
+        select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer,
+          ouf_udp.read_hash(g.visible_hash,s.read_number,
+            (select v.state_hash from ouf_udp.publication_visibility_current v where v.partition_id=s.id))
         from ouf_udp.lot_candidate c join ouf_udp.lot_partition s on s.id=c.partition_id
         -- Asked for one generation at a time, the view never opens the others.
         cross join lateral (select * from ouf_udp.lot_current x where x.visible_hash=s.visible_hash and x.candidate_id=c.id offset 0) g
@@ -104,7 +108,7 @@ final class LotServing {
         """).param("tenant",tenant).param("source",str(selector,"sourceId"))
         .param("publication",str(selector,"publicationRef")).param("practice",str(selector,"practiceRef"))
         .param("type",str(selector,"canonicalType"))
-        .query((rs,i)->new Generation(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getInt(4))).list();
+        .query((rs,i)->new Generation(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getInt(4),rs.getString(5))).list();
     if(matches.size()!=1)throw invisible();
     return matches.getFirst();
   }
@@ -137,24 +141,24 @@ final class LotServing {
       receipt=scan(selector,auth,page);
     }catch(ResponseStatusException failure){
       // Replacement can remove the original selector. Withdrawal alone is never a conflict.
-      if(failure.getStatusCode().value()==404 && page.after!=null && replaced(selector,auth,page.previousHash))throw changed();
+      if(failure.getStatusCode().value()==404 && page.after!=null && replaced(selector,auth))throw changed();
       throw failure;
     }
-    if(page.previousHash!=null && !page.previousHash.equals(receipt.visibleHash()))throw changed();
     return page.finish(receipt);
   }
 
-  boolean replaced(JsonNode selector,ServingAuthorizationContext auth,String previousHash){
+  /** Another version of the same data is visible in the place of this publication. */
+  boolean replaced(JsonNode selector,ServingAuthorizationContext auth){
     return db.sql("""
           select exists(select from ouf_udp.lot_generation old
             join ouf_udp.lot_partition s on s.id=old.partition_id
             cross join lateral (select * from ouf_udp.lot_current x where x.visible_hash=s.visible_hash and x.seq>old.seq offset 0) head
             join ouf_udp.lot_candidate c on c.id=old.candidate_id
             join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
-            where old.visible_hash=:hash and head.tenant_id=:tenant and head.source_id=:source
+            where head.tenant_id=:tenant and head.source_id=:source
               and p.bundle_ref=:ref and p.bundle->>'onboardingVersionId'=:practice
               and p.bundle#>>'{scope,typeCode}'=:type and not p.revoked)
-          """).param("hash",previousHash).param("tenant",auth.tenantId()).param("source",str(selector,"sourceId"))
+          """).param("tenant",auth.tenantId()).param("source",str(selector,"sourceId"))
           .param("ref",str(selector,"publicationRef")).param("practice",str(selector,"practiceRef"))
           .param("type",str(selector,"canonicalType")).query(Boolean.class).single();
   }
@@ -270,6 +274,7 @@ final class LotServing {
     auth.require(capability);
     if(!"HUMAN".equals(auth.principalType()))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
     var pinned=generation(selector,auth.tenantId());
+    if(page!=null && page.previousHash!=null && !page.previousHash.equals(pinned.shown()))throw changed();
     // typeCode identifies the record projection. canonical_type in lot_object is its class IRI.
     // Count only readable roots, even when a graph contains additional derived objects.
     if(pinned.represented()<=0 || pinned.represented()>csvMaxRows)throw invisible();
@@ -293,12 +298,12 @@ final class LotServing {
         if(overview==null)count++;
         else if(page.more)break;
       }
-    if(count==0)throw invisible();
     if(!pinned.equals(generation(selector,auth.tenantId()))){
       if(page!=null)throw changed();
       throw invisible();
     }
-    return new CsvReceipt(str(selector,"publicationRef"),pinned.lotId(),pinned.sequence(),pinned.visibleHash(),count,"VISIBLE");
+    if(count==0)throw invisible();
+    return new CsvReceipt(str(selector,"publicationRef"),pinned.lotId(),pinned.sequence(),pinned.shown(),count,"VISIBLE");
   }
 
   /** One property of an object. Before the classification of the columns the labels were those of the whole object. */

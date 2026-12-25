@@ -1037,7 +1037,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(ids).containsExactlyElementsOf(db.sql("""
         select urban_object_id from ouf_udp.lot_visible_object where visible_hash=:hash
           and body->>'typeCode'=:type order by urban_object_id
-        """).param("hash",receipt.visibleHash()).param("type",csv.type).query(UUID.class).list());
+        """).param("hash",visible(csv.outcome)).param("type",csv.type).query(UUID.class).list());
   }
 
   // Opening the document again for every object and edge makes the cost grow with the square of the lot. Then a
@@ -2275,7 +2275,8 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(receipt.sequenceNo()).isOne();
     assertThat(receipt.count()).isEqualTo(first.rows.size());
     assertThat(receipt.state()).isEqualTo("VISIBLE");
-    assertThat(receipt.visibleHash()).isEqualTo(base);
+    // The key of the rows stays here: readers receive a value that also follows who may see them.
+    assertThat(receipt.visibleHash()).matches("sha256:[0-9a-f]{64}").isNotEqualTo(base);
     var partial=mock(ServingAuthorizationContext.class);
     when(partial.tenantId()).thenReturn(TENANT);
     when(partial.principalType()).thenReturn("HUMAN");
@@ -2350,7 +2351,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     });
     assertThatThrownBy(()->serving.csvReceipt(first.search,racing)).isInstanceOf(ResponseStatusException.class);
     assertThat(switched.get()).isTrue();
-    assertThat(serving.csvReceipt(second.search,human()).visibleHash()).isEqualTo(visible(second.outcome));
+    assertThat(serving.csvReceipt(second.search,human()).visibleHash()).isNotEqualTo(receipt.visibleHash());
     assertThatThrownBy(()->serving.published(published.put("cursor",before.nextCursor()),human()))
         .hasMessageContaining("PUBLISHED_DATA_CHANGED");
     assertThatThrownBy(()->serving.published(publishedQuery(first),human())).hasMessageContaining("404");

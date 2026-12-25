@@ -204,8 +204,9 @@ final class ConceptLabels {
     // Two questions with an index each: "is not distinct from" would use none.
     String generation=visible==null?"s.visible_hash is null and cast(:visible as text) is null":"s.visible_hash=:visible";
     var rows=db.sql("""
-        select s.iri,s.field,s.source_id,s.handoff_id,leaf.value->>'dataAccessLabel' access_label
+        select s.iri,s.field,s.source_id,s.handoff_id,ouf_udp.original_label(leaf.value->>'dataAccessLabel',s.iri,v.columns) access_label
         from ouf_udp.codelist_current s join ouf_udp.lot_authorized a using(bundle_ref)
+        left join ouf_udp.publication_visibility_current v on v.partition_id=s.partition_id
         cross join lateral jsonb_array_elements(a.bundle->'include') leaf
         where s.tenant_id=:t and s.urban_id=:id and %s
           and s.proof->>'contract'='ouf.codelist.value.v2' and leaf.value->>'field'=s.field

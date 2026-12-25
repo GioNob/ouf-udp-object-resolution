@@ -52,19 +52,19 @@ final class CsvLinks {
     if(selector.has("cursor"))decodeCursor(str(selector,"cursor"));
     scalars=lots.new Scalars(auth.tenantId());
     pinned=currentGeneration(previous);
-    if(previous!=null && !previous.equals(pinned.visibleHash()))throw changed();
+    if(previous!=null && !previous.equals(pinned.shown()))throw changed();
   }
 
   private Generation currentGeneration(String prior){
     try{return lots.generation(selector,auth.tenantId());}
     catch(ResponseStatusException failure){
-      if(prior!=null && failure.getStatusCode().value()==404 && lots.replaced(selector,auth,prior))throw changed();
+      if(prior!=null && failure.getStatusCode().value()==404 && lots.replaced(selector,auth))throw changed();
       throw failure;
     }
   }
 
   private void fence(){
-    if(!pinned.equals(currentGeneration(pinned.visibleHash())))throw changed();
+    if(!pinned.equals(currentGeneration(pinned.shown())))throw changed();
   }
 
   // Seek positions have no authority. The digest separates identities, rows, generations and paths.
@@ -339,7 +339,7 @@ final class CsvLinks {
       }
       if(objects.isEmpty())continue;
       candidates.put(path,objects);
-      list.addObject().put("path",path).put("nextCursor",token(pinned.visibleHash(),id,hash(path),null)).putArray("objects");
+      list.addObject().put("path",path).put("nextCursor",token(pinned.shown(),id,hash(path),null)).putArray("objects");
     }
     if(pathHash!=null && list.isEmpty()){fence();throw invisible();}
     int used=jsonBytes(item);
@@ -355,7 +355,7 @@ final class CsvLinks {
         shown.add(value);
         used+=bytes;
         if(last)((ObjectNode)group).putNull("nextCursor");
-        else ((ObjectNode)group).put("nextCursor",token(pinned.visibleHash(),id,hash(path),UUID.fromString(str(value,"id"))));
+        else ((ObjectNode)group).put("nextCursor",token(pinned.shown(),id,hash(path),UUID.fromString(str(value,"id"))));
       }
       if(pathHash!=null && shown.isEmpty())throw oversized();
     }
@@ -365,13 +365,13 @@ final class CsvLinks {
   JsonNode page(){
     load();
     var result=JSON.createObjectNode().put("contract",CONTRACT).put("publicationRef",str(selector,"publicationRef"))
-        .put("visibleHash",pinned.visibleHash()).put("count",total).put("linksRestricted",restricted).putNull("nextCursor");
+        .put("visibleHash",pinned.shown()).put("count",total).put("linksRestricted",restricted).putNull("nextCursor");
     var items=result.putArray("items");
     int used=jsonBytes(result);
     int size=Math.min(50,selector.path("pageSize").asInt(50));
     for(UUID id:roots){
       if(items.size()==size)break;
-      String next=items.size()+1<roots.size()?token(pinned.visibleHash(),id,null,null):null;
+      String next=items.size()+1<roots.size()?token(pinned.shown(),id,null,null):null;
       int remaining=PAGE_BYTES-used-(items.isEmpty()?0:1)-(jsonBytes(next)-4);
       var item=row(id,remaining);
       int bytes=jsonBytes(item);
