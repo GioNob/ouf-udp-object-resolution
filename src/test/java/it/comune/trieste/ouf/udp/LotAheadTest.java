@@ -114,6 +114,10 @@ class LotAheadTest extends LotPostgresContext {
     return rows();
   }
   private Future<?> cycle(ExecutorService pool,LotAhead ahead){return pool.submit(ahead::cycle);}
+  /** Only a lot with a group still to come is prepared ahead: the last ones are sent when it has been taken. */
+  private void taken(){
+    await(()->db.sql("select exists(select from ouf_udp.lot_ahead where lease>clock_timestamp())").query(Boolean.class).single());
+  }
   private void await(java.util.concurrent.Callable<Boolean> until){org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).until(until);}
   private void publish(){
     var statements=new ConcurrentLinkedQueue<String>();
@@ -175,6 +179,7 @@ class LotAheadTest extends LotPostgresContext {
       send(groups().getFirst());
       try(var pool=Executors.newSingleThreadExecutor()){
         var preparing=arriving?cycle(pool,ahead(sql->{},2)):null;
+        if(arriving)taken();
         groups().stream().skip(1).forEach(this::send);
         if(preparing!=null)preparing.get(30,TimeUnit.SECONDS);
       }
@@ -319,6 +324,7 @@ class LotAheadTest extends LotPostgresContext {
     var again=new AtomicInteger();
     try(var pool=Executors.newSingleThreadExecutor()){
       var preparing=cycle(pool,ahead(sql->{if(sql.contains("insert into ouf_udp.lot_object"))again.incrementAndGet();},2));
+      taken();
       groups().stream().skip(8).forEach(this::send);
       preparing.get(30,TimeUnit.SECONDS);
     }
@@ -340,6 +346,7 @@ class LotAheadTest extends LotPostgresContext {
     ahead.idleSeconds=60;
     try(var pool=Executors.newSingleThreadExecutor()){
       var preparing=cycle(pool,ahead);
+      taken();
       groups().stream().skip(7).forEach(this::send);
       preparing.get(30,TimeUnit.SECONDS);
     }
@@ -398,6 +405,7 @@ class LotAheadTest extends LotPostgresContext {
       expired();
       if(later.equals("AHEAD")){
         var preparing=cycle(pool,ahead(sql->{},2));
+        taken();
         groups().stream().skip(8).forEach(this::send);
         preparing.get(30,TimeUnit.SECONDS);
         ready();
@@ -448,7 +456,7 @@ class LotAheadTest extends LotPostgresContext {
     }else{
       try(var pool=Executors.newSingleThreadExecutor()){
         var preparing=cycle(pool,ahead);
-        await(()->count("lot_ahead")>0); // Only a lot with a group still to come is prepared ahead.
+        taken();
         send(groups().getLast());
         preparing.get(30,TimeUnit.SECONDS);
       }
@@ -484,6 +492,7 @@ class LotAheadTest extends LotPostgresContext {
     send(groups().getFirst());
     try(var pool=Executors.newSingleThreadExecutor()){
       var preparing=cycle(pool,ahead(sql->{},2));
+      taken();
       groups().stream().skip(1).forEach(this::send);
       preparing.get(30,TimeUnit.SECONDS);
     }
@@ -501,6 +510,7 @@ class LotAheadTest extends LotPostgresContext {
     send(groups().getFirst());
     try(var pool=Executors.newSingleThreadExecutor()){
       var preparing=cycle(pool,ahead(sql->{},2));
+      taken();
       groups().stream().skip(1).forEach(this::send);
       preparing.get(30,TimeUnit.SECONDS);
     }
