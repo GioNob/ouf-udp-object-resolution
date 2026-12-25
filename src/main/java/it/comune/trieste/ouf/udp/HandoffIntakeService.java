@@ -21,6 +21,7 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class HandoffIntakeService {
   @Value("${ouf.udp.execution.enabled:false}") private boolean executionEnabled;
+  @Value("${ouf.udp.deferred-visibility.enabled:false}") private boolean deferred;
   @Value("${ouf.udp.property-provenance.enabled:false}") private boolean apiProvenanceEnabled;
   @org.springframework.beans.factory.annotation.Autowired private LakeCatalogRepository lakeCatalog;
   @org.springframework.beans.factory.annotation.Autowired(required=false) private PublishedRuntimeConfiguration publications;
@@ -121,12 +122,18 @@ public class HandoffIntakeService {
     throw new RowPropertyProvenance.Failure("UDP_HANDOFF_JSON_INVALID","Il JSON dell’handoff non è valido.");
   }
   Map<String,Object> outcomes(String tenant,String source,String run,long after,int limit){
+    String feed=deferred ? """
+        (select * from ouf_udp.api_handoff_outcome_feed
+         union all select position,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id
+           from ouf_udp.lot_final x where exists(
+             select from ouf_udp.lot_readable_delivery d where d.handoff_id=x.handoff_id)) f
+        """ : "ouf_udp.api_handoff_outcome_feed";
     var rows=db.sql("""
         select position,handoff_id as "handoffId",outcome,source_object_id as "sourceObjectId",
           revision::text as "sourceRevision",urban_object_id as "urbanObjectId"
-        from ouf_udp.api_handoff_outcome_feed where tenant_id=:tenant and source_id=:s and ingestion_run_id=:run
+        from %s where tenant_id=:tenant and source_id=:s and ingestion_run_id=:run
           and position>:after order by position limit :lim
-        """).param("tenant",tenant).param("s",source).param("run",run).param("after",after).param("lim",limit+1).query().listOfRows();
+        """.formatted(feed)).param("tenant",tenant).param("s",source).param("run",run).param("after",after).param("lim",limit+1).query().listOfRows();
     boolean more=rows.size()>limit;
     var items=more?rows.subList(0,limit):rows;
     return Map.of("schema","ouf.udp-handoff-outcomes.v1","items",items,"hasMore",more,
@@ -135,6 +142,33 @@ public class HandoffIntakeService {
   @org.springframework.transaction.annotation.Transactional(readOnly=true,
       isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   public Map<String,Object> handoff(String id){
+    if(deferred && id.matches("api:[0-9a-f]{64}")){
+      var lot=db.sql("""
+          select d.handoff_id,d.source_id,d.payload->>'ingestionRunId' as ingestion_run_id,
+            d.payload->>'ingestionId' as ingestion_id,d.item->>'typeCode' as type_code,
+            d.item->>'sourceObjectId' as source_object_id,d.payload->>'contentHash' as content_hash,
+            d.receipt::text as receipt_ref,case when d.state='HELD' then 'QUARANTINED'
+              when f.outcome is not null then 'PROCESSED' else 'DURABLE' end as state,
+            d.reason as failure_code,f.outcome
+          from ouf_udp.lot_readable_delivery d left join ouf_udp.lot_final f using(handoff_id)
+          where d.handoff_id=:h and d.tenant_id=:t and jsonb_exists(d.payload,'apiObservation')
+          """).param("h",id).param("t",tenantId).query().listOfRows();
+      if(!lot.isEmpty()){
+        var result=new LinkedHashMap<>(lot.getFirst());
+        if(result.get("outcome")==null)result.remove("outcome");
+        result.put("conclusions",db.sql("""
+            select c.decision_ref::text as "decisionRef",c.disposition,c.occurrence_ref as "occurrenceRef",
+              c.item_sha256 as "itemSha256"
+            from ouf_udp.lot_conclusion c join ouf_udp.governance_audit a on a.audit_id=c.decision_ref
+            where c.handoff_id=:h and a.tenant_id=:t and a.actor_type='HUMAN' and a.outcome='APPROVED'
+              and a.capability=:approval
+              and (c.disposition<>'APPLIED' or exists(select from ouf_udp.lot_final f
+                where f.handoff_id=c.handoff_id and f.outcome<>'CONFLICT'))
+            order by a.occurred_at,c.decision_ref
+            """).param("h",id).param("t",tenantId).param("approval",ApiQuarantineService.APPROVE).query().listOfRows());
+        return result;
+      }
+    }
     var row=db.sql("""
         select h.handoff_id,h.ingestion_run_id,h.ingestion_id,h.source_id,h.type_code,h.source_object_id,
           h.content_hash,h.receipt_ref,h.raw_lake_object_id,h.state,h.received_at,h.processed_at,h.failure_code,
@@ -251,6 +285,13 @@ public class HandoffIntakeService {
 
   LakeCatalogRepository.Segment compactedSegment(LakeCatalogRepository.LakeObject raw){
     return "COMPACTED".equals(raw.state())?lakeCatalog.compactedSegment(raw):null;
+  }
+
+  JsonNode lotRaw(LakeCatalogRepository.LakeObject raw){
+    var bytes=lake.readSourceRaw(raw,compactedSegment(raw));
+    try{
+      return LotContract.JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(bytes);
+    }catch(java.io.IOException malformed){throw LotContract.invalid();}
   }
 
   JsonNode readRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){

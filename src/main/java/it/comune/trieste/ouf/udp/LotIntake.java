@@ -1,0 +1,243 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.util.*;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
+
+@Service
+@ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
+final class LotIntake {
+  record Ack(String ref,boolean duplicate){}
+  record Scope(String tenant,String source,String partition,String id,String ref){
+    static Scope of(JsonNode lot){
+      var s=lot.get("scope");
+      String tenant=str(s,"tenant"),source=str(s,"sourceId");
+      var keys=new ArrayList<>(List.of(tenant,source,str(s,"typeCode"),str(lot,"partitionKey")));
+      String partition=hash(keys);
+      keys.add(str(lot,"lotId"));
+      return new Scope(tenant,source,partition,hash(keys),str(s,"bundleRef"));
+    }
+  }
+  private final JdbcClient db;
+  private final TransactionTemplate tx;
+  private final HandoffIntakeService nativeIntake;
+  private final LotContract contract;
+
+  LotIntake(JdbcClient db,TransactionTemplate tx,HandoffIntakeService nativeIntake,LotContract contract){
+    this.db=db;
+    this.tx=tx;
+    this.nativeIntake=nativeIntake;
+    this.contract=contract;
+  }
+
+  static Map<String,Object> map(JsonNode n){return JSON.convertValue(n,new TypeReference<>(){});}
+
+  Ack accept(JsonNode body,boolean delivery,String idempotencyKey){
+    check(delivery==(idempotencyKey!=null));
+    if(delivery)check(!idempotencyKey.isBlank() && idempotencyKey.length()<=512);
+    var lot=body.get("lot");
+    var key=Scope.of(lot);
+    String handoff=delivery?str(body.get("item"),"handoffId"):null;
+    String token=delivery?hash(List.of(key.tenant(),key.source(),idempotencyKey)):null;
+    // Read and verify custody outside any transaction. Replays use the stored proof.
+    LotOccurrence.Proof evidence=null;
+    UUID rawId=null;
+    if(delivery && db.sql("select 1 from ouf_udp.lot_delivery where handoff_id=:h or key_digest=:k limit 1")
+        .param("h",handoff).param("k",token).query(Integer.class).optional().isEmpty()){
+      var p=body.get("payload");
+      var pin=profile(key);
+      contract.binding(pin,lot);
+      LotContract.payload(pin,p);
+      var payload=map(p);
+      if(p.has("apiObservation"))nativeIntake.validateApiEnvelope(payload);
+      var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
+      check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()) && raw.size()<=67108864L);
+      rawId=raw.id();
+      evidence=LotOccurrence.verify(pin,lot,p,nativeIntake.lotRaw(raw),raw);
+    }
+    final var proof=evidence;
+    final var verifiedRaw=rawId;
+    // Duplicate receipts are read under the same fence as new writes. No second RAW reservation.
+    return tx.execute(status->{
+      ApiQuarantineService.lockSource(db,key.tenant(),key.source());
+      var previous=db.sql("""
+          select lot::text,outcome::text,receipt,state,accepted,bytes from ouf_udp.lot_candidate where id=:id for update
+          """).param("id",key.id()).query().listOfRows().stream().findFirst();
+      if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))return conflict(key,body);
+      var bundle=profile(key);
+      contract.binding(bundle,lot);
+      // A refused closing message cannot turn into a successful ACK on a lost 409.
+      if(previous.isPresent() && db.sql("select 1 from ouf_udp.lot_candidate where id=:id and refused_hash=:h")
+          .param("id",key.id()).param("h",hash(body)).query(Integer.class).optional().isPresent())return null;
+      if(previous.isPresent()){
+        var row=previous.get();
+        if(!delivery && row.get("receipt")!=null)
+          return body.equals(read((String)row.get("outcome")))?new Ack(row.get("receipt").toString(),true):conflict(key,body);
+      }
+      if(delivery){
+        var prior=db.sql("""
+            select receipt,candidate_id,item::text,idempotency_key from ouf_udp.lot_delivery
+            where handoff_id=:h or key_digest=:k order by handoff_id
+            """).param("h",handoff).param("k",token).query().listOfRows().stream().findFirst();
+        if(prior.isPresent()){
+          var row=prior.get();
+          if(idempotencyKey.equals(row.get("idempotency_key")) && key.id().equals(row.get("candidate_id"))
+              && body.get("item").equals(read((String)row.get("item")))){
+            if(!db.sql("select exists(select from ouf_udp.lot_readable_delivery where handoff_id=:h)")
+                .param("h",handoff).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+            return new Ack(row.get("receipt").toString(),true);
+          }
+          if(previous.isPresent())return conflict(key,body);
+          throw new ResponseStatusException(HttpStatus.CONFLICT);
+        }
+        if(previous.isPresent() && previous.get().get("outcome")!=null &&
+            (Integer)previous.get().get("accepted")>=read((String)previous.get().get("outcome")).get("handoffCount").longValue()
+            && "UPSERT".equals(body.at("/payload/operation").asText()))return conflict(key,body);
+        check(db.sql("select 1 from ouf_udp.handoff_intake where handoff_id=:h")
+            .param("h",handoff).query(Integer.class).optional().isEmpty());
+        check(proof!=null);
+        if(previous.isPresent() && db.sql("""
+            select exists(select from ouf_udp.lot_delivery where candidate_id=:id and
+              (occurrence_key=:occ or (row_ref=:row and root_id<>:root)))
+            """).param("id",key.id()).param("occ",proof.key()).param("row",proof.row())
+            .param("root",proof.root()).query(Boolean.class).single())return conflict(key,body);
+        LotContract.payload(bundle,body.get("payload"));
+      }else LotContract.report(bundle,body);
+
+      if(previous.isEmpty()){
+        var existing=db.sql("""
+            select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
+            """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
+        if(existing.isPresent())return conflict(existing.get(),body);
+        if(!delivery || "UPSERT".equals(body.at("/payload/operation").asText())){
+          boolean full=db.sql("""
+              select count(*)>=128 or coalesce(sum(c.bytes),0)>=1073741824
+              from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+              where p.tenant_id=:t and p.source_id=:s and c.state<>'PROMOTED'
+              """).param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single();
+          if(full)throw new ResponseStatusException(HttpStatus.INSUFFICIENT_STORAGE);
+        }
+        db.sql("insert into ouf_udp.lot_partition(id) values(:p) on conflict do nothing")
+            .param("p",key.partition()).update();
+        db.sql("""
+            insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:id,:p,:r,cast(:lot as jsonb))
+            """).param("id",key.id()).param("p",key.partition()).param("r",key.ref()).param("lot",lot.toString()).update();
+      }else if("PROMOTED".equals(previous.get().get("state")))return conflict(key,body);
+
+      UUID receipt=UUID.randomUUID();
+      if(delivery){
+        var p=body.get("payload");
+        var payload=map(p);
+        if(p.has("apiObservation"))nativeIntake.validateApiEnvelope(payload);
+        else if(p.has(RowPropertyProvenance.KEY))check(!RowPropertyProvenance.read(payload).isEmpty());
+        var raw=nativeIntake.sourceRaw(payload,map(p.get("sourceIdentity")));
+        check(Set.of("OPEN","ANONYMOUS").contains(raw.accessLabel()));
+        check(raw.id().equals(verifiedRaw));
+        nativeIntake.retainEvidenceRaw(raw,nativeIntake.compactedSegment(raw));
+        db.sql("""
+            insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,occurrence_key,root_id)
+            values(:h,:id,:r,cast(:item as jsonb),cast(:payload as jsonb),:raw,:original,:k,:row,:occ,:root)
+            """).param("h",handoff).param("id",key.id()).param("r",receipt).param("item",body.get("item").toString())
+            .param("payload",p.toString()).param("raw",raw.id()).param("original",idempotencyKey).param("k",token).param("row",proof.row())
+            .param("occ",proof.key()).param("root",proof.root()).update();
+        if(!"UPSERT".equals(str(p,"operation")))retire(key,lot,body.get("item"),p);
+      }
+      var state=db.sql("""
+          update ouf_udp.lot_candidate set accepted=accepted+:n,bytes=bytes+:bytes,
+            outcome=coalesce(outcome,cast(:outcome as jsonb)),receipt=coalesce(receipt,cast(:receipt as uuid))
+          where id=:id and accepted+:n<=10000 and bytes+:bytes<=67108864
+          returning accepted,outcome::text,state
+          """).param("n",delivery?1:0).param("bytes",body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+          .param("outcome",delivery?null:body.toString(),java.sql.Types.VARCHAR)
+          .param("receipt",delivery?null:receipt.toString(),java.sql.Types.VARCHAR).param("id",key.id())
+          .query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.INSUFFICIENT_STORAGE));
+      if(state.get("outcome")!=null){
+        JsonNode event=read((String)state.get("outcome"));
+        int count=(Integer)state.get("accepted");
+        long expected=event.get("handoffCount").longValue();
+        if(count>expected)return refused(key,body);
+        if(count==expected){
+          var manifest=db.sql("select item::text from ouf_udp.lot_delivery where candidate_id=:id")
+              .param("id",key.id()).query(String.class).list().stream().map(LotContract::read)
+              .sorted(Comparator.comparing(i->str(i,"handoffId"))).toList();
+          if(!hash(manifest).equals(str(event,"handoffsHash")))return refused(key,body);
+        }
+        if("BLOCKED".equals(str(event,"status")) || expected>10000){
+          hold(db,key.id(),expected>10000?"CAPACITY":"BLOCKED");
+        }else if(count==expected){
+          db.sql("update ouf_udp.lot_candidate set state='READY' where id=:id and state='WAITING'")
+              .param("id",key.id()).update();
+        }
+      }
+      return new Ack(receipt.toString(),false);
+    });
+  }
+
+  private JsonNode profile(Scope key){
+    return db.sql("""
+        select p.bundle::text from ouf_udp.lot_profile p
+        where p.bundle_ref=:r and p.tenant_id=:t and p.source_id=:s and p.enabled and not p.revoked
+          and exists(select from ouf_udp.lot_authorized a where a.bundle_ref=p.bundle_ref) for share of p
+        """).param("r",key.ref()).param("t",key.tenant()).param("s",key.source()).query(String.class)
+        .optional().map(LotContract::read).orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
+  }
+
+  private Ack refused(Scope key,JsonNode body){
+    db.sql("update ouf_udp.lot_candidate set refused_hash=:hash where id=:id")
+        .param("id",key.id()).param("hash",hash(body)).update();
+    return conflict(key,body);
+  }
+
+  private Ack conflict(Scope key,JsonNode body){return conflict(key.id(),body);}
+  private Ack conflict(String id,JsonNode body){
+    db.sql("""
+        insert into ouf_udp.lot_conflict(candidate_id,digest) values(:id,:hash)
+        on conflict(candidate_id) do update set occurrences=ouf_udp.lot_conflict.occurrences+1
+        """).param("id",id).param("hash",hash(body)).update();
+    hold(db,id,"CONFLICT");
+    return null; // commit evidence before HTTP 409
+  }
+
+  static void hold(JdbcClient db,String id,String reason){
+    db.sql("""
+        update ouf_udp.lot_candidate set state='HELD',reason=:reason,fence=fence+1
+        where id=:id and state in ('READY','WAITING')
+        """).param("id",id).param("reason",reason).update();
+  }
+
+  private void retire(Scope key,JsonNode lot,JsonNode item,JsonNode payload){
+    long sequence=lot.get("sequenceNo").longValue();
+    var partition=db.sql("select seq,visible_hash from ouf_udp.lot_partition where id=:p for update")
+        .param("p",key.partition()).query().singleRow();
+    if(sequence<=(Long)partition.get("seq"))return;
+    if(payload.has("apiObservation")){
+      var obs=ApiObservation.parse(map(payload));
+      String epoch=ApiQuarantineService.currentEpoch(db,key.tenant(),key.source());
+      check(epoch==null || epoch.equals(obs.epoch()));
+      if("ABSENCE".equals(obs.kind()))throw invalid(); // no deletion inferred from an incomplete snapshot
+      var last=db.sql("""
+          select max((d.payload#>>'{sourceIdentity,sourceRevision}')::bigint) from ouf_udp.lot_delivery d
+          join ouf_udp.lot_generation g on g.candidate_id=d.candidate_id
+          where g.partition_id=:p and d.item->>'typeCode'=:t and d.item->>'sourceObjectId'=:o
+            and d.payload->'apiObservation' is not null
+          """).param("p",key.partition()).param("t",str(item,"typeCode")).param("o",str(item,"sourceObjectId"))
+          .query(Long.class).optional();
+      if(last.isPresent() && last.get()>=obs.revision())throw invalid();
+    }
+    db.sql("""
+        insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,handoff_id)
+        values(:p,:t,:o,:seq,:h) on conflict(partition_id,type_code,object_id)
+        do update set seq=excluded.seq,handoff_id=excluded.handoff_id
+        where excluded.seq>ouf_udp.lot_tombstone.seq
+        """).param("p",key.partition()).param("t",str(item,"typeCode")).param("o",str(item,"sourceObjectId"))
+        .param("seq",sequence).param("h",str(item,"handoffId")).update();
+    db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",key.partition()).update();
+  }
+}

@@ -18,7 +18,7 @@ for path in files:
         raise SystemExit(f"MIGRATION_VERSION_REUSED={version}")
     versions[version] = path
 
-latest = 46
+latest = 48
 if set(versions) != set(range(1, latest + 1)):
     raise SystemExit("MIGRATION_SEQUENCE_INCOMPLETE")
 if versions[40].name != "V40__identity_category_scope.sql":
@@ -55,6 +55,9 @@ pinned = {
     43: ("V43__api_quarantine_decisions.sql", -1814986166),
     44: ("V44__api_current_conflict_outcomes.sql", -941352826),
     45: ("V45__api_delta_rev4.sql", -997527096),
+    46: ("V46__api_property_retirement.sql", -293295223),
+    47: ("V47__deferred_visibility.sql", 460863074),
+    48: ("V48__lot_alignment.sql", 188485382),
 }
 for version, (filename, expected) in pinned.items():
     path = versions[version]
@@ -66,5 +69,5 @@ for version, (filename, expected) in pinned.items():
     if path.name != filename or signed != expected:
         raise SystemExit(f"DEPLOYED_MIGRATION_CHANGED={version}")
 
-print(f"LIVE_MIGRATIONS_V22_TO_V41_IMMUTABLE=PASS TRAIN_V42_TO_V45_IMMUTABLE=PASS LATEST=V{latest}")
+print(f"LIVE_MIGRATIONS_V22_TO_V41_IMMUTABLE=PASS TRAIN_V42_TO_V48_IMMUTABLE=PASS LATEST=V{latest}")
 
