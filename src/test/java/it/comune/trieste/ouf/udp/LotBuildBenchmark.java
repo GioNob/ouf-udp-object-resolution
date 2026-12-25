@@ -258,22 +258,48 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
         db.sql("select length(document::text) from ouf_udp.lot_generation").query(Long.class).single());
     others(claim);
     for(String table:List.of("lot_object","lot_edge"))db.sql("analyze ouf_udp."+table).update();
-    var lots=new LotServing(db);
-    lots.csvMaxRows=1_000_000;
-    lots.linksChoice=true;
-    ObjectNode request=((ObjectNode)csv.search.deepCopy()).put("contract","ouf.published-data.v1").put("pageSize",50);
-    request.remove("limit");
-    timed("receipt of the file",()->lots.csvReceipt(csv.search,LotVisible.READER));
-    timed("one page of the table",()->lots.published(request,LotVisible.READER));
-    var middle=request.deepCopy();
-    for(int page=0;page<100;page++)middle.put("cursor",lots.published(middle,LotVisible.READER).nextCursor());
-    timed("page 101 of the table",()->lots.published(middle,LotVisible.READER));
-    request.put("contract",CsvLinks.CONTRACT);
-    timed("one page with links",()->lots.publishedV2(request,LotVisible.READER));
-    timed("count of the links",()->lots.relatedCount(csv.search,LotVisible.READER));
+    // As approved, then as after a decision that leaves everything open, then with a column and the links closed.
+    readings("as approved",csv);
+    var approved=CsvColumnAccess.classification(csv.mapping);
+    var columns=new TreeSet<String>();
+    var links=new TreeSet<String>();
+    for(var e:approved.get("labels").properties())if("OPEN".equals(e.getValue().textValue()))columns.add(e.getKey());
+    for(var e:approved.get("relations").properties())if("OPEN".equals(str(e.getValue(),"label")))links.add(e.getKey());
+    for(int number=1;number<=2;number++){
+      if(number==2){columns.remove(columns.last());links.clear();}
+      db.sql("""
+          insert into ouf_udp.publication_visibility(partition_id,number,origin,bundle_ref,columns,links,state_hash)
+          select partition_id,:n,'VERSION',bundle_ref,cast(:c as jsonb),cast(:l as jsonb),'benchmark' from ouf_udp.lot_candidate
+          """).param("n",number).param("c",JSON.valueToTree(columns).toString()).param("l",JSON.valueToTree(links).toString()).update();
+      readings(number==1?"with a decision, all open":"with a column and the links closed",csv);
+    }
+    var lots=reader();
     var id=db.sql("select urban_object_id from ouf_udp.lot_object limit 1").query(UUID.class).single();
     timed("one object",()->lots.current(id,LotVisible.READER));
     var type=db.sql("select canonical_type from ouf_udp.lot_object where urban_object_id=:id").param("id",id).query(String.class).single();
     timed("one page of the objects of a type",()->lots.search(type,null,51,null,LotVisible.READER));
+  }
+
+  private LotServing reader(){
+    var lots=new LotServing(db);
+    lots.csvMaxRows=1_000_000;
+    lots.linksChoice=true;
+    return lots;
+  }
+  private void readings(String state,CsvLotFixture csv) throws Exception {
+    var lots=reader();
+    ObjectNode first=((ObjectNode)csv.search.deepCopy()).put("contract","ouf.published-data.v1").put("pageSize",50);
+    first.remove("limit");
+    var middle=first.deepCopy();
+    for(int page=0;page<100;page++)middle.put("cursor",lots.published(middle,LotVisible.READER).nextCursor());
+    var linked=first.deepCopy().put("contract",CsvLinks.CONTRACT);
+    for(int time=1;time<=2;time++){
+      say("  %s, time %d",state,time);
+      timed("receipt of the file",()->lots.csvReceipt(csv.search,LotVisible.READER));
+      timed("one page of the table",()->lots.published(first,LotVisible.READER));
+      timed("page 101 of the table",()->lots.published(middle,LotVisible.READER));
+      timed("one page with links",()->lots.publishedV2(linked,LotVisible.READER));
+      timed("count of the links",()->lots.relatedCount(csv.search,LotVisible.READER));
+    }
   }
 }
