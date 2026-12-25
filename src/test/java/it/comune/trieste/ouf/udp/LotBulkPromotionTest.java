@@ -4,6 +4,7 @@ import static it.comune.trieste.ouf.udp.LotContract.*;
 import static it.comune.trieste.ouf.udp.LotRuntimeTest.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -311,6 +312,86 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(written.get()).isEqualTo(3);
     assertThat(state(lot.id())).isEqualTo("PROMOTED");
     assertThat(count("lot_visible_object")).isEqualTo(30);
+  }
+
+  // --- The new check of an old lot ---
+
+  /** The lot waits since yesterday: its publication needs a new check, whose answer lasts seconds. */
+  private String late(boolean grouped) throws Exception {
+    var outcome=runtime.event.deepCopy();
+    var deliveries=runtime.deliveries(outcome);
+    if(grouped)api(outcome,deliveries);
+    else{
+      deliveries.forEach(d->runtime.intake.accept(d,true,str(d.get("item"),"handoffId"),null));
+      runtime.intake.outcome(outcome,List.of(str(outcome,"outcomeHash")));
+    }
+    db.sql("update ouf_udp.lot_candidate set retry_since=clock_timestamp()-interval '30 hours'").update();
+    return LotIntake.Scope.of(outcome.get("lot")).id();
+  }
+  private AtomicInteger rechecks(java.util.function.LongSupplier lasting,java.util.function.Supplier<String> answer){
+    var asked=new AtomicInteger();
+    doAnswer(call->{
+      asked.incrementAndGet();
+      var reply=JSON.createObjectNode().put("state",answer.get()).put("proofRef",UUID.randomUUID().toString())
+          .put("validUntil",System.currentTimeMillis()+lasting.getAsLong()).putNull("consentExpiresAt");
+      reply.set("request",call.<JsonNode>getArgument(1));
+      return JSON.writeValueAsBytes(reply);
+    }).when(runtime.owner).ownerRead(eq("lot-candidates"),any());
+    return asked;
+  }
+  /** Once, in the middle of the preparation. */
+  private static Consumer<String> during(AtomicBoolean passed,Runnable event){
+    return sql->{
+      if((sql.contains("insert into ouf_udp.lot_object") || sql.contains("jsonb_build_object('stableKeys'"))
+          && !passed.getAndSet(true))event.run();
+    };
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aPreparationLongerThanItsNewCheckIsPublishedAtTheFirstAttempt(boolean grouped) throws Exception {
+    String id=late(grouped);
+    var passed=new AtomicBoolean();
+    var asked=rechecks(()->passed.get()?25_000:1_000,()->"APPROVED");
+    worker(during(passed,()->{
+      try{Thread.sleep(1_200);}catch(InterruptedException stopped){throw new IllegalStateException(stopped);}
+    }),1).tick();
+    assertThat(passed).isTrue();
+    assertThat(state(id)).isEqualTo("PROMOTED");
+    assertThat(asked).hasValue(1);
+    assertThat(db.sql("select total_attempts from ouf_udp.lot_candidate").query(Integer.class).single()).isOne();
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aVetoDuringThePreparationIsNeverPublished(boolean grouped) throws Exception {
+    String id=late(grouped);
+    var passed=new AtomicBoolean();
+    rechecks(()->25_000,()->passed.get()?"VETO":"APPROVED");
+    worker(during(passed,()->{}),1).tick();
+    assertThat(passed).isTrue();
+    assertThat(state(id)).isEqualTo("HELD UDP_LOT_VETO");
+    assertThat(current()).isNull();
+    // Final, also for the next process and for an owner that changes its mind.
+    rechecks(()->25_000,()->"APPROVED");
+    worker(sql->{},1).tick();
+    assertThat(state(id)).isEqualTo("HELD UDP_LOT_VETO");
+    assertThat(current()).isNull();
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void theCheckOfAProcessLeftBehindPublishesNothing(boolean grouped) throws Exception {
+    String id=late(grouped);
+    var asked=rechecks(()->25_000,()->"APPROVED");
+    var slow=worker(sql->{},1);
+    var claim=slow.claim();
+    var prepared=slow.prepare(claim);
+    // The first process stops here, its reservation ends and another one starts from the beginning.
+    due();
+    worker(sql->{},1).tick();
+    assertThat(state(id)).isEqualTo("PROMOTED");
+    assertThat(asked).hasValue(2);
+    publish(slow,claim,prepared);
+    assertThat(count("lot_current")).isOne();
+    assertThat(count("lot_recheck")).isOne();
   }
 
   @Test void theTransactionOfThePublicationNeverGoesThroughTheElements() throws Exception {

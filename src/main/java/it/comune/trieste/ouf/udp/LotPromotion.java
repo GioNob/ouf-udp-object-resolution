@@ -241,8 +241,6 @@ final class LotPromotion {
     var permission=claim.owner()?runs.promotion(event.get("lot"),null):null;
     var basis=basis(claim);
     var profiles=basis.profiles();
-    var renewal=requiresRecheck(claim.scope().id())
-        ?LotRecheck.resolve(db,publications,b,"PROMOTE:"+str(event,"outcomeHash"),hash(profiles.bundle())):null;
     var elements=elements(claim,basis);
     if(claim.bulk()){
       var granted=permission;
@@ -251,7 +249,7 @@ final class LotPromotion {
         keep(claim);
         if(granted!=null && runs.client.state(granted)==CsvOwnerClient.State.DENIED)throw LotHead.denied();
       },null).run();
-      return prepared(claim,profiles,permission,renewal,null,null,built);
+      return prepared(claim,profiles,permission,null,null,built);
     }
     var columns=basis.columns();
     var items=new ArrayList<LotGraph.Contribution>();
@@ -302,7 +300,7 @@ final class LotPromotion {
     var document=graph.build(items,elements.readers);
     document.setAll(elements.shared());
     document.get("objects").forEach(elements::properties);
-    return prepared(claim,profiles,permission,renewal,document,items,null);
+    return prepared(claim,profiles,permission,document,items,null);
   }
 
   private void outcome(Claim claim){
@@ -360,14 +358,16 @@ final class LotPromotion {
     build(claim,basis,elements(claim,basis),alive,arrivals).run();
   }
 
-  private Prepared prepared(Claim claim,PublishedRuntimeConfiguration.Profiles profiles,CsvOwnerClient.Proof permission,LotRecheck renewal,
+  private Prepared prepared(Claim claim,PublishedRuntimeConfiguration.Profiles profiles,CsvOwnerClient.Proof permission,
                             JsonNode document,List<LotGraph.Contribution> items,LotBuild.Built built){
     var b=claim.bundle();
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
     var refreshed=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     if(CsvColumnAccess.enabled(b))LotCompatibility.nativePins(b,refreshed);
     check(refreshed.bundle().equals(profiles.bundle()));
-    // The proof lasts seconds, whatever the preparation took: ask for it last, never one from the cache.
+    // Both proofs last seconds, whatever the preparation took: ask for them last, never one from the cache.
+    var renewal=requiresRecheck(claim.scope().id())
+        ?LotRecheck.resolve(db,publications,b,"PROMOTE:"+str(claim.event(),"outcomeHash"),hash(refreshed.bundle())):null;
     if(claim.bulk() && permission!=null)runs.client.forget(permission);
     var proof=claim.owner()?runs.promotion(claim.event().get("lot"),permission):null;
     return new Prepared(document,items,document==null?null:HistoricalContractCatalog.hash(document.toString()),proof,renewal,built);
