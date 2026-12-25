@@ -59,13 +59,18 @@ final class CsvColumnAccess {
   }
 
   private static void verifyLeaf(JsonNode leaf){
-    check(POLICY.equals(str(leaf,"policyRef")));
-    String reason=switch(str(leaf,"dataAccessLabel")){
+    check(POLICY.equals(str(leaf,"policyRef")) && reason(str(leaf,"dataAccessLabel")).equals(str(leaf,"accessReason")));
+  }
+  private static String reason(String label){
+    return switch(label){
       case "OPEN" -> "Apertura esplicita in THS.";
       case RESTRICTED -> "Riservata per difetto.";
       default -> throw invalid();
     };
-    check(reason.equals(str(leaf,"accessReason")));
+  }
+  static void label(ObjectNode leaf,boolean open){
+    String label=open?"OPEN":RESTRICTED;
+    leaf.put("dataAccessLabel",label).put("accessReason",reason(label));
   }
 
   static boolean rawAllowed(JsonNode mapping,String label){
