@@ -128,9 +128,10 @@ class LotGroupWritesTest extends LotPostgresContext {
   private static final String COPY="""
       insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,
         occurrence_key,root_id)
-      select md5('["'||occurrence_key||n||'","handoff"]')::uuid,coalesce(:candidate,candidate_id),gen_random_uuid(),item,payload,coalesce(cast(:raw as uuid),raw_id),
-        idempotency_key||n,key_digest||n,row_ref,occurrence_key||n,root_id
-      from (select * from ouf_udp.lot_delivery order by handoff_id limit 1) d,generate_series(1,3) n
+      select handoff,coalesce(:candidate,candidate_id),gen_random_uuid(),item,payload,coalesce(cast(:raw as uuid),raw_id),
+        handoff,key_digest||n,row_ref,occurrence_key||n,root_id
+      from (select * from ouf_udp.lot_delivery order by handoff_id limit 1) d,generate_series(1,3) n,
+        lateral (select 'api:'||md5(occurrence_key||n)||md5(occurrence_key||n) as handoff) h
       """;
   private int copy(String candidate,UUID raw){
     return db.sql(COPY).param("candidate",candidate,java.sql.Types.VARCHAR).param("raw",raw==null?null:raw.toString(),java.sql.Types.VARCHAR)

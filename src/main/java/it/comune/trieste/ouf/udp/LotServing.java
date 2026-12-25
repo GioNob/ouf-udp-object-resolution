@@ -367,22 +367,39 @@ final class LotServing {
         .query().listOfRows().stream().findFirst();
   }
 
+  /** The first objects of a type, with the generations in place that hold them.
+   * One look in each generation in place gives its first object. As many different objects as the page holds are enough
+   * to know where the page ends at the latest: only the generations that begin before that place are read further.
+   */
+  List<Map.Entry<UUID,String[]>> places(String type,UUID after,int size,String publication){
+    return db.sql("""
+        with start as materialized (
+          select s.visible_hash,o.urban_object_id as id from ouf_udp.lot_partition s
+          cross join lateral (select x.urban_object_id from ouf_udp.lot_object x
+            where x.visible_hash=s.visible_hash and x.canonical_type=:type and (cast(:after as uuid) is null or x.urban_object_id>:after)
+            order by x.urban_object_id limit 1) o
+          where cast(:publication as text) is null or exists(select from ouf_udp.lot_generation g
+            join ouf_udp.lot_candidate c on c.id=g.candidate_id where g.visible_hash=s.visible_hash and c.bundle_ref=:publication offset 0)),
+        bound as materialized (select coalesce((select id from start group by id order by id offset :size-1 limit 1),
+          'ffffffff-ffff-ffff-ffff-ffffffffffff') as id)
+        select o.urban_object_id,array_agg(f.visible_hash) as places from start f
+        cross join lateral (select x.urban_object_id from ouf_udp.lot_object x
+          where x.visible_hash=f.visible_hash and x.canonical_type=:type and x.urban_object_id>=f.id
+            and x.urban_object_id<=(select id from bound)
+          order by x.urban_object_id limit :size) o
+        where f.id<=(select id from bound)
+        group by o.urban_object_id order by o.urban_object_id limit :size
+        """).param("type",type).param("publication",publication,Types.VARCHAR).param("after",after,Types.OTHER)
+        .param("size",size).query((rs,n)->Map.entry(rs.getObject(1,UUID.class),(String[])rs.getArray(2).getArray())).list();
+  }
+
   List<Map<String,Object>> search(String type,UUID after,int limit,String publication,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return List.of();
     var found=new ArrayList<Map<String,Object>>();
-    // As for the roots: the identifiers come from the index, and only these objects are computed. Each generation in place
-    // gives its first ones. A lot that cannot be read is passed over in growing steps.
+    // As for the roots: the identifiers come from the index, and only these objects are computed. A lot that cannot be read
+    // is passed over in growing steps.
     for(int size=limit;;size=Math.min(roots,size*2)){
-      var ids=db.sql("""
-          select o.urban_object_id,array_agg(s.visible_hash) as places from ouf_udp.lot_partition s
-          cross join lateral (select x.urban_object_id from ouf_udp.lot_object x
-            where x.visible_hash=s.visible_hash and x.canonical_type=:type and (cast(:after as uuid) is null or x.urban_object_id>:after)
-            order by x.urban_object_id limit :size) o
-          where cast(:publication as text) is null or exists(select from ouf_udp.lot_generation g
-            join ouf_udp.lot_candidate c on c.id=g.candidate_id where g.visible_hash=s.visible_hash and c.bundle_ref=:publication offset 0)
-          group by o.urban_object_id order by o.urban_object_id limit :size
-          """).param("type",type).param("publication",publication,Types.VARCHAR).param("after",after,Types.OTHER)
-          .param("size",size).query((rs,n)->Map.entry(rs.getObject(1,UUID.class),(String[])rs.getArray(2).getArray())).list();
+      var ids=places(type,after,size,publication);
       if(!ids.isEmpty()){
         found.addAll(rows("""
              and canonical_type=:type and (cast(:publication as text) is null or bundle_ref=:publication)

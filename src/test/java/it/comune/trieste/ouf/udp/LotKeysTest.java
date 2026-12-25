@@ -97,7 +97,11 @@ class LotKeysTest extends LotPostgresContext {
   @Test void anElementOfAFileCannotNameAnotherLot() throws Exception {
     received(file(2),true);
     refused("23505","duplicate key",()->again(db,"{}"));
-    // An occurrence is a digest of its lot: in another lot it is another one, and so is the handoff.
+    // An occurrence is a digest of its lot: the same element, or a forged one with its own handoff, stays out of another lot.
+    refused("23514","lot_delivery_occurrence",()->again(db,"{\"row_ordinal\":null,\"candidate_id\":\""+other()+"\"}"));
+    String forged=hash("forged"),name=UUID.nameUUIDFromBytes(("[\""+forged+"\",\"handoff\"]").getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    refused("23514","lot_delivery_occurrence",()->again(db,"{\"row_ordinal\":null,\"occurrence_key\":\""+forged+"\",\"handoff_id\":\""+name
+        +"\",\"idempotency_key\":\"handoff:"+forged.substring(7)+"\"}"));
     refused("23514","lot_delivery_handoff",()->again(db,"{\"occurrence_key\":\""+hash("another")+"\"}"));
     refused("23514","lot_delivery_handoff",()->again(db,"{\"handoff_id\":\""+UUID.randomUUID()+"\"}"));
   }
@@ -110,6 +114,15 @@ class LotKeysTest extends LotPostgresContext {
         insert into ouf_udp.handoff_intake select r.* from (select * from ouf_udp.lot_delivery limit 1) d,
           jsonb_populate_record(null::ouf_udp.handoff_intake,jsonb_build_object('handoff_id',d.handoff_id,'source_id',:s,'payload_json','{}'::jsonb)) r
         """).param("s",SOURCE).update());
+  }
+
+  /** The database and LotOccurrence must hash the same text, whatever the names of a source contain. */
+  @Test void theDatabaseWritesTheSameCanonicalText() throws Exception {
+    var node=JSON.createObjectNode().put("z","\u0001\b\t\n\f\r\"\\/ \u007f\u2028\u00e8\ud83d\ude00<&'").put("aa",-7).put("B",9007199254740991L).put("a b",true);
+    node.putNull("null").putArray("list").add(2).add(1).addObject().put("b","").put("a","x");
+    node.putObject("empty").putArray("none");
+    assertThat(db.sql("select ouf_udp.canonical_text(cast(:v as jsonb))").param("v",node.toString()).query(String.class).single())
+        .isEqualTo(canonicalText(node));
   }
 
   // --- The history does not weigh ---

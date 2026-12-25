@@ -1,9 +1,10 @@
 -- The time of a load must not depend on how much was loaded before. A unique index on a random value spreads every write
 -- over everything ever received; with the lot in front, a load only touches its own pages. The protections stay the same:
 --
---   element of a file       its handoff is a name made from its occurrence, which is a digest that includes the whole lot:
---                           LotOccurrence proves it on both routes, lot_delivery_handoff refuses any other here. The same
---                           handoff in two lots cannot exist, and inside a lot the primary key makes it unique
+--   element of a file       its handoff is a name made from its occurrence (lot_delivery_handoff), and the occurrence is a
+--                           digest that includes the whole lot (require_lot_delivery_parents). LotOccurrence proves both
+--                           before writing, and the database proves them again: the same handoff cannot enter two lots.
+--                           Inside a lot the primary key makes it unique
 --   element of an interface its handoff ("api:") says nothing of the lot: lot_delivery_observation keeps it unique among
 --                           all the lots, and only these elements pay for it
 --
@@ -40,6 +41,51 @@ create unique index lot_delivery_observation on ouf_udp.lot_delivery(handoff_id)
 alter table ouf_udp.lot_delivery add constraint lot_delivery_handoff check (handoff_id like 'api:%'
   or overlay(overlay(replace(handoff_id,'-','') placing '0' from 13 for 1) placing '0' from 17 for 1)
     =overlay(overlay(md5('["'||occurrence_key||'","handoff"]') placing '0' from 13 for 1) placing '0' from 17 for 1)) not valid;
+
+
+-- The text that LotContract.canonicalText hashes: no spaces, the keys in order.
+create function ouf_udp.canonical_text(v jsonb) returns text language sql stable strict parallel safe as $$
+  select case jsonb_typeof(v)
+    when 'object' then '{'||coalesce((select string_agg(to_json(key)::text||':'||ouf_udp.canonical_text(value),',' order by key collate "C")
+      from jsonb_each(v)),'')||'}'
+    when 'array' then '['||coalesce((select string_agg(ouf_udp.canonical_text(value),',' order by n)
+      from jsonb_array_elements(v) with ordinality e(value,n)),'')||']'
+    when 'string' then to_json(v#>>'{}')::text
+    else v::text end
+$$;
+-- As in V67, and the occurrence of an element of a file must be that of its own lot. The text of the lot is made once for
+-- each statement; then two digests for each element, as LotOccurrence.Rows.of and LotOccurrence.key do.
+create or replace function ouf_udp.require_lot_delivery_parents() returns trigger language plpgsql as $$
+declare present bigint;
+begin
+  perform from ouf_udp.lot_candidate where id in (select candidate_id from added) for key share;
+  get diagnostics present=row_count;
+  if present<>(select count(distinct candidate_id) from added) then
+    raise foreign_key_violation using message='lot_delivery without its lot_candidate',
+      constraint='lot_delivery_candidate_id_fkey';
+  end if;
+  perform from ouf_udp.lake_object where lake_object_id in (select raw_id from added) for key share;
+  get diagnostics present=row_count;
+  if present<>(select count(distinct raw_id) from added) then
+    raise foreign_key_violation using message='lot_delivery without its lake_object',
+      constraint='lot_delivery_raw_id_fkey';
+  end if;
+  if exists(select from added where handoff_id not like 'api:%') and exists(
+      with lots as materialized (
+        select c.id,'['||ouf_udp.canonical_text(c.lot)||','
+          ||coalesce(ouf_udp.canonical_text(p.bundle#>'{source,unitProfileRef}'),'null')||',' as text
+        from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref) where c.id in (select candidate_id from added))
+      select from (select candidate_id,row_ref,occurrence_key,payload->'lotOccurrence' as at from added
+          where handoff_id not like 'api:%' offset 0) d left join lots l on l.id=d.candidate_id
+      where d.row_ref is distinct from 'sha256:'||encode(sha256(convert_to(
+            l.text||to_json(d.at->>'group')::text||','||(d.at->>'ordinal')||']','UTF8')),'hex')
+        or d.occurrence_key is distinct from 'sha256:'||encode(sha256(convert_to(
+            '["'||d.row_ref||'",'||to_json(d.at->>'node')::text||','||(d.at->>'step')||','
+              ||replace((d.at->'indices')::text,' ','')||']','UTF8')),'hex')) then
+    raise check_violation using message='lot_delivery with the occurrence of another lot',constraint='lot_delivery_occurrence';
+  end if;
+  return null;
+end $$;
 
 alter table ouf_udp.lot_tombstone add constraint lot_tombstone_delivery
   foreign key(candidate_id,handoff_id) references ouf_udp.lot_delivery;
