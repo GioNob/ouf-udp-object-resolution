@@ -98,9 +98,9 @@ class LotKeysTest extends LotPostgresContext {
     received(file(2),true);
     refused("23505","duplicate key",()->again(db,"{}"));
     // An occurrence is a digest of its lot: the same element, or a forged one with its own handoff, stays out of another lot.
-    refused("23514","lot_delivery_occurrence",()->again(db,"{\"row_ordinal\":null,\"candidate_id\":\""+other()+"\"}"));
+    refused("23514","with the occurrence of another lot",()->again(db,"{\"row_ordinal\":null,\"candidate_id\":\""+other()+"\"}"));
     String forged=hash("forged"),name=UUID.nameUUIDFromBytes(("[\""+forged+"\",\"handoff\"]").getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
-    refused("23514","lot_delivery_occurrence",()->again(db,"{\"row_ordinal\":null,\"occurrence_key\":\""+forged+"\",\"handoff_id\":\""+name
+    refused("23514","with the occurrence of another lot",()->again(db,"{\"row_ordinal\":null,\"occurrence_key\":\""+forged+"\",\"handoff_id\":\""+name
         +"\",\"idempotency_key\":\"handoff:"+forged.substring(7)+"\"}"));
     refused("23514","lot_delivery_handoff",()->again(db,"{\"occurrence_key\":\""+hash("another")+"\"}"));
     refused("23514","lot_delivery_handoff",()->again(db,"{\"handoff_id\":\""+UUID.randomUUID()+"\"}"));
