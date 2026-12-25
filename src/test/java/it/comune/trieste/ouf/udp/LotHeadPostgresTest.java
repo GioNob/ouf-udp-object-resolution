@@ -158,7 +158,8 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(ack.duplicate()).isFalse();
     assertThat(fixture.intake.accept(deletion,true,key)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
     assertThat(current()).isZero();
-    assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+    // The data stay hidden. The place of the stopped lot is free, and the next one must know from where to carry the withdrawal.
+    assertThat(status(readHead("INGESTION",query))).isEqualTo(200);
     for(boolean draining:List.of(true,false)){
       fixture.intake.draining=draining;
       assertThatThrownBy(()->fixture.intake.accept(upsert,true,str(upsert.get("item"),"handoffId")))
