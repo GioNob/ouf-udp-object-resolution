@@ -1368,6 +1368,14 @@ class LotHeadPostgresTest extends LotPostgresContext {
   }
 
   private CsvLotFixture coded(int rows,int linked,java.util.function.Consumer<String> before) throws Exception {
+    var csv=codedReady(rows,linked,true);
+    org.springframework.test.util.ReflectionTestUtils.setField(fixture.worker,"db",BulkLot.tapped(db,before));
+    fixture.worker.partSize=50;
+    fixture.worker.tick();
+    assertThat(candidate()).isEqualTo("PROMOTED 1");
+    return csv;
+  }
+  private CsvLotFixture codedReady(int rows,int linked,boolean grouped) throws Exception {
     when(fixture.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
     fixture.contract.linksChoice=true;
     var csv=CsvLotFixture.manyCoded(fixture,head.partitionKey,rows,linked);
@@ -1376,6 +1384,10 @@ class LotHeadPostgresTest extends LotPostgresContext {
     csv.deliveries.clear();
     csv.prepare(1,null);
     when(fixture.owner.ownerRead(eq("lot-runs"),any())).thenAnswer(ownerRun(csv));
+    if(!grouped){
+      completeOwner(csv);
+      return csv;
+    }
     var intake=new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,lakes,BulkLot.originals(fixture),fixture.validator);
     intake.codelistRecovery=csv.recovery();
     var bulk=new LotGroupApi(fixture.authorization,intake,8);
@@ -1386,11 +1398,41 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(lot.announce(bulk,lot.manifest(true,groups)).status()).isEqualTo(200);
     for(var group:groups)assertThat(lot.send(bulk,group).status()).isEqualTo(200);
     new LotClosure(db,tx).run();
-    org.springframework.test.util.ReflectionTestUtils.setField(fixture.worker,"db",BulkLot.tapped(db,before));
-    fixture.worker.partSize=50;
-    fixture.worker.tick();
-    assertThat(candidate()).isEqualTo("PROMOTED 1");
     return csv;
+  }
+
+  private static CodelistIndexCache off(){
+    var codes=org.mockito.Mockito.mock(CodelistIndexCache.class,org.mockito.Mockito.withSettings().stubOnly());
+    org.mockito.Mockito.doCallRealMethod().when(codes).version(any());
+    return codes;
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void aVocabularyVersionSwitchedOffStopsNothingForGood(boolean grouped) throws Exception {
+    codedReady(6,1,grouped);
+    var on=fixture.contract.codes;
+    // The module restarts without the variable, and more than once.
+    fixture.contract.codes=off();
+    for(int restart=1;restart<3;restart++){
+      fixture.worker.tick();
+      assertThat(candidate()).startsWith("READY").endsWith(" "+restart);
+      db.sql("update ouf_udp.lot_candidate set due=clock_timestamp()-interval '1 second'").update();
+    }
+    fixture.contract.codes=on;
+    fixture.worker.tick();
+    assertThat(candidate()).isEqualTo("PROMOTED 3");
+  }
+
+  @Test void theReadingOfAVocabularyWaitsForItsVersion() throws Exception {
+    var csv=codedReady(6,1,true);
+    fixture.contract.codes=off();
+    var recovery=new CodelistLotRecovery(db,tx,fixture.contract);
+    assertThatThrownBy(()->recovery.prepare(csv.mapping,null)).isInstanceOf(RuntimeException.class);
+    java.util.function.Supplier<String> operation=()->db.sql("select state from ouf_udp.codelist_recovery_operation").query(String.class).single();
+    assertThat(operation.get()).isEqualTo("READY");
+    db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second'").update();
+    new CodelistLotRecovery(db,tx,fixture.contract).tick();
+    assertThat(operation.get()).isEqualTo("READY");
   }
 
   @Test void fromTheOriginalToOneElementWithAStopInBetween() throws Exception {

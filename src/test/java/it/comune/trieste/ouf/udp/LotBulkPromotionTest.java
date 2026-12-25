@@ -315,68 +315,6 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(count("lot_visible_object")).isEqualTo(30);
   }
 
-  // --- A version of the vocabularies switched off ---
-
-  private static CodelistIndexCache off(){
-    var codes=org.mockito.Mockito.mock(CodelistIndexCache.class,org.mockito.Mockito.withSettings().stubOnly());
-    org.mockito.Mockito.doCallRealMethod().when(codes).version(any());
-    return codes;
-  }
-
-  @ParameterizedTest @ValueSource(booleans={false,true})
-  void aVersionSwitchedOffStopsNothingForGood(boolean grouped) throws Exception {
-    var csv=CsvLotFixture.manyCoded(runtime,"bulk",6,1);
-    install(csv);
-    csv.coded(CsvLotFixture.vocabulary(20));
-    var on=runtime.contract.codes;
-    var intake=new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,lake,BulkLot.originals(runtime),runtime.validator);
-    intake.codelistRecovery=csv.recovery();
-    api=new LotGroupApi(runtime.authorization,intake,16);
-    String id;
-    if(grouped)id=ready(csv,1,null).id();
-    else{
-      csv.prepare(1,null);
-      runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
-      csv.deliveries.forEach(csv::accept);
-      csv.deliveries.forEach(d->assertThat(csv.accept(d).ref()).isNotNull());
-      id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
-    }
-    // The module restarts without the variable, and with two processes.
-    runtime.contract.codes=off();
-    for(int restart=0;restart<2;restart++){
-      var worker=worker(sql->{},1);
-      worker.pending=runtime.worker.pending;
-      worker.tick();
-      assertThat(state(id)).startsWith("READY");
-      due();
-    }
-    runtime.contract.codes=on;
-    var worker=worker(sql->{},1);
-    worker.pending=runtime.worker.pending;
-    worker.tick();
-    assertThat(state(id)).isEqualTo("PROMOTED");
-  }
-
-  @Test void theReadingOfAVocabularyWaitsForItsVersion() throws Exception {
-    var csv=CsvLotFixture.manyCoded(runtime,"bulk",6,1);
-    install(csv);
-    csv.coded(CsvLotFixture.vocabulary(20));
-    var on=runtime.contract.codes;
-    runtime.contract.codes=off();
-    var recovery=new CodelistLotRecovery(db,tx,runtime.contract);
-    assertThatThrownBy(()->recovery.prepare(csv.mapping,null)).isInstanceOf(RuntimeException.class);
-    java.util.function.Supplier<String> operation=()->db.sql("select state from ouf_udp.codelist_recovery_operation").query(String.class).single();
-    Runnable later=()->db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second'").update();
-    assertThat(operation.get()).isEqualTo("READY");
-    later.run();
-    new CodelistLotRecovery(db,tx,runtime.contract).tick();
-    assertThat(operation.get()).isEqualTo("READY");
-    runtime.contract.codes=on;
-    later.run();
-    new CodelistLotRecovery(db,tx,runtime.contract).tick();
-    assertThat(operation.get()).isEqualTo("VERIFIED");
-  }
-
   // --- The new check of an old lot ---
 
   /** The lot waits since yesterday: its publication needs a new check, whose answer lasts seconds. */
@@ -459,7 +397,9 @@ class LotBulkPromotionTest extends LotPostgresContext {
 
   // --- The list of the objects ---
 
-  @Test void theListGoesPastWhatItsReaderCannotSee() throws Exception {
+  /** An object can be hidden by its own label, or because none of its columns can be read. */
+  @ParameterizedTest @ValueSource(strings={"\"labels\":[{\"labelId\":\"SECRET\"}]","\"properties\":{},\"columnAccess\":{}"})
+  void theListGoesPastWhatItsReaderCannotSee(String without) throws Exception {
     promoted(ready(csv(30),1,null).id());
     var row=db.sql("select canonical_type from ouf_udp.lot_visible_object limit 1").query(String.class).single();
     var ids=db.sql("select urban_object_id from ouf_udp.lot_object order by 1").query(UUID.class).list();
@@ -468,7 +408,8 @@ class LotBulkPromotionTest extends LotPostgresContext {
     // Nothing readable: more than a page at the beginning, some in the middle, and all of the last ones.
     Consumer<List<UUID>> hide=hidden->tx.executeWithoutResult(status->{
       db.sql("set local session_replication_role=replica").update();
-      db.sql("update ouf_udp.lot_object set body=jsonb_set(body,'{properties}','{}') where urban_object_id in (:ids)").param("ids",hidden).update();
+      db.sql("update ouf_udp.lot_object set body=body||cast(:without as jsonb) where urban_object_id in (:ids)")
+          .param("without","{"+without+"}").param("ids",hidden).update();
     });
     var hidden=new ArrayList<>(ids.subList(0,12));
     hidden.add(ids.get(14));
@@ -529,10 +470,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
   /** The originals of a lot are read one by one: a slow storage must not make every attempt start again. */
   @Test void aSlowReadingKeepsItsReservation() throws Exception {
     var csv=csv(6);
-    csv.prepare(1,null);
-    runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
-    csv.deliveries.forEach(csv::accept);
-    String id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
+    String id=received(csv);
     assertThat(state(id)).isEqualTo("READY");
     var minutes=new java.util.concurrent.atomic.AtomicLong();
     var reads=new AtomicInteger();
@@ -556,10 +494,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
 
   @Test void aReadingLeftBehindStopsWhenAnotherProcessHasTheLot() throws Exception {
     var csv=csv(6);
-    csv.prepare(1,null);
-    runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
-    csv.deliveries.forEach(csv::accept);
-    String id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
+    String id=received(csv);
     var minutes=new java.util.concurrent.atomic.AtomicLong();
     var reads=new AtomicInteger();
     var quick=worker(sql->{},1);
@@ -1087,14 +1022,17 @@ class LotBulkPromotionTest extends LotPostgresContext {
   // --- Same rows, same result ---
 
   private String single(CsvLotFixture csv) throws Exception {
+    String id=received(csv);
+    promoted(id);
+    return id;
+  }
+  private String received(CsvLotFixture csv) throws Exception {
     csv.prepare(1,null);
     assertThat(runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash"))).ref()).isNotNull();
     // The first round only proves the manifest.
     csv.deliveries.forEach(csv::accept);
     csv.deliveries.forEach(d->assertThat(csv.accept(d).ref()).isNotNull());
-    String id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
-    promoted(id);
-    return id;
+    return LotIntake.Scope.of(csv.outcome.get("lot")).id();
   }
 
   private void compare(CsvLotFixture csv,int group) throws Exception {
