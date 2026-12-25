@@ -816,8 +816,10 @@ final class LotGraph {
 
   ObjectNode build(List<Contribution> input,Map<String,CodelistValueVerifier> readers){
     this.readers=readers;
-    if(CodelistV2.V3.equals(CodelistV2.profile(bundle)))
-      for(var row:input)CodelistPendingService.verify(bundle,row.payload(),row.record(),readers);
+    if(CodelistV2.V3.equals(CodelistV2.profile(bundle))){
+      var pins=new LotPins(bundle);
+      for(var row:input)CodelistPendingService.verify(pins,row.payload(),row.record(),readers);
+    }
     complete(input.size());
     var ordered=new ArrayList<>(input);
     if(!prepared)canonicalize(ordered);

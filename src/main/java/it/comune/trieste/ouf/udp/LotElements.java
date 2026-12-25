@@ -21,6 +21,8 @@ final class LotElements {
   private final Set<String> expectedLabels,edgeLabels=new HashSet<>();
   private final LotContract contract;
   private final CanonicalMaterializer types;
+  private final LotPins pins;
+  private volatile LotOccurrence.Rows rows;
   private final FrozenContractValidator validator=new FrozenContractValidator(JSON);
 
   LotElements(JsonNode bundle,JsonNode event,PublishedRuntimeConfiguration.Profiles profiles,JsonNode columns,JsonNode groups,
@@ -32,8 +34,9 @@ final class LotElements {
     this.contract=contract;
     this.types=types;
     publication=profiles.bundle();
-    csv="CSV".equals(bundle.at("/source/mode").asText());
-    classified=CsvColumnAccess.enabled(bundle);
+    pins=new LotPins(bundle);
+    csv=pins.csv;
+    classified=pins.columns;
     for(var rule:profiles.materialization().properties())check(rules.put(rule.propertyIri(),rule)==null);
     JsonNode policies=JSON.valueToTree(publication.get("dataAccessPolicies"));
     // Freeze the exact classification checked for every delivery into the promoted generation.
@@ -56,9 +59,9 @@ final class LotElements {
 
   /** The delivery alone, before its content is read. */
   void delivery(JsonNode item,JsonNode p,Map<String,Object> payload){
-    if(CsvLocalKey.present(bundle))contract.storedItem(item);
+    if(pins.local)contract.storedItem(item);
     check(hash(p).equals(str(item,"payloadHash")));
-    LotContract.payload(bundle,p,expectedLabels);
+    LotContract.payload(pins,p,expectedLabels,false);
     if(classified)check(handoffLabels.equals(p.get("dataAccessLabels")));
     else check(index(p.get("dataAccessLabels"),"labelId").keySet().containsAll(edgeLabels));
     PublishedRuntimeConfiguration.verifyExecutionRefs(publication,LotIntake.map(p.get("contractRefs")));
@@ -67,17 +70,20 @@ final class LotElements {
 
   /** @param row the stored delivery @param source proves that the record is a row of the approved file */
   LotGraph.Contribution contribution(Map<String,Object> row,JsonNode p,JsonNode record,LakeCatalogRepository.LakeObject raw,Runnable source){
-    var proof=LotOccurrence.verify(bundle,event.get("lot"),p,record,raw);
+    var lot=event.get("lot");
+    var rows=this.rows;
+    if(rows==null)this.rows=rows=new LotOccurrence.Rows(lot,bundle);
+    var proof=LotOccurrence.verify(pins,rows,lot,p,record,raw);
     if(!readers.isEmpty()){
       LotContract.validatePayload(validator,p);
-      CodelistPendingService.verify(bundle,p,proof.properties(),readers);
+      CodelistPendingService.verify(pins,p,proof.properties(),readers);
     }
     if(csv){
       source.run();
       var at=LotOccurrence.parse(p);
-      LotOccurrence.rowPin(bundle,at.group().equals(groups.path((int)at.ordinal()).textValue()));
+      LotOccurrence.rowPin(pins,at.group().equals(groups.path((int)at.ordinal()).textValue()));
     }
-    LotOccurrence.rowPin(bundle,proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
+    LotOccurrence.rowPin(pins,proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
         && proof.root().equals(row.get("root_id")));
     return new LotGraph.Contribution((UUID)row.get("urban_id"),p,proof.properties());
   }
