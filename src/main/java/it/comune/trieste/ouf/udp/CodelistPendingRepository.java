@@ -196,7 +196,7 @@ final class CodelistPendingRepository {
     if(batch.isEmpty())return;
     lock(b);
     store(b,partition,visible,batch);
-    questions(b,lot?"s.visible_hash=:key":"s.handoff_id=:key",lot?visible:items.getFirst().handoff());
+    questions(b,lot?"s.visible_hash=:key":"s.visible_hash is null and s.handoff_id=:key",lot?visible:items.getFirst().handoff());
   }
 
   private com.fasterxml.jackson.databind.node.ArrayNode states(JsonNode b,boolean lot,List<LotGraph.Contribution> items,
@@ -261,7 +261,7 @@ final class CodelistPendingRepository {
         select :t,:s,:unit,:ref,:partition,:visible,x.* from jsonb_to_recordset(cast(:batch as jsonb)) as x(
           urban_id uuid,source_revision text,handoff_id text,field text,iri text,family text,path jsonb,
           context jsonb,proof jsonb,observation_key text,code_key text,row_key text)
-        on conflict(handoff_id,iri) do nothing
+        on conflict(visible_hash,handoff_id,iri) do nothing
         """).param("t",str(scope,"tenant")).param("s",str(scope,"sourceId"))
         .param("unit",str(b.at("/source/unitProfileRef"),"unitRef")).param("ref",str(scope,"bundleRef"))
         .param("partition",partition,java.sql.Types.VARCHAR).param("visible",visible,java.sql.Types.VARCHAR)
@@ -323,7 +323,7 @@ final class CodelistPendingRepository {
     RowKeys(JsonNode bundle,boolean csv,boolean lot,List<LotGraph.Contribution> items){
       this.csv=csv;
       if(!csv && lot)db.sql("""
-          select handoff_id,root_id from ouf_udp.lot_delivery
+          select handoff_id,root_id from ouf_udp.lot_observation
           where handoff_id in (select jsonb_array_elements_text(cast(:h as jsonb)))
           """).param("h",JSON.valueToTree(items.stream().map(LotGraph.Contribution::handoff).toList()).toString())
           .query((r,i)->records.put(r.getString(1),r.getString(2))).list();

@@ -128,7 +128,7 @@ class LotGroupWritesTest extends LotPostgresContext {
   private static final String COPY="""
       insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,
         occurrence_key,root_id)
-      select handoff_id||n,coalesce(:candidate,candidate_id),gen_random_uuid(),item,payload,coalesce(cast(:raw as uuid),raw_id),
+      select md5('["'||occurrence_key||n||'","handoff"]')::uuid,coalesce(:candidate,candidate_id),gen_random_uuid(),item,payload,coalesce(cast(:raw as uuid),raw_id),
         idempotency_key||n,key_digest||n,row_ref,occurrence_key||n,root_id
       from (select * from ouf_udp.lot_delivery order by handoff_id limit 1) d,generate_series(1,3) n
       """;

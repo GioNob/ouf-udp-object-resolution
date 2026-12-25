@@ -202,16 +202,16 @@ final class LotPromotion {
 
   // A HUMAN approval counts even before its delivery as a conclusion.
   private static final String DISCARDED="""
-      (exists(select from ouf_udp.lot_delivery x join ouf_udp.lot_human_approval u using(handoff_id)
-        join ouf_udp.governance_audit a on a.audit_id=u.decision_ref
-        where x.candidate_id=%s and a.action='TERMINAL_DISCARD' and a.outcome='APPROVED'))
+      (exists(select from ouf_udp.lot_human_approval u join ouf_udp.governance_audit a on a.audit_id=u.decision_ref
+        join ouf_udp.lot_delivery x on x.candidate_id=%s and x.handoff_id=u.handoff_id
+        where a.action='TERMINAL_DISCARD' and a.outcome='APPROVED'))
       """;
 
   // From the decisions of the persons, few, to the elements of the lot: offset 0 keeps this direction.
   private static final String DISCARDED_GROUPED="""
       exists(select from ouf_udp.lot_human_approval u join ouf_udp.governance_audit a on a.audit_id=u.decision_ref
         where a.action='TERMINAL_DISCARD' and a.outcome='APPROVED'
-          and exists(select from ouf_udp.lot_delivery x where x.handoff_id=u.handoff_id and x.candidate_id=:id offset 0))
+          and exists(select from ouf_udp.lot_delivery x where x.candidate_id=:id and x.handoff_id=u.handoff_id offset 0))
       """;
 
   private static final String HELD=" "+"""
@@ -692,7 +692,7 @@ final class LotPromotion {
         .param("t",key.tenant()).param("s",key.source()).param("h",item.handoff()).query(Boolean.class).single());
     var prior=db.sql("""
         select d.payload::text,f.urban_object_id from ouf_udp.lot_result f
-          join ouf_udp.lot_delivery d using(handoff_id)
+          join ouf_udp.lot_delivery d using(candidate_id,handoff_id)
         where f.tenant_id=:t and f.source_id=:s and f.source_object_id=:o and d.item->>'typeCode'=:type
         order by position desc limit 1
         """).param("t",key.tenant()).param("s",key.source()).param("o",item.sourceObject()).param("type",item.type())
@@ -700,9 +700,9 @@ final class LotPromotion {
     var result=LotResults.decide(observation,prior.map(row->ApiObservation.parse(map(read((String)row.get("payload"))))).orElse(null),
         prior.map(row->(UUID)row.get("urban_object_id")).orElse(null));
     db.sql("""
-        insert into ouf_udp.lot_final(handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id)
-        values(:h,:t,:s,:run,:o,:r,:outcome,cast(:urban as uuid))
-        """).param("h",item.handoff()).param("t",key.tenant()).param("s",key.source())
+        insert into ouf_udp.lot_final(candidate_id,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id)
+        values(:id,:h,:t,:s,:run,:o,:r,:outcome,cast(:urban as uuid))
+        """).param("id",key.id()).param("h",item.handoff()).param("t",key.tenant()).param("s",key.source())
         .param("run",str(item.payload(),"ingestionRunId")).param("o",item.sourceObject()).param("r",observation.revision())
         .param("outcome",result.name()).param("urban",item.deleted()?null:item.urban().toString(),java.sql.Types.VARCHAR).update();
   }

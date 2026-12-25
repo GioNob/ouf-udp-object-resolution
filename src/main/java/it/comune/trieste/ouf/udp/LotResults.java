@@ -22,10 +22,10 @@ final class LotResults {
         select x.n::int as n,f.urban_object_id,d.payload::text as payload
         from unnest(cast(:o as text[]),cast(:t as text[])) with ordinality as x(o,t,n)
         cross join lateral (
-          select f.handoff_id,f.urban_object_id from ouf_udp.lot_result f join ouf_udp.lot_delivery e using(handoff_id)
+          select f.candidate_id,f.handoff_id,f.urban_object_id from ouf_udp.lot_result f join ouf_udp.lot_delivery e using(candidate_id,handoff_id)
           where f.tenant_id=:tenant and f.source_id=:source and f.source_object_id=x.o and e.item->>'typeCode'=x.t
           order by f.position desc limit 1) f
-        join ouf_udp.lot_delivery d using(handoff_id)
+        join ouf_udp.lot_delivery d using(candidate_id,handoff_id)
         """).param("o",items.stream().map(LotGraph.Contribution::sourceObject).toArray(String[]::new))
         .param("t",items.stream().map(LotGraph.Contribution::type).toArray(String[]::new))
         .param("tenant",key.tenant()).param("source",key.source()).query().listOfRows()
@@ -95,8 +95,8 @@ final class LotResults {
         select r.ordinal,r.handoff_id,d.urban_id,d.payload::text as payload,r.urban_object_id from fresh
         cross join lateral (select * from ouf_udp.lot_build_result m where m.tenant_id=:t and m.source_id=:s
           and m.source_object_id=fresh.source_object_id and m.visible_hash=:v offset 0) r
-        join ouf_udp.lot_delivery d using(handoff_id)
-        """).param("v",visible).param("seen",build.get("results_seen")).param("t",key.tenant()).param("s",key.source())
+        join ouf_udp.lot_delivery d on d.candidate_id=:id and d.handoff_id=r.handoff_id
+        """).param("v",visible).param("id",key.id()).param("seen",build.get("results_seen")).param("t",key.tenant()).param("s",key.source())
         .query().listOfRows().stream().map(row->{
           ordinals.put((String)row.get("handoff_id"),(Integer)row.get("ordinal"));
           return new LotGraph.Contribution((UUID)Objects.requireNonNullElse(row.get("urban_object_id"),row.get("urban_id")),

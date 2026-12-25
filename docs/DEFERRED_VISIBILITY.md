@@ -71,6 +71,14 @@ non riapre un pin ritirato. Nessun produttore viene configurato dalla migrazione
   la ricevuta: coincide con l'handoff (API) o con la sua occorrenza nel lotto
   (file), quindi lo rendono unico la chiave primaria e `lot_occurrence`. Una
   chiave di altra forma è rifiutata, un contenuto diverso è conflitto.
+  Dalla V75 la chiave primaria di una consegna è `(candidate_id,handoff_id)`: un
+  caricamento scrive solo nelle proprie pagine, quindi la sua durata non cresce
+  con lo storico. L'handoff di un file è ricavato dall'occorrenza, che contiene
+  il lotto intero: non può esistere in due lotti, e `lot_delivery_handoff`
+  rifiuta ogni altro valore. L'handoff di un'interfaccia non dice il lotto:
+  resta unico fra tutti con `lot_delivery_observation`, che contiene solo le
+  consegne `api:`. Da un solo handoff si arriva alla consegna con la vista
+  `lot_observation`; ogni altra query indica anche il lotto.
 * `POST /api/internal/v1/udp/lot-outcomes` richiede `ouf.udp.lot-outcome.write`.
   Per CSV serve un solo `Idempotency-Key` uguale a `outcomeHash`, verificato
   prima di registrare conflitti. Per COMPLETE gli ordinali coprono tutto il

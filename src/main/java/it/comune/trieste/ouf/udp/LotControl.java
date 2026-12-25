@@ -186,7 +186,8 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
       if(Set.of("install","decision").contains(e.kind())){
         requireReady(e.tenant(),e.source(),(String)row.get("bundle_ref"));
         if("decision".equals(e.kind()) && !db.sql("""
-            select exists(select from ouf_udp.lot_readable_delivery d join ouf_udp.lot_conclusion c using(handoff_id)
+            select exists(select from ouf_udp.lot_conclusion c cross join lateral (select * from ouf_udp.lot_readable_delivery x
+                where x.candidate_id=c.candidate_id and x.handoff_id=c.handoff_id offset 0) d
               where c.decision_ref=:id and d.tenant_id=:t and d.source_id=:s and d.payload#>>'{contractRefs,bundleRef}'=:r)
             """).param("id",row.get("decision_ref")).param("t",e.tenant())
             .param("s",e.source()).param("r",row.get("bundle_ref")).query(Boolean.class).single())throw forbidden();
@@ -405,16 +406,17 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         && str(b,"itemSha256").matches("[a-f0-9]{64}"));
     // An owner message can only link an existing, exactly bound HUMAN audit.
     check(db.sql("""
-        insert into ouf_udp.lot_conclusion(decision_ref,handoff_id,occurrence_ref,item_sha256,disposition)
-        select a.audit_id,d.handoff_id,:o,:sha,:disp
+        insert into ouf_udp.lot_conclusion(decision_ref,candidate_id,handoff_id,occurrence_ref,item_sha256,disposition)
+        select a.audit_id,d.candidate_id,d.handoff_id,:o,:sha,:disp
         from ouf_udp.lot_readable_delivery d join ouf_udp.governance_audit a on a.tenant_id=d.tenant_id
         join ouf_udp.lot_human_approval u on u.decision_ref=a.audit_id and u.handoff_id=d.handoff_id and u.occurrence_ref=:o
-        join ouf_udp.lot_page_evidence p on p.handoff_id=u.handoff_id and p.occurrence_ref=u.occurrence_ref and p.item_sha256=:sha
-        where d.tenant_id=:t and d.source_id=:s and d.handoff_id=:h and d.payload->>'ingestionRunId'=:run
+        join ouf_udp.lot_page_evidence p on p.candidate_id=d.candidate_id and p.handoff_id=u.handoff_id and p.occurrence_ref=u.occurrence_ref and p.item_sha256=:sha
+        where d.tenant_id=:t and d.source_id=:s and d.handoff_id=:h
+          and d.candidate_id=(select candidate_id from ouf_udp.lot_observation where handoff_id=:h) and d.payload->>'ingestionRunId'=:run
           and d.payload#>>'{contractRefs,bundleRef}'=:r and d.payload#>>'{apiObservation,itemSha256}'=:sha
           and a.audit_id=:decision and a.actor_type='HUMAN' and a.outcome='APPROVED' and a.capability=:cap
           and a.evidence_hash=:digest and a.action=:disp
-          and ((:disp='APPLIED' and exists(select from ouf_udp.lot_result f where f.handoff_id=d.handoff_id
+          and ((:disp='APPLIED' and exists(select from ouf_udp.lot_result f where f.candidate_id=d.candidate_id and f.handoff_id=d.handoff_id
                  and f.outcome<>'CONFLICT')) or (:disp<>'APPLIED' and d.state='HELD'))
           and not exists(select from ouf_udp.lot_conclusion c where c.handoff_id=d.handoff_id and c.occurrence_ref=:o and c.disposition<>'RETRY_AUTHORIZED')
         on conflict do nothing

@@ -136,9 +136,13 @@ class LotReadingTest extends LotPostgresContext {
     published(600);
     var large=new LinkedHashMap<String,Long>();
     beside(5,()->large.putAll(costs()));
+    // An object known only by its identifier or its type is looked for in the generation in place of each partition: one row
+    // for each. An index on all the objects would spare it, and make every load slower than the one before.
+    var everywhere=Set.of("object","objects of a type");
     // PostgreSQL may choose another plan: some rows more, never as many as the lots or the rows.
-    assertThat(List.of(many,large)).allSatisfy(costs->costs.forEach((reading,rows)->
-        assertThat(rows).as(reading+" "+few+many+large).isLessThan(2*few.get(reading)+100)));
+    for(var costs:List.of(many,large))costs.forEach((reading,rows)->
+        assertThat(rows).as(reading+" "+few+many+large)
+            .isLessThan(2*few.get(reading)+100+(costs==many && everywhere.contains(reading)?400:0)));
   }
 
   // --- Equivalence of the views ---

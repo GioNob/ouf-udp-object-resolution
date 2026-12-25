@@ -522,9 +522,9 @@ final class LotBuild {
     return db.sql("""
         select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id,r.record,r.record_hash
         from unnest(cast(:h as text[])) k(id)
-          cross join lateral (select * from ouf_udp.lot_delivery where handoff_id=k.id offset 0) d
+          cross join lateral (select * from ouf_udp.lot_delivery where candidate_id=:id and handoff_id=k.id offset 0) d
           cross join lateral (select * from ouf_udp.lot_row where candidate_id=d.candidate_id and ordinal=d.row_ordinal offset 0) r
-        where d.candidate_id=:id order by d.handoff_id
+        order by d.handoff_id
         """).param("id",key.id()).param("h",part.handoffs().all()).query().listOfRows();
   }
   /** Until the end of the transaction, no table is read whole as long as an index leads to its rows. */

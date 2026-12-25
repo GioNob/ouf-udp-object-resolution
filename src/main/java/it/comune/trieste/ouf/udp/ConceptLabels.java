@@ -201,16 +201,18 @@ final class ConceptLabels {
   void pending(List<Map<String,Object>> out,UUID object,String property,ServingAuthorizationContext auth,
                String visible,java.util.function.Predicate<String> canRead){
     if(!v2() || !"HUMAN".equals(auth.principalType()) || out.size()>=200)return;
+    // Two questions with an index each: "is not distinct from" would use none.
+    String generation=visible==null?"s.visible_hash is null and cast(:visible as text) is null":"s.visible_hash=:visible";
     var rows=db.sql("""
         select s.iri,s.field,s.source_id,s.handoff_id,leaf.value->>'dataAccessLabel' access_label
         from ouf_udp.codelist_current s join ouf_udp.lot_authorized a using(bundle_ref)
         cross join lateral jsonb_array_elements(a.bundle->'include') leaf
-        where s.tenant_id=:t and s.urban_id=:id and s.visible_hash is not distinct from cast(:visible as text)
+        where s.tenant_id=:t and s.urban_id=:id and %s
           and s.proof->>'contract'='ouf.codelist.value.v2' and leaf.value->>'field'=s.field
           and leaf.value#>>'{target,propertyIri}'=s.iri
           and (cast(:property as text) is null or s.iri=:property)
         order by s.iri,s.handoff_id limit :limit
-        """).param("t",auth.tenantId()).param("id",object).param("visible",visible,java.sql.Types.VARCHAR)
+        """.formatted(generation)).param("t",auth.tenantId()).param("id",object).param("visible",visible,java.sql.Types.VARCHAR)
         .param("property",property,java.sql.Types.VARCHAR).param("limit",200-out.size()).query().listOfRows();
     for(var row:rows){
       String iri=(String)row.get("iri"),label=(String)row.get("access_label");
@@ -220,8 +222,8 @@ final class ConceptLabels {
           select cell.value->>'original' from ouf_udp.codelist_current s
           cross join lateral jsonb_array_elements(s.context->'originals') cell
           where s.tenant_id=:t and s.urban_id=:id and s.handoff_id=:h and s.iri=:property
-            and s.visible_hash is not distinct from cast(:visible as text) and cell.value->>'field'=s.field
-          """).param("t",auth.tenantId()).param("id",object).param("h",row.get("handoff_id"))
+            and %s and cell.value->>'field'=s.field
+          """.formatted(generation)).param("t",auth.tenantId()).param("id",object).param("h",row.get("handoff_id"))
           .param("property",iri).param("visible",visible,java.sql.Types.VARCHAR).query(String.class).optional();
       original.ifPresent(value->out.add(Map.of("propertyIri",iri,"handoffRef",row.get("handoff_id"),"original",value)));
     }

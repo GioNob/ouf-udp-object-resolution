@@ -64,7 +64,8 @@ final class LotServing {
     String select=SELECT.formatted(!conceptNode?"":"""
         ,case when jsonb_exists(v.body,'conceptStatus') then
           (select d.payload#>>'{lotOccurrence,node}' from ouf_udp.lot_delivery d
-           where d.handoff_id=v.body->>'handoffId') end as concept_node
+           where d.candidate_id=(select g.candidate_id from ouf_udp.lot_generation g where g.visible_hash=v.visible_hash)
+             and d.handoff_id=v.body->>'handoffId') end as concept_node
         """);
     return db.sql(select+filter).param("tenant",auth.tenantId()).param("csvRule",csvRule(auth.tenantId()));
   }
@@ -358,8 +359,10 @@ final class LotServing {
 
   Optional<Map<String,Object>> current(UUID id,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return Optional.empty();
+    // One look for each partition, in its generation in place, however many loads came before.
     return rows("""
-         and urban_object_id=:id and visible_hash=any(array(select visible_hash from ouf_udp.lot_object where urban_object_id=:id))
+         and urban_object_id=:id and visible_hash=any(array(select s.visible_hash from ouf_udp.lot_partition s
+           where exists(select from ouf_udp.lot_object o where o.visible_hash=s.visible_hash and o.urban_object_id=:id offset 0)))
         """,auth).param("id",id)
         .query().listOfRows().stream().findFirst();
   }
@@ -367,28 +370,27 @@ final class LotServing {
   List<Map<String,Object>> search(String type,UUID after,int limit,String publication,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return List.of();
     var found=new ArrayList<Map<String,Object>>();
-    // As for the roots: the identifiers come from the index, and only these objects are computed. A lot that cannot be
-    // read is passed over in growing steps.
+    // As for the roots: the identifiers come from the index, and only these objects are computed. Each generation in place
+    // gives its first ones. A lot that cannot be read is passed over in growing steps.
     for(int size=limit;;size=Math.min(roots,size*2)){
       var ids=db.sql("""
-          select distinct o.urban_object_id from ouf_udp.lot_object o
-          where o.canonical_type=:type and (cast(:after as uuid) is null or o.urban_object_id>:after)
-            and exists(select from ouf_udp.lot_generation g
-              join ouf_udp.lot_partition s on s.id=g.partition_id and s.visible_hash=g.visible_hash
-              join ouf_udp.lot_candidate c on c.id=g.candidate_id
-              where g.visible_hash=o.visible_hash and (cast(:publication as text) is null or c.bundle_ref=:publication) offset 0)
-          order by o.urban_object_id limit :size
+          select o.urban_object_id,array_agg(s.visible_hash) as places from ouf_udp.lot_partition s
+          cross join lateral (select x.urban_object_id from ouf_udp.lot_object x
+            where x.visible_hash=s.visible_hash and x.canonical_type=:type and (cast(:after as uuid) is null or x.urban_object_id>:after)
+            order by x.urban_object_id limit :size) o
+          where cast(:publication as text) is null or exists(select from ouf_udp.lot_generation g
+            join ouf_udp.lot_candidate c on c.id=g.candidate_id where g.visible_hash=s.visible_hash and c.bundle_ref=:publication offset 0)
+          group by o.urban_object_id order by o.urban_object_id limit :size
           """).param("type",type).param("publication",publication,Types.VARCHAR).param("after",after,Types.OTHER)
-          .param("size",size).query(UUID.class).list();
+          .param("size",size).query((rs,n)->Map.entry(rs.getObject(1,UUID.class),(String[])rs.getArray(2).getArray())).list();
       if(!ids.isEmpty()){
         found.addAll(rows("""
              and canonical_type=:type and (cast(:publication as text) is null or bundle_ref=:publication)
-             and urban_object_id=any(:ids)
-             and visible_hash=any(array(select o.visible_hash from ouf_udp.lot_object o where o.urban_object_id=any(:ids)))
-             order by urban_object_id
+             and urban_object_id=any(:ids) and visible_hash=any(:places) order by urban_object_id
             """,auth).param("type",type).param("publication",publication,Types.VARCHAR)
-            .param("ids",ids.toArray(UUID[]::new)).query().listOfRows());
-        after=ids.getLast();
+            .param("ids",ids.stream().map(Map.Entry::getKey).toArray(UUID[]::new))
+            .param("places",ids.stream().flatMap(e->Arrays.stream(e.getValue())).distinct().toArray(String[]::new)).query().listOfRows());
+        after=ids.getLast().getKey();
       }
       if(ids.size()<size || found.size()>=limit)return found.subList(0,Math.min(limit,found.size()));
     }
@@ -548,11 +550,13 @@ final class LotServing {
     var rows=db.sql("""
         select o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,o.revision,
           live.visible_hash,o.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
-        from ouf_udp.codelist_object_history o join ouf_udp.lot_generation g using(visible_hash)
+        from ouf_udp.lot_current live join ouf_udp.lot_generation g on g.partition_id=live.partition_id
         join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
-        join ouf_udp.lot_current live on live.visible_hash=:h and live.partition_id=g.partition_id
-        where p.enabled and not p.revoked and p.tenant_id=:t and c.bundle_ref=:bundle
-          and o.urban_object_id=:id and o.revision<:before
+        -- The object is looked for in each generation of this partition, never in all those of the service.
+        cross join lateral (select * from ouf_udp.codelist_object_history x
+          where x.visible_hash=g.visible_hash and x.urban_object_id=:id offset 0) o
+        where live.visible_hash=:h and p.enabled and not p.revoked and p.tenant_id=:t and c.bundle_ref=:bundle
+          and o.revision<:before
           and (cast(:asOf as timestamptz) is null or o.recorded_at<=:asOf)
         order by o.revision desc limit :limit
         """).param("h",current.get("visible_hash")).param("t",auth.tenantId()).param("bundle",current.get("bundle_ref"))
