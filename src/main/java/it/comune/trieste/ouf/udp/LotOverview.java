@@ -175,9 +175,12 @@ final class LotOverview {
         var far=step.inverse()?link.source():link.target();
         if(!link.iri().equals(step.iri()) || !near.type().equals(from) || !far.type().equals(step.type()))continue;
         var allowed=!reached?Boolean.FALSE:allowed(near,far,link,step.inverse(),capability);
+        if(allowed==null)return false;
+        // A link to an element that is only passed through is followed, not counted.
+        boolean counted=allowed && extent(far,capability)!=Extent.NONE;
         // The same link met by two steps, of which only one is open.
-        if(allowed==null || !allowed.equals(open.getOrDefault(link,allowed)))return false;
-        open.put(link,allowed);
+        if(open.getOrDefault(link,counted)!=counted)return false;
+        open.put(link,counted);
         answers.add(allowed);
       }
       if(answers.isEmpty())continue;
@@ -188,13 +191,19 @@ final class LotOverview {
   }
   /** Null when it depends on the single object. */
   private Boolean allowed(Kind near,Kind far,Links link,boolean inverse,String capability){
-    var extents=EnumSet.noneOf(Extent.class);
-    for(var kind:List.of(near,far))for(String each:List.of(capability,READ))extents.add(extent(kind,each));
-    if(extents.contains(Extent.NONE))return false;
+    boolean single=false;
+    for(var kind:List.of(near,far)){
+      var extents=EnumSet.of(extent(kind,capability),extent(kind,READ));
+      if(extents.contains(Extent.NONE)){
+        // Only an element without values is passed through.
+        if(!kind.always().isEmpty() || !LotServing.bridge(kind.row(),kind.body(),auth,link.iri()))return false;
+        single|=projected || !kind.present().isEmpty();
+      }else single|=extents.contains(Extent.SOME);
+    }
     var edge=Map.<String,Object>of("relationship_id",LotClasses.ANY,"source_object_id",LotClasses.ANY,"relation_iri",link.iri(),
         "target_object_id",LotClasses.ANY);
     if(!lots.endpoint(near.row(),near.body(),inverse?"target":"source",edge,auth)
         || !lots.endpoint(far.row(),far.body(),inverse?"source":"target",edge,auth))return false;
-    return extents.contains(Extent.SOME)?null:true;
+    return single?null:true;
   }
 }
