@@ -91,7 +91,10 @@ final class LotVisible {
     for(var id:db.sql("select urban_object_id from ouf_udp.lot_object where visible_hash=:v order by 1 limit 200").param("v",visible)
         .query(UUID.class).list()){
       var row=lots.current(id,READER).orElseThrow();
-      read.add(text(lots.project(row,"urban.object.read",READER)));
+      var shown=lots.project(row,"urban.object.read",READER);
+      read.add(text(shown));
+      // An object of a file without a property of its own is only the end of a link.
+      if(shown==null)continue;
       read.add(text(lots.lineage(row,null,READER)));
       for(boolean inbound:List.of(true,false)){
         var edges=lots.relationships(row,inbound,null,50,READER).items().stream()
@@ -143,7 +146,7 @@ final class LotVisible {
           select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='ouf_udp' and c.relkind='r'
             and (c.relname in ('lot_partition','lot_candidate','lot_delivery','lot_generation','lot_object','lot_edge','lot_reference',
                 'lot_final','lot_tombstone','lot_group','lot_row','lot_original','lot_rejection','lot_stable_key','lot_local_concept','lot_dependency','lot_suspended_edge','lot_external_edge','lot_availability','lot_csv_manifest','codelist_property_state','codelist_pending',
-                'codelist_pending_occurrence','lot_question_work','lot_class','lot_presence','lot_link_class','lot_waiting') or c.relname like 'lot\\_build%')
+                'codelist_pending_occurrence','lot_question_work','lot_class','lot_presence','lot_link_class','lot_waiting','lot_ahead') or c.relname like 'lot\\_build%')
           """).query(String.class).list())db.sql("delete from ouf_udp."+table).update();
     });
   }

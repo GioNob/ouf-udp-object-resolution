@@ -108,6 +108,14 @@ ouf.udp.lot-bulk:
   abandon-minutes: ${OUF_UDP_LOT_BULK_ABANDON_MINUTES:60}
   # Parts of a lot written at the same time before its publication. Each one uses a connection.
   publish-workers: ${OUF_UDP_LOT_BULK_PUBLISH_WORKERS:4}
+  # Prepare a file while its groups are still arriving, instead of after the last one. Nothing is visible any earlier.
+  # Each of its workers uses a connection too, next to those of the groups. After the last group publish-workers count.
+  ahead.enabled: ${OUF_UDP_LOT_BULK_AHEAD_ENABLED:false}
+  ahead.workers: ${OUF_UDP_LOT_BULK_AHEAD_WORKERS:2}
+  # A larger lot is prepared after its last group.
+  ahead.max-elements: ${OUF_UDP_LOT_BULK_AHEAD_MAX_ELEMENTS:1000000}
+  # Without a new group for this long the place goes to another lot.
+  ahead.idle-seconds: ${OUF_UDP_LOT_BULK_AHEAD_IDLE_SECONDS:60}
   # An outcome lists the distinct values of each column, about 110 bytes each.
   max-outcome-bytes: ${OUF_UDP_LOT_BULK_MAX_OUTCOME_BYTES:2097152}
 ouf.udp.schema-change.enabled: ${OUF_UDP_SCHEMA_CHANGE_ENABLED:false}

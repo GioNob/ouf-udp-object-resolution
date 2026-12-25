@@ -32,7 +32,7 @@ class LotGroupBenchmark extends LotPostgresContext {
   @Autowired LakeCatalogRepository lake;
 
   /** A server reads the body in blocks. The mock gives one byte at a time, which would take half of the processor. */
-  private static HttpServletRequest inBlocks(MockHttpServletRequest request){
+  static HttpServletRequest inBlocks(MockHttpServletRequest request){
     var body=new java.io.ByteArrayInputStream(request.getContentAsByteArray());
     return new HttpServletRequestWrapper(request){
       @Override public ServletInputStream getInputStream(){
