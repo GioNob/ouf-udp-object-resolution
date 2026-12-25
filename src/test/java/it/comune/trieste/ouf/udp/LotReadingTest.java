@@ -136,9 +136,49 @@ class LotReadingTest extends LotPostgresContext {
     published(600);
     var large=new LinkedHashMap<String,Long>();
     beside(5,()->large.putAll(costs()));
+    // An object known only by its identifier or its type is looked for in the generation in place of each partition: one row
+    // for each. An index on all the objects would spare it, and make every load slower than the one before.
+    var everywhere=Set.of("object","objects of a type");
     // PostgreSQL may choose another plan: some rows more, never as many as the lots or the rows.
-    assertThat(List.of(many,large)).allSatisfy(costs->costs.forEach((reading,rows)->
-        assertThat(rows).as(reading+" "+few+many+large).isLessThan(2*few.get(reading)+100)));
+    for(var costs:List.of(many,large))costs.forEach((reading,rows)->
+        assertThat(rows).as(reading+" "+few+many+large)
+            .isLessThan(2*few.get(reading)+100+(costs==many && everywhere.contains(reading)?400:0)));
+  }
+
+  /** The most expensive case: every partition has a whole page of the type, and only the first identifiers are wanted. */
+  @Test void aTypeInEveryPartitionCostsOneRowForEach() throws Exception {
+    published(60);
+    var costs=new LinkedHashMap<Integer,Long>();
+    for(int others:List.of(5,400))beside(others,()->{
+      db.sql("""
+          insert into ouf_udp.lot_object(visible_hash,urban_object_id,revision_id,canonical_type,body)
+          select 'v'||n,md5(n||'/'||k)::uuid,gen_random_uuid(),'urn:everywhere','{"properties":{}}'
+          from generate_series(1,:n) n,generate_series(1,60) k
+          """).param("n",others).update();
+      // The same object in two partitions is one object.
+      db.sql("""
+          insert into ouf_udp.lot_object(visible_hash,urban_object_id,revision_id,canonical_type,body)
+          select 'v2',urban_object_id,gen_random_uuid(),canonical_type,body from ouf_udp.lot_object
+          where visible_hash='v1' and canonical_type='urn:everywhere' order by urban_object_id limit 3
+          """).update();
+      db.sql("analyze ouf_udp.lot_object").update();
+      db.sql("analyze ouf_udp.lot_partition").update();
+      db.sql("set local enable_seqscan=off").update();
+      var expected=db.sql("select distinct urban_object_id from ouf_udp.lot_object where canonical_type='urn:everywhere' order by 1")
+          .query(UUID.class).list();
+      var lots=new LotServing(db);
+      var found=new ArrayList<UUID>();
+      UUID after=null;
+      for(int page=0;page<4;page++){
+        long before=touched();
+        var ids=lots.places("urn:everywhere",after,11,null).stream().map(Map.Entry::getKey).toList();
+        costs.merge(others,touched()-before,Math::max);
+        found.addAll(ids);
+        after=ids.getLast();
+      }
+      assertThat(found).isEqualTo(expected.subList(0,44));
+    });
+    assertThat(costs.get(400)).as(costs.toString()).isLessThan(2*costs.get(5)+100+2*400);
   }
 
   // --- Equivalence of the views ---

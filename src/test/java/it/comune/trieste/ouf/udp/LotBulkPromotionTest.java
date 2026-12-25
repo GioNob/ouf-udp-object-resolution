@@ -317,8 +317,8 @@ class LotBulkPromotionTest extends LotPostgresContext {
     ready(csv(600),1,null);
     // Something else was withdrawn from this partition: the elements must still not be compared under the lock.
     db.sql("""
-        insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,handoff_id)
-        select c.partition_id,'other','other',1,(select min(handoff_id) from ouf_udp.lot_delivery) from ouf_udp.lot_candidate c
+        insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,candidate_id,handoff_id)
+        select c.partition_id,'other','other',1,c.id,(select min(handoff_id) from ouf_udp.lot_delivery) from ouf_udp.lot_candidate c
         """).update();
     var worker=worker(sql->{},2);
     var claim=worker.claim();
@@ -447,8 +447,8 @@ class LotBulkPromotionTest extends LotPostgresContext {
       });
       case "CONFLICT" -> db.sql("insert into ouf_udp.lot_conflict(candidate_id,digest) values(:id,'other')").param("id",lot.id()).update();
       default -> db.sql("""
-          insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,handoff_id)
-          select c.partition_id,d.item->>'typeCode',d.item->>'sourceObjectId',1,d.handoff_id from ouf_udp.lot_candidate c
+          insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,candidate_id,handoff_id)
+          select c.partition_id,d.item->>'typeCode',d.item->>'sourceObjectId',1,c.id,d.handoff_id from ouf_udp.lot_candidate c
           join ouf_udp.lot_delivery d on d.candidate_id=c.id limit 1
           """).update();
     }

@@ -143,24 +143,26 @@ public class HandoffIntakeService {
   public boolean recordLotPage(String tenant,ApiConflictOccurrences.Report report){
     if(!deferred)return false;
     ApiQuarantineService.lockSource(db,tenant,report.sourceId());
-    if(!db.sql("select exists(select from ouf_udp.lot_delivery where handoff_id=:h)")
-        .param("h",report.handoffId()).query(Boolean.class).single())return false;
+    var lot=db.sql("select candidate_id from ouf_udp.lot_observation where handoff_id=:h")
+        .param("h",report.handoffId()).query(String.class).optional();
+    if(lot.isEmpty())return false;
     var ref=report.occurrenceRef();
     if(ref==null || !ref.matches("api-page:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/[1-9][0-9]{0,18}/(?:0|[1-9][0-9]{0,3})")
         || report.itemSha256()==null || !report.itemSha256().matches("[a-f0-9]{64}"))
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
     var payload=db.sql("""
-        select payload::text from ouf_udp.lot_readable_delivery where handoff_id=:h and tenant_id=:t and source_id=:s
+        select payload::text from ouf_udp.lot_readable_delivery where candidate_id=:id and handoff_id=:h
+          and tenant_id=:t and source_id=:s
           and payload->>'ingestionRunId'=:run and payload#>>'{apiObservation,itemSha256}'=:sha
-        """).param("h",report.handoffId()).param("t",tenant).param("s",report.sourceId())
+        """).param("id",lot.get()).param("h",report.handoffId()).param("t",tenant).param("s",report.sourceId())
         .param("run",report.ingestionRunId()).param("sha",report.itemSha256()).query(String.class)
         .optional().orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
     if(report.envelope()!=null && !LotContract.hash(report.envelope()).equals(LotContract.hash(LotContract.read(payload))))
       throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_HANDOFF_EVIDENCE_CONFLICT");
     db.sql("""
-        insert into ouf_udp.lot_page_evidence(handoff_id,occurrence_ref,item_sha256)
-        values(:h,:o,:sha) on conflict do nothing
-        """).param("h",report.handoffId()).param("o",ref).param("sha",report.itemSha256()).update();
+        insert into ouf_udp.lot_page_evidence(candidate_id,handoff_id,occurrence_ref,item_sha256)
+        values(:id,:h,:o,:sha) on conflict do nothing
+        """).param("id",lot.get()).param("h",report.handoffId()).param("o",ref).param("sha",report.itemSha256()).update();
     return true;
   }
 
@@ -169,13 +171,13 @@ public class HandoffIntakeService {
         (select * from ouf_udp.api_handoff_outcome_feed
          union all select position,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id
            from ouf_udp.lot_final x where exists(
-             select from ouf_udp.lot_readable_delivery d where d.handoff_id=x.handoff_id)
+             select from ouf_udp.lot_readable_delivery d where d.candidate_id=x.candidate_id and d.handoff_id=x.handoff_id offset 0)
          -- A grouped lot has a contiguous block: its page is read by place, never by a scan of the lot.
          union all select b.results_from+x.ordinal,x.handoff_id,x.tenant_id,x.source_id,x.ingestion_run_id,x.source_object_id,
              x.revision,x.outcome,x.urban_object_id
            from ouf_udp.lot_build b join ouf_udp.lot_candidate c on c.id=b.candidate_id cross join lateral (
              select * from ouf_udp.lot_build_result r where r.visible_hash=b.visible_hash and r.ordinal>:after-b.results_from
-               and exists(select from ouf_udp.lot_readable_delivery d where d.handoff_id=r.handoff_id)
+               and exists(select from ouf_udp.lot_readable_delivery d where d.candidate_id=b.candidate_id and d.handoff_id=r.handoff_id offset 0)
              order by r.ordinal limit :lim) x
            where b.state='PUBLISHED' and b.results>0 and c.lot->>'ingestionRunId'=:run) f
         """ : "ouf_udp.api_handoff_outcome_feed";
@@ -201,8 +203,8 @@ public class HandoffIntakeService {
             d.receipt::text as receipt_ref,case when d.state='HELD' then 'QUARANTINED'
               when f.outcome is not null then 'PROCESSED' else 'DURABLE' end as state,
             d.reason as failure_code,f.outcome
-          from ouf_udp.lot_readable_delivery d left join ouf_udp.lot_result f using(handoff_id)
-          where d.handoff_id=:h and d.tenant_id=:t and jsonb_exists(d.payload,'apiObservation')
+          from ouf_udp.lot_readable_delivery d left join ouf_udp.lot_result f using(candidate_id,handoff_id)
+          where d.candidate_id=(select candidate_id from ouf_udp.lot_observation where handoff_id=:h) and d.handoff_id=:h and d.tenant_id=:t and jsonb_exists(d.payload,'apiObservation')
           """).param("h",id).param("t",tenantId).query().listOfRows();
       if(!lot.isEmpty()){
         var result=new LinkedHashMap<>(lot.getFirst());
@@ -212,17 +214,17 @@ public class HandoffIntakeService {
               c.item_sha256 as "itemSha256"
             from ouf_udp.lot_conclusion c join ouf_udp.governance_audit a on a.audit_id=c.decision_ref
             join ouf_udp.lot_human_approval u using(decision_ref,handoff_id,occurrence_ref)
-            join ouf_udp.lot_page_evidence p using(handoff_id,occurrence_ref,item_sha256)
+            join ouf_udp.lot_page_evidence p using(candidate_id,handoff_id,occurrence_ref,item_sha256)
             join ouf_udp.lot_control ctl on ctl.decision_ref=c.decision_ref and ctl.kind='decision'
             where c.handoff_id=:h and a.tenant_id=:t and a.actor_type='HUMAN' and a.outcome='APPROVED'
               and a.capability=:approval and a.action=c.disposition
               and (c.disposition<>'APPLIED' or exists(select from ouf_udp.lot_result f
-                where f.handoff_id=c.handoff_id and f.outcome<>'CONFLICT'))
+                where f.candidate_id=c.candidate_id and f.handoff_id=c.handoff_id and f.outcome<>'CONFLICT'))
             order by ctl.received_at,c.decision_ref
             """).param("h",id).param("t",tenantId).param("approval",ApiQuarantineService.APPROVE).query().listOfRows());
         return result;
       }
-      if(db.sql("select exists(select from ouf_udp.lot_delivery where handoff_id=:h)")
+      if(db.sql("select exists(select from ouf_udp.lot_observation where handoff_id=:h)")
           .param("h",id).query(Boolean.class).single())
         throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_HANDOFF_NOT_FOUND");
     }

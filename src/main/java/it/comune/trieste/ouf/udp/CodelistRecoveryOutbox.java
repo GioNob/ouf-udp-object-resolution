@@ -215,8 +215,10 @@ final class CodelistRecoveryOutbox {
           case when e.row_ordinal is not null then 'BULK' end, w.record, w.record_hash
         from ouf_udp.codelist_recovery_operation r
         cross join lateral (select * from ouf_udp.codelist_target x where x.occurrence_id=r.occurrence_id offset 0) t
-        left join ouf_udp.lot_readable_delivery d on t.visible_hash is not null and d.handoff_id=t.handoff_id
-        left join ouf_udp.lot_delivery e on e.handoff_id=d.handoff_id
+        left join ouf_udp.lot_generation born on born.visible_hash=t.visible_hash
+        left join lateral (select * from ouf_udp.lot_readable_delivery x
+          where x.candidate_id=born.candidate_id and x.handoff_id=t.handoff_id offset 0) d on true
+        left join ouf_udp.lot_delivery e on e.candidate_id=d.candidate_id and e.handoff_id=d.handoff_id
         left join ouf_udp.lot_row w on w.candidate_id=e.candidate_id and w.ordinal=e.row_ordinal
         left join ouf_udp.lot_candidate c on c.id=d.candidate_id and c.bundle_ref=t.bundle_ref
         left join ouf_udp.lot_profile origin on origin.bundle_ref=c.bundle_ref

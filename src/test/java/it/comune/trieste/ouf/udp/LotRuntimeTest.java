@@ -1655,8 +1655,8 @@ class LotRuntimeTest {
           }
           case "DISCARD" -> approve(discard);
           case "RETIREMENT" -> db.sql("""
-              insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,handoff_id)
-              select c.partition_id,'other','other',(c.lot->>'sequenceNo')::bigint+1,
+              insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,candidate_id,handoff_id)
+              select c.partition_id,'other','other',(c.lot->>'sequenceNo')::bigint+1,c.id,
                 (select min(handoff_id) from ouf_udp.lot_delivery where candidate_id=c.id) from ouf_udp.lot_candidate c
               """).update();
           case "WITHDRAWAL" -> send("onboarding","withdrawals",ownerEvent().put("sequence",1)

@@ -160,7 +160,8 @@ final class CodelistDoubtFixture {
       var raw=api?raw():null;
       var items=new ArrayList<LotGraph.Contribution>();
       for(var row:rows){
-        String handoff=UUID.randomUUID().toString();
+        // Unique by itself: here no occurrence stands behind it, as for a file.
+        String handoff="api:"+hash(UUID.randomUUID().toString()).substring(7);
         db.sql("""
             insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
             values(:h,:u,'urn:fixture:type',jsonb_build_object('handoffId',cast(:o as text),'properties',cast(:values as jsonb),

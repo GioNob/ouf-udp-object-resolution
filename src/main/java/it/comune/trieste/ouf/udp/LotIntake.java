@@ -216,7 +216,9 @@ final class LotIntake {
         var prior=db.sql("""
             select receipt,candidate_id,item::text,payload::text,idempotency_key,raw_id,row_ref,occurrence_key,root_id from ouf_udp.lot_delivery
             where handoff_id=:h
-            """).param("h",handoff).query().listOfRows().stream().findFirst();
+              -- The same observation may have come with another lot. The handoff of a file is a name of its own lot.
+              and candidate_id=coalesce((select candidate_id from ouf_udp.lot_observation where handoff_id=:h),:id)
+            """).param("h",handoff).param("id",key.id()).query().listOfRows().stream().findFirst();
         if(prior.isPresent()){
           var row=prior.get();
           if(idempotencyKey.equals(row.get("idempotency_key")) && key.id().equals(row.get("candidate_id"))
@@ -225,8 +227,8 @@ final class LotIntake {
             check(verifiedRaw.id().equals(row.get("raw_id")) && proof.key().equals(row.get("occurrence_key"))
                 && proof.root().equals(row.get("root_id")) && proof.row().equals(row.get("row_ref")));
             nativeIntake.lockEvidenceRaw(verifiedRaw,segment);
-            if(!db.sql("select exists(select from ouf_udp.lot_readable_delivery where handoff_id=:h)")
-                .param("h",handoff).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+            if(!db.sql("select exists(select from ouf_udp.lot_readable_delivery where candidate_id=:id and handoff_id=:h)")
+                .param("id",key.id()).param("h",handoff).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
             if(csv && !Boolean.TRUE.equals(previous.orElseThrow().get("csv_manifest_verified"))){
               // A pre-V52 receipt alone does not establish membership.
               var old=previous.get();
@@ -533,12 +535,12 @@ final class LotIntake {
   // Only after the delivery it refers to.
   void withdraw(Scope key,JsonNode lot,JsonNode item){
     db.sql("""
-        insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,handoff_id)
-        values(:p,:t,:o,:seq,:h) on conflict(partition_id,type_code,object_id)
-        do update set seq=excluded.seq,handoff_id=excluded.handoff_id
+        insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,candidate_id,handoff_id)
+        values(:p,:t,:o,:seq,:id,:h) on conflict(partition_id,type_code,object_id)
+        do update set seq=excluded.seq,candidate_id=excluded.candidate_id,handoff_id=excluded.handoff_id
         where excluded.seq>ouf_udp.lot_tombstone.seq
         """).param("p",key.partition()).param("t",str(item,"typeCode")).param("o",str(item,"sourceObjectId"))
-        .param("seq",lot.get("sequenceNo").longValue()).param("h",str(item,"handoffId")).update();
+        .param("seq",lot.get("sequenceNo").longValue()).param("id",key.id()).param("h",str(item,"handoffId")).update();
     db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",key.partition()).update();
   }
 }
