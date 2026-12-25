@@ -160,6 +160,7 @@ final class LotGroupIntake {
         if(csv)need(m.groups().stream().allMatch(g->g.last()<row.outcome().path("rows").longValue()),"UDP_LOT_INVALID");
       }
       boolean reopened="HELD".equals(row.state()) && "CAPACITY".equals(row.reason());
+      if(reopened && LotPlace.taken(db,key.id()))throw closed(row);
       // One reference for each part and lot. One for each element would put every group in a queue on the same row.
       originals.retain(key.id(),key.tenant(),key.source(),str(lot,"ingestionRunId"),m.originals());
       boolean added=parts(key,m,row.complete());

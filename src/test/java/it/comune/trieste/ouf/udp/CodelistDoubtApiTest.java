@@ -87,6 +87,67 @@ class CodelistDoubtApiTest extends LotPostgresContext {
     applyAll();
     assertEquals(1,linked());
   }
+  @Test void anUnchangedRecordSentAgainKeepsItsLinkAndIsNotAskedAgain()throws Exception{
+    source.sameRevision=true;
+    var record=row(UUID.randomUUID(),"007","x");
+    source.load(List.of(record));
+    choose(A);
+    applyAll();
+    for(int again=0;again<2;again++){
+      source.load(List.of(record));
+      assertTrue(asked().isEmpty());
+      applyAll();
+      assertEquals(1,linked());
+    }
+    nothingLeft();
+  }
+  @Test void aChoiceNotYetAppliedReachesTheUnchangedRecordSentAgain()throws Exception{
+    source.sameRevision=true;
+    var record=row(UUID.randomUUID(),"007","x");
+    source.load(List.of(record));
+    choose(A);
+    source.load(List.of(record));
+    assertTrue(asked().isEmpty());
+    applyAll();
+    assertEquals(1,linked());
+    nothingLeft();
+  }
+  @Test void anUnchangedRecordWithoutAChoiceIsStillAskedOnce()throws Exception{
+    source.sameRevision=true;
+    var record=row(UUID.randomUUID(),"007","x");
+    for(int load=0;load<3;load++){
+      source.load(List.of(record));
+      assertEquals(1,asked().size());
+      assertEquals(1,asked().getFirst().get("rows").intValue());
+    }
+  }
+  /** The process stops after the publication; two others complete the questions and add the links together. */
+  @Test void unchangedRecordsKeepTheirLinksAfterARestartWithTwoProcesses()throws Exception{
+    source.sameRevision=true;
+    var records=new ArrayList<Row>();
+    for(int i=0;i<15;i++)records.add(row(UUID.randomUUID(),"007","x"));
+    source.load(records);
+    choose(A);
+    new CodelistDoubtWorker(db,tx,materializer).step(4);
+    String visible=source.publish(records);
+    var start=new java.util.concurrent.CyclicBarrier(2);
+    try(var pool=java.util.concurrent.Executors.newFixedThreadPool(2)){
+      var processes=new ArrayList<java.util.concurrent.Future<?>>();
+      for(int i=0;i<2;i++)processes.add(pool.submit(()->{
+        var pending=new CodelistPendingRepository(db,KEY);
+        pending.batch=2;
+        start.await();
+        while(Boolean.TRUE.equals(tx.execute(status->pending.step(visible))))applyAll();
+        applyAll();
+        return null;
+      }));
+      for(var process:processes)process.get(1,java.util.concurrent.TimeUnit.MINUTES);
+    }
+    applyAll();
+    assertTrue(asked().isEmpty());
+    assertEquals(15,linked());
+    nothingLeft();
+  }
   private long linked(){
     return db.sql("select count(*) from ouf_udp.codelist_visible_object where source_id=:s and body->'properties'->>:p=:iri")
         .param("s",source.source).param("p",source.iri()).param("iri",A).query(Long.class).single();

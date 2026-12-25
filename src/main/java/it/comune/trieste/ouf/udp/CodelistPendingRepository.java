@@ -35,7 +35,7 @@ final class CodelistPendingRepository {
   /** The values of some rows of a grouped lot, before its publication. Nobody asks about them until publish(). */
   void write(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items,
       java.util.function.Function<LotGraph.Contribution,String> record){
-    store(b,partition,visible,states(b,true,items,item->rowKey(item,record.apply(item))));
+    store(b,partition,visible,states(b,visible,items,item->rowKey(item,record.apply(item))));
   }
 
   // Occurrences written by one transaction under the source lock.
@@ -192,15 +192,16 @@ final class CodelistPendingRepository {
 
   private void save(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items){
     boolean lot=visible!=null;
-    var batch=states(b,lot,items,new RowKeys(b,"CSV".equals(b.at("/source/mode").asText()),lot,items)::of);
+    var batch=states(b,visible,items,new RowKeys(b,"CSV".equals(b.at("/source/mode").asText()),lot,items)::of);
     if(batch.isEmpty())return;
     lock(b);
     store(b,partition,visible,batch);
     questions(b,lot?"s.visible_hash=:key":"s.visible_hash is null and s.handoff_id=:key",lot?visible:items.getFirst().handoff());
   }
 
-  private com.fasterxml.jackson.databind.node.ArrayNode states(JsonNode b,boolean lot,List<LotGraph.Contribution> items,
+  private com.fasterxml.jackson.databind.node.ArrayNode states(JsonNode b,String visible,List<LotGraph.Contribution> items,
       java.util.function.Function<LotGraph.Contribution,String> rows){
+    boolean lot=visible!=null;
     var scope=b.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId"),unit=str(b.at("/source/unitProfileRef"),"unitRef");
     var fields=index(b.get("include"),"field");
@@ -240,7 +241,10 @@ final class CodelistPendingRepository {
           row.set("context",metadata);
         }
         row.set("proof",proof);
-        row.put("observation_key",protect(List.of(tenant,source,unit,item.urban().toString(),revision,iri,path,v2?originals:context)));
+        // Each load asks for itself: a source gives an unchanged record with the revision it already had, and keepChoices
+        // finds the choice only while the question of the preceding load is still its own.
+        row.put("observation_key",protect(List.of(tenant,source,unit,item.urban().toString(),revision,lot?visible:item.handoff(),
+            iri,path,v2?originals:context)));
         boolean unresolved=CodelistV2.third(proof)?!proof.has("iri"):"unresolved".equalsIgnoreCase(str(proof,"status"));
         if(unresolved && !CodelistV2.fieldMissing(proof)){
           row.put("code_key",CodelistV2.third(proof)?

@@ -254,30 +254,33 @@ final class LotHead {
       var state=pointer.getFirst();
       long sequence=(Long)state.get("seq");
       String visible=(String)state.get("visible_hash");
-      if(Boolean.TRUE.equals(state.get("denied")))throw denied();
+      boolean released=LotPlace.released(db,partition);
+      // A withdrawal hides everything until the next publication. Once its lot is stopped another one brings it: the lot
+      // that follows must know from where.
+      boolean withdrawn=Boolean.TRUE.equals(state.get("denied"));
+      if(withdrawn && !(released && db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
+          .param("p",partition).param("n",sequence+1).query(Boolean.class).single()))throw denied();
       if(sequence==0 && visible==null){
-        boolean pending=db.sql("""
-            select exists(select from ouf_udp.lot_candidate c where partition_id=:p
-                and (state in ('READY','WAITING') or
-                  (:csv and state='HELD' and reason='BLOCKED' and bundle_ref=:r
-                   and outcome->>'status'='BLOCKED' and outcome->'lot'=lot and receipt is not null
-                   and not exists(select from ouf_udp.lot_conflict f where f.candidate_id=c.id)))
-                and (not :csv or (lot->>'sequenceNo'='1' and refused_hash is null)))
+        boolean unpublished=db.sql("""
+            select exists(select from ouf_udp.lot_candidate where partition_id=:p and lot->>'sequenceNo'='1')
               and not exists(select from ouf_udp.lot_generation g where partition_id=:p
                 and not exists(select from ouf_udp.lot_build b where b.visible_hash=g.visible_hash and b.state<>'PUBLISHED'))
-            """).param("p",partition).param("csv",csv).param("r",ref).query(Boolean.class).single();
-        // CSV owners recheck the promoted base before each remaining handoff.
-        if(csv && pending)return origin(proof);
-        if(pending)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
-        throw denied();
+            """).param("p",partition).query(Boolean.class).single();
+        if(!unpublished)throw denied();
+        // CSV owners recheck the promoted base before each remaining handoff. A stopped lot leaves the origin free.
+        if(csv || released)return origin(proof);
+        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
       }
       if(sequence<=0 || visible==null)throw denied();
       var current=db.sql("""
-          select c.id,c.bundle_ref,c.lot::text,c.outcome::text from ouf_udp.lot_current g
+          select c.id,c.bundle_ref,c.lot::text,c.outcome::text from ouf_udp.lot_generation g
           join ouf_udp.lot_candidate c on c.id=g.candidate_id and c.partition_id=g.partition_id
-          where g.partition_id=:p and g.tenant_id=:t and g.source_id=:s and g.seq=:n and g.visible_hash=:h
+          join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
+          where g.partition_id=:p and p.tenant_id=:t and p.source_id=:s and g.seq=:n and g.visible_hash=:h
             and c.state='PROMOTED' and c.receipt is not null and c.refused_hash is null
-          """).param("p",partition).param("t",tenant).param("s",source).param("n",sequence).param("h",visible)
+            and case when :withdrawn then exists(select from ouf_udp.lot_authorized a where a.bundle_ref=c.bundle_ref)
+              else exists(select from ouf_udp.lot_current x where x.visible_hash=g.visible_hash) end
+          """).param("withdrawn",withdrawn).param("p",partition).param("t",tenant).param("s",source).param("n",sequence).param("h",visible)
           .query().listOfRows();
       if(current.size()!=1)throw denied();
       var row=current.getFirst();

@@ -383,6 +383,36 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     assertEquals(0,open(doubts,who).get("values").intValue());
   }
 
+  /** The rule was checked against a publication withdrawn since. The question comes back with the next check. */
+  @Test void aDoubtWhoseRuleIsWithdrawnLeavesTheOthersOnThePage()throws Exception{
+    var source=source();
+    source.load(List.of(row("007","x","2024-01-01"),row("008","x","2024-01-01"),row("009","x","2024-01-01")));
+    var doubts=doubts();
+    var who=person(source.tenant,"p");
+    var before=open(doubts,who);
+    assertEquals(3,before.get("items").size());
+    String gone=str(before.at("/items/1"),"doubtId");
+    String rule=db.sql("select distinct checked_hash from ouf_udp.codelist_pending_occurrence where pending_id=cast(:id as uuid)")
+        .param("id",gone).query(String.class).single();
+    java.util.function.Consumer<String> checked=hash->assertEquals(1,db.sql(
+        "update ouf_udp.codelist_pending_occurrence set checked_hash=:h where pending_id=cast(:id as uuid)")
+        .param("h",hash).param("id",gone).update());
+    checked.accept(hash("withdrawn"));
+    var after=doubts.read(who,UUID.fromString(str(before,"listId")),1L);
+    assertEquals("{\"doubtId\":\"%s\",\"state\":\"WITHDRAWN\"}".formatted(gone),after.at("/items/1").toString());
+    for(int other:List.of(0,2))assertEquals(before.at("/items/"+other),after.at("/items/"+other));
+    // What asks nothing is not announced, nor listed again, and a choice made on an old page changes nothing.
+    assertEquals(2,doubts.summary(person(source.tenant,"p",CodelistDoubts.COUNT)).get("values").intValue());
+    assertEquals(2,open(doubts,person(source.tenant,"q")).get("values").intValue());
+    var approved=approve(doubts,who,before,UUID.randomUUID(),all(before,A));
+    assertEquals(2,approved.get("saved").intValue());
+    assertEquals(1,approved.get("closedBefore").intValue());
+    // Nothing was lost.
+    checked.accept(rule);
+    assertEquals("OPEN",str(doubts.read(who,UUID.fromString(str(before,"listId")),1L).at("/items/1"),"state"));
+    assertEquals(1,open(doubts,person(source.tenant,"r")).get("values").intValue());
+  }
+
   @Test void reservedColumnOrContextIsNeverListed()throws Exception{
     for(var labels:List.of(List.of("RESTRICTED","OPEN"),List.of("OPEN","RESTRICTED"))){
       var source=source(labels.get(0),labels.get(1));

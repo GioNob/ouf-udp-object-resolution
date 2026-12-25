@@ -32,8 +32,8 @@ final class LotContract {
   void publication(JsonNode b){
     checkChoice(b);
     if(!CodelistValueVerifier.present(b))return;
-    if(CodelistV2.bundle(b))CodelistV2.require(codes!=null && codes.active(b),CodelistV2.UNSUPPORTED);
-    check(codes!=null && codes.active(b) && pending!=null);
+    check(codes!=null && pending!=null);
+    if(!codes.active(b))throw new CodelistV2.Disabled();
     pending.protect(b.get("scope"));
   }
   Map<String,CodelistValueVerifier> readers(JsonNode b){
@@ -243,7 +243,8 @@ final class LotContract {
     if(body.path("payload").has("codeResolutions")){
       if(CodelistV2Profiles.handoff(body.path("payload"))){
         boolean third=CodelistV2Profiles.thirdHandoff(body.path("payload"));
-        CodelistV2.require(codes!=null && (third?codes.supportsV3():codes.supportsV2()),CodelistV2.UNSUPPORTED);
+        CodelistV2.require(codes!=null,CodelistV2.UNSUPPORTED);
+        if(!(third?codes.supportsV3():codes.supportsV2()))throw new CodelistV2.Disabled();
         CodelistV2Profiles.validate("handoff","lot-outcome.v1.codelist-v1",body,third);
         return;
       }
@@ -256,7 +257,12 @@ final class LotContract {
   }
 
   private JsonNode outcomeShape(JsonNode body){
-    if(codes==null || !codes.supportsV3())return body;
+    if(codes==null)return body;
+    if(!codes.supportsV3()){
+      for(var metric:body.path("measures"))
+        if("ouf.codelist.summary.v3".equals(metric.at("/summary/contract").textValue()))throw new CodelistV2.Disabled();
+      return body;
+    }
     ObjectNode base=body.deepCopy();
     for(var metric:base.path("measures")){
       if(!metric.isObject())throw invalid();

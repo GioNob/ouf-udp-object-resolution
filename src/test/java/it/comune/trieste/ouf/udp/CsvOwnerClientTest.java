@@ -102,6 +102,26 @@ class CsvOwnerClientTest {
         e->assertThat(e.retryable()).isFalse());
   }
 
+  /** The token file disappears for a moment while it is being replaced, with several deliveries under way. */
+  @Test void aTokenBeingReplacedDoesNotTakeBackAnyPermission(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+    var real=new PublishedRuntimeConfiguration(new com.fasterxml.jackson.databind.ObjectMapper(),"https://gateway.invalid","legacy",
+        "tenant",new ReferenceBatchSettings(100,10,10,100,1,1,1));
+    real.csvTokens=directory.toString();
+    var raw=client.run("tenant","roads",run,RAW);
+    doAnswer(call->{real.csvCredential("ouf.onboarding.lot-run.read");throw new AssertionError();}).when(gateway).ownerRead(any(),any());
+    try(var pool=java.util.concurrent.Executors.newFixedThreadPool(8)){
+      var asked=new ArrayList<java.util.concurrent.Future<?>>();
+      for(int i=0;i<40;i++){
+        var operation=i%2==0?HANDOFF:PROMOTE;
+        asked.add(pool.submit(()->assertThatThrownBy(()->client.run("tenant","roads",run,operation))
+            .isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isTrue())));
+      }
+      for(var each:asked)each.get();
+    }
+    assertThat(client.state(raw)).isEqualTo(CsvOwnerClient.State.CURRENT);
+    assertThat(client.run("tenant","roads",run,RAW)).isSameAs(raw);
+  }
+
   @Test void a03AndA15NoCrossSourceRunOrOperation(){
     client.run("tenant","roads",run,RAW);
     assertThatThrownBy(()->client.run("tenant","other",run,RAW)).isInstanceOf(PublicationAccessFailure.class);
@@ -147,8 +167,31 @@ class CsvOwnerClientTest {
     assertThat(client.state(raw)).isEqualTo(CsvOwnerClient.State.DENIED);
   }
 
+  /** The two modules can be on two machines, whose clocks never agree to the millisecond. */
+  @Test void anOwnerWhoseClockIsAheadIsBelievedAndNeverForLonger(){
+    var other=spy(new PublishedRuntimeConfiguration(new com.fasterxml.jackson.databind.ObjectMapper(),"https://gateway.invalid","legacy",
+        "tenant",new ReferenceBatchSettings(100,10,10,100,1,1,1)));
+    doAnswer(call->gateway.ownerRead(call.getArgument(0),call.getArgument(1))).when(other).ownerRead(any(),any());
+    var client=new CsvOwnerClient(other,clock);
+    for(long ahead:new long[]{1,2000,5000}){
+      reply.put("validUntil",now+30000+ahead);
+      var each=UUID.randomUUID().toString();
+      reply.put("ingestionRunId",each);
+      var proof=client.run("tenant","roads",each,RAW);
+      assertThat(proof.until()).isEqualTo(now+30000);
+      assertThat(client.state(proof)).isEqualTo(CsvOwnerClient.State.CURRENT);
+    }
+    // Further than that the permission is not used, but nobody has refused it: it waits for the clocks to agree.
+    reply.put("ingestionRunId",run).put("validUntil",now+30000);
+    var raw=client.run("tenant","roads",run,RAW);
+    reply.put("validUntil",now+35001);
+    assertThatThrownBy(()->client.run("tenant","roads",run,HANDOFF)).isInstanceOfSatisfying(PublicationAccessFailure.class,
+        e->assertThat(e.retryable()).isTrue());
+    assertThat(client.state(raw)).isEqualTo(CsvOwnerClient.State.CURRENT);
+  }
+
   @Test void a21ClosedResponseAndNoPositiveCacheOnFailure(){
-    for(var bad:List.of(reply.deepCopy().put("validUntil",0),reply.deepCopy().put("validUntil",now+30001),
+    for(var bad:List.of(reply.deepCopy().put("validUntil",0),
         reply.deepCopy().put("validUntil","1770000000001"),reply.deepCopy().put("state","REVOKED"),
         reply.deepCopy().put("mode","API"),reply.deepCopy().put("grantHash","invalid"),
         reply.deepCopy().put("lotId",run),reply.deepCopy().put("publicationId","x"),reply.deepCopy().put("extra",1))){

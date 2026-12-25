@@ -284,6 +284,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     pins.set("scope",proof.get("scope"));
     pins.set("revision",model.get("revision"));
     pins.set("bundleHash",proof.get("bundleHash"));
+    // A mapping not yet approved gets an answer. Only what is approved waits for the version to be switched on.
+    if(CodelistValueVerifier.present(b))check(contract.codes!=null && contract.codes.active(b));
     contract.publication(b);
     if(CodelistValueVerifier.present(b))CodelistExchange.CHECK_U.request(candidate);
     else contract.binding(b,pins);
@@ -592,8 +594,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   private JsonNode grantQuery(JsonNode query){
     if(!query.has("extensions"))return query;
     boolean v2=CodelistV2.extension(query);
-    if(contract.codes==null || !(CodelistV2.third(query)?contract.codes.supportsV3():contract.codes.supportsV2()))check(JSON.valueToTree(CODELIST).equals(query.get("extensions")));
-    else CodelistV2Profiles.expect(query,"GRANT",v2,true);
+    if(!v2)check(JSON.valueToTree(CODELIST).equals(query.get("extensions")));
+    else CodelistV2Profiles.expect(query,"GRANT",true,true);
     return negotiated(query,true,v2);
   }
 
@@ -603,8 +605,11 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           and source_id=:s and bundle_ref=:r and jsonb_exists(capabilities,'extensions')
         """).param("id",id).param("t",tenant).param("s",source).param("r",ref).query(String.class).optional();
     boolean consistent=Objects.equals(expected.map(LotContract::read).orElse(null),query.get("extensions"));
-    if(contract.codes==null || !(CodelistV2.third(query)?contract.codes.supportsV3():contract.codes.supportsV2()))check(consistent);
+    boolean active=contract.codes!=null && (CodelistV2.third(query)?contract.codes.supportsV3():contract.codes.supportsV2());
+    if(!active)check(consistent);
     else CodelistV2.require(consistent,CodelistV2.UNSUPPORTED);
+    // This very candidate was accepted with a version that is switched off now.
+    if(!active && CodelistV2.extension(query))throw new CodelistV2.Disabled();
   }
 
   private void requireNative(String tenant,String source,String ref,UUID id,String digest){

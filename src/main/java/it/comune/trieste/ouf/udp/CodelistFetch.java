@@ -20,6 +20,8 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.codelist-v2-enabled:false}") boolean v2Enabled;
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.codelist-v3-enabled:false}") boolean v3Enabled;
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.codelist-v1-enabled:false}") boolean v1Enabled=true;
+  /** How long a reading that does not succeed keeps its slot. It goes on being tried also without. */
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.codelist-slot-minutes:60}") int slotMinutes=60;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final PublishedRuntimeConfiguration client;
@@ -55,7 +57,7 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
   }
 
   @Override public JsonNode get(CodelistExchange route,JsonNode request,JsonNode page){
-    CodelistV2.require(CodelistV2.third(request)?v3Enabled:CodelistV2.extension(request)?v2Enabled:v1Enabled,CodelistV2.UNSUPPORTED);
+    if(!(CodelistV2.third(request)?v3Enabled:CodelistV2.extension(request)?v2Enabled:v1Enabled))throw new CodelistV2.Disabled();
     String id=key(route,request,page);
     var work=tx.execute(status->{
       // Short admission lock only. Reserve room for the largest reply per active read.
@@ -63,10 +65,13 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
       if(!db.sql("""
           select exists(select from ouf_udp.codelist_fetch where id=:id and state<>'INSTALLED'
               and not (state='INVALID' and request#>>'{extensions,0}' in ('ouf.codelist.v2','ouf.codelist.v3')))
-            or (select count(*) filter(where state in ('READY','RUNNING','PROBE','PROBING')) < 16
-                and coalesce(sum(coalesce(pg_column_size(response),67108864)),0) <= 1073741824-67108864
-                from ouf_udp.codelist_fetch where state not in ('INSTALLED','INVALID'))
-          """).param("id",id).query(Boolean.class).single())throw PublicationAccessFailure.network();
+            or (select count(*) filter(where held) < 16
+                and coalesce(sum(coalesce(pg_column_size(response),case when held then 67108864 end,0)),0) <= 1073741824-67108864
+                -- Nobody may want an old reading any more, and it never ends by itself: it must not keep out the new ones.
+                from (select response,state<>'VERIFIED' and (lease_until>clock_timestamp()
+                    or started>clock_timestamp()-make_interval(mins=>:minutes)) held
+                  from ouf_udp.codelist_fetch where state not in ('INSTALLED','INVALID')) f)
+          """).param("id",id).param("minutes",slotMinutes).query(Boolean.class).single())throw PublicationAccessFailure.network();
       db.sql("""
           insert into ouf_udp.codelist_fetch as f(id,route,request,page_pin)
           values(:id,:route,cast(:q as jsonb),cast(:pin as jsonb))
@@ -152,7 +157,8 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
 
   private void authorizeScope(Work work){
     var scope=work.page.get("scope");
-    if(!(CodelistV2.third(work.request)?v3Enabled:v2Enabled) || db.sql("""
+    if(!(CodelistV2.third(work.request)?v3Enabled:v2Enabled))throw new CodelistV2.Disabled();
+    if(db.sql("""
           select exists(select from ouf_udp.lot_control where tenant_id=:t and source_id=:s and bundle_ref=:r
             and kind='withdrawal') or exists(select from ouf_udp.lot_authority_event
             where tenant_id=:t and source_id=:s and bundle_ref=:r and denied)

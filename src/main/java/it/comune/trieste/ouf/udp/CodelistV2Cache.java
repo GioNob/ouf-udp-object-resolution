@@ -148,7 +148,7 @@ final class CodelistV2Cache {
   }
 
   CodelistValueVerifier verify(JsonNode b,JsonNode leaf,JsonNode descriptor,CodelistArtifacts.Fetch source,boolean fresh){
-    require(files.active(b),UNSUPPORTED);
+    files.version(b);
     check(descriptor!=null && "VALUE_MAP_V2".equals(str(leaf,"reader"))
         && "CONCEPT".equals(leaf.at("/target/role").asText())
         && !leaf.has("constructor") && !leaf.has("transformations") && !leaf.has("nativeList"));

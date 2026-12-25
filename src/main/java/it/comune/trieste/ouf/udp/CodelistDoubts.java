@@ -83,10 +83,10 @@ final class CodelistDoubts {
       db.sql("""
           with g as materialized (
             select doubt_id,source_id,bundle_ref,field,iri,count(*) n,min(opened_at) oldest from ouf_udp.codelist_question
-            where tenant_id=:t and asking group by 1,2,3,4,5)
+            where tenant_id=:t and asking %s group by 1,2,3,4,5)
           select doubt_id,source_id,access::text,sum(n),min(oldest)
           from g join ouf_udp.codelist_question_access using(bundle_ref,field,iri) group by 1,2,3
-          """).param("t",auth.tenantId()).query((r,i)->found.merge(r.getObject(1,UUID.class),
+          """.formatted(IN_FORCE)).param("t",auth.tenantId()).query((r,i)->found.merge(r.getObject(1,UUID.class),
               new Asking(r.getObject(1,UUID.class),r.getLong(4),r.getTimestamp(5).toInstant(),permits(new Scope(r.getString(2),r.getString(3)))),
               (x,y)->new Asking(x.id(),x.rows()+y.rows(),x.oldest().isBefore(y.oldest())?x.oldest():y.oldest(),
                   x.permitted() && y.permitted()))).list();
@@ -96,6 +96,15 @@ final class CodelistDoubts {
           .map(Asking::id).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
     }
   }
+
+  // The rule that offered the entries is no longer installed or authorized: these rows wait for the check against
+  // the rule in force, and until then they ask nothing. The other doubts of the page are not concerned.
+  private static final String IN_FORCE="""
+       and (source_id,field,iri,checked_hash) in (
+         select p.source_id,leaf.value->>'field',leaf.value#>>'{target,propertyIri}',leaf.value#>>'{codelist,ruleHash}'
+         from ouf_udp.lot_authorized p cross join lateral jsonb_array_elements(p.bundle->'include') leaf
+         where p.tenant_id=:t and leaf.value#>>'{codelist,ruleHash}' is not null)
+      """;
 
   private void lockPerson(ServingAuthorizationContext auth){
     db.sql("select pg_advisory_xact_lock(hashtextextended(:k,0))")
@@ -188,11 +197,11 @@ final class CodelistDoubts {
         with g as materialized (
           select q.doubt_id,q.source_id,q.bundle_ref,q.field,q.iri,count(*) filter(where q.asking) asking,count(*) n,
             count(*) filter(where q.status='OPEN' and d.iri is not null) unlinked
-          from ouf_udp.codelist_question q left join ouf_udp.codelist_decision d on d.id=q.decision_id
-          where q.tenant_id=:t and q.doubt_id in (:ids) group by 1,2,3,4,5)
+          from (select * from ouf_udp.codelist_question where tenant_id=:t and doubt_id in (:ids) %s) q
+            left join ouf_udp.codelist_decision d on d.id=q.decision_id group by 1,2,3,4,5)
         select doubt_id,source_id,access::text,asking,n,unlinked
         from g join ouf_udp.codelist_question_access using(bundle_ref,field,iri)
-        """).param("t",access.auth.tenantId()).param("ids",doubts).query((r,i)->{
+        """.formatted(IN_FORCE)).param("t",access.auth.tenantId()).param("ids",doubts).query((r,i)->{
           var id=r.getObject(1,UUID.class);
           if(!access.permits(new Scope(r.getString(2),r.getString(3))))denied.add(id);
           var sum=counts.computeIfAbsent(id,k->new long[3]);
@@ -204,8 +213,8 @@ final class CodelistDoubts {
     for(var row:db.sql("""
         select distinct on(doubt_id) doubt_id,tenant_id,source_id,field,iri,checked_hash,reason,
           context::text context,proof::text proof from ouf_udp.codelist_question
-        where tenant_id=:t and doubt_id in (:ids) order by doubt_id,asking desc,opened_at,occurrence_id
-        """).param("t",access.auth.tenantId()).param("ids",counts.keySet()).query().listOfRows()){
+        where tenant_id=:t and doubt_id in (:ids) %s order by doubt_id,asking desc,opened_at,occurrence_id
+        """.formatted(IN_FORCE)).param("t",access.auth.tenantId()).param("ids",counts.keySet()).query().listOfRows()){
       var id=(UUID)row.get("doubt_id");
       var sum=counts.get(id);
       var state=sum[0]>0?State.OPEN:sum[2]>0?State.DECIDED:State.APPLIED;
@@ -397,10 +406,10 @@ final class CodelistDoubts {
     for(var row:db.sql("""
         with g as materialized (
           select doubt_id,source_id,bundle_ref,field,iri,count(*) n from ouf_udp.codelist_question
-          where tenant_id=:t and asking group by 1,2,3,4,5)
+          where tenant_id=:t and asking %s group by 1,2,3,4,5)
         select source_id,field,iri,access::text access,count(distinct doubt_id) n,sum(n) m
         from g join ouf_udp.codelist_question_access using(bundle_ref,field,iri) group by 1,2,3,4 order by 6 desc,1,2,3
-        """).param("t",auth.tenantId()).query().listOfRows()){
+        """.formatted(IN_FORCE)).param("t",auth.tenantId()).query().listOfRows()){
       if(!access.permits(new Scope((String)row.get("source_id"),(String)row.get("access"))))continue;
       long n=((Number)row.get("n")).longValue(),m=((Number)row.get("m")).longValue();
       values+=n;

@@ -33,6 +33,7 @@ final class LotPromotion {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.lot-bulk.publish-workers:4}") int workers=4;
   /** Elements of a part, about. The smaller they are, the more of them fit together in the memory of the process. */
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.lot-bulk.publish-part-elements:1000}") int partSize=1_000;
+  private static final long RENEWAL=java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
   private static final long RESUME_PAUSE=java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
   final LotWorkerCycle worker=new LotWorkerCycle(LotPromotion.class);
   private volatile Long resumeFailedAt;
@@ -50,9 +51,30 @@ final class LotPromotion {
   record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event,boolean owner,boolean bulk){}
   record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof,LotRecheck renewal,LotBuild.Built built){}
 
+  // Not the thread of the scheduler: a large lot lasts minutes, and the other periodic work must go on.
+  private final java.util.concurrent.ExecutorService thread=java.util.concurrent.Executors.newSingleThreadExecutor(
+      Thread.ofPlatform().name("lot-promotion").daemon().factory());
+  private final java.util.concurrent.atomic.AtomicBoolean busy=new java.util.concurrent.atomic.AtomicBoolean();
+  private volatile boolean stopping;
+
   @Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}",
              initialDelayString="${ouf.udp.execution.initial-delay-ms:1000}")
-  public void tick(){
+  void schedule(){
+    if(stopping || !busy.compareAndSet(false,true))return;
+    thread.execute(()->{
+      try{tick();}
+      finally{busy.set(false);}
+    });
+  }
+
+  @jakarta.annotation.PreDestroy void close() throws InterruptedException {
+    stopping=true;
+    thread.shutdown();
+    thread.awaitTermination(10,java.util.concurrent.TimeUnit.SECONDS);
+  }
+
+  /** One lot at a time in each process. */
+  void tick(){
     worker.run(this::promoteNext);
   }
 
@@ -183,6 +205,8 @@ final class LotPromotion {
             where r.id=:id and r.state='HELD' and exists(select"""+HELD+" and c.id=r.id)")
             .param("id",id).param("reasons",LotRetry.RESUMABLE).update();
       }catch(RuntimeException failure){
+        // Another lot has just taken its place: the next cycle does not look at this one any more.
+        if(failure instanceof org.springframework.dao.DuplicateKeyException)continue;
         if(!LotDatabaseFailure.rejectedData(failure)){
           postponeResume(failure);
           continue;
@@ -218,8 +242,8 @@ final class LotPromotion {
       from ouf_udp.lot_candidate c join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref and p.enabled and not p.revoked
       where c.state='HELD' and c.reason in (:reasons) and c.refused_hash is null
         and not exists(select from ouf_udp.lot_conflict f where f.candidate_id=c.id)
-        and not (%s or %s)
-        and not\s""".formatted(LotRetry.REVOKED.formatted("p"),LotRetry.CONFLICT.formatted("p"))+DISCARDED.formatted("c.id");
+        and not (%s or %s) and not %s
+        and not\s""".formatted(LotRetry.REVOKED.formatted("p"),LotRetry.CONFLICT.formatted("p"),LotPlace.TAKEN)+DISCARDED.formatted("c.id");
 
   private boolean requiresRecheck(String id){
     return db.sql("""
@@ -239,8 +263,6 @@ final class LotPromotion {
     var permission=claim.owner()?runs.promotion(event.get("lot"),null):null;
     var basis=basis(claim);
     var profiles=basis.profiles();
-    var renewal=requiresRecheck(claim.scope().id())
-        ?LotRecheck.resolve(db,publications,b,"PROMOTE:"+str(event,"outcomeHash"),hash(profiles.bundle())):null;
     var elements=elements(claim,basis);
     if(claim.bulk()){
       var granted=permission;
@@ -249,7 +271,7 @@ final class LotPromotion {
         keep(claim);
         if(granted!=null && runs.client.state(granted)==CsvOwnerClient.State.DENIED)throw LotHead.denied();
       },null).run();
-      return prepared(claim,profiles,permission,renewal,null,null,built);
+      return prepared(claim,profiles,permission,null,null,built);
     }
     var columns=basis.columns();
     var items=new ArrayList<LotGraph.Contribution>();
@@ -259,8 +281,13 @@ final class LotPromotion {
         from ouf_udp.lot_delivery d where d.candidate_id=:id
         """).param("id",claim.scope().id()).query().listOfRows();
     String approved=basis.fileHash();
-    long rawBytes=0;
+    long rawBytes=0,kept=worker.nanos.getAsLong();
     for(var row:rows){
+      // Each original is read from the storage: together they can take longer than one reservation.
+      if(worker.nanos.getAsLong()-kept>=RENEWAL){
+        keep(claim);
+        kept=worker.nanos.getAsLong();
+      }
       var item=read((String)row.get("item"));
       var p=read((String)row.get("payload"));
       manifest.add(item);
@@ -300,7 +327,7 @@ final class LotPromotion {
     var document=graph.build(items,elements.readers);
     document.setAll(elements.shared());
     document.get("objects").forEach(elements::properties);
-    return prepared(claim,profiles,permission,renewal,document,items,null);
+    return prepared(claim,profiles,permission,document,items,null);
   }
 
   private void outcome(Claim claim){
@@ -358,16 +385,20 @@ final class LotPromotion {
     build(claim,basis,elements(claim,basis),alive,arrivals).run();
   }
 
-  private Prepared prepared(Claim claim,PublishedRuntimeConfiguration.Profiles profiles,CsvOwnerClient.Proof permission,LotRecheck renewal,
+  private Prepared prepared(Claim claim,PublishedRuntimeConfiguration.Profiles profiles,CsvOwnerClient.Proof permission,
                             JsonNode document,List<LotGraph.Contribution> items,LotBuild.Built built){
     var b=claim.bundle();
+    keep(claim);
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
     var refreshed=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     if(CsvColumnAccess.enabled(b))LotCompatibility.nativePins(b,refreshed);
     check(refreshed.bundle().equals(profiles.bundle()));
-    // The proof lasts seconds, whatever the preparation took: ask for it last, never one from the cache.
+    // Both proofs last seconds, whatever the preparation took: ask for them last, never one from the cache.
+    var renewal=requiresRecheck(claim.scope().id())
+        ?LotRecheck.resolve(db,publications,b,"PROMOTE:"+str(claim.event(),"outcomeHash"),hash(refreshed.bundle())):null;
     if(claim.bulk() && permission!=null)runs.client.forget(permission);
     var proof=claim.owner()?runs.promotion(claim.event().get("lot"),permission):null;
+    keep(claim);
     return new Prepared(document,items,document==null?null:HistoricalContractCatalog.hash(document.toString()),proof,renewal,built);
   }
 
@@ -379,6 +410,7 @@ final class LotPromotion {
 
   /** The reservation of a long preparation. It ends by itself five minutes after the process that wrote it. */
   private void keep(Claim claim){
+    if(stopping)throw new LotBuild.Lost();
     if(db.sql("""
         update ouf_udp.lot_candidate c set due=clock_timestamp()+interval '5 minutes'
         where id=:id and state='READY' and fence=:f and due>clock_timestamp()

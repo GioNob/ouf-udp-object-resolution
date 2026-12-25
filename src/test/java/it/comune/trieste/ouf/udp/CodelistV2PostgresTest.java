@@ -199,6 +199,40 @@ class CodelistV2PostgresTest extends LotPostgresContext {
         """).param("q",q.toString()).query(Integer.class).single());
   }
 
+  @Test void readingsNobodyWantsAnyMoreLeaveTheirPlace()throws Exception{
+    var v=vector("01-lexical");
+    var q=CodelistArtifacts.indexRequest(v.at("/published/rule"),-1);
+    q.putArray("extensions").add(CodelistV2.V2);
+    var route=CodelistExchange.MANIFEST_U;
+    var answer=new Source(v).get(route,q,null);
+    java.util.function.Supplier<ObjectNode> publication=()->{
+      var scope=JSON.createObjectNode();
+      for(var k:List.of("tenant","sourceId","bundleRef"))scope.put(k,UUID.randomUUID().toString());
+      return scope;
+    };
+    var away=mock(PublishedRuntimeConfiguration.class);
+    when(away.codelist(any(),any())).thenThrow(PublicationAccessFailure.network());
+    for(int i=0;i<16;i++)
+      assertThrows(PublicationAccessFailure.class,()->worker(away).scoped(publication.get()).get(route,q,null));
+    verify(away,times(16)).codelist(any(),any());
+    var owner=mock(PublishedRuntimeConfiguration.class);
+    when(owner.codelist(any(),any())).thenReturn(answer);
+    var wanted=publication.get();
+    // All the places are in use: the reading waits, without being asked for.
+    assertThrows(PublicationAccessFailure.class,()->worker(owner).scoped(wanted).get(route,q,null));
+    verifyNoInteractions(owner);
+    // A reading in progress keeps its place, whatever its age.
+    db.sql("update ouf_udp.codelist_fetch set started=clock_timestamp()-interval '3 days'").update();
+    db.sql("update ouf_udp.codelist_fetch set state='RUNNING',lease_until=clock_timestamp()+interval '1 minute' where response is null").update();
+    assertThrows(PublicationAccessFailure.class,()->worker(owner).scoped(wanted).get(route,q,null));
+    db.sql("update ouf_udp.codelist_fetch set state='READY',lease_until=null where state='RUNNING'").update();
+    assertEquals(answer,worker(owner).scoped(wanted).get(route,q,null));
+    // The old ones are still tried, one at a time.
+    db.sql("update ouf_udp.codelist_fetch set due=clock_timestamp()-interval '1 second' where state='READY'").update();
+    worker(owner).tick();
+    verify(owner,times(2)).codelist(any(),any());
+  }
+
   @Test void withdrawalDuringPausePreventsDispatch()throws Exception{
     var v=vector("01-lexical");
     var q=CodelistArtifacts.indexRequest(v.at("/published/rule"),-1);

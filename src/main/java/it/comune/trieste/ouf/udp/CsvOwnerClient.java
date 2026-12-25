@@ -59,13 +59,13 @@ final class CsvOwnerClient {
     return value;
   }
 
-  private long expiry(JsonNode answer){
-    var until=answer.path("validUntil");
-    long now=clock.millis();
-    if(!until.isIntegralNumber() || !until.canConvertToLong() || until.longValue()<=0 || until.longValue()>now+30000)
+  private long expiry(JsonNode answer,long asked){
+    var declared=answer.path("validUntil");
+    if(!declared.isIntegralNumber() || !declared.canConvertToLong() || declared.longValue()<=0)
       throw PublicationAccessFailure.invalid();
-    checkExpiry(until.longValue());
-    return until.longValue();
+    long until=PublishedRuntimeConfiguration.ownerValidity(declared.longValue(),asked,clock.millis(),gateway.ownerClockToleranceMs);
+    checkExpiry(until);
+    return until;
   }
 
   void checkExpiry(long until){
@@ -76,12 +76,13 @@ final class CsvOwnerClient {
     var request=JSON.createObjectNode().put("candidateHash",digest).put("evidenceHash",evidence);
     request.set("scope",scope);
     try{
+      long asked=clock.millis();
       var answer=decode(gateway.ownerRead("lot-candidates",request));
       exact(answer,"contract","mode","state","scope","candidateHash","evidenceHash","validUntil");
       check("ouf.lot-candidate.v1".equals(str(answer,"contract")) && "CSV".equals(str(answer,"mode"))
           && "APPROVED".equals(str(answer,"state")) && scope.equals(answer.get("scope"))
           && digest.equals(str(answer,"candidateHash")) && evidence.equals(str(answer,"evidenceHash")));
-      return expiry(answer);
+      return expiry(answer,asked);
     }catch(IllegalArgumentException invalid){throw PublicationAccessFailure.invalid();}
   }
 
@@ -89,6 +90,7 @@ final class CsvOwnerClient {
     try{
       var request=JSON.createObjectNode().put("ingestionRunId",uuid(key.run())).put("sourceId",key.source())
           .put("operation",key.operation().name());
+      long asked=clock.millis();
       var answer=decode(gateway.ownerRead("lot-runs",request));
       exact(answer,"contract","mode","state","ingestionRunId","sourceId","operation","grantHash",
           "publicationId","lotId","bundleRef","validUntil");
@@ -97,7 +99,7 @@ final class CsvOwnerClient {
           && key.source().equals(str(answer,"sourceId")) && key.operation().name().equals(str(answer,"operation")));
       String grant=str(answer,"grantHash"),lot=uuid(str(answer,"lotId"));
       check(grant.matches("sha256:[0-9a-f]{64}") && !key.run().equals(lot));
-      long until=expiry(answer);
+      long until=expiry(answer,asked);
       // A third of its life is left to the transactions that are given it just before.
       return new Proof(key,grant,uuid(str(answer,"publicationId")),lot,str(answer,"bundleRef"),until,until-(until-clock.millis())/3,generation);
     }catch(IllegalArgumentException invalid){throw PublicationAccessFailure.invalid();}
@@ -160,7 +162,7 @@ final class CsvOwnerClient {
       };
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();
-      throw PublicationAccessFailure.invalid();
+      throw PublicationAccessFailure.network();
     }catch(TimeoutException timeout){throw PublicationAccessFailure.network();}
     catch(ExecutionException failure){
       if(failure.getCause() instanceof PublicationAccessFailure f)throw f;

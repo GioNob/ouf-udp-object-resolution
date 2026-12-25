@@ -53,6 +53,11 @@ class CsvOwnerContextTest {
         });
   }
 
+  private static void waits(PublishedRuntimeConfiguration gateway,String scope){
+    assertThatThrownBy(()->gateway.csvCredential(scope)).isInstanceOfSatisfying(PublicationAccessFailure.class,
+        e->assertThat(e.retryable()).isTrue());
+  }
+
   @Test void credentialsAreBoundedSeparateAndReread() throws Exception {
     var directory=Files.createTempDirectory(Path.of("target"),"csv-synthetic-");
     var legacy=Files.writeString(directory.resolve("legacy"),"legacy");
@@ -61,16 +66,23 @@ class CsvOwnerContextTest {
     for(String scope:java.util.List.of("ouf.onboarding.configuration.read","ouf.onboarding.lot-run.read",
         "ouf.onboarding.lot-candidate.read")){
       gateway.csvTokens=directory.toString();
-      assertThatThrownBy(()->gateway.csvCredential(scope)).isInstanceOf(PublicationAccessFailure.class);
+      waits(gateway,scope);
       var file=Files.writeString(directory.resolve(scope),"first\n");
       assertThat(gateway.csvCredential(scope)).isEqualTo("first");
       Files.writeString(file,"rotated");
       assertThat(gateway.csvCredential(scope)).isEqualTo("rotated");
       Files.writeString(file,"x".repeat(16385));
-      assertThatThrownBy(()->gateway.csvCredential(scope)).isInstanceOf(PublicationAccessFailure.class);
+      waits(gateway,scope);
+      // While the file is being replaced.
+      Files.writeString(file,"");
+      waits(gateway,scope);
       Files.delete(file);
+      waits(gateway,scope);
+      gateway.csvTokens="";
+      waits(gateway,scope);
     }
-    assertThatThrownBy(()->gateway.csvCredential("legacy")).isInstanceOf(PublicationAccessFailure.class);
+    assertThatThrownBy(()->gateway.csvCredential("legacy")).isInstanceOfSatisfying(PublicationAccessFailure.class,
+        e->assertThat(e.retryable()).isFalse());
     Files.delete(legacy);
     Files.delete(directory);
   }

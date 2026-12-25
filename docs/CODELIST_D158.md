@@ -25,6 +25,7 @@ Senza originale, posizione e autorità occorre una rilettura autorizzata.
 | `codelist-v2-cache-bytes` | 536870912. Tetto in byte di heap: vale il minore fra questo e la parte precedente. |
 | `codelist-recheck-path` | Per il recupero impostare `/api/internal/v1/ingestion/codelist/recheck`. |
 | `execution.csv-token-directory` | Anche per gli scambi del vocabolario, file distinti con nome uguale allo scope esatto di ciascun POST uscente. |
+| `codelist-slot-minutes` | 60. Le letture nuove da Semantic aperte insieme sono al massimo 16. Una lettura che non riesce entro questo tempo lascia il posto alle altre e continua a essere ritentata. |
 | `codelist-poll-ms` | 1000. Per ciclo e istanza, circa 16 occorrenze confrontate e una consegna. Un ciclo a riposo costa pochi millisecondi, con qualunque numero di dubbi aperti e di fonti installate. |
 
 Distribuire prima migrazione e lettori spenti. Prima del CHECK verificare

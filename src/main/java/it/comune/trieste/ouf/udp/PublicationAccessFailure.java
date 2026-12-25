@@ -30,6 +30,7 @@ final class PublicationAccessFailure extends IllegalStateException {
   Instant retryNotBefore(){return retryNotBefore;}
   static PublicationAccessFailure network(){return new PublicationAccessFailure("UDP_PUBLICATION_UNAVAILABLE",true,null);}
   static PublicationAccessFailure invalid(){return new PublicationAccessFailure("UDP_PUBLICATION_RESPONSE_INVALID",false,null);}
+  static PublicationAccessFailure clock(){return new PublicationAccessFailure("UDP_PUBLICATION_CLOCK_SKEW",true,null);}
   static PublicationAccessFailure credential(){return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",false,null);}
   static PublicationAccessFailure credentialUnavailable(CodelistRetry.Cause read){
     return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",true,null,read);
@@ -63,9 +64,14 @@ final class PublicationAccessFailure extends IllegalStateException {
   }
   static PublicationAccessFailure status(int status,String retryAfter,Instant now,Instant quota){
     if(status==408 || status==429 || status/100==5)
-      return deferred(GatewayReadPacing.later(retryAfter(retryAfter,now),quota));
+      return deferred(GatewayReadPacing.later(readable(retryAfter,now),quota));
     return new PublicationAccessFailure(status==401||status==403?"UDP_PUBLICATION_ACCESS_DENIED":
       status==404||status==410?"UDP_PUBLICATION_REFERENCE_NOT_FOUND":"UDP_PUBLICATION_HTTP_PERMANENT",false,null,null,status);
+  }
+  // A temporary answer stays temporary when it does not say clearly for how long: whoever waits has its own interval.
+  static Instant readable(String retryAfter,Instant now){
+    try{return retryAfter(retryAfter,now);}
+    catch(PublicationAccessFailure malformed){return null;}
   }
   static Instant retryAfter(String value,Instant now){
     if(value==null||value.isBlank())return null;

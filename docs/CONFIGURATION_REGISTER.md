@@ -20,6 +20,14 @@ Il custode dell'installazione UDP gestisce questi parametri nella configurazione
 
 Catturare le chiavi effettive con la revisione della ConfigMap, il digest dell'immagine e la versione del contratto. Ripristinarle prima di avviare il worker, insieme al binding del Gateway e del tenant. Il journal di recupero del job resta nello schema UDP e va ripristinato con il database. Per la prova di ripristino verificare i limiti di byte sul filo, il rifiuto di una busta oltre il limite e la ripresa con un nuovo worker dal tentativo persistito. Le prove del modulo sono `SemanticReferenceBatchTest` e `PublicationDependencyRecoveryRuntimeTest`. I default sono definiti in [application.yml](../src/main/resources/application.yml).
 
+## udp.waiting@1
+
+| Parametro | Unità e default del modulo | Uso |
+|---|---|---|
+| `OUF_UDP_EXECUTION_OWNER_CLOCK_TOLERANCE_MS` | ms, 5000 | Quanto l'orologio di Onboarding può essere avanti rispetto a quello di UDP. Oltre, la risposta non si usa e la richiesta si ripete. |
+| `OUF_UDP_CODELIST_SLOT_MINUTES` | minuti, 60 | Dopo questo tempo una lettura di vocabolario che non riesce lascia il posto alle altre. Continua a essere ritentata. |
+| `OUF_UDP_SEARCH_SCAN_MS` | ms, 5000 | Tempo massimo per una pagina dell'elenco degli oggetti quando molti non sono leggibili da chi chiede. Se scade, la pagina è dichiarata incompleta. Tenerlo sotto i 10 secondi della transazione. |
+
 ## udp.api-observation@1 (V42, `ouf.delta-position.v1`)
 
 Parametri e stato per le sorgenti API (task-61i). La classe è configurazione d'installazione; i valori effettivi stanno nella distinta privata dell'installazione, mai nel repository.

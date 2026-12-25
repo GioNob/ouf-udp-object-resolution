@@ -63,7 +63,7 @@ final class LotRecovery {
           with eligible as (
             select c.* from ouf_udp.lot_candidate c join ouf_udp.lot_partition s on s.id=c.partition_id
             where c.id=:id and c.session_no=:session and c.state='HELD' and c.reason='EXHAUSTED'
-              and c.refused_hash is null and not s.denied
+              and c.refused_hash is null and not s.denied and not\s"""+LotPlace.TAKEN+"""
               and (c.lot->>'sequenceNo')::bigint=s.seq+1
               and s.visible_hash is not distinct from (c.lot->>'baseVisibleHash')
               and (c.outcome is null or c.outcome->>'status'='COMPLETE')

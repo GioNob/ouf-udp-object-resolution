@@ -61,8 +61,34 @@ class CsvOwnerTransportTest {
     }
     when(reply.statusCode()).thenReturn(200);
     assertThat(gateway.ownerRead("lot-runs",query)).containsExactly(1);
-    when(reply.statusCode()).thenReturn(403);
-    assertThatThrownBy(()->gateway.ownerRead("lot-runs",query)).isInstanceOfSatisfying(PublicationAccessFailure.class,
-        e->assertThat(e.retryable()).isFalse());
+    // Only an answer of the owner refuses.
+    for(int refused:new int[]{400,403,404,409,410,422}){
+      when(reply.statusCode()).thenReturn(refused);
+      waits(gateway,query,false,"HTTP "+refused);
+    }
+    // The token has just been replaced or has expired: the owner has not looked at the request.
+    when(reply.statusCode()).thenReturn(401);
+    waits(gateway,query,true,"HTTP 401");
+    for(var header:List.of("Retry-After","X-RateLimit-Reset"))for(int status:new int[]{429,503}){
+      when(reply.statusCode()).thenReturn(status);
+      when(reply.headers()).thenReturn(HttpHeaders.of(Map.of(header,List.of("presto")),(a,b)->true));
+      waits(gateway,query,true,status+" with an unreadable "+header);
+    }
+    when(reply.statusCode()).thenReturn(200);
+    when(reply.headers()).thenReturn(HttpHeaders.of(Map.of("Content-Type",List.of("application/json")),(a,b)->true));
+    doThrow(new java.security.cert.CertificateExpiredException()).when(cert).checkValidity();
+    waits(gateway,query,true,"own certificate expired");
+    doNothing().when(cert).checkValidity();
+    for(var broken:List.of(new java.net.UnknownHostException("owner"),new java.io.IOException("closed"),
+        new java.nio.channels.ClosedChannelException(),new javax.net.ssl.SSLHandshakeException("expired"),new java.net.ConnectException())){
+      doReturn(CompletableFuture.failedFuture(broken)).when(http).sendAsync(any(),any());
+      waits(gateway,query,true,broken.toString());
+    }
+    doReturn(CompletableFuture.completedFuture(reply)).when(http).sendAsync(any(),any());
+    assertThat(gateway.ownerRead("lot-runs",query)).containsExactly(1);
+  }
+  private static void waits(PublishedRuntimeConfiguration gateway,com.fasterxml.jackson.databind.JsonNode query,boolean wait,String why){
+    assertThatThrownBy(()->gateway.ownerRead("lot-runs",query)).as(why).isInstanceOfSatisfying(PublicationAccessFailure.class,
+        e->assertThat(e.retryable()).as(why).isEqualTo(wait));
   }
 }

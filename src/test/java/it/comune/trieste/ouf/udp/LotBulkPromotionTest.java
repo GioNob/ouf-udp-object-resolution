@@ -4,6 +4,7 @@ import static it.comune.trieste.ouf.udp.LotContract.*;
 import static it.comune.trieste.ouf.udp.LotRuntimeTest.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -27,6 +28,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
   @Autowired JdbcClient db;
   @Autowired TransactionTemplate tx;
   @Autowired LakeCatalogRepository lake;
+  @Autowired AcquisitionEvidenceService evidence;
   private LotRuntimeTest runtime;
   private LotGroupApi api;
   private LotClosure closure;
@@ -313,6 +315,202 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(count("lot_visible_object")).isEqualTo(30);
   }
 
+  // --- The new check of an old lot ---
+
+  /** The lot waits since yesterday: its publication needs a new check, whose answer lasts seconds. */
+  private String late(boolean grouped) throws Exception {
+    var outcome=runtime.event.deepCopy();
+    var deliveries=runtime.deliveries(outcome);
+    if(grouped)api(outcome,deliveries);
+    else{
+      deliveries.forEach(d->runtime.intake.accept(d,true,str(d.get("item"),"handoffId"),null));
+      runtime.intake.outcome(outcome,List.of(str(outcome,"outcomeHash")));
+    }
+    db.sql("update ouf_udp.lot_candidate set retry_since=clock_timestamp()-interval '30 hours'").update();
+    return LotIntake.Scope.of(outcome.get("lot")).id();
+  }
+  private AtomicInteger rechecks(java.util.function.LongSupplier lasting,java.util.function.Supplier<String> answer){
+    var asked=new AtomicInteger();
+    doAnswer(call->{
+      asked.incrementAndGet();
+      var reply=JSON.createObjectNode().put("state",answer.get()).put("proofRef",UUID.randomUUID().toString())
+          .put("validUntil",System.currentTimeMillis()+lasting.getAsLong()).putNull("consentExpiresAt");
+      reply.set("request",call.<JsonNode>getArgument(1));
+      return JSON.writeValueAsBytes(reply);
+    }).when(runtime.owner).ownerRead(eq("lot-candidates"),any());
+    return asked;
+  }
+  /** Once, in the middle of the preparation. */
+  private static Consumer<String> during(AtomicBoolean passed,Runnable event){
+    return sql->{
+      if((sql.contains("insert into ouf_udp.lot_object") || sql.contains("jsonb_build_object('stableKeys'"))
+          && !passed.getAndSet(true))event.run();
+    };
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aPreparationLongerThanItsNewCheckIsPublishedAtTheFirstAttempt(boolean grouped) throws Exception {
+    String id=late(grouped);
+    var passed=new AtomicBoolean();
+    var asked=rechecks(()->passed.get()?25_000:1_000,()->"APPROVED");
+    worker(during(passed,()->{
+      try{Thread.sleep(1_200);}catch(InterruptedException stopped){throw new IllegalStateException(stopped);}
+    }),1).tick();
+    assertThat(passed).isTrue();
+    assertThat(state(id)).isEqualTo("PROMOTED");
+    assertThat(asked).hasValue(1);
+    assertThat(db.sql("select total_attempts from ouf_udp.lot_candidate").query(Integer.class).single()).isOne();
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aVetoDuringThePreparationIsNeverPublished(boolean grouped) throws Exception {
+    String id=late(grouped);
+    var passed=new AtomicBoolean();
+    rechecks(()->25_000,()->passed.get()?"VETO":"APPROVED");
+    worker(during(passed,()->{}),1).tick();
+    assertThat(passed).isTrue();
+    assertThat(state(id)).isEqualTo("HELD UDP_LOT_VETO");
+    assertThat(current()).isNull();
+    // Final, also for the next process and for an owner that changes its mind.
+    rechecks(()->25_000,()->"APPROVED");
+    worker(sql->{},1).tick();
+    assertThat(state(id)).isEqualTo("HELD UDP_LOT_VETO");
+    assertThat(current()).isNull();
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void theCheckOfAProcessLeftBehindPublishesNothing(boolean grouped) throws Exception {
+    String id=late(grouped);
+    var asked=rechecks(()->25_000,()->"APPROVED");
+    var slow=worker(sql->{},1);
+    var claim=slow.claim();
+    var prepared=slow.prepare(claim);
+    // The first process stops here, its reservation ends and another one starts from the beginning.
+    due();
+    worker(sql->{},1).tick();
+    assertThat(state(id)).isEqualTo("PROMOTED");
+    assertThat(asked).hasValue(2);
+    publish(slow,claim,prepared);
+    assertThat(count("lot_current")).isOne();
+    assertThat(count("lot_recheck")).isOne();
+  }
+
+  // --- The list of the objects ---
+
+  /** An object can be hidden by its own label, or because none of its columns can be read. */
+  @ParameterizedTest @ValueSource(strings={"\"labels\":[{\"labelId\":\"SECRET\"}]","\"properties\":{},\"columnAccess\":{}"})
+  void theListGoesPastWhatItsReaderCannotSee(String without) throws Exception {
+    promoted(ready(csv(30),1,null).id());
+    var row=db.sql("select canonical_type from ouf_udp.lot_visible_object limit 1").query(String.class).single();
+    var ids=db.sql("select urban_object_id from ouf_udp.lot_object order by 1").query(UUID.class).list();
+    var serving=new GovernedServingService(db,JSON,evidence);
+    org.springframework.test.util.ReflectionTestUtils.setField(serving,"lots",new LotServing(db));
+    // Nothing readable: more than a page at the beginning, some in the middle, and all of the last ones.
+    Consumer<List<UUID>> hide=hidden->tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("update ouf_udp.lot_object set body=body||cast(:without as jsonb) where urban_object_id in (:ids)")
+          .param("without","{"+without+"}").param("ids",hidden).update();
+    });
+    var hidden=new ArrayList<>(ids.subList(0,12));
+    hidden.add(ids.get(14));
+    hidden.addAll(ids.subList(17,20));
+    hidden.addAll(ids.subList(24,30));
+    hide.accept(hidden);
+    var shown=new ArrayList<>(ids);
+    shown.removeAll(hidden);
+    var found=new ArrayList<Object>();
+    String cursor=null;
+    do{
+      var page=serving.search(row,4,cursor,LotVisible.READER);
+      // Nothing in the answer tells that something was passed over, not even an empty page.
+      assertThat(page.partial()).isFalse();
+      assertThat(page.items()).hasSize(Math.min(4,shown.size()-found.size()));
+      page.items().forEach(item->found.add(item.get("urbanObjectId")));
+      cursor=page.nextCursor();
+      if(cursor!=null)assertThat(new String(Base64.getUrlDecoder().decode(cursor))).isEqualTo(found.getLast().toString());
+      assertThat(page.outcome()).isEqualTo(cursor==null?SearchOutcome.COMPLETE:SearchOutcome.PARTIAL);
+    }while(cursor!=null);
+    assertThat(found).isEqualTo(shown);
+    hide.accept(ids);
+    assertThat(serving.search(row,4,null,LotVisible.READER)).isEqualTo(serving.search("urn:nothing",4,null,LotVisible.READER));
+  }
+
+  // --- The other periodic work ---
+
+  /** The scheduler has one thread for the whole module. */
+  @Test void aLargeLotNeverHoldsTheThreadOfTheScheduler() throws Exception {
+    var lot=ready(csv(12),1,null);
+    var arrived=new CountDownLatch(1);
+    var go=new CountDownLatch(1);
+    var claims=new AtomicInteger();
+    var worker=worker(sql->{
+      if(sql.contains("set fence=fence+1,attempts=attempts+1"))claims.incrementAndGet();
+      if(!sql.contains("select d.item::text"))return;
+      arrived.countDown();
+      try{go.await(60,TimeUnit.SECONDS);}catch(InterruptedException stopped){throw new IllegalStateException(stopped);}
+    },1);
+    var periodic=Arrays.stream(LotPromotion.class.getDeclaredMethods())
+        .filter(m->m.isAnnotationPresent(org.springframework.scheduling.annotation.Scheduled.class)).findFirst().orElseThrow();
+    periodic.setAccessible(true);
+    try(var scheduler=Executors.newSingleThreadExecutor()){
+      try{
+        for(int turn=0;turn<3;turn++)
+          scheduler.submit(()->periodic.invoke(worker)).get(20,TimeUnit.SECONDS);
+        assertThat(arrived.await(30,TimeUnit.SECONDS)).isTrue();
+        assertThat(state(lot.id())).startsWith("READY");
+        // Never two lots together in one process.
+        assertThat(claims).hasValue(1);
+      }finally{go.countDown();}
+      org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(60)).untilAsserted(()->assertThat(state(lot.id())).isEqualTo("PROMOTED"));
+    }
+  }
+
+  // --- A long preparation ---
+
+  /** The originals of a lot are read one by one: a slow storage must not make every attempt start again. */
+  @Test void aSlowReadingKeepsItsReservation() throws Exception {
+    var csv=csv(6);
+    String id=received(csv);
+    assertThat(state(id)).isEqualTo("READY");
+    var minutes=new java.util.concurrent.atomic.AtomicLong();
+    var reads=new AtomicInteger();
+    var worker=worker(sql->{
+      // Four minutes pass at each row: one reservation lasts five.
+      if(sql.contains("x.row_hashes ->> :n")){
+        reads.incrementAndGet();
+        minutes.addAndGet(4);
+        db.sql("update ouf_udp.lot_candidate set due=due-interval '4 minutes' where id=:id").param("id",id).update();
+      }
+    },1);
+    worker.worker.nanos=()->TimeUnit.MINUTES.toNanos(minutes.get());
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    assertThat(reads).hasValue(6);
+    // Meanwhile another process finds nothing to take.
+    assertThat(worker(sql->{},1).claim()).isNull();
+    publish(worker,claim,prepared);
+    assertThat(state(id)).isEqualTo("PROMOTED");
+  }
+
+  @Test void aReadingLeftBehindStopsWhenAnotherProcessHasTheLot() throws Exception {
+    var csv=csv(6);
+    String id=received(csv);
+    var minutes=new java.util.concurrent.atomic.AtomicLong();
+    var reads=new AtomicInteger();
+    var quick=worker(sql->{},1);
+    var slow=worker(sql->{
+      if(!sql.contains("x.row_hashes ->> :n") || reads.incrementAndGet()!=2)return;
+      minutes.addAndGet(6);
+      due();
+      quick.tick();
+    },1);
+    slow.worker.nanos=()->TimeUnit.MINUTES.toNanos(minutes.get());
+    slow.tick();
+    assertThat(reads).hasValue(2);
+    assertThat(state(id)).isEqualTo("PROMOTED");
+    assertThat(count("lot_current")).isOne();
+  }
+
   @Test void theTransactionOfThePublicationNeverGoesThroughTheElements() throws Exception {
     ready(csv(600),1,null);
     // Something else was withdrawn from this partition: the elements must still not be compared under the lock.
@@ -497,6 +695,39 @@ class LotBulkPromotionTest extends LotPostgresContext {
     db.sql("update ouf_udp.lot_partition set seq=3").update();
     worker(sql->{},2).tick();
     assertThat(state(late.id())).isEqualTo("HELD STALE_BASE");
+  }
+
+  @Test void aLotStoppedAfterItsPreparationLeavesItsPlaceToAnotherGroupedOne() throws Exception {
+    var csv=csv(12);
+    promoted(ready(csv,1,null).id());
+    String first=current();
+    var stopped=ready(csv,2,first);
+    var worker=worker(sql->{},2);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    LotIntake.hold(db,stopped.id(),"CONFLICT");
+    var next=ready(csv,2,first);
+    // The one that had prepared it goes on: it has lost the lot, and nothing appears.
+    publish(worker,claim,prepared);
+    assertThat(current()).isEqualTo(first);
+    promoted(next.id());
+    assertThat(current()).isEqualTo(LotBuild.visible(next.outcome));
+    assertThat(state(stopped.id())).isEqualTo("HELD CONFLICT");
+    assertThat(count("lot_generation")).isEqualTo(3);
+    assertThat(count("lot_visible_object")).isEqualTo(12);
+  }
+
+  /** Too large for the single route, stopped until its groups are announced: another lot may arrive first. */
+  @Test void anAnnouncementDoesNotReopenALotWhosePlaceIsTaken() throws Exception {
+    var csv=csv(12);
+    csv.prepare(1,null);
+    var stopped=BulkLot.csv(csv);
+    assertThat(runtime.intake.outcome(stopped.outcome,List.of(str(stopped.outcome,"outcomeHash"))).ref()).isNotNull();
+    LotIntake.hold(db,stopped.id(),"CAPACITY");
+    promoted(ready(csv,1,null).id());
+    var answer=stopped.announce(api,stopped.manifest(true,stopped.groups(7)));
+    assertThat(answer.status()).as(answer.toString()).isEqualTo(409);
+    assertThat(state(stopped.id())).isEqualTo("HELD CAPACITY");
   }
 
   private static final String FIRST=UUID.randomUUID().toString(),SECOND=UUID.randomUUID().toString();
@@ -791,14 +1022,17 @@ class LotBulkPromotionTest extends LotPostgresContext {
   // --- Same rows, same result ---
 
   private String single(CsvLotFixture csv) throws Exception {
+    String id=received(csv);
+    promoted(id);
+    return id;
+  }
+  private String received(CsvLotFixture csv) throws Exception {
     csv.prepare(1,null);
     assertThat(runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash"))).ref()).isNotNull();
     // The first round only proves the manifest.
     csv.deliveries.forEach(csv::accept);
     csv.deliveries.forEach(d->assertThat(csv.accept(d).ref()).isNotNull());
-    String id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
-    promoted(id);
-    return id;
+    return LotIntake.Scope.of(csv.outcome.get("lot")).id();
   }
 
   private void compare(CsvLotFixture csv,int group) throws Exception {

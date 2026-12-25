@@ -95,46 +95,63 @@ public class GovernedServingService {
         ) support on true
         """;
     String columns=publicationRef==null?"":", support._policy_source, support._policy_job";
-    var query=db.sql("""
+    String sql="""
         select o.urban_object_id,o.canonical_type,o.status,o.current_revision_id,o.revision%s
         from ouf_udp.urban_object_record o
         %s
         where o.tenant_id=:t and o.canonical_type=:c and o.status='ACTIVE'
           and (cast(:a as uuid) is null or o.urban_object_id>cast(:a as uuid))
         order by o.urban_object_id limit :l
-        """.formatted(columns,publicationJoin)).param("t",auth.tenantId()).param("c",type)
-        .param("a",after,Types.OTHER).param("l",size+1);
-    if(publicationRef!=null)query=query.param("publication",publicationRef);
-    List<Map<String,Object>> rows=query.query().listOfRows();
-    if(lots!=null && includeLots){
-      rows=new ArrayList<>(rows);
-      rows.addAll(lots.search(type,after,size+1,publicationRef,auth));
-      rows.sort(Comparator.comparing(row->row.get("urban_object_id").toString()));
-    }
-    boolean more=rows.size()>size;
-    if(more)rows=rows.subList(0,size);
+        """.formatted(columns,publicationJoin);
+    // The objects this person cannot read are passed over as if they were not there: they take no place in the page,
+    // and the cursor is always that of an object shown. One more is looked for, so that a cursor always leads to something.
     var items=new ArrayList<Map<String,Object>>();
-    for(var row:rows){
-      if(row.containsKey("lot_body")){
-        var deferred=lots.project(row,capability,auth);
-        if(deferred!=null)items.add(deferred);
-        continue;
+    boolean more=false,ended=false;
+    long start=System.nanoTime();
+    for(int step=size+1;!more && !ended && System.nanoTime()-start<searchMs*1_000_000;step=Math.min(SEARCH_STEP,step*2)){
+      var query=db.sql(sql).param("t",auth.tenantId()).param("c",type).param("a",after,Types.OTHER).param("l",step);
+      if(publicationRef!=null)query=query.param("publication",publicationRef);
+      List<Map<String,Object>> rows=query.query().listOfRows();
+      if(lots!=null && includeLots){
+        rows=new ArrayList<>(rows);
+        rows.addAll(lots.search(type,after,step,publicationRef,auth));
+        rows.sort(Comparator.comparing(row->row.get("urban_object_id").toString()));
       }
-      UUID id=(UUID)row.get("urban_object_id");
-      if(!auth.permits(capability,"object",id,"OPEN",dataScope(row,Map.of("canonicalType",type))))continue;
-      var item=identity(row);
-      UUID revision=(UUID)row.get("current_revision_id");
-      if(revision!=null)properties(item,id,revision,capability,auth);
-      items.add(item);
+      ended=rows.size()<step;
+      if(rows.size()>step)rows=rows.subList(0,step);
+      for(var row:rows){
+        var item=visible(row,type,capability,auth);
+        if(item==null)continue;
+        if(more=items.size()==size)break;
+        if(!row.containsKey("lot_body")){
+          UUID revision=(UUID)row.get("current_revision_id");
+          if(revision!=null)properties(item,(UUID)row.get("urban_object_id"),revision,capability,auth);
+        }
+        items.add(item);
+      }
+      if(!rows.isEmpty())after=(UUID)rows.getLast().get("urban_object_id");
     }
-    boolean redacted=items.size()!=rows.size();
-    String nextCursor=more&&!redacted?encode(rows.getLast().get("urban_object_id").toString()):null;
+    // Only when the time ran out: what follows was not looked at.
+    boolean redacted=!more && !ended;
+    String nextCursor=more?encode(items.getLast().get("urbanObjectId").toString()):null;
     boolean empty=cursor==null&&items.isEmpty();
     Integer pollAfter=publicationRef==null&&empty&&!redacted?acquisition.pollAfterSeconds(type,null,auth):null;
     // A visible result proves the reference through its current publication support.
     String verifiedPublicationRef=items.isEmpty()?null:publicationRef;
     var page=new SearchPage(items,nextCursor,redacted,SearchOutcome.forPage(nextCursor!=null,redacted,pollAfter,empty),pollAfter,verifiedPublicationRef);
     return concepts==null?page:bounded(page);
+  }
+
+  private static final int SEARCH_STEP=1_000;
+  /** How long a page goes on looking past the objects its reader cannot see. */
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.search-scan-ms:5000}") long searchMs=5_000;
+
+  private Map<String,Object> visible(Map<String,Object> row,String type,String capability,ServingAuthorizationContext auth){
+    if(!row.containsKey("lot_body"))
+      return auth.permits(capability,"object",row.get("urban_object_id"),"OPEN",dataScope(row,Map.of("canonicalType",type)))?identity(row):null;
+    // The columns first, without the database: a whole source may be unreadable to this person.
+    var body=LotContract.read((String)row.get("lot_body"));
+    return body.has("columnAccess") && !LotServing.anyReadable(row,body,auth,capability)?null:lots.project(row,capability,auth);
   }
 
   private static final int PAGE_BYTES=3*1024*1024;
@@ -156,8 +173,7 @@ public class GovernedServingService {
       var envelope=new SearchPage(List.of(),cursor,false,SearchOutcome.PARTIAL,null,page.publicationRef());
       if(total+bytes(envelope)<=PAGE_BYTES)fits=i+1;
     }
-    // A redacted page cannot issue a continuation cursor.
-    if(fits==0 || page.partial())throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,"UDP_PAGE_TOO_LARGE");
+    if(fits==0)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,"UDP_PAGE_TOO_LARGE");
     return new SearchPage(items.subList(0,fits),encode(items.get(fits-1).get("urbanObjectId").toString()),
         false,SearchOutcome.PARTIAL,null,page.publicationRef());
   }
