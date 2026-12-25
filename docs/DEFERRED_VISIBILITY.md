@@ -129,6 +129,39 @@ fence e il budget del lotto. Il job di installazione passa da READY a
 INSTALLED o HELD. Una lettura INSTALLED sul job pendente e autorizzato
 restituisce 503 con Retry-After. Le letture non consumano tentativi del job.
 
+## Visibilità dopo la pubblicazione
+
+Le etichette approvate con una versione sono il punto di partenza. Dopo la pubblicazione di un file, una persona può
+chiudere o aprire una colonna o un legame senza ricaricare i dati. Lo stato in vigore appartiene all'insieme di dati
+(`lot_partition`), non a una sua versione, e sta in `publication_visibility`. Senza righe valgono le etichette approvate.
+
+* **Regola** (`Visibility.next`, unico punto). Restano aperte le colonne richieste che erano già aperte o che la persona
+  ha nominato. Una colonna ricavata da una chiusa si chiude. I legami si giudicano sulle colonne rimaste aperte, poi
+  passano solo quelli richiesti e già aperti o nominati. Chiudere non apre mai nulla.
+* **Letture** (`visible_body`, unico punto). `lot_visible_object` e `codelist_object_history` sostituiscono le etichette
+  salvate con quelle in vigore. Una lettura nuova deve partire da queste viste: `VisibilityTest` e
+  `VisibilityPostgresTest` falliscono se legge le etichette dalle tabelle. Per i valori originali dei dubbi una chiusura
+  vale, un'apertura no (D-161).
+* **Una lettura, uno stato.** `visibleHash` in ricevute, pagine e cursori cambia con i dati e con la visibilità. Un
+  cambio durante la lettura o fra due pagine risponde 409 `PUBLISHED_DATA_CHANGED`: si riparte dalla prima pagina.
+* **Versioni.** Una versione nuova porta le sue etichette solo se è stata approvata partendo dallo stato in vigore.
+  Altrimenti resta chiuso ciò che è chiuso da una delle due parti. Oggi nessun lotto dice da quale stato è partito:
+  con la funzione accesa una colonna pubblica nuova nasce quindi chiusa, e si apre con una decisione.
+* **Ritiro.** Il ritiro della versione visibile chiude l'insieme di dati per sempre: nessun evento si applica e nessuna
+  versione entra. Il ritiro di una versione diversa non tocca quella visibile. La storia resta nel database.
+
+`POST /api/internal/v1/udp/row-model/onboarding/visibility` riceve l'evento (permesso
+`ouf.udp.onboarding.visibility.write`, `Idempotency-Key` uguale a `eventId`, corpo fino a 262144 byte). La ricevuta dice
+se è stato applicato e riporta sempre lo stato in vigore. `…/visibility/lookup` (4096 byte) restituisce la ricevuta di un
+evento noto, oppure `ABSENT` con lo stato: serve anche a riallinearsi dopo un ripristino.
+
+| Risposta | Significato |
+|---|---|
+| 200, `applied` vero | Applicato. Ripetuto, ha `duplicate` vero e la stessa ricevuta |
+| 200, `applied` falso | Numero già superato, apertura decisa su uno stato vecchio, oppure dati ritirati |
+| 409 | Pubblicazione non visibile o senza scelta delle colonne, oppure stesso evento con un altro contenuto |
+| 503 | Funzione spenta: ripetere |
+
 ## Consegna massiva
 
 Contratto: `contracts/ouf.lot-bulk.v1`. Le rotte `POST /api/internal/v1/udp/lot-manifests` e
