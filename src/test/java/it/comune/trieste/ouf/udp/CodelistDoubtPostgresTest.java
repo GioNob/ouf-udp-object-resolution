@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.*;
@@ -571,6 +572,24 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     var wait=new CodelistDoubtsApi(broken).read(http("tenant-a",both,Set.of("OPEN"),ask));
     assertEquals(503,wait.getStatusCode().value());
     assertEquals("5",wait.getHeaders().getFirst("Retry-After"));
+  }
+
+  @Test void doubtsOfAnEarlierEngineStayReadableAndNeverClaimToBeComplete()throws Exception{
+    var doubts=doubts();
+    for(boolean earlier:new boolean[]{false,true}){
+      var source=source();
+      if(earlier){
+        var codelist=(ObjectNode)source.bundle.at("/include/0/codelist");
+        ((ObjectNode)codelist.get("rule")).set("engineHash",CodelistV3Test.vector("13-earlier-engine").at("/published/rule/engineHash"));
+        codelist.put("ruleHash",hash(codelist.get("rule")));
+        source.install();
+      }
+      source.load(List.of(row("x","y","2024-01-01")));
+      var item=open(doubts,person(source.tenant,"p")).at("/items/0");
+      assertEquals("OPEN",str(item,"state"));
+      assertEquals(List.of(A,B),item.get("options").valueStream().map(o->str(o,"iri")).toList());
+      assertEquals(!earlier,item.get("complete").booleanValue());
+    }
   }
 
   @Test void switchedOffNothingExists(){

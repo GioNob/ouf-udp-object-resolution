@@ -32,6 +32,7 @@ final class CodelistDoubts {
   static final String READ="codelist.doubt.read",DECIDE="codelist.doubt.decide",COUNT="codelist.doubt.count";
   static final int PAGE=50;
   private static final int ENTRIES=5,TEXT=512;
+  private static final java.time.format.DateTimeFormatter DAY=java.time.format.DateTimeFormatter.ofPattern("dd/MM/uuuu");
   enum State {OPEN,DECIDED,APPLIED,WITHDRAWN}
   private final JdbcClient db;
   private final TransactionTemplate tx;
@@ -250,8 +251,9 @@ final class CodelistDoubts {
     }
     out.put("rows",card.rows()).put("reason",(String)row.get("reason"));
     var offered=proof.get("alternatives");
-    out.set("options",offer.reader().entries(index->options(index,offered)));
-    return out.put("complete",offered.size()<ENTRIES);
+    var today=java.time.LocalDate.now(zone);
+    out.set("options",offer.reader().entries(index->options(index,offered,today)));
+    return out.put("complete",offer.current() && offered.size()<ENTRIES);
   }
 
   private static String text(String value){
@@ -276,32 +278,41 @@ final class CodelistDoubts {
         .orElseThrow(()->problem(HttpStatus.SERVICE_UNAVAILABLE,"UDP_DOUBT_RULE_UNAVAILABLE"));
   }
 
-  private record Offer(CodelistValueVerifier reader,Set<String> compared){}
+  private record Offer(CodelistValueVerifier reader,Set<String> compared,boolean current){}
   private Offer offer(Map<String,Object> target){
     var bundle=LotContract.read((String)target.get("bundle"));
     var leaf=LotContract.read((String)target.get("leaf"));
     var compared=new HashSet<String>();
     for(var route:leaf.at("/codelist/rule/routes"))compared.add(str(route,"field"));
     return new Offer(contract.codes.load(bundle,leaf,
-        index(bundle.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"))),compared);
+        index(bundle.get("valueMaps"),"valueMapRef").get(str(leaf,"valueMapRef"))),compared,CodelistV3.current(leaf.at("/codelist/rule")));
   }
 
-  static ArrayNode options(CodelistV2Index index,JsonNode offered){
+  static ArrayNode options(CodelistV2Index index,JsonNode offered,java.time.LocalDate today){
     var out=JSON.createArrayNode();
-    var seen=new HashMap<List<String>,ObjectNode>();
+    var seen=new HashMap<List<String>,Map.Entry<ObjectNode,String>>();
     for(var entry:offered){
-      String iri=entry.textValue(),label=label(index,iri),detail=null;
+      String iri=entry.textValue(),label=label(index,iri),detail=null,ended="";
       var concept=index.concept(iri);
       if(concept!=null){
         var parts=new ArrayList<String>();
         for(var code:concept.data().path("notations"))parts.add(code.isTextual()?code.textValue():code.path("value").asText());
         for(var parent:concept.data().path("parents"))parts.add(label(index,parent.textValue()));
+        var period=concept.item().period();
+        if(period!=null && period.until()!=null && !period.until().isAfter(today)){
+          ended="non più in vigore dal "+period.until().format(DAY);
+          parts.addFirst(ended);
+        }
         if(!parts.isEmpty())detail=text(String.join(" · ",parts));
       }
       var option=out.addObject().put("iri",iri).put("label",text(label)).put("detail",detail);
-      var twin=seen.putIfAbsent(Arrays.asList(text(label),detail),option);
+      String own=text(ended.isEmpty()?iri:ended+" · "+iri);
+      var twin=seen.putIfAbsent(Arrays.asList(text(label),detail),Map.entry(option,own));
       // Entries that read the same are told apart by their identifier.
-      if(twin!=null)for(var same:List.of(twin,option))same.put("detail",text(str(same,"iri")));
+      if(twin!=null){
+        twin.getKey().put("detail",twin.getValue());
+        option.put("detail",own);
+      }
     }
     return out;
   }

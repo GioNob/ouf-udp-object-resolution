@@ -19,6 +19,12 @@ final class CodelistV3 {
     }catch(java.io.IOException bad){throw invalid();}
   }
 
+  /** Whether this engine wrote the proofs of the rule. An earlier one gives the same outcomes and offered fewer entries. */
+  static boolean current(JsonNode rule){
+    return !rule.has("engineHash")
+        || rule.get("engineHash").equals(CodelistV2.Third.SCHEMA.at("/$defs/rule/properties/engineHash/enum/0"));
+  }
+
   static List<String> list(JsonNode values) {
     var result=new ArrayList<String>();
     for (var value:values) result.add(value.textValue());
