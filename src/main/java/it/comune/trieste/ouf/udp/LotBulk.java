@@ -191,7 +191,8 @@ final class LotBulk {
   }
 
   /**
-   * The content of the single delivery, byte for byte: common, element and reference of the part.
+   * The content of the single delivery, byte for byte: common, element and reference of the part. The elements leave the
+   * group: it can be rebuilt once.
    * @param attested hash of each row approved with the file, null when the source is an interface
    */
   static List<Element> rebuild(Group g,Declared declared,ObjectNode common,Map<Integer,Original> originals,LongFunction<String> attested){
@@ -242,6 +243,8 @@ final class LotBulk {
       result.add(new Element(row,record,str(e,"idempotencyKey"),item,payload,g.items().get(str(item,"handoffId")),text));
     }
     need(used.size()==g.rows().size(),INVALID);
+    // From here on each element is on its own: the message must not keep them all until the database has answered.
+    g.elements().clear();
     return result;
   }
 }

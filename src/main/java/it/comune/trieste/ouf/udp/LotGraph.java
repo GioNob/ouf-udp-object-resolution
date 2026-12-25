@@ -225,11 +225,13 @@ final class LotGraph {
     return new Key(terminal("record"),str(g,"classIri"),hash(List.of(g.get("id"),g.get("scope"))),values);
   }
 
-  private JsonNode group(JsonNode record){return group(bundle,record);}
+  private JsonNode group(JsonNode record){return group(bundle.get("groups"),csv,record);}
   static JsonNode group(JsonNode bundle,JsonNode record){
+    return group(bundle.get("groups"),"CSV".equals(bundle.path("source").path("mode").asText()),record);
+  }
+  static JsonNode group(JsonNode groups,boolean csv,JsonNode record){
     JsonNode matched=null,residual=null;
-    boolean csv="CSV".equals(bundle.at("/source/mode").asText());
-    for(var g:bundle.get("groups")){
+    for(var g:groups){
       if(g.get("when").isEmpty()){
         check(residual==null);
         residual=g;

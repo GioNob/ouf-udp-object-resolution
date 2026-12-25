@@ -10,6 +10,8 @@ import java.util.*;
 final class CodelistV2Profiles {
   private static final FrozenContractValidator VALIDATOR=new FrozenContractValidator(JSON);
   private static final Map<String,JsonNode> DOCUMENTS=new java.util.concurrent.ConcurrentHashMap<>();
+  // One for each document: every element of a lot is validated.
+  private static final Map<String,SchemaRules> RULES=new java.util.concurrent.ConcurrentHashMap<>();
 
   private static void refs(JsonNode node){
     if(node.has("$ref"))((ObjectNode)node).put("$ref",str(node,"$ref").replace("#/$defs/","#/$defs/v2/$defs/"));
@@ -62,9 +64,14 @@ final class CodelistV2Profiles {
     validate(kind,original,body,false);
   }
   static void validate(String kind,String original,JsonNode body,boolean third){
-    var doc=profile(kind,CodelistValueVerifier.schema(original),third);
-    if("handoff".equals(kind))VALIDATOR.validateFragment(doc,"lotHandoff",body);
-    else VALIDATOR.validateDocument(doc,body);
+    String key=kind+third;
+    var rules=RULES.get(key);
+    if(rules==null){
+      var doc=profile(kind,CodelistValueVerifier.schema(original),third);
+      rules="handoff".equals(kind)?VALIDATOR.fragment(doc,"lotHandoff"):VALIDATOR.document(doc);
+      RULES.put(key,rules);
+    }
+    rules.validate(body);
   }
 
   static void expect(JsonNode document,String stage,boolean v2,boolean supported){

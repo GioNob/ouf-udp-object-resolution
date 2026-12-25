@@ -72,15 +72,18 @@ final class CodelistPendingService {
   }
 
   static void verify(JsonNode b,JsonNode p,JsonNode raw,Map<String,CodelistValueVerifier> readers){
+    verify(new LotPins(b),p,raw,readers);
+  }
+  static void verify(LotPins pins,JsonNode p,JsonNode raw,Map<String,CodelistValueVerifier> readers){
+    var b=pins.bundle;
     if(!"UPSERT".equals(p.path("operation").asText())){check(!p.has("codeResolutions"));return;}
-    boolean csv="CSV".equals(b.at("/source/mode").asText());
+    boolean csv=pins.csv;
     var position=p.has("lotOccurrence")?LotOccurrence.parse(p):null;
     var indices=position==null?List.<Integer>of():position.indices();
     var proofs=p.path("codeResolutions");
     var expected=new HashSet<String>();
-    for(var leaf:b.get("include")){
-      if(!CodelistValueVerifier.controlled(leaf))continue;
-      var rule=leaf.at("/codelist/rule");
+    for(var leaf:pins.coded()){
+      var rule=leaf.path("codelist").path("rule");
       boolean v2=CodelistV2.leaf(leaf);
       var target=v2?rule.get("target"):rule;
       String node=str(target,"node");

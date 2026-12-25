@@ -22,8 +22,22 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     return new LotOccurrence(o.get("ordinal").longValue(),str(o,"group"),List.copyOf(indices),str(o,"node"),o.get("step").intValue());
   }
 
-  String row(JsonNode lot,JsonNode bundle){
-    return hash(List.of(lot,bundle.at("/source/unitProfileRef"),group,ordinal));
+  String row(JsonNode lot,JsonNode bundle){return new Rows(lot,bundle).of(this);}
+  /** The identifiers of the rows of one lot: only the group and the ordinal change from one to the next. */
+  static final class Rows {
+    private final String lot;
+    Rows(JsonNode lot,JsonNode bundle){
+      var unit=bundle.path("source").path("unitProfileRef");
+      // The same checks as for any other hash: the text of a list without its end.
+      hash(Arrays.asList(lot,unit.isMissingNode()?null:unit));
+      this.lot="["+canonicalText(lot)+","+(unit.isMissingNode()?"null":canonicalText(unit))+",";
+    }
+    String of(LotOccurrence at){
+      unicode(at.group);
+      var text=new StringBuilder(lot.length()+at.group.length()+32).append(lot);
+      ApiObservation.appendString(at.group,text);
+      return HistoricalContractCatalog.hash(text.append(',').append(at.ordinal).append(']').toString());
+    }
   }
   String key(String row){return hash(List.of(row,node,step,indices));}
 
@@ -157,19 +171,24 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     if(!valid && CsvLocalKey.present(bundle))throw new IllegalArgumentException(CsvLocalKey.MISMATCH);
     check(valid);
   }
+  static void rowPin(LotPins pins,boolean valid){if(!valid)rowPin(pins.bundle,false);}
 
-  static void csvIdentity(JsonNode payload,String key){
+  static void csvIdentity(JsonNode payload,String key){csvIdentity(payload,key,false);}
+  /** @param content true when the hash of the content has already been verified */
+  static void csvIdentity(JsonNode payload,String key,boolean content){
     // Appendix A uses name-based UUID v3 on canonical [K,kind], never a domain identifier.
     for(String kind:List.of("handoff","lineage","ingestion")){
       var name=new StringBuilder();
-      ApiObservation.appendCanonical(JSON.valueToTree(List.of(key,kind)),name);
+      ApiObservation.appendString(key,name.append('['));
+      ApiObservation.appendString(kind,name.append(','));
+      name.append(']');
       var id=UUID.nameUUIDFromBytes(name.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
       check(id.toString().equals(str(payload,kind+"Id")));
     }
-    check(payload.path("publicationRef").equals(payload.at("/contractRefs/bundleRef")));
+    check(payload.path("publicationRef").equals(payload.path("contractRefs").path("bundleRef")));
     var values=payload.path("canonicalPayload");
-    check(values.isObject() && contentHash(payload).equals(str(payload,"contentHash"))
-        && payload.get("contentHash").equals(payload.at("/changeRepresentation/canonicalContentHash")));
+    check(values.isObject() && (content || contentHash(payload).equals(str(payload,"contentHash"))
+        && payload.get("contentHash").equals(payload.path("changeRepresentation").path("canonicalContentHash"))));
   }
 
   static String arrayPath(String pointer){
@@ -226,11 +245,15 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
 
   record Proof(String row,String key,String root,JsonNode properties){}
   static Proof verify(JsonNode bundle,JsonNode lot,JsonNode payload,JsonNode raw,LakeCatalogRepository.LakeObject lake){
+    return verify(new LotPins(bundle),new Rows(lot,bundle),lot,payload,raw,lake);
+  }
+  static Proof verify(LotPins pins,Rows rows,JsonNode lot,JsonNode payload,JsonNode raw,LakeCatalogRepository.LakeObject lake){
+    var bundle=pins.bundle;
     var at=parse(payload);
     var identity=payload.get("sourceIdentity");
-    String object=str(identity,"sourceObjectId"),row=at.row(lot,bundle),key=at.key(row);
+    String object=str(identity,"sourceObjectId"),row=rows.of(at),key=at.key(row);
     String root;
-    boolean api="SCHEMA".equals(bundle.at("/source/mode").asText());
+    boolean api=pins.schema;
     check(api==payload.has("apiObservation") && raw.isObject());
     boolean upsert="UPSERT".equals(str(payload,"operation"));
     if(api){
@@ -249,10 +272,10 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
         included(raw,"",paths);
       }
     }else{
-      rowPin(bundle,upsert && object.equals(key) && (!CsvLocalKey.present(bundle)
+      rowPin(pins,upsert && object.equals(key) && (!pins.local
           || lot.get("ingestionRunId").equals(payload.get("ingestionRunId"))));
       root=row;
-      var fields=index(bundle.get("include"),"field");
+      var fields=pins.fields();
       check(fields.size()==raw.size());
       for(String field:fields.keySet()){
         var cell=raw.path(field);
@@ -261,17 +284,17 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     }
     if(upsert){
       JsonNode group;
-      try{group=LotGraph.group(bundle,raw);}
+      try{group=LotGraph.group(bundle.get("groups"),pins.csv,raw);}
       catch(IllegalArgumentException invalid){
-        if(CsvLocalKey.present(bundle))throw new IllegalArgumentException(CsvLocalKey.MISMATCH);
+        if(pins.local)throw new IllegalArgumentException(CsvLocalKey.MISMATCH);
         throw invalid;
       }
-      rowPin(bundle,at.group.equals(str(group,"id")));
-      if(CsvLocalKey.present(bundle))CsvLocalKey.tuple(raw,group);
-      var projection=index(bundle.get("projections"),"typeCode").get(str(identity,"typeCode"));
+      rowPin(pins,at.group.equals(str(group,"id")));
+      if(pins.local)CsvLocalKey.tuple(raw,group);
+      var projection=pins.projections().get(str(identity,"typeCode"));
       check(projection!=null && at.node.equals(str(projection,"node")) && at.step==projection.path("step").asInt());
       if(at.step>0){
-        String portion=index(bundle.get("nodes"),"id").get(at.node).path("portion").asText();
+        String portion=pins.nodes().get(at.node).path("portion").asText();
         check(depth(portion)==at.indices.size());
         if(!portion.isEmpty())check(!value(raw,portion,at.indices,false).isMissingNode());
       }

@@ -289,8 +289,25 @@ final class LotGroupIntake {
   // --- Group ----------------------------------------------------------------------------------------------------
 
   private record Receipt(Declared declared,JsonNode response){}
-  private record Accepted(Element element,LotOccurrence.Proof proof){}
-  private record Rejected(Element element,String code){}
+  /**
+   * What is written of an element. The trees behind the texts are many times larger and would last as long as the
+   * transaction: only a withdrawal, which reads them again under the lock, keeps them.
+   */
+  private record Accepted(String handoff,long ordinal,String itemText,String payloadText,String raw,String key,String digest,
+                          LotOccurrence.Proof proof,JsonNode item,JsonNode payload){
+    static Accepted of(Element element,LotOccurrence.Proof proof,LotIntake.Scope scope,boolean exclusive){
+      return new Accepted(element.handoff(),element.row().ordinal(),element.itemText(),element.payloadText(),
+          str(element.payload(),"rawObjectRef").substring(7),element.key(),hash(List.of(scope.tenant(),scope.source(),element.key())),
+          new LotOccurrence.Proof(proof.row(),proof.key(),proof.root(),null),
+          exclusive?element.item():null,exclusive?element.payload():null);
+    }
+    Rejected rejected(String code){return new Rejected(handoff,ordinal,itemText,code);}
+  }
+  private record Rejected(String handoff,long ordinal,String itemText,String code){
+    static Rejected of(Element element,String code){
+      return new Rejected(element.handoff(),element.row().ordinal(),element.itemText(),code);
+    }
+  }
 
   JsonNode receive(Group g,Headers headers,long bytes,String tenant,boolean owner,Runnable authorize){
     var found=db.sql("""
@@ -379,11 +396,13 @@ final class LotGroupIntake {
       return row==null?null:row.hash();
     }:null);
     var raws=new HashMap<Integer,LakeCatalogRepository.LakeObject>();
-    boolean technical=CsvLocalKey.present(pin),controlled=CodelistValueVerifier.present(pin);
+    var pins=new LotPins(pin);
+    var identities=new LotOccurrence.Rows(lot.lot(),pin);
+    boolean technical=pins.local,controlled=pins.controlled;
     if(controlled)codelistRecovery.prepare(pin,null);
     var readers=contract.readers(pin);
     var columns=technical?single.technicalPins(key,lot.lot(),JSON.createObjectNode().set("contractRefs",lot.common().get("contractRefs"))):null;
-    var labels=expectedLabels(pin,CsvColumnAccess.enabled(pin) && !pin.path("nodes").isEmpty()?CsvColumnAccess.classification(pin):null);
+    var labels=expectedLabels(pin,pins.columns && !pin.path("nodes").isEmpty()?CsvColumnAccess.classification(pin):null);
     var fields=pin.path("include");
     for(var element:elements){
       var p=element.payload();
@@ -393,17 +412,18 @@ final class LotGroupIntake {
         message.set("item",element.item());
         message.set("payload",p);
         contract.delivery(message);
-        storable(p);
+        // The canonical text writes this character only so.
+        if(element.payloadText().contains("\\u0000"))storable(p);
         var at=LotOccurrence.parse(p);
-        if(technical)LotOccurrence.rowPin(pin,at.key(at.row(lot.lot(),pin)).equals(p.at("/sourceIdentity/sourceObjectId").textValue()));
-        LotContract.payload(pin,p,labels);
+        if(technical)LotOccurrence.rowPin(pins,at.key(identities.of(at)).equals(p.path("sourceIdentity").path("sourceObjectId").textValue()));
+        LotContract.payload(pins,p,labels,true);
         if(p.has("apiObservation"))evidence.validateApiEnvelope(LotIntake.map(p));
         else if(p.has(RowPropertyProvenance.KEY))check(!RowPropertyProvenance.read(LotIntake.map(p)).isEmpty());
-        var proof=LotOccurrence.verify(pin,lot.lot(),p,element.record(),
+        var proof=LotOccurrence.verify(pins,identities,lot.lot(),p,element.record(),
             raws.computeIfAbsent(element.row().part(),n->lake.get(originals.get(n).lake())));
-        if(controlled)CodelistPendingService.verify(pin,p,proof.properties(),readers);
+        if(controlled)CodelistPendingService.verify(pins,p,proof.properties(),readers);
         if(csv){
-          LotOccurrence.rowPin(pin,at.group().equals(attested.get(at.ordinal()).group()));
+          LotOccurrence.rowPin(pins,at.group().equals(attested.get(at.ordinal()).group()));
           check(!p.has("apiObservation") && element.record().size()==fields.size());
           if(technical){
             check(columns.isObject() && columns.size()==fields.size());
@@ -411,14 +431,14 @@ final class LotGroupIntake {
           }
           check(element.key().equals("handoff:"+proof.key().substring(7)));
         }
-        accepted.add(new Accepted(element,proof));
+        accepted.add(Accepted.of(element,proof,key,declared.exclusive()));
       }catch(CodelistV2.Unsupported unsupported){
         throw unsupported; // This version of the service, not the element.
       }catch(IllegalArgumentException | FrozenContractValidator.ContractViolation invalid){
-        rejected.add(new Rejected(element,code(invalid)));
+        rejected.add(Rejected.of(element,code(invalid)));
       }catch(ResponseStatusException refused){
         if(refused.getStatusCode().value()!=422)throw refused;
-        rejected.add(new Rejected(element,code(refused)));
+        rejected.add(Rejected.of(element,code(refused)));
       }
     }
   }
@@ -459,10 +479,9 @@ final class LotGroupIntake {
     var withdrawn=new ArrayList<JsonNode>();
     for(var a:verified){
       try{
-        if(declared.exclusive() && single.retirable(key,lot.lot(),a.element().item(),a.element().payload()))
-          withdrawn.add(a.element().item());
+        if(declared.exclusive() && single.retirable(key,lot.lot(),a.item(),a.payload()))withdrawn.add(a.item());
         accepted.add(a);
-      }catch(IllegalArgumentException invalid){rejected.add(new Rejected(a.element(),code(invalid)));}
+      }catch(IllegalArgumentException invalid){rejected.add(a.rejected(code(invalid)));}
     }
     rows(status,key,g);
     deliveries(status,key,accepted);
@@ -472,7 +491,7 @@ final class LotGroupIntake {
     var response=JSON.createObjectNode().put("receiptRef",receipt.toString()).put("itemsHash",g.itemsHash())
         .put("received",accepted.size()).put("duplicate",false);
     var list=response.putArray("rejected");
-    rejected.forEach(r->list.addObject().put("handoffId",r.element().handoff()).put("row",r.element().row().ordinal()).put("code",r.code()));
+    rejected.forEach(r->list.addObject().put("handoffId",r.handoff()).put("row",r.ordinal()).put("code",r.code()));
     db.sql("""
         update ouf_udp.lot_group set state='RECEIVED',receipt=:receipt,received=:n,bytes=:bytes,rules=:rules,response=cast(:response as jsonb)
         where candidate_id=:id and items_hash=:h
@@ -520,12 +539,12 @@ final class LotGroupIntake {
 
   private void deliveries(TransactionStatus status,LotIntake.Scope key,List<Accepted> accepted){
     if(accepted.isEmpty())return;
-    accepted.sort(Comparator.comparing(a->a.element().handoff()));
-    var handoffs=accepted.stream().map(a->a.element().handoff()).toArray(String[]::new);
-    var items=accepted.stream().map(a->a.element().itemText()).toArray(String[]::new);
+    accepted.sort(Comparator.comparing(Accepted::handoff));
+    var handoffs=accepted.stream().map(Accepted::handoff).toArray(String[]::new);
+    var items=accepted.stream().map(Accepted::itemText).toArray(String[]::new);
     var occurrences=accepted.stream().map(a->a.proof().key()).toArray(String[]::new);
-    var keys=accepted.stream().map(a->a.element().key()).toArray(String[]::new);
-    var ordinals=accepted.stream().map(a->a.element().row().ordinal()).toArray(Long[]::new);
+    var keys=accepted.stream().map(Accepted::key).toArray(String[]::new);
+    var ordinals=accepted.stream().map(Accepted::ordinal).toArray(Long[]::new);
     // The other route owns these identities, or this lot has already refused them.
     if(db.sql("""
         select exists(select from ouf_udp.handoff_intake where handoff_id=any(:h))
@@ -540,9 +559,9 @@ final class LotGroupIntake {
           as x(h,item,payload,raw,k,digest,row,occ,root,n)
         order by x.h collate "C"
         """,sql->sql.param("h",handoffs).param("id",key.id()).param("item",items)
-        .param("payload",accepted.stream().map(a->a.element().payloadText()).toArray(String[]::new))
-        .param("raw",accepted.stream().map(a->str(a.element().payload(),"rawObjectRef").substring(7)).toArray(String[]::new))
-        .param("k",keys).param("digest",Arrays.stream(keys).map(k->hash(List.of(key.tenant(),key.source(),k))).toArray(String[]::new))
+        .param("payload",accepted.stream().map(Accepted::payloadText).toArray(String[]::new))
+        .param("raw",accepted.stream().map(Accepted::raw).toArray(String[]::new))
+        .param("k",keys).param("digest",accepted.stream().map(Accepted::digest).toArray(String[]::new))
         .param("row",accepted.stream().map(a->a.proof().row()).toArray(String[]::new)).param("occ",occurrences)
         .param("root",accepted.stream().map(a->a.proof().root()).toArray(String[]::new)).param("n",ordinals));
     // The item carries the payload hash, hence the whole content.
@@ -556,8 +575,8 @@ final class LotGroupIntake {
   }
 
   private void rejections(LotIntake.Scope key,List<Rejected> rejected){
-    rejected.sort(Comparator.comparing(r->r.element().handoff()));
-    var handoffs=rejected.stream().map(r->r.element().handoff()).toArray(String[]::new);
+    rejected.sort(Comparator.comparing(Rejected::handoff));
+    var handoffs=rejected.stream().map(Rejected::handoff).toArray(String[]::new);
     if(db.sql("select exists(select from ouf_udp.lot_delivery where candidate_id=:id and handoff_id=any(:h))")
         .param("id",key.id()).param("h",handoffs).query(Boolean.class).single())throw conflict();
     db.sql("""
@@ -566,8 +585,8 @@ final class LotGroupIntake {
           cast(:code as text[])) as x(h,n,item,code) order by x.h collate "C"
         on conflict do nothing
         """).param("id",key.id()).param("h",handoffs)
-        .param("n",rejected.stream().map(r->r.element().row().ordinal()).toArray(Long[]::new))
-        .param("item",rejected.stream().map(r->r.element().itemText()).toArray(String[]::new))
+        .param("n",rejected.stream().map(Rejected::ordinal).toArray(Long[]::new))
+        .param("item",rejected.stream().map(Rejected::itemText).toArray(String[]::new))
         .param("code",rejected.stream().map(Rejected::code).toArray(String[]::new)).update();
   }
 }

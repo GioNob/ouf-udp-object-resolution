@@ -97,33 +97,128 @@ final class LotContract {
       // Malformed bytes always become U+FFFD: only a text that contains it needs the strict decoder.
       if(text.indexOf('\uFFFD')>=0)text=StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString();
       var node=JSON.readTree(text);
-      safe(node,0);
+      // Decoding never leaves half a character: only an escape can.
+      safe(node,0,text.contains("\\u"));
       return node;
     } catch(IOException | IllegalArgumentException malformed){throw invalid();}
   }
   static JsonNode read(String body){return decode(body.getBytes(StandardCharsets.UTF_8));}
-  private static void safe(JsonNode n,int depth){
+  private static void safe(JsonNode n,int depth){safe(n,depth,true);}
+  private static void safe(JsonNode n,int depth,boolean escaped){
     check(depth<=96 && !n.isMissingNode());
     if(n.isNumber())check(n.isIntegralNumber() && n.canConvertToLong()
         && n.longValue()>=-9007199254740991L && n.longValue()<=9007199254740991L);
-    if(n.isTextual())unicode(n.textValue());
-    n.fieldNames().forEachRemaining(LotContract::unicode);
-    n.forEach(v->safe(v,depth+1));
+    if(escaped && n.isTextual())unicode(n.textValue());
+    if(escaped)n.fieldNames().forEachRemaining(LotContract::unicode);
+    if(n.isContainerNode())for(var child:n)safe(child,depth+1,escaped);
   }
-  private static void unicode(String s){
+  static void unicode(String s){
     for(int i=0;i<s.length();i++)if(Character.isSurrogate(s.charAt(i))){
       check(Character.isHighSurrogate(s.charAt(i)) && i+1<s.length() && Character.isLowSurrogate(s.charAt(i+1)));
       i++;
     }
   }
   static String hash(Object value){
+    var direct=new StringBuilder(512);
+    if(written(value,0,direct))return HistoricalContractCatalog.hash(direct.toString());
+    // Something unusual: the general way converts it, or says what is wrong.
     JsonNode n=value instanceof JsonNode node?node:JSON.valueToTree(value);
     safe(n,0);
     return HistoricalContractCatalog.hash(canonicalText(n));
   }
+  /**
+   * The canonical text of a tree, or of lists, maps and simple values around it, checked as {@link #safe} does while it is
+   * written: no copy in between. False when a value is not one of the usual ones, and then what was written has no meaning.
+   */
+  private static boolean written(Object value,int depth,StringBuilder out){
+    if(depth>96)return false;
+    switch(value){
+      case null -> out.append("null");
+      case JsonNode node -> {return written(node,depth,out);}
+      case String text -> {return written(text,out);}
+      case Integer number -> out.append(number.intValue());
+      case Long number -> {return written(number.longValue(),out);}
+      case Boolean flag -> out.append(flag.booleanValue());
+      case List<?> items -> {
+        out.append('[');
+        boolean first=true;
+        for(var item:items){
+          if(!first)out.append(',');
+          first=false;
+          if(!written(item,depth+1,out))return false;
+        }
+        out.append(']');
+      }
+      case Map<?,?> members -> {
+        var names=new String[members.size()];
+        int count=0;
+        for(var name:members.keySet()){
+          if(!(name instanceof String text))return false;
+          names[count++]=text;
+        }
+        Arrays.sort(names);
+        out.append('{');
+        for(int i=0;i<count;i++){
+          if(i>0)out.append(',');
+          if(!written(names[i],out))return false;
+          out.append(':');
+          if(!written(members.get(names[i]),depth+1,out))return false;
+        }
+        out.append('}');
+      }
+      default -> {return false;}
+    }
+    return true;
+  }
+  private static boolean written(JsonNode node,int depth,StringBuilder out){
+    if(depth>96)return false;
+    switch(node.getNodeType()){
+      case OBJECT -> {
+        var names=new String[node.size()];
+        int count=0;
+        for(var all=node.fieldNames();all.hasNext();)names[count++]=all.next();
+        Arrays.sort(names);
+        out.append('{');
+        for(int i=0;i<count;i++){
+          if(i>0)out.append(',');
+          if(!written(names[i],out))return false;
+          out.append(':');
+          if(!written(node.get(names[i]),depth+1,out))return false;
+        }
+        out.append('}');
+      }
+      case ARRAY -> {
+        out.append('[');
+        for(int i=0;i<node.size();i++){
+          if(i>0)out.append(',');
+          if(!written(node.get(i),depth+1,out))return false;
+        }
+        out.append(']');
+      }
+      case STRING -> {return written(node.textValue(),out);}
+      case NUMBER -> {return node.isIntegralNumber() && node.canConvertToLong() && written(node.longValue(),out);}
+      case BOOLEAN -> out.append(node.booleanValue());
+      case NULL -> out.append("null");
+      default -> {return false;}
+    }
+    return true;
+  }
+  private static boolean written(long number,StringBuilder out){
+    if(number<-9007199254740991L || number>9007199254740991L)return false;
+    out.append(number);
+    return true;
+  }
+  private static boolean written(String text,StringBuilder out){
+    for(int i=0;i<text.length();i++)if(Character.isSurrogate(text.charAt(i))){
+      if(!Character.isHighSurrogate(text.charAt(i)) || i+1==text.length() || !Character.isLowSurrogate(text.charAt(i+1)))return false;
+      i++;
+    }
+    ApiObservation.appendString(text,out);
+    return true;
+  }
   /** Only for a node that came from {@link #decode}, which has already checked every number and text of it. */
   static String canonicalText(JsonNode decoded){
-    var out=new StringBuilder();
+    var out=new StringBuilder(512);
     ApiObservation.appendCanonical(decoded,out);
     return out.toString();
   }
@@ -224,7 +319,7 @@ final class LotContract {
     var identity=p.get("sourceIdentity");
     check(lot.get("ingestionRunId").equals(p.get("ingestionRunId"))
         && scope.get("sourceId").equals(identity.get("sourceId"))
-        && scope.get("bundleRef").equals(p.at("/contractRefs/bundleRef"))
+        && scope.get("bundleRef").equals(p.path("contractRefs").path("bundleRef"))
         && (!p.has("tenantId") || scope.get("tenant").equals(p.get("tenantId"))));
     for(String k:List.of("handoffId","lineageId"))check(item.get(k).equals(p.get(k)));
     for(String k:List.of("typeCode","sourceObjectId"))check(item.get(k).equals(identity.get(k)));
@@ -391,7 +486,9 @@ final class LotContract {
 
   static JsonNode legacyShape(JsonNode p){
     if(!p.has("codeResolutions"))return p;
-    ObjectNode copy=p.deepCopy();
+    // Only read: the members can be the same ones.
+    ObjectNode copy=JSON.createObjectNode();
+    copy.setAll((ObjectNode)p);
     copy.remove("codeResolutions");
     return copy;
   }
@@ -412,7 +509,7 @@ final class LotContract {
       check(entry.getKey().equals(str(value,"propertyIri")));
     }
     check(contentHash(p).equals(str(p,"contentHash"))
-        && p.get("contentHash").equals(p.at("/changeRepresentation/canonicalContentHash")));
+        && p.get("contentHash").equals(p.path("changeRepresentation").path("canonicalContentHash")));
   }
   static String contentHash(JsonNode p){
     return hash(p.has("codeResolutions")?Map.of("canonicalPayload",p.get("canonicalPayload"),
@@ -431,9 +528,14 @@ final class LotContract {
     payload(b,p,expectedLabels(b,access));
   }
 
-  static void payload(JsonNode b,JsonNode p,Set<String> expected){
-    check(!p.has("codeResolutions") || CodelistValueVerifier.present(b));
-    if(CsvLocalKey.present(b)){
+  static void payload(JsonNode b,JsonNode p,Set<String> expected){payload(new LotPins(b),p,expected,false);}
+
+  /** @param content true only after {@link #validatePayload}, which verifies the content hash of a payload with coded values */
+  static void payload(LotPins pins,JsonNode p,Set<String> expected,boolean content){
+    var b=pins.bundle;
+    boolean coded=p.has("codeResolutions");
+    check(!coded || pins.controlled);
+    if(pins.local){
       // §4.8 narrows the generic handoff. Occurrence and canonical properties are closed by parse and the graph.
       LotCompatibility.exact(legacyShape(p),"handoffId","lineageId","ingestionRunId","ingestionId","operation","rawObjectRef",
           "acquiredAt","publicationRef","lotOccurrence","sourceIdentity","contractRefs","dataAccessLabels",
@@ -450,21 +552,19 @@ final class LotContract {
       check(raw.startsWith("lake://") && ("lake://"+UUID.fromString(raw.substring(7))).equals(raw));
     }
     var at=LotOccurrence.parse(p);
-    var projection=index(b.get("projections"),"typeCode").get(str(p.get("sourceIdentity"),"typeCode"));
+    var projection=pins.projections().get(str(p.get("sourceIdentity"),"typeCode"));
     check(projection!=null && at.node().equals(str(projection,"node")) && at.step()==projection.path("step").asInt());
-    check(index(b.get("groups"),"id").containsKey(at.group()));
-    check("SCHEMA".equals(b.at("/source/mode").asText())==p.has("apiObservation"));
-    if("CSV".equals(b.at("/source/mode").asText()))
-      LotOccurrence.csvIdentity(p,str(p.get("sourceIdentity"),"sourceObjectId"));
+    check(pins.groups().containsKey(at.group()));
+    check(pins.schema==p.has("apiObservation"));
+    if(pins.csv)LotOccurrence.csvIdentity(p,str(p.get("sourceIdentity"),"sourceObjectId"),content && coded);
     var refs=p.get("contractRefs");
-    check(b.at("/source/sourceSchemaRef").equals(refs.get("sourceSchemaRef"))
-        && b.at("/model/catalog/publicationSetId").equals(refs.get("semanticPublicationSetRef"))
+    check(b.path("source").path("sourceSchemaRef").equals(refs.get("sourceSchemaRef"))
+        && b.path("model").path("catalog").path("publicationSetId").equals(refs.get("semanticPublicationSetRef"))
         && b.get("authorityPolicyRef").equals(refs.get("authorityPolicyRef"))
-        && b.get("changeRepresentationProfile").equals(p.at("/changeRepresentation/mode"))
-        && index(b.get("projections"),"typeCode").containsKey(str(p.get("sourceIdentity"),"typeCode")));
+        && b.get("changeRepresentationProfile").equals(p.path("changeRepresentation").path("mode")));
     var labels=new HashSet<String>();
     for(var label:p.path("dataAccessLabels"))check(labels.add(str(label,"labelId")));
-    if(CsvColumnAccess.enabled(b))check(expected.equals(labels));
+    if(pins.columns)check(expected.equals(labels));
     else check(labels.containsAll(expected) && Set.of("OPEN","ANONYMOUS").containsAll(labels));
   }
 
