@@ -89,8 +89,8 @@ final class CodelistPendingRepository {
       db.sql("update ouf_udp.lot_question_work set closed=true where visible_hash=:h").param("h",visible).update();
     }
     var ids=!CodelistValueVerifier.present(b)?List.<String>of():db.sql("""
-        select id::text from ouf_udp.codelist_property_state
-        where visible_hash=:h and code_key is not null and id>:after order by id limit :n
+        select s.id::text from ouf_udp.codelist_property_state s
+        where s.visible_hash=:h and s.code_key is not null and s.id>:after order by s.id limit :n
         """).param("h",visible).param("after",at.get("after")).param("n",left).query(String.class).list();
     if(!ids.isEmpty()){
       lock(b);
