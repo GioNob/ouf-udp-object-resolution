@@ -91,7 +91,7 @@ class LotCsvManifestTest {
       });
       if(sql.contains("from ouf_udp.lot_candidate"))
         when(result.listOfRows()).thenReturn(List.of(candidate));
-      if(sql.contains("where handoff_id=:h or key_digest"))
+      if(sql.contains("from ouf_udp.lot_delivery") && sql.contains("where handoff_id=:h"))
         when(result.listOfRows()).thenAnswer(x->Optional.ofNullable(accepted.get(args.get("h"))).stream().toList());
       var items=new ArrayList<String>();
       if(sql.contains("union all"))items.addAll(pending.values());
