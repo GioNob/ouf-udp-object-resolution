@@ -126,6 +126,31 @@ class LotBulkPromotionTest extends LotPostgresContext {
     return lot;
   }
 
+  @Test void twoProcessesNeverReadTheSameLotTogetherToCloseIt() throws Exception {
+    var csv=csv(8);
+    csv.prepare(1,null);
+    var lot=BulkLot.csv(csv);
+    receive(lot,7);
+    var reading=new java.util.concurrent.CountDownLatch(1);
+    var done=new java.util.concurrent.CountDownLatch(1);
+    var other=Thread.ofVirtual().start(()->tx.executeWithoutResult(status->{
+      db.sql("select pg_advisory_xact_lock(hashtextextended('udp:lot-closure:'||:id,0))").param("id",lot.id()).query().singleRow();
+      reading.countDown();
+      try{done.await();}catch(InterruptedException stopped){Thread.currentThread().interrupt();}
+    }));
+    try{
+      reading.await();
+      closure.run();
+      assertThat(state(lot.id())).isEqualTo("WAITING");
+    }finally{
+      done.countDown();
+      other.join();
+    }
+    // Whatever happened to the other process, the next cycle closes it.
+    closure.run();
+    assertThat(state(lot.id())).isEqualTo("READY");
+  }
+
   // --- Prepared outside, visible at once ---
 
   @Test void theRowsAreWrittenBeforeAndAppearTogether() throws Exception {

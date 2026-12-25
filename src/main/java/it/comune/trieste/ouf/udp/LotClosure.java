@@ -63,6 +63,7 @@ final class LotClosure {
   void close(String id){
     // The rows are immutable: hash them without a lock, then prove under the lock that none was added.
     var items=items(id);
+    if(items==null)return; // Another process is reading them. If it dies, the next cycle does it.
     String held=tx.execute(status->{
       db.sql("set local lock_timeout='5s'").update();
       var source=db.sql("""
@@ -95,6 +96,9 @@ final class LotClosure {
   // Same bytes as hash(list of items ordered by handoffId), without holding the list. The identifiers are ASCII.
   private Items items(String id){
     return tx.execute(status->{
+      // The whole lot is read once, however many processes are running.
+      if(!db.sql("select pg_try_advisory_xact_lock(hashtextextended('udp:lot-closure:'||:id,0))").param("id",id).query(Boolean.class).single())
+        return null;
       try{
         var digest=MessageDigest.getInstance("SHA-256");
         var count=new long[1];
