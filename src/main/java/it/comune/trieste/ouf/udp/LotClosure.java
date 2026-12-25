@@ -61,10 +61,10 @@ final class LotClosure {
   private record Items(long count,String hash){}
 
   void close(String id){
-    // The rows are immutable: hash them without a lock, then prove under the lock that none was added.
-    var items=items(id);
-    if(items==null)return; // Another process is reading them. If it dies, the next cycle does it.
     String held=tx.execute(status->{
+      // The rows are immutable: hash them without the lock of the source, then prove under it that none was added.
+      var items=items(id);
+      if(items==null)return null; // Another process is closing this lot, or has closed it. If it dies, the next cycle does it.
       db.sql("set local lock_timeout='5s'").update();
       var source=db.sql("""
           select p.tenant_id,p.source_id from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref) where c.id=:id
@@ -95,23 +95,22 @@ final class LotClosure {
 
   // Same bytes as hash(list of items ordered by handoffId), without holding the list. The identifiers are ASCII.
   private Items items(String id){
-    return tx.execute(status->{
-      // The whole lot is read once, however many processes are running.
-      if(!db.sql("select pg_try_advisory_xact_lock(hashtextextended('udp:lot-closure:'||:id,0))").param("id",id).query(Boolean.class).single())
-        return null;
-      try{
-        var digest=MessageDigest.getInstance("SHA-256");
-        var count=new long[1];
-        digest.update((byte)'[');
-        db.sql("select item::text from ouf_udp.lot_delivery where candidate_id=:id order by handoff_id collate \"C\"")
-            .withFetchSize(1000).param("id",id).query(rs->{
-              var out=new StringBuilder(count[0]++==0?"":",");
-              ApiObservation.appendCanonical(read(rs.getString(1)),out);
-              digest.update(out.toString().getBytes(StandardCharsets.UTF_8));
-            });
-        digest.update((byte)']');
-        return new Items(count[0],"sha256:"+HexFormat.of().formatHex(digest.digest()));
-      }catch(NoSuchAlgorithmException unavailable){throw new IllegalStateException(unavailable);}
-    });
+    // Held until the lot is closed, and the state is read again after it: the whole lot is read once, however many processes run.
+    if(!db.sql("select pg_try_advisory_xact_lock(hashtextextended('udp:lot-closure:'||:id,0))").param("id",id).query(Boolean.class).single()
+        || db.sql("select c.id from ouf_udp.lot_candidate c where c.id=:id and "+COMPLETE).param("id",id).query(String.class).optional().isEmpty())
+      return null;
+    try{
+      var digest=MessageDigest.getInstance("SHA-256");
+      var count=new long[1];
+      digest.update((byte)'[');
+      db.sql("select item::text from ouf_udp.lot_delivery where candidate_id=:id order by handoff_id collate \"C\"")
+          .withFetchSize(1000).param("id",id).query(rs->{
+            var out=new StringBuilder(count[0]++==0?"":",");
+            ApiObservation.appendCanonical(read(rs.getString(1)),out);
+            digest.update(out.toString().getBytes(StandardCharsets.UTF_8));
+          });
+      digest.update((byte)']');
+      return new Items(count[0],"sha256:"+HexFormat.of().formatHex(digest.digest()));
+    }catch(NoSuchAlgorithmException unavailable){throw new IllegalStateException(unavailable);}
   }
 }

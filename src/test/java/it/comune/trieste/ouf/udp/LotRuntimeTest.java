@@ -91,7 +91,7 @@ class LotRuntimeTest {
   }
 
   private void setupPending(LotHead head,boolean renewCheck) throws Exception {
-    db.sql("truncate ouf_udp.lot_object,ouf_udp.lot_edge,ouf_udp.lot_stable_key,ouf_udp.lot_external_edge,ouf_udp.codelist_property_state,ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_late,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
+    db.sql("truncate ouf_udp.lot_object,ouf_udp.lot_edge,ouf_udp.lot_stable_key,ouf_udp.lot_external_edge,ouf_udp.codelist_property_state,ouf_udp.codelist_recheck,ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_late,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
     contract=new LotContract(validator);
     intake=new LotIntake(db,tx,nativeIntake,contract);
     intake.head=head;
