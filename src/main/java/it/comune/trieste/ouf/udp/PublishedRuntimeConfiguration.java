@@ -388,19 +388,21 @@ public class PublishedRuntimeConfiguration {
   }
 
   String csvCredential(String scope){
-    if(csvTokens.isBlank() || !Set.of("ouf.onboarding.configuration.read","ouf.onboarding.lot-run.read",
+    if(!Set.of("ouf.onboarding.configuration.read","ouf.onboarding.lot-run.read",
         "ouf.onboarding.lot-candidate.read").contains(scope))throw PublicationAccessFailure.credential();
+    // Without a usable token nothing was asked, so the owner has refused nothing: wait for the next one.
+    if(csvTokens.isBlank())throw PublicationAccessFailure.credentialUnavailable(null);
     try{
       var file=Path.of(csvTokens).resolve(scope);
       if(!Files.isRegularFile(file) || Files.exists(token) && Files.isSameFile(file,token))
-        throw PublicationAccessFailure.credential();
+        throw PublicationAccessFailure.credentialUnavailable(null);
       try(var input=Files.newInputStream(file)){
         byte[] bytes=input.readNBytes(16385);
         String value=new String(bytes,StandardCharsets.US_ASCII).strip();
-        if(bytes.length>16384 || !value.matches("[!-~]+"))throw PublicationAccessFailure.credential();
+        if(bytes.length>16384 || !value.matches("[!-~]+"))throw PublicationAccessFailure.credentialUnavailable(null);
         return value;
       }
-    }catch(java.io.IOException | InvalidPathException failure){throw PublicationAccessFailure.credential();}
+    }catch(java.io.IOException | InvalidPathException failure){throw PublicationAccessFailure.credentialUnavailable(null);}
   }
 
   private CodelistRetry.Cause credentialCause(){
@@ -490,26 +492,20 @@ public class PublishedRuntimeConfiguration {
     catch(ExecutionException failure){
       pending.cancel(true);Throwable cause=failure.getCause();
       for(Throwable item=cause;item!=null;item=item.getCause()){
-        if(item instanceof javax.net.ssl.SSLException)throw PublicationAccessFailure.invalid();
+        if(!csv && item instanceof javax.net.ssl.SSLException)throw PublicationAccessFailure.invalid();
         if(item instanceof CodelistV2.Limit limit)throw limit;
         if(item instanceof PublicationAccessFailure classified)throw classified;
       }
-      if(csv){
-        for(Throwable item=cause;item!=null;item=item.getCause()){
-          if(item instanceof HttpTimeoutException || item instanceof java.net.SocketException
-              || item instanceof java.net.SocketTimeoutException || item instanceof java.io.EOFException)
-            throw PublicationAccessFailure.network();
-        }
-        throw PublicationAccessFailure.invalid();
-      }
-      // No owner verdict. Codelist reads and the exact durable RECHECK can be repeated.
-      if(codes!=null || cause instanceof java.io.IOException)throw PublicationAccessFailure.network();
+      // No owner verdict, whatever went wrong on the way. These reads can always be repeated.
+      if(csv || codes!=null || cause instanceof java.io.IOException)throw PublicationAccessFailure.network();
       throw PublicationAccessFailure.invalid();
     }
     if(csv || Boolean.TRUE.equals(lotTransport.get())){
-      var certs=response.sslSession().orElseThrow(PublicationAccessFailure::invalid).getLocalCertificates();
-      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw PublicationAccessFailure.invalid();
-      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw PublicationAccessFailure.invalid();}
+      // Our own certificate is missing or expired: the answer is not used, neither as a permission nor as a refusal.
+      java.util.function.Supplier<PublicationAccessFailure> unproven=csv?PublicationAccessFailure::network:PublicationAccessFailure::invalid;
+      var certs=response.sslSession().orElseThrow(unproven).getLocalCertificates();
+      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw unproven.get();
+      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw unproven.get();}
     }
     var now=GatewayReadPacing.now();
     if(codes!=null){
@@ -521,8 +517,16 @@ public class PublishedRuntimeConfiguration {
     }
     String retryAfter=response.headers().firstValue("Retry-After").orElse(null);
     boolean throttled=response.statusCode()==429 || response.statusCode()==503;
-    var admission=throttled ? pacing.deferral(route,response.headers(),retryAfter,now)
-        : pacing.observe(route,response.headers(),now,null);
+    java.time.Instant admission;
+    try{
+      admission=throttled ? pacing.deferral(route,response.headers(),retryAfter,now)
+          : pacing.observe(route,response.headers(),now,null);
+    }catch(PublicationAccessFailure malformed){
+      // A counter that cannot be read says nothing about the permission.
+      if(!csv)throw malformed;
+      admission=null;
+    }
+    if(csv && response.statusCode()==401)throw PublicationAccessFailure.credentialUnavailable(null);
     if(csv && response.statusCode()!=200)
       throw PublicationAccessFailure.status(response.statusCode(),retryAfter,now,admission);
     if (response.statusCode()!=200 && !(body!=null && Set.of(404,405,413).contains(response.statusCode()))

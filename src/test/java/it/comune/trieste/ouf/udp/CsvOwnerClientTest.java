@@ -102,6 +102,26 @@ class CsvOwnerClientTest {
         e->assertThat(e.retryable()).isFalse());
   }
 
+  /** The token file disappears for a moment while it is being replaced, with several deliveries under way. */
+  @Test void aTokenBeingReplacedDoesNotTakeBackAnyPermission(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+    var real=new PublishedRuntimeConfiguration(new com.fasterxml.jackson.databind.ObjectMapper(),"https://gateway.invalid","legacy",
+        "tenant",new ReferenceBatchSettings(100,10,10,100,1,1,1));
+    real.csvTokens=directory.toString();
+    var raw=client.run("tenant","roads",run,RAW);
+    doAnswer(call->{real.csvCredential("ouf.onboarding.lot-run.read");throw new AssertionError();}).when(gateway).ownerRead(any(),any());
+    try(var pool=java.util.concurrent.Executors.newFixedThreadPool(8)){
+      var asked=new ArrayList<java.util.concurrent.Future<?>>();
+      for(int i=0;i<40;i++){
+        var operation=i%2==0?HANDOFF:PROMOTE;
+        asked.add(pool.submit(()->assertThatThrownBy(()->client.run("tenant","roads",run,operation))
+            .isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isTrue())));
+      }
+      for(var each:asked)each.get();
+    }
+    assertThat(client.state(raw)).isEqualTo(CsvOwnerClient.State.CURRENT);
+    assertThat(client.run("tenant","roads",run,RAW)).isSameAs(raw);
+  }
+
   @Test void a03AndA15NoCrossSourceRunOrOperation(){
     client.run("tenant","roads",run,RAW);
     assertThatThrownBy(()->client.run("tenant","other",run,RAW)).isInstanceOf(PublicationAccessFailure.class);

@@ -160,7 +160,7 @@ final class CsvOwnerClient {
       };
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();
-      throw PublicationAccessFailure.invalid();
+      throw PublicationAccessFailure.network();
     }catch(TimeoutException timeout){throw PublicationAccessFailure.network();}
     catch(ExecutionException failure){
       if(failure.getCause() instanceof PublicationAccessFailure f)throw f;
