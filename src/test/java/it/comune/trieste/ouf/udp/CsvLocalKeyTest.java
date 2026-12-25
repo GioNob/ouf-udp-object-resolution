@@ -598,11 +598,9 @@ class CsvLocalKeyTest {
     }
     var db=CsvColumnAccessTest.database();
     var sql=db.sql("setup");
-    var profile=mock(JdbcClient.MappedQuerySpec.class);
-    when(sql.query(String.class)).thenReturn(profile);
-    when(profile.optional()).thenReturn(Optional.of(r.get("mapping").toString()));
     var pins=mock(JdbcClient.ResultQuerySpec.class);
     when(sql.query()).thenReturn(pins);
+    when(pins.listOfRows()).thenReturn(List.of(Map.of("version","1","bundle",r.get("mapping").toString())));
     var row=new HashMap<String,Object>();
     row.put("mapping_refs",change.equals("missingPin")?null:expected.toString());
     row.put("partition_key",change.equals("partition")?"other":"part-0");

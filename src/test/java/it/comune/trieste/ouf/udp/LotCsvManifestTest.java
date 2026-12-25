@@ -74,7 +74,8 @@ class LotCsvManifestTest {
       when(statement.query()).thenReturn(result);
       var strings=mock(JdbcClient.MappedQuerySpec.class);
       when(statement.query(String.class)).thenReturn(strings);
-      if(sql.contains("p.bundle::text"))when(strings.optional()).thenReturn(Optional.of(csv.mapping.toString()));
+      if(sql.contains("p.bundle::text"))
+        when(result.listOfRows()).thenReturn(List.of(Map.of("version","1","bundle",csv.mapping.toString())));
       if(sql.contains("from ouf_udp.lot_csv_manifest"))
         when(strings.optional()).thenAnswer(x->Optional.ofNullable(pending.get(args.get("occ"))));
       var bool=mock(JdbcClient.MappedQuerySpec.class);

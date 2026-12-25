@@ -337,10 +337,11 @@ class LotCsvReviewTest {
     when(db.sql(anyString())).thenReturn(sql);
     var query=mock(JdbcClient.ResultQuerySpec.class);
     when(sql.query()).thenReturn(query);
-    when(query.listOfRows()).thenReturn(List.of(Map.of("lot",event.get("lot").toString(),"state","READY")));
+    when(query.listOfRows()).thenReturn(List.of(Map.of("lot",event.get("lot").toString(),"state","READY",
+        "version","1","bundle",csv.mapping.toString())));
     var strings=mock(JdbcClient.MappedQuerySpec.class);
     when(sql.query(String.class)).thenReturn(strings);
-    when(strings.optional()).thenReturn(Optional.of(csv.mapping.toString()),Optional.empty());
+    when(strings.optional()).thenReturn(Optional.empty());
     var tx=new TransactionTemplate(mock(org.springframework.transaction.PlatformTransactionManager.class));
     var intake=new LotIntake(db,tx,null,contract);
     ((ObjectNode)event.get("lot")).put("ingestionRunId",UUID.randomUUID().toString());
