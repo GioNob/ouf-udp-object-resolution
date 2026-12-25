@@ -678,12 +678,38 @@ final class LotServing {
     return new GovernedServingService.Page<>(visible,next,partial);
   }
 
+  /**
+   * An element without any value has nothing to hide or to show, as an address known only by its city. An open link passes
+   * through it: Onboarding opens a link only when every column on its path is open.
+   */
+  static boolean bridge(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String relation){
+    return body.path("properties").isEmpty()
+        && "OPEN".equals(body.path("columnAccess").path("relations").path(relation).path("label").textValue())
+        && auth.permits("urban.object.read","object",row.get("urban_object_id"),"OPEN",
+            Map.of("sourceRef",row.get("_policy_source").toString(),"jobRef",row.get("_policy_job").toString(),
+                "canonicalType",row.get("canonical_type").toString(),"revisionRef",row.get("current_revision_id").toString()));
+  }
+
+  /** A step on a path of the installed plan. Both ends are readable, or are only passed through. */
+  boolean authorizedStep(Map<String,Object> origin,JsonNode body,Map<String,Object> other,JsonNode otherBody,
+                         boolean inbound,Map<String,Object> edge,ServingAuthorizationContext auth){
+    String relation=edge.get("relation_iri").toString();
+    return (anyReadable(origin,body,auth,"urban.object.read") || bridge(origin,body,auth,relation))
+        && (anyReadable(other,otherBody,auth,"urban.object.read") || bridge(other,otherBody,auth,relation))
+        && joined(origin,body,other,otherBody,inbound,edge,auth);
+  }
+
   // Bulk readers fence the pinned generation (including its dependencies) once after evaluation.
   boolean authorizedEdge(Map<String,Object> origin,JsonNode body,Map<String,Object> other,JsonNode otherBody,
                          boolean inbound,Map<String,Object> edge,ServingAuthorizationContext auth){
+    return anyReadable(origin,body,auth,"urban.object.read") && anyReadable(other,otherBody,auth,"urban.object.read")
+        && joined(origin,body,other,otherBody,inbound,edge,auth);
+  }
+
+  private boolean joined(Map<String,Object> origin,JsonNode body,Map<String,Object> other,JsonNode otherBody,
+                         boolean inbound,Map<String,Object> edge,ServingAuthorizationContext auth){
     return origin.get("urban_object_id").equals(edge.get(inbound?"target_object_id":"source_object_id"))
         && other.get("urban_object_id").equals(edge.get(inbound?"source_object_id":"target_object_id"))
-        && anyReadable(origin,body,auth,"urban.object.read") && anyReadable(other,otherBody,auth,"urban.object.read")
         && endpoint(origin,body,inbound?"target":"source",edge,auth)
         && endpoint(other,otherBody,inbound?"source":"target",edge,auth);
   }

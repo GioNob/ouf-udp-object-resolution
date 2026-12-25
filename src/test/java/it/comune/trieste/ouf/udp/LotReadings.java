@@ -91,7 +91,9 @@ final class LotReadings {
   /** Other properties, labels, geometries and inputs for the objects of a generation, and its classes written again. */
   static void change(JdbcClient db,String visible,JsonNode include,Random random){
     var names=LotClasses.names(include);
-    double kept=List.of(1.,.9,.5,.1).get(random.nextInt(4));
+    // Some objects without any value, in a class of their own.
+    boolean bare=random.nextInt(3)==0;
+    double kept=bare?1:List.of(1.,.9,.5,.1).get(random.nextInt(4));
     var shared=(ObjectNode)read(db.sql("select shared::text from ouf_udp.lot_build where visible_hash=:h").param("h",visible).query(String.class).single());
     if(random.nextInt(4)==0)shared.remove("columnAccess");
     var access=shared.path("columnAccess");
@@ -114,7 +116,10 @@ final class LotReadings {
         if(geometries && random.nextInt(4)==0)properties.putObject(iri).putObject("geoJson").putArray("coordinates").add(1).add(2);
         else properties.put(iri,"value "+random.nextInt(5));
       }
-      if(mixed)object.putArray("labels").addObject().put("labelId",random.nextInt(4)==0?"RESTRICTED":"OPEN");
+      if(bare && random.nextInt(3)==0){
+        properties.removeAll();
+        object.putArray("labels").addObject().put("labelId","BARE");
+      }else if(mixed)object.putArray("labels").addObject().put("labelId",random.nextInt(4)==0?"RESTRICTED":"OPEN");
       var inputs=object.putObject("inputRefs");
       for(String field:fields)if(!mixed || random.nextInt(3)>0)
         inputs.putObject(field).put("canonicalType","urn:x").put("revisionId",UUID.randomUUID().toString()).put("objectId",UUID.randomUUID().toString());

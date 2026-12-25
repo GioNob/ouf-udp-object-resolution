@@ -226,6 +226,85 @@ class PublishedDataTest {
     }
   }
 
+  private static Map<String,Object> bare(int id,String type,String label,String iri,String value,String shown){
+    var body=JSON.createObjectNode().put("typeCode",type);
+    var properties=body.putObject("properties");
+    if(value!=null)properties.put(iri,value);
+    var access=body.putObject("columnAccess");
+    access.putObject("labels").put("urn:p","OPEN").put("urn:zip",shown);
+    access.putObject("inputs").putArray("urn:p");
+    ((com.fasterxml.jackson.databind.node.ObjectNode)access.get("inputs")).putArray("urn:zip");
+    var rule=access.putObject("relations").putObject("urn:r").put("label",label);
+    rule.putArray("source");
+    rule.putArray("target");
+    return Map.of("urban_object_id",new UUID(0,id),"current_revision_id",new UUID(1,id),"canonical_type",type,
+        "_policy_source","s","_policy_job","j","visible_hash",hash("v"),"lot_body",body.toString());
+  }
+
+  /** A row, its address, and the city of the address. The address may have a zip code of its own. */
+  @SuppressWarnings("unchecked")
+  private static LotServing address(String label,String zip,String shown) throws Exception {
+    var row=bare(1,"t",label,"urn:p","library","OPEN");
+    var address=bare(2,"A",label,"urn:zip",zip,shown);
+    var city=bare(3,"C",label,"urn:p","Trieste","OPEN");
+    var lots=serving(List.of(row),mock(java.sql.ResultSet.class));
+    lots.linksChoice=true;
+    var plan=mock(JdbcClient.MappedQuerySpec.class);
+    when(plan.optional()).thenReturn(Optional.of("""
+        {"include":[{"target":{"node":"record","propertyIri":"urn:p"}},{"target":{"node":"city","propertyIri":"urn:p"}},
+                    {"target":{"node":"address","propertyIri":"urn:zip"}}],
+         "nodes":[{"id":"address","parent":"record","path":[{"direction":"FORWARD","propertyIri":"urn:r"}]},
+                  {"id":"city","parent":"address","path":[{"direction":"FORWARD","propertyIri":"urn:r"}]}],
+         "projections":[{"typeCode":"A","node":"address","step":1},{"typeCode":"C","node":"city","step":1}]}
+        """));
+    when(lots.db.sql("query").query(String.class)).thenReturn(plan);
+    var edges=new ArrayList<Map<String,Object>>();
+    for(var ends:List.of(List.of(row,address),List.of(address,city)))edges.add(Map.of("relationship_id",UUID.randomUUID(),"relation_iri","urn:r",
+        "source_object_id",ends.get(0).get("urban_object_id"),"target_object_id",ends.get(1).get("urban_object_id")));
+    for(boolean edge:List.of(false,true)){
+      var spec=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+      var result=mock(JdbcClient.ResultQuerySpec.class);
+      when(result.listOfRows()).thenReturn(edge?edges:List.of(address,city));
+      when(spec.query()).thenReturn(result);
+      when(lots.db.sql(contains(edge?"from ouf_udp.lot_edge":"urban_object_id in (:ids)"))).thenReturn(spec);
+    }
+    return lots;
+  }
+
+  @Test void aPublicCityIsReadThroughAnAddressWithoutValues() throws Exception {
+    var req=selector().put("contract",CsvLinks.CONTRACT);
+    var reader=access("a","OPEN");
+    var lots=address("OPEN",null,"OPEN");
+    var page=lots.publishedV2(req,reader);
+    assertThat(page.at("/items/0/groups")).hasSize(1);
+    assertThat(page.at("/items/0/groups/0/path").textValue()).isEqualTo("city");
+    assertThat(page.at("/items/0/groups/0/objects/0/properties/0/value").textValue()).isEqualTo("Trieste");
+    // The address shows nothing: only the city is counted.
+    assertThat(lots.relatedCount(req,reader).path("count").asInt()).isEqualTo(1);
+    // With a value of its own it is shown and counted too.
+    lots=address("OPEN","34100","OPEN");
+    assertThat(lots.publishedV2(req,reader).at("/items/0/groups")).hasSize(2);
+    assertThat(lots.relatedCount(req,reader).path("count").asInt()).isEqualTo(2);
+  }
+
+  @Test void nothingIsReadThroughWhatTheReaderMayNotPass() throws Exception {
+    var req=selector().put("contract",CsvLinks.CONTRACT);
+    var reader=access("a","OPEN");
+    var denied=spy(access("a","OPEN"));
+    doReturn(false).when(denied).permits(eq("urban.object.read"),eq("object"),eq(new UUID(0,2)),anyString(),anyMap());
+    record Case(LotServing lots,ServingAuthorizationContext auth){}
+    for(var closed:List.of(
+        new Case(address("OPEN","34100","RESTRICTED"),reader),                         // a reserved value on the way
+        new Case(address("RESTRICTED",null,"OPEN"),reader),                            // a reserved link
+        new Case(address("RESTRICTED",null,"OPEN"),access("a","OPEN","RESTRICTED")),   // an element without values opens no reserved link
+        new Case(address("OPEN",null,"OPEN"),denied))){                                // a policy on the element itself
+      var page=closed.lots.publishedV2(req,closed.auth);
+      assertThat(page.at("/items/0/groups")).isEmpty();
+      assertThat(page.toString()).doesNotContain("Trieste","34100");
+      assertThat(closed.lots.relatedCount(req,closed.auth).path("count").asInt()).isZero();
+    }
+  }
+
   @Test void aReaderWithoutTheRelationshipPermissionLearnsThatLinksAreMissing() throws Exception {
     var lots=graph(1,1,"child","OPEN",mock(java.sql.ResultSet.class));
     var full=access("a","OPEN");

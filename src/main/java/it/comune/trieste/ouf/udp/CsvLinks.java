@@ -229,10 +229,10 @@ final class CsvLinks {
             var id=(UUID)edge.get(step.inverse()?"source_object_id":"target_object_id");
             var to=vertices.get(id);
             if(to==null || !step.type().equals(to.type())
-                || !lots.authorizedEdge(from.row,from.body,to.row,to.body,step.inverse(),edge,auth))continue;
+                || !lots.authorizedStep(from.row,from.body,to.row,to.body,step.inverse(),edge,auth))continue;
             if(aggregate){
-              if(!anyReadable(to.row,to.body,auth,RELATED))continue;
-              counted.add((UUID)edge.get("relationship_id"));
+              if(anyReadable(to.row,to.body,auth,RELATED))counted.add((UUID)edge.get("relationship_id"));
+              else if(!bridge(to.row,to.body,auth,step.iri()))continue;
             }else if(step.terminal() && (pathHash==null || pathHash.equals(hash(step.node())))){
               groups.computeIfAbsent(visit.root,k->new TreeMap<>())
                   .computeIfAbsent(step.node(),k->new TreeSet<>(ORDER)).add(id);
