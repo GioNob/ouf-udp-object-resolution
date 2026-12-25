@@ -136,10 +136,10 @@ class LotBulkPromotionTest extends LotPostgresContext {
     var other=Thread.ofVirtual().start(()->tx.executeWithoutResult(status->{
       db.sql("select pg_advisory_xact_lock(hashtextextended('udp:lot-closure:'||:id,0))").param("id",lot.id()).query().singleRow();
       reading.countDown();
-      try{done.await();}catch(InterruptedException stopped){Thread.currentThread().interrupt();}
+      try{done.await(60,TimeUnit.SECONDS);}catch(InterruptedException stopped){Thread.currentThread().interrupt();}
     }));
     try{
-      reading.await();
+      assertThat(reading.await(20,TimeUnit.SECONDS)).isTrue();
       closure.run();
       assertThat(state(lot.id())).isEqualTo("WAITING");
     }finally{
@@ -149,6 +149,30 @@ class LotBulkPromotionTest extends LotPostgresContext {
     // Whatever happened to the other process, the next cycle closes it.
     closure.run();
     assertThat(state(lot.id())).isEqualTo("READY");
+  }
+
+  /** The second process already has the lot in its list: it finds it being closed, and then closed. */
+  @Test void theRowsOfALotAreReadOnceToCloseIt() throws Exception {
+    var csv=csv(8);
+    csv.prepare(1,null);
+    var lot=BulkLot.csv(csv);
+    receive(lot,7);
+    var reads=new AtomicInteger();
+    Consumer<String> counted=sql->{if(sql.contains("select item::text"))reads.incrementAndGet();};
+    var second=new LotClosure(BulkLot.tapped(db,counted),tx);
+    var during=new AtomicBoolean();
+    var first=new LotClosure(BulkLot.tapped(db,sql->{
+      counted.accept(sql);
+      // Between the reading and the closing.
+      if(sql.contains("lock_timeout") && !during.getAndSet(true))
+        CompletableFuture.runAsync(()->second.close(lot.id())).orTimeout(20,TimeUnit.SECONDS).join();
+    }),tx);
+    first.close(lot.id());
+    assertThat(during).isTrue();
+    assertThat(state(lot.id())).isEqualTo("READY");
+    second.close(lot.id());
+    assertThat(state(lot.id())).isEqualTo("READY");
+    assertThat(reads).hasValue(1);
   }
 
   // --- Prepared outside, visible at once ---

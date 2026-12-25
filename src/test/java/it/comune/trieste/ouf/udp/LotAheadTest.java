@@ -448,6 +448,7 @@ class LotAheadTest extends LotPostgresContext {
     }else{
       try(var pool=Executors.newSingleThreadExecutor()){
         var preparing=cycle(pool,ahead);
+        await(()->count("lot_ahead")>0); // Only a lot with a group still to come is prepared ahead.
         send(groups().getLast());
         preparing.get(30,TimeUnit.SECONDS);
       }

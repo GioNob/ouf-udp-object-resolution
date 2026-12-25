@@ -220,6 +220,24 @@ class LotGroupPostgresTest extends LotPostgresContext {
     assertThat(state(lot)).isEqualTo("HELD ELEMENTS_REJECTED");
   }
 
+  // The database accepts both forms of key for every row: that an interface uses only its handoff is up to the service.
+  @Test void anElementOfAnInterfaceIsRefusedWithAKeyInTheFormOfAFile() throws Exception {
+    var lot=api();
+    var groups=lot.groups(1000);
+    var element=(ObjectNode)groups.getFirst().at("/elements/0");
+    element.put("idempotencyKey","handoff:"+hash(element.get("item")).substring(7));
+    assertThat(lot.announce(api,lot.manifest(false,groups)).status()).isEqualTo(200);
+    var body=lot.send(api,groups.getFirst()).body();
+    assertThat(body.get("rejected")).hasSize(1);
+    assertThat(body.at("/rejected/0/code").textValue()).isEqualTo("UDP_LOT_INVALID");
+    assertThat(count("lot_delivery",lot)).isEqualTo(groups.getFirst().get("elements").size()-1);
+    for(var group:groups.subList(1,groups.size()))accepted(lot,group);
+    assertThat(runtime.intake.accept(lot.outcome,false,null).ref()).isNotNull();
+    announced(lot,groups);
+    closure.run();
+    assertThat(state(lot)).isEqualTo("HELD ELEMENTS_REJECTED");
+  }
+
   @Test void aCharacterTheDatabaseRefusesIsTheFaultOfOneElement() throws Exception {
     var lot=csv(3,l->((ObjectNode)l.messages.get(1).get("payload")).putObject("qualitySummary").put("note","a\0b"));
     var groups=lot.groups(3);
@@ -449,8 +467,11 @@ class LotGroupPostgresTest extends LotPostgresContext {
     var late=new AtomicBoolean();
     var slow=new LotClosure(BulkLot.tapped(db,sql->{
       if(!sql.contains("lock_timeout") || late.getAndSet(true))return;
-      announced(lot,List.of(two,last));
-      accepted(lot,last);
+      // In a transaction of its own, as in the process that receives it.
+      java.util.concurrent.CompletableFuture.runAsync(()->{
+        announced(lot,List.of(two,last));
+        accepted(lot,last);
+      }).orTimeout(20,TimeUnit.SECONDS).join();
     }),tx);
     slow.close(lot.id());
     assertThat(late).isTrue();

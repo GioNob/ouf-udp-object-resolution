@@ -272,6 +272,15 @@ class LotGroupWritesTest extends LotPostgresContext {
       // A single column left behind would be moved out in place of the payload.
       assertThat(old.sql("select attname from pg_attribute where attrelid='ouf_udp.lot_delivery'::regclass and attnum>0 and not attisdropped and attstorage not in ('p','m')")
           .query(String.class).list()).isEmpty();
+      // V74 leaves the rows as they are, and then refuses a key that is neither the handoff nor its occurrence.
+      org.flywaydb.core.Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source).target("74").load().migrate();
+      assertThat(old.sql(files).query(String.class).single()).isEqualTo(filesBefore);
+      assertThat(old.sql(content).query(String.class).single()).isEqualTo(contentBefore);
+      old.sql("alter table ouf_udp.lot_delivery validate constraint lot_delivery_key").update();
+      assertThatThrownBy(()->old.sql("""
+          insert into ouf_udp.lot_delivery select r.* from (select * from ouf_udp.lot_delivery limit 1) d,
+            jsonb_populate_record(null::ouf_udp.lot_delivery,to_jsonb(d)||'{"idempotency_key":"handoff:another"}') r
+          """).update()).isInstanceOf(DataAccessException.class).hasMessageContaining("lot_delivery_key");
     }finally{db.sql("drop database "+name+" with (force)").update();}
   }
 }
