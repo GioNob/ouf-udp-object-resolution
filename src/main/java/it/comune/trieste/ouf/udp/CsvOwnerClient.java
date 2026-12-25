@@ -8,7 +8,7 @@ import java.lang.ref.WeakReference;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.*;
 import java.util.function.Supplier;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -28,7 +28,9 @@ final class CsvOwnerClient {
   static final class Generation {
     final Run scope;
     Generation(Run scope){this.scope=scope;}
-    final ReentrantLock fence=new ReentrantLock(true);
+    // Commits of the same permission do not wait for each other: they share it. Only a denial takes it alone, after those
+    // already begun and before any other.
+    final ReentrantReadWriteLock fence=new ReentrantReadWriteLock(true);
     final Map<Key,CompletableFuture<Proof>> reads=new HashMap<>(); // guarded by cache
     volatile boolean denied;
   }
@@ -192,7 +194,9 @@ final class CsvOwnerClient {
           return;
         }
       }
-      generation.fence.lock();
+      // A thread inside its own commit cannot wait for itself.
+      boolean alone=generation.fence.getReadHoldCount()==0;
+      if(alone)generation.fence.writeLock().lock();
       try{
         synchronized(cache){
           if(!cache.remove(scope,generation))continue;
@@ -202,7 +206,7 @@ final class CsvOwnerClient {
           generation.reads.clear();
           return;
         }
-      }finally{generation.fence.unlock();}
+      }finally{if(alone)generation.fence.writeLock().unlock();}
     }
   }
 
@@ -230,7 +234,7 @@ final class CsvOwnerClient {
 
   // The only non-transactional mutation is dispatch. Never wait for its response here.
   <T> T dispatch(Proof proof,Runnable authorize,Supplier<T> start){
-    var lock=proof.generation().fence;
+    var lock=proof.generation().fence.readLock();
     lock.lock();
     try{
       authorize.run();
@@ -244,7 +248,7 @@ final class CsvOwnerClient {
   void protectCommit(Proof proof,Runnable authorize){
     checkCurrent(proof);
     TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
-      private final ReentrantLock lock=proof.generation().fence;
+      private final Lock lock=proof.generation().fence.readLock();
       private boolean held;
       @Override public void beforeCommit(boolean readOnly){
         lock.lock();

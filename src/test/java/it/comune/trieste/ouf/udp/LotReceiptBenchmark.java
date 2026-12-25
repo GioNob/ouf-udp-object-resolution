@@ -51,7 +51,10 @@ class LotReceiptBenchmark extends LotBuildBenchmark {
       arriving.groups().clear();
       arriving.lot().messages.clear();
       for(int senders:setting("SENDERS","8"))for(boolean durable:new boolean[]{true,false}){
+        // The disk of the tests answers at once: this delay is the one of a disk that writes for true.
         db.sql("alter system set fsync="+(durable?"on":"off")).update();
+        db.sql("alter system set commit_delay="+(durable?setting("DISK_MS","15").getFirst()*1000:0)).update();
+        db.sql("alter system set commit_siblings=0").update();
         db.sql("select pg_reload_conf()").query().singleRow();
         forget(db,tx);
         say("  the database waits for its disk: %s",durable);
@@ -59,7 +62,7 @@ class LotReceiptBenchmark extends LotBuildBenchmark {
             setting("VOCABULARIES","200").getFirst(),senders,setting("TURNS","2").getFirst(),!durable);
       }
     }finally{
-      db.sql("alter system reset fsync").update();
+      for(String name:List.of("fsync","commit_delay","commit_siblings"))db.sql("alter system reset "+name).update();
       db.sql("select pg_reload_conf()").query().singleRow();
       try(var files=Files.list(directory)){for(var file:files.toList())Files.delete(file);}
       Files.delete(directory);
