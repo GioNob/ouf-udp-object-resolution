@@ -23,6 +23,7 @@ final class LotPromotion {
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
   @org.springframework.beans.factory.annotation.Autowired(required=false) LotClosure closure;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.visibility.enabled:false}") boolean visibility;
   private final JdbcClient db;
   private final TransactionTemplate tx;
   private final LotContract contract;
@@ -484,6 +485,11 @@ final class LotPromotion {
       hold(db,key.id(),"CONFLICT");
       return;
     }
+    // For ever, whatever the order in which the versions of a source are withdrawn: the row of the data set is locked.
+    if(new Visibility(db).withdrawn(key.partition())){
+      hold(db,key.id(),"RETIRED_OR_REVOKED");
+      return;
+    }
     if(claim.owner())runs.client.protectCommit(prepared.proof(),()->{});
     var state=locked.getFirst();
     boolean periodic=LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref());
@@ -547,8 +553,9 @@ final class LotPromotion {
       if(!db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
           .param("p",key.partition()).param("n",seq).query(Boolean.class).single())throw LotHead.denied();
     }
+    String baseRef=null;
     if((periodic || csv) && state.get("visible_hash")!=null){
-      String baseRef=db.sql("""
+      baseRef=db.sql("""
           select c.bundle_ref from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
           where g.visible_hash=:h and g.partition_id=:p and g.seq=:seq and c.state='PROMOTED'
           """).param("h",state.get("visible_hash")).param("p",key.partition()).param("seq",seq-1)
@@ -604,8 +611,10 @@ final class LotPromotion {
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
     if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
-    db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,denied=false where id=:p")
+    db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,denied=false,read_number=read_number+1 where id=:p")
         .param("n",seq).param("h",visible).param("p",key.partition()).update();
+    // No candidate says yet from which state it was approved: the most closed of the two counts.
+    if(csv && baseRef!=null)new Visibility(db).follow(key.partition(),baseRef,key.ref(),claim.bundle(),null,visibility);
     // An authority that ends during this transaction rolls it back, without judging the lot.
     if(db.sql("""
         update ouf_udp.lot_candidate c set state='PROMOTED',reason=null,retry_since=null where id=:id and fence=:f

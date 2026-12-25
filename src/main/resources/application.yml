@@ -8,7 +8,8 @@ spring:
     password: ${OUF_UDP_DB_PASSWORD}
     hikari:
       # Short queries only: compiling one can take seconds, running it takes milliseconds.
-      connection-init-sql: set jit=off
+      # The date is an installation parameter and never a value of the database, which a restore would bring back.
+      connection-init-sql: set jit=off; set ouf.permits_not_before='${OUF_UDP_PERMITS_NOT_BEFORE:}'
   flyway:
     schemas: ouf_udp
     default-schema: ouf_udp
@@ -98,6 +99,9 @@ ouf.udp.authorization-workload: ${OUF_UDP_AUTHORIZATION_WORKLOAD:}
 ouf.udp.ingestion-workload: ${OUF_UDP_INGESTION_WORKLOAD:}
 ouf.udp.links-choice: ${OUF_UDP_LINKS_CHOICE:false}
 ouf.udp.deferred-visibility.enabled: ${OUF_UDP_DEFERRED_VISIBILITY_ENABLED:false}
+# Changes to who may see the columns of a published file. Turning them off keeps the changes already made.
+ouf.udp.visibility.enabled: ${OUF_UDP_VISIBILITY_ENABLED:false}
+ouf.udp.permits-not-before: ${OUF_UDP_PERMITS_NOT_BEFORE:}
 ouf.udp.lot-bulk:
   # Routes of contracts/ouf.lot-bulk.v1. Turning them off never abandons a lot already announced.
   enabled: ${OUF_UDP_LOT_BULK_ENABLED:false}

@@ -31,6 +31,8 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   }
 
   @Override public void afterSingletonsInstantiated(){
+    if(!permitsNotBefore.isBlank())try{OffsetDateTime.parse(permitsNotBefore);}
+    catch(java.time.DateTimeException malformed){throw new IllegalStateException("UDP_PERMITS_NOT_BEFORE_INVALID");}
     if(udpReader.isBlank() || ingestionReader.isBlank() || udpReader.equals(ingestionReader)
         || db.sql("""
             select exists(select from ouf_udp.lot_v62 where producer='AUTHORIZATION'
@@ -40,15 +42,18 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   }
 
   static final String PATH="/api/internal/v1/udp/lot-control/{producer:ONBOARDING|AUTHORIZATION}/{kind:install|decision}";
-  static final String ROW="/api/internal/v1/udp/row-model/{producer:onboarding|authorization}/{kind:withdrawals|decisions}";
+  static final String ROW="/api/internal/v1/udp/row-model/{producer:onboarding|authorization}/{kind:withdrawals|decisions|visibility}";
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.mapping-reader:}") String udpReader="";
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.ingestion-workload:}") String ingestionReader="";
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}") int csvMaxRows=10000;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.visibility.enabled:false}") boolean visibility;
+  /** The same text that every connection receives: a wrong one must stop the start, not each reading. */
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.permits-not-before:}") String permitsNotBefore="";
 
   static String admit(RuntimeIntakeAuthorization auth,HttpServletRequest request,String producer,String kind){
     String capability=switch(producer+"/"+kind){
-      case "onboarding/withdrawals","onboarding/decisions","authorization/decisions" ->
+      case "onboarding/withdrawals","onboarding/decisions","onboarding/visibility","authorization/decisions" ->
           "ouf.udp."+producer+"."+kind+".write";
       case "ONBOARDING/install","AUTHORIZATION/decision" ->
           "ouf.udp.lot."+producer.toLowerCase(Locale.ROOT)+"."+kind;
@@ -86,17 +91,28 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   private ResponseEntity<?> dispatch(String producer,String kind,HttpServletRequest request,boolean lookup){
     String cap=admit(auth,request,producer,kind);
     if(auth.ownerBound(request) && "decision".equals(kind))throw forbidden();
-    var bytes=boundedBody(request,lookup?4096:"install".equals(kind)?LotOccurrence.bodyLimit(csvMaxRows):65536);
+    // Switched off, it waits: the owner repeats the same message later.
+    if("visibility".equals(kind) && !visibility)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    var bytes=boundedBody(request,lookup?Visibility.LOOKUP_BYTES:switch(kind){
+      case "install" -> LotOccurrence.bodyLimit(csvMaxRows);
+      case "visibility" -> Visibility.EVENT_BYTES;
+      default -> 65536;
+    });
     var body=decode(bytes);
     if(!lookup && "install".equals(kind) && CsvColumnAccess.enabled(body.at("/candidate/mapping"))
         && !auth.ownerBound(request))throw forbidden();
     String source=str(body,"sourceId"),tenant=str(body,"tenant"),event=uuid(body,"eventId");
     check(request.getQueryString()==null && Collections.list(request.getHeaders("Idempotency-Key")).equals(List.of(event)));
-    if(lookup)exact(body,"eventId","bodyHash","tenant","sourceId");
+    if(lookup && "visibility".equals(kind))exact(body,"eventId","bodyHash","tenant","sourceId","bundleRef");
+    else if(lookup)exact(body,"eventId","bodyHash","tenant","sourceId");
     String run=!lookup && "decision".equals(kind)?uuid(body,"ingestionRunId"):null;
     if(!lookup || !"decision".equals(kind))authorize(request,cap,tenant,source,run);
     String digest=lookup?str(body,"bodyHash"):hash(body);
     check(digest.matches("sha256:[a-f0-9]{64}"));
+    if("visibility".equals(kind)){
+      var receipt=tx.execute(status->visibility(body,digest,lookup,request,()->authorize(request,cap,tenant,source,null)));
+      return ResponseEntity.status(receipt==null?409:200).cacheControl(CacheControl.noStore()).body(receipt);
+    }
     String channel=switch(kind){
       case "withdrawals" -> "withdrawal";
       case "decisions" -> "authority";
@@ -108,6 +124,22 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     if(ack==null)return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).build();
     if(ack==NOT_CURRENT)return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(ack);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ack);
+  }
+
+  private JsonNode visibility(JsonNode body,String digest,boolean lookup,HttpServletRequest request,Runnable authorized){
+    String tenant=str(body,"tenant"),source=str(body,"sourceId");
+    ApiQuarantineService.lockSource(db,tenant,source);
+    boolean owner=auth.ownerBound(request);
+    if(owner){
+      authorized.run();
+      RuntimeIntakeAuthorization.beforeCommit(authorized);
+    }
+    var state=new Visibility(db);
+    var answer=lookup?state.lookup(body,digest):state.receive(body,digest);
+    // That a publication is not here is an answer too: a restored copy may have lost it.
+    if(owner && !(lookup && answer!=null && answer.get("state").isNull()))
+      CsvRunAuthority.requireOwner(db,tenant,source,str(body,"bundleRef"));
+    return answer;
   }
 
   private void authorize(HttpServletRequest request,String cap,String tenant,String source,String run){
@@ -305,6 +337,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         .param("head",head).param("receipt",receipt)
         .param("run",decision?UUID.fromString(uuid(b,"ingestionRunId")):null)
         .param("decision",decision?UUID.fromString(uuid(b,"decisionRef")):null).update();
+    if("withdrawal".equals(e.kind()))new Visibility(db).withdraw(e.tenant(),e.source(),e.ref());
     return e.ack(receipt,false);
   }
 
