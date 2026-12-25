@@ -174,7 +174,9 @@ final class LotOverview {
         var near=step.inverse()?link.target():link.source();
         var far=step.inverse()?link.source():link.target();
         if(!link.iri().equals(step.iri()) || !near.type().equals(from) || !far.type().equals(step.type()))continue;
-        var allowed=!reached?Boolean.FALSE:allowed(near,far,link,step.inverse(),capability);
+        // A row that shows nothing is not in the table: only the elements below a row are passed through.
+        boolean hidden=at.equals(START) && extent(near,capability)==Extent.NONE;
+        var allowed=!reached || hidden?Boolean.FALSE:allowed(near,far,link,step.inverse(),capability);
         if(allowed==null)return false;
         // A link to an element that is only passed through is followed, not counted.
         boolean counted=allowed && extent(far,capability)!=Extent.NONE;
