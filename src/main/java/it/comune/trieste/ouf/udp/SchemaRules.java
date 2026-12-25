@@ -19,6 +19,9 @@ import java.util.regex.Pattern;
  *
  * <p>The checks are small on purpose. A single recursive method that asked every node about every keyword left the JVM
  * with compiled code that it abandoned at every object: several times slower, and no gain from more processors.
+ *
+ * <p>Nearly all the values are valid. So a value is first only accepted, without an order and without keeping its place;
+ * when it is not, the ordered checks tell which violation is the first.
  */
 final class SchemaRules {
   /** Where a value is. The text is written only for a violation. */
@@ -32,7 +35,15 @@ final class SchemaRules {
     }
   }
   /** The place of the first violation, or null. */
-  @FunctionalInterface private interface Check{At test(JsonNode value,At at);}
+  @FunctionalInterface private interface Check{
+    At test(JsonNode value,At at);
+    /** The same answer, without a place. Whoever asks other rules has a way of its own. */
+    default boolean passes(JsonNode value){return test(value,At.ROOT)==null;}
+  }
+  private record Both(Check ordered,java.util.function.Predicate<JsonNode> quick) implements Check {
+    @Override public At test(JsonNode value,At at){return ordered.test(value,at);}
+    @Override public boolean passes(JsonNode value){return quick.test(value);}
+  }
   /** A schema in another file, read from the package. */
   @FunctionalInterface interface Files{JsonNode schema(String resource) throws IOException;}
 
@@ -54,6 +65,7 @@ final class SchemaRules {
   }
 
   void validate(JsonNode value){
+    if(root.accepts(value))return;
     var wrong=root.test(value,At.ROOT);
     if(wrong!=null)throw new FrozenContractValidator.ContractViolation("UDP_CONTRACT_INVALID",List.of(wrong.text()));
   }
@@ -75,17 +87,24 @@ final class SchemaRules {
     }
 
     At test(JsonNode value,At at){
-      var checks=this.checks;
-      if(checks==null)this.checks=checks=read();
-      for(var check:checks){
+      for(var check:checks()){
         var wrong=check.test(value,at);
         if(wrong!=null)return wrong;
       }
       return null;
     }
+    private Check[] checks(){
+      var checks=this.checks;
+      if(checks==null)this.checks=checks=read();
+      return checks;
+    }
 
-    boolean accepts(JsonNode value,At at){
-      try{return test(value,at)==null;}
+    boolean passes(JsonNode value){
+      for(var check:checks())if(!check.passes(value))return false;
+      return true;
+    }
+    boolean accepts(JsonNode value){
+      try{return passes(value);}
       catch(FrozenContractValidator.ContractViolation unavailable){return false;}
     }
 
@@ -106,7 +125,7 @@ final class SchemaRules {
         var options=rules("oneOf");
         checks.add((value,at)->{
           int valid=0;
-          for(var option:options)if(option.accepts(value,at))valid++;
+          for(var option:options)if(option.accepts(value))valid++;
           return valid==1?null:at;
         });
         if(document==null)return checks.toArray(Check[]::new);
@@ -114,7 +133,7 @@ final class SchemaRules {
       if(schema.has("type"))checks.add(type(schema.get("type")));
       if(schema.has("not")){
         var not=rule(schema.get("not"));
-        checks.add((value,at)->not.accepts(value,at)?at:null);
+        checks.add((value,at)->not.accepts(value)?at:null);
       }
       if(schema.has("maximum")){
         var maximum=schema.get("maximum");
@@ -149,20 +168,23 @@ final class SchemaRules {
       }
       object(checks);
       array(checks);
-      if(schema.has("allOf"))for(var part:rules("allOf"))checks.add(part::test);
+      if(schema.has("allOf"))for(var part:rules("allOf"))checks.add(new Both(part::test,part::passes));
       if(schema.has("if")){
         var condition=rule(schema.get("if"));
         var then=schema.has("then")?rule(schema.get("then")):null;
         var otherwise=fragment && schema.has("else")?rule(schema.get("else")):null;
-        checks.add((value,at)->{
-          var branch=condition.accepts(value,at)?then:otherwise;
+        checks.add(new Both((value,at)->{
+          var branch=condition.accepts(value)?then:otherwise;
           return branch==null?null:branch.test(value,at);
-        });
+        },value->{
+          var branch=condition.accepts(value)?then:otherwise;
+          return branch==null || branch.passes(value);
+        }));
       }
       if(schema.has("anyOf")){
         var options=rules("anyOf");
         checks.add((value,at)->{
-          for(var option:options)if(option.accepts(value,at))return null;
+          for(var option:options)if(option.accepts(value))return null;
           return at;
         });
       }
@@ -174,22 +196,24 @@ final class SchemaRules {
       String pointer=schema.path("$ref").asText();
       if(!pointer.startsWith("#/$defs/"))return (value,at)->at;
       var definition=known(references,pointer,p->new Rule(document.at(JsonPointer.compile(p.substring(1))),base));
-      return definition.schema.isMissingNode()?(value,at)->at:definition::test;
+      return definition.schema.isMissingNode()?(value,at)->at:new Both(definition::test,definition::passes);
     }
 
     private Check file(){
       var file=base.resolve(schema.get("$ref").asText()).normalize();
       String resource="/"+file.toString().replace('\\','/');
-      return (value,at)->{
-        var rule=references.get(resource);
-        if(rule==null)try{
-          var read=files.schema(resource);
-          rule=known(references,resource,r->new Rule(read,file.getParent()));
-        }catch(IOException missing){
-          throw new FrozenContractValidator.ContractViolation("UDP_CONTRACT_REF_UNAVAILABLE",List.of(at.text()));
-        }
-        return rule.test(value,at);
-      };
+      return new Both((value,at)->file(resource,file.getParent(),at).test(value,at),
+          value->file(resource,file.getParent(),At.ROOT).passes(value));
+    }
+    private Rule file(String resource,Path base,At at){
+      var rule=references.get(resource);
+      if(rule==null)try{
+        var read=files.schema(resource);
+        rule=known(references,resource,r->new Rule(read,base));
+      }catch(IOException missing){
+        throw new FrozenContractValidator.ContractViolation("UDP_CONTRACT_REF_UNAVAILABLE",List.of(at.text()));
+      }
+      return rule;
     }
 
     private void text(List<Check> checks){
@@ -205,14 +229,16 @@ final class SchemaRules {
       }
       if(schema.has("pattern")){
         String pattern=schema.get("pattern").asText();
-        checks.add((value,at)->value.isTextual() && !pattern(pattern).matcher(value.textValue()).find()?at:null);
+        var plain=PlainPattern.of(pattern);
+        checks.add((value,at)->value.isTextual() && !(plain!=null && plain.surely(value.textValue()))
+            && !pattern(pattern).matcher(value.textValue()).find()?at:null);
       }
     }
 
     private void format(List<Check> checks){
       switch(schema.path("format").asText()){
         case "date-time" -> checks.add((value,at)->{
-          if(value.isTextual())try{OffsetDateTime.parse(value.textValue());}catch(DateTimeParseException e){return at;}
+          if(value.isTextual() && !ordinary(value.textValue()))try{OffsetDateTime.parse(value.textValue());}catch(DateTimeParseException e){return at;}
           return null;
         });
         case "date" -> checks.add((value,at)->{
@@ -224,32 +250,34 @@ final class SchemaRules {
     }
 
     private void object(List<Check> checks){
-      for(String name:texts(schema.path("required")))
-        checks.add((value,at)->value.isObject() && !value.has(name)?at.member(name):null);
+      var required=new LinkedHashSet<>(texts(schema.path("required")));
       var properties=schema.path("properties");
-      for(var property:properties.properties()){
-        String name=property.getKey();
-        var rule=rule(property.getValue());
-        checks.add((value,at)->{
-          var member=value.isObject()?value.get(name):null;
-          return member==null?null:rule.test(member,at.member(name));
-        });
-      }
+      var members=new ArrayList<Member>();
+      for(var property:properties.properties())
+        members.add(new Member(property.getKey(),required.remove(property.getKey()),rule(property.getValue())));
       var extra=schema.path("additionalProperties");
       boolean closed=properties.isObject() && extra.isBoolean() && !extra.booleanValue();
       var names=document!=null && schema.has("propertyNames")?rule(schema.get("propertyNames")):null;
       var open=document!=null && extra.isObject()?rule(extra):null;
-      if(!closed && names==null && open==null)return;
       var patterns=new LinkedHashMap<String,Rule>();
-      if(document!=null)for(var pattern:schema.path("patternProperties").properties())
+      if(document!=null && (closed || names!=null || open!=null))for(var pattern:schema.path("patternProperties").properties())
         patterns.put(pattern.getKey(),rule(pattern.getValue()));
-      checks.add((value,at)->{
+      boolean only=closed && names==null && patterns.isEmpty();
+      if(only || !members.isEmpty() || !required.isEmpty())
+        checks.add(new Members(texts(schema.path("required")),List.copyOf(required),members.toArray(Member[]::new),only));
+      if(!closed && names==null && open==null)return;
+      checks.add(new Both((value,at)->{
         if(value.isObject())for(var member:value.properties()){
           var wrong=member(member.getKey(),member.getValue(),at,properties,closed,names,patterns,open);
           if(wrong!=null)return wrong;
         }
         return null;
-      });
+      },value->{
+        if(only || !value.isObject())return true;
+        for(var member:value.properties())
+          if(!accepted(member.getKey(),member.getValue(),properties,closed,names,patterns,open))return false;
+        return true;
+      }));
     }
 
     private void array(List<Check> checks){
@@ -262,7 +290,7 @@ final class SchemaRules {
         checks.add((value,at)->value.isArray() && value.size()>most?at:null);
       }
       if(schema.path("uniqueItems").asBoolean())checks.add((value,at)->{
-        if(!value.isArray())return null;
+        if(!value.isArray() || value.size()<2)return null;
         var seen=new HashSet<JsonNode>();
         for(var item:value)if(!seen.add(item))return at;
         return null;
@@ -271,23 +299,66 @@ final class SchemaRules {
         var contained=rule(schema.get("contains"));
         checks.add((value,at)->{
           if(!value.isArray())return null;
-          for(var item:value)if(contained.accepts(item,at))return null;
+          for(var item:value)if(contained.accepts(item))return null;
           return at;
         });
       }
       if(schema.has("items")){
         var rule=rule(schema.get("items"));
-        checks.add((value,at)->{
+        checks.add(new Both((value,at)->{
           if(value.isArray())for(int i=0;i<value.size();i++){
             var wrong=rule.test(value.get(i),at.item(i));
             if(wrong!=null)return wrong;
           }
           return null;
-        });
+        },value->{
+          if(value.isArray())for(var item:value)if(!rule.passes(item))return false;
+          return true;
+        }));
       }
     }
   }
 
+  private record Member(String name,boolean required,Rule rule){}
+  /**
+   * The named members.
+   * @param others those that are only required
+   * @param only no other member is accepted: the ordered check that follows tells which one is too many
+   */
+  private record Members(List<String> required,List<String> others,Member[] members,boolean only) implements Check {
+    @Override public At test(JsonNode value,At at){
+      if(!value.isObject())return null;
+      for(String name:required)if(!value.has(name))return at.member(name);
+      for(var member:members){
+        var found=value.get(member.name);
+        var wrong=found==null?null:member.rule.test(found,at.member(member.name));
+        if(wrong!=null)return wrong;
+      }
+      return null;
+    }
+    @Override public boolean passes(JsonNode value){
+      if(!value.isObject())return true;
+      for(String name:others)if(!value.has(name))return false;
+      int known=0;
+      for(var member:members){
+        var found=value.get(member.name);
+        if(found==null?member.required:!member.rule.passes(found))return false;
+        if(found!=null)known++;
+      }
+      return !only || known==value.size();
+    }
+  }
+
+  /** The same answer as the next one, without a place. */
+  private static boolean accepted(String name,JsonNode value,JsonNode properties,boolean closed,Rule names,Map<String,Rule> patterns,Rule open){
+    if(names!=null && !names.passes(JsonNodeFactory.instance.textNode(name)))return false;
+    boolean matched=properties.has(name);
+    for(var pattern:patterns.entrySet())if(pattern(pattern.getKey()).matcher(name).find()){
+      if(!pattern.getValue().passes(value))return false;
+      matched=true;
+    }
+    return matched || !closed && (open==null || open.passes(value));
+  }
   private static At member(String name,JsonNode value,At at,JsonNode properties,boolean closed,Rule names,
       Map<String,Rule> patterns,Rule open){
     if(names!=null){
@@ -304,6 +375,19 @@ final class SchemaRules {
     if(closed)return at.member(name);
     return open==null?null:open.test(value,at.member(name));
   }
+
+  /** The UTC instants that need no calendar, as nearly all are. For any other text the parser decides. */
+  static boolean ordinary(String text){
+    int length=text.length();
+    if(length<20 || length==21 || length>30 || text.charAt(length-1)!='Z')return false;
+    for(int i=0;i<length-1;i++){
+      char expected=i<19?"0000-00-00T00:00:00".charAt(i):i==19?'.':'0',c=text.charAt(i);
+      if(expected=='0'?c<'0' || c>'9':c!=expected)return false;
+    }
+    int month=pair(text,5),day=pair(text,8);
+    return month>=1 && month<=12 && day>=1 && day<=28 && pair(text,11)<24 && pair(text,14)<60 && pair(text,17)<60;
+  }
+  private static int pair(String text,int at){return 10*(text.charAt(at)-'0')+text.charAt(at+1)-'0';}
 
   private static List<String> texts(JsonNode items){
     var texts=new ArrayList<String>();
