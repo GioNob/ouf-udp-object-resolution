@@ -36,16 +36,45 @@ class CodelistV3Test {
     }
   }
 
+  /** Nothing is wrong with the data: the attempt is repeated until it passes. */
+  private static void waits(org.junit.jupiter.api.function.Executable work){
+    assertTrue(LotRetry.of(assertThrows(RuntimeException.class,work)).temporary());
+  }
+
+  @Test void whatIsApprovedWaitsWhileItsVersionIsSwitchedOff()throws Exception{
+    var off=new LotContract(new FrozenContractValidator(JSON));
+    off.codes=new CodelistIndexCache("",false);
+    off.codes.configureV2(false,1<<24);
+    off.pending=new CodelistPendingRepository(null,java.util.Base64.getEncoder().encodeToString(new byte[32]));
+    for(var vector:java.util.List.of(vector("08-intersection"),CodelistV2Test.vector("08-intersection"))){
+      var bundle=CodelistV2FlowTest.candidate(vector).get("mapping");
+      waits(()->off.publication(bundle));
+      waits(()->off.codes.version(bundle));
+    }
+    try(var file=getClass().getResourceAsStream("/codelist-v3-lot/no-key.json")){
+      var lot=decode(file.readAllBytes());
+      for(var message:lot.required("handoffs"))
+        if(CodelistV2Profiles.handoff(message.get("payload")))waits(()->off.envelope(message,true));
+      waits(()->off.verifyStoredMapping(lot.required("bundle")));
+    }
+    // Two versions in one mapping are a defect of the mapping, whatever is switched on.
+    var mixed=(ObjectNode)CodelistV2FlowTest.candidate(vector("08-intersection")).get("mapping").deepCopy();
+    ((com.fasterxml.jackson.databind.node.ArrayNode)mixed.get("include")).add(
+        CodelistV2FlowTest.candidate(CodelistV2Test.vector("08-intersection")).at("/mapping/include/0"));
+    assertFalse(LotRetry.of(assertThrows(RuntimeException.class,()->off.publication(mixed))).temporary());
+  }
+
   @Test void separateFlagsAndColdReplay(@org.junit.jupiter.api.io.TempDir Path directory)throws Exception{
     var vector=vector("08-intersection");
     var candidate=CodelistV2FlowTest.candidate(vector);
     var bundle=candidate.get("mapping");
     var files=new CodelistIndexCache(directory.toString(),false);
     files.configureV2(true,1<<24);
-    assertThrows(CodelistV2.Unsupported.class,()->files.version(bundle));
+    waits(()->files.version(bundle));
     files.v3Enabled=true;
     files.configureV2(false,1<<24);
-    assertThrows(CodelistV2.Unsupported.class,()->files.version(CodelistV2FlowTest.candidate(CodelistV2Test.vector("08-intersection")).get("mapping")));
+    var second=CodelistV2FlowTest.candidate(CodelistV2Test.vector("08-intersection")).get("mapping");
+    waits(()->files.version(second));
     files.v2.prepare(candidate,new CodelistV2FlowTest.Source(vector));
     var restart=new CodelistIndexCache(directory.toString(),false);
     restart.v3Enabled=true;

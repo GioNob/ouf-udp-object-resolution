@@ -314,6 +314,68 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(count("lot_visible_object")).isEqualTo(30);
   }
 
+  // --- A version of the vocabularies switched off ---
+
+  private static CodelistIndexCache off(){
+    var codes=org.mockito.Mockito.mock(CodelistIndexCache.class,org.mockito.Mockito.withSettings().stubOnly());
+    org.mockito.Mockito.doCallRealMethod().when(codes).version(any());
+    return codes;
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aVersionSwitchedOffStopsNothingForGood(boolean grouped) throws Exception {
+    var csv=CsvLotFixture.manyCoded(runtime,"bulk",6,1);
+    install(csv);
+    csv.coded(CsvLotFixture.vocabulary(20));
+    var on=runtime.contract.codes;
+    var intake=new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,lake,BulkLot.originals(runtime),runtime.validator);
+    intake.codelistRecovery=csv.recovery();
+    api=new LotGroupApi(runtime.authorization,intake,16);
+    String id;
+    if(grouped)id=ready(csv,1,null).id();
+    else{
+      csv.prepare(1,null);
+      runtime.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
+      csv.deliveries.forEach(csv::accept);
+      csv.deliveries.forEach(d->assertThat(csv.accept(d).ref()).isNotNull());
+      id=LotIntake.Scope.of(csv.outcome.get("lot")).id();
+    }
+    // The module restarts without the variable, and with two processes.
+    runtime.contract.codes=off();
+    for(int restart=0;restart<2;restart++){
+      var worker=worker(sql->{},1);
+      worker.pending=runtime.worker.pending;
+      worker.tick();
+      assertThat(state(id)).startsWith("READY");
+      due();
+    }
+    runtime.contract.codes=on;
+    var worker=worker(sql->{},1);
+    worker.pending=runtime.worker.pending;
+    worker.tick();
+    assertThat(state(id)).isEqualTo("PROMOTED");
+  }
+
+  @Test void theReadingOfAVocabularyWaitsForItsVersion() throws Exception {
+    var csv=CsvLotFixture.manyCoded(runtime,"bulk",6,1);
+    install(csv);
+    csv.coded(CsvLotFixture.vocabulary(20));
+    var on=runtime.contract.codes;
+    runtime.contract.codes=off();
+    var recovery=new CodelistLotRecovery(db,tx,runtime.contract);
+    assertThatThrownBy(()->recovery.prepare(csv.mapping,null)).isInstanceOf(RuntimeException.class);
+    java.util.function.Supplier<String> operation=()->db.sql("select state from ouf_udp.codelist_recovery_operation").query(String.class).single();
+    Runnable later=()->db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second'").update();
+    assertThat(operation.get()).isEqualTo("READY");
+    later.run();
+    new CodelistLotRecovery(db,tx,runtime.contract).tick();
+    assertThat(operation.get()).isEqualTo("READY");
+    runtime.contract.codes=on;
+    later.run();
+    new CodelistLotRecovery(db,tx,runtime.contract).tick();
+    assertThat(operation.get()).isEqualTo("VERIFIED");
+  }
+
   // --- The new check of an old lot ---
 
   /** The lot waits since yesterday: its publication needs a new check, whose answer lasts seconds. */

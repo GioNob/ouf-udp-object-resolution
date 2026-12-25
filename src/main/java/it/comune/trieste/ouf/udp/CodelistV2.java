@@ -44,6 +44,13 @@ final class CodelistV2 {
   static final class Unsupported extends IllegalArgumentException {
     Unsupported(){super(UNSUPPORTED);}
   }
+  /**
+   * The installation does not read this version now. For what is already approved that is not a defect of the data: it
+   * waits, and goes on by itself when the version is switched on again. An unknown or mixed version stays Unsupported.
+   */
+  static final class Disabled extends org.springframework.web.server.ResponseStatusException {
+    Disabled(){super(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"UDP_CODELIST_VERSION_DISABLED");}
+  }
   /** Before the approval the reason is an answer. The approved work waits instead, see CodelistMemory. */
   static final class MemoryLimit extends IllegalArgumentException {
     MemoryLimit(){super(CodelistMemory.TOO_LARGE);}

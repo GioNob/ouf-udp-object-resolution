@@ -55,7 +55,7 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
   }
 
   @Override public JsonNode get(CodelistExchange route,JsonNode request,JsonNode page){
-    CodelistV2.require(CodelistV2.third(request)?v3Enabled:CodelistV2.extension(request)?v2Enabled:v1Enabled,CodelistV2.UNSUPPORTED);
+    if(!(CodelistV2.third(request)?v3Enabled:CodelistV2.extension(request)?v2Enabled:v1Enabled))throw new CodelistV2.Disabled();
     String id=key(route,request,page);
     var work=tx.execute(status->{
       // Short admission lock only. Reserve room for the largest reply per active read.
@@ -152,7 +152,8 @@ final class CodelistFetch implements CodelistArtifacts.Fetch {
 
   private void authorizeScope(Work work){
     var scope=work.page.get("scope");
-    if(!(CodelistV2.third(work.request)?v3Enabled:v2Enabled) || db.sql("""
+    if(!(CodelistV2.third(work.request)?v3Enabled:v2Enabled))throw new CodelistV2.Disabled();
+    if(db.sql("""
           select exists(select from ouf_udp.lot_control where tenant_id=:t and source_id=:s and bundle_ref=:r
             and kind='withdrawal') or exists(select from ouf_udp.lot_authority_event
             where tenant_id=:t and source_id=:s and bundle_ref=:r and denied)

@@ -54,7 +54,7 @@ final class CodelistIndexCache {
     };
   }
   void version(JsonNode b){
-    CodelistV2.require(!CodelistV2.bundle(b) || active(b),CodelistV2.UNSUPPORTED);
+    if(CodelistV2.bundle(b) && !active(b))throw new CodelistV2.Disabled();
   }
   private record CompiledKey(String key){}
 
