@@ -66,6 +66,35 @@ class LotReceiptBenchmark extends LotBuildBenchmark {
     }
   }
 
+  /** The questions that every group asks about the approval of its lot. Their cost can depend on the size of the file. */
+  @Test void approval() throws Exception {
+    var arriving=arriving(setting("ROWS","25000").getFirst(),false,300,1_000,Integer.MAX_VALUE);
+    announce(arriving);
+    var lot=arriving.lot().lot();
+    var key=LotIntake.Scope.of(lot);
+    var runs=fixture.intake.runs;
+    say("--- approval rows=%d",arriving.csv().rows.size());
+    for(int turn=0;turn<3;turn++){
+      boolean last=turn==2;
+      each(last,"installed",()->fixture.intake.head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null));
+      each(last,"profile",()->tx.execute(status->fixture.intake.profile(key)));
+      each(last,"bind",()->runs.verifyGroup(runs.client.run(key.tenant(),key.source(),str(lot,"ingestionRunId"),CsvOwnerClient.Operation.HANDOFF),lot));
+      each(last,"owner",()->CsvRunAuthority.ownerProfile(db,key.tenant(),key.source(),key.ref()));
+      each(last,"authorized",()->db.sql("select exists(select from ouf_udp.lot_authorized where bundle_ref=:r)").param("r",key.ref()).query().singleRow());
+      each(last,"rows of a group",()->db.sql("""
+          select jsonb_path_query_array(x.row_hashes,'$[$a to $z]',i.range)::text,jsonb_path_query_array(a.capabilities->'rowGroups','$[$a to $z]',i.range)::text
+          from (select attestation_ref,jsonb_build_object('a',1000,'z',1249) as range from ouf_udp.lot_installation where bundle_ref=:r) i
+          join ouf_udp.lot_asset x using(attestation_ref) join ouf_udp.lot_attestation a using(attestation_ref)
+          """).param("r",key.ref()).query().listOfRows());
+    }
+  }
+  private void each(boolean last,String name,org.assertj.core.api.ThrowableAssert.ThrowingCallable work) throws Exception {
+    long from=System.nanoTime();
+    try{for(int n=0;n<20;n++)work.call();}
+    catch(Throwable failure){throw new IllegalStateException(failure);}
+    if(last)say("  %-16s ms=%.1f",name,(System.nanoTime()-from)/20e6);
+  }
+
   @Test void receipt() throws Exception {
     int rows=setting("ROWS","10000").getFirst(),turns=setting("TURNS","3").getFirst();
     var arriving=arriving(rows,true,8_000,1_000,Integer.MAX_VALUE);

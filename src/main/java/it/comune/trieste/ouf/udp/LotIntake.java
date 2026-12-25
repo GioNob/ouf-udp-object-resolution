@@ -459,13 +459,24 @@ final class LotIntake {
     return read((String)pins.get("columns"));
   }
 
+  private final LotRowCache profiles=new LotRowCache();
+
+  /** The permission is asked every time. Only the text already read from the same row is not read again. */
   JsonNode profile(Scope key){
-    return db.sql("""
-        select p.bundle::text from ouf_udp.lot_profile p
+    var name=List.of(key.tenant(),key.source(),key.ref());
+    var known=profiles.get(name);
+    var row=db.sql("""
+        select v.version,case when v.version is distinct from :known then p.bundle::text end as bundle from ouf_udp.lot_profile p
+        cross join lateral (select p.xmin::text||p.ctid::text as version) v
         where p.bundle_ref=:r and p.tenant_id=:t and p.source_id=:s and p.enabled and not p.revoked
           and exists(select from ouf_udp.lot_authorized a where a.bundle_ref=p.bundle_ref) for share of p
-        """).param("r",key.ref()).param("t",key.tenant()).param("s",key.source()).query(String.class)
-        .optional().map(LotContract::read).orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
+        """).param("r",key.ref()).param("t",key.tenant()).param("s",key.source())
+        .param("known",known==null?null:known.version(),java.sql.Types.VARCHAR).query().listOfRows().stream().findFirst()
+        .orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
+    if(row.get("bundle")==null)return known.document();
+    var read=new LotRowCache.Known((String)row.get("version"),read((String)row.get("bundle")));
+    profiles.put(name,read);
+    return read.document();
   }
 
   private Ack refused(Scope key,JsonNode body){

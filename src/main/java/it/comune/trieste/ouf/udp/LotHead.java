@@ -97,7 +97,43 @@ final class LotHead {
 
   JsonNode csvInstalled(String tenant,String source,String ref,UUID attestation,String digest){
     if(!auth.periodicTenant(tenant))throw denied();
+    if(attestation==null && digest==null){
+      var mapping=stillInstalled(tenant,source,ref);
+      if(mapping!=null)return mapping;
+    }
     return proof(tenant,source,ref,attestation,digest,true,null,false);
+  }
+
+  private final LotRowCache installations=new LotRowCache();
+  // The rows on which the constant part of the proof below depends: attestation, request, file, profile, installation.
+  private static final String VERSION="""
+      (select concat_ws(' ',a.xmin,a.ctid,r.xmin,r.ctid,x.xmin,x.ctid,p.xmin,p.ctid,i.xmin,i.ctid)
+        from ouf_udp.lot_asset x,ouf_udp.lot_profile p,ouf_udp.lot_installation i
+        where x.attestation_ref=a.attestation_ref and p.bundle_ref=a.bundle_ref and i.bundle_ref=a.bundle_ref)
+      """;
+
+  /**
+   * The mapping of an installation already proven by {@link #proof}, when its rows are still those and everything that can
+   * change is still in favour: the state of the installation, the times, the vetoes, the authority. Null for anything else,
+   * and then the whole proof decides: this one alone never refuses.
+   */
+  private JsonNode stillInstalled(String tenant,String source,String ref){
+    var known=installations.get(List.of(tenant,source,ref));
+    if(known==null)return null;
+    return db.sql("""
+        select exists(select from ouf_udp.lot_attestation a
+          join ouf_udp.lot_install_job j using(attestation_ref)
+          join ouf_udp.lot_install_request r using(attestation_ref)
+          where a.tenant_id=:t and a.source_id=:s and a.bundle_ref=:r and j.state='INSTALLED' and j.reason is null
+            and a.expires_at>clock_timestamp()
+            and not exists(select from jsonb_array_elements(r.attestations) x
+              where (x->>'expiresAt')::timestamptz<=clock_timestamp())
+            and not exists(select from ouf_udp.lot_v62 v where not v.applies and v.producer='AUTHORIZATION'
+              and v.tenant_id=a.tenant_id and v.source_id=a.source_id and v.bundle_ref=a.bundle_ref
+              and v.wire_body::jsonb->>'allowed'='false')
+            and exists(select from ouf_udp.lot_authorized p where p.tenant_id=:t and p.source_id=:s and p.bundle_ref=:r)
+            and\s"""+VERSION+"=:known)").param("t",tenant).param("s",source).param("r",ref).param("known",known.version())
+        .query(Boolean.class).single()?known.document():null;
   }
 
   // Only for the promoted, pointer-selected base of a different CSV bundle.
@@ -109,7 +145,8 @@ final class LotHead {
   private JsonNode proof(String tenant,String source,String ref,UUID attestation,String digest,boolean csv,
                          JsonNode headScope,boolean historical){
     var jobs=db.sql("""
-        select j.state,j.reason,r.mapping::text as mapping from ouf_udp.lot_attestation a
+        select j.state,j.reason,r.mapping::text as mapping,\s"""+VERSION+"""
+          as version from ouf_udp.lot_attestation a
         join ouf_udp.lot_install_job j using(attestation_ref)
         join ouf_udp.lot_install_request r using(attestation_ref)
         left join ouf_udp.lot_installation prior on prior.attestation_ref=a.attestation_ref and prior.bundle_ref=a.bundle_ref
@@ -177,6 +214,8 @@ final class LotHead {
     var mapping=LotContract.read((String)job.get("mapping"));
     if(headScope!=null && !headScope.equals(mapping.get("scope")))throw denied();
     if("READY".equals(job.get("state")))throw job.get("reason")==null?new Installing():new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    if(csv && !historical && job.get("version")!=null)
+      installations.put(List.of(tenant,source,ref),new LotRowCache.Known((String)job.get("version"),mapping));
     return mapping;
   }
 
