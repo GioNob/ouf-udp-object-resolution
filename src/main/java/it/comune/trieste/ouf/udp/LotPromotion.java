@@ -31,7 +31,8 @@ final class LotPromotion {
   private final CanonicalMaterializer types;
   /** Parts of a grouped lot written together. Each one holds a connection while it writes. */
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.lot-bulk.publish-workers:4}") int workers=4;
-  int partSize=1_000;
+  /** Elements of a part, about. The smaller they are, the more of them fit together in the memory of the process. */
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.lot-bulk.publish-part-elements:1000}") int partSize=1_000;
   private static final long RESUME_PAUSE=java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
   final LotWorkerCycle worker=new LotWorkerCycle(LotPromotion.class);
   private volatile Long resumeFailedAt;

@@ -281,6 +281,9 @@ final class LotIndex {
       });
     });
     owners.each((key,table,at)->known(key,id(table,at+4)));
+  }
+  /** Numbers in order the equal rows given with occurrence and not excluded with single. */
+  void enumerate(){
     var equal=new Digests(1);
     for(long part:new TreeSet<>(occurrences.keySet())){
       var chunk=occurrences.remove(part);

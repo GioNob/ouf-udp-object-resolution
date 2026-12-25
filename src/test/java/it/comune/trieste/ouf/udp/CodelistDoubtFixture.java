@@ -131,6 +131,7 @@ final class CodelistDoubtFixture {
     var index=new LotIndex(id->id);
     for(var item:items)index.occurrence(CodelistPendingRepository.content(bundle,item.record()),item.position().ordinal());
     index.settle(key->null);
+    index.enumerate();
     for(var item:items.reversed())pending.write(bundle,partition,h,List.of(item),c->api?hash(c.urban().toString()):
         CodelistPendingRepository.numbered(CodelistPendingRepository.content(bundle,c.record()),index.number(c.position().ordinal())));
     db.sql("update ouf_udp.lot_build set state='COMPLETE' where visible_hash=:h").param("h",h).update();

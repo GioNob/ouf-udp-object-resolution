@@ -120,6 +120,8 @@ class LotAheadTest extends LotPostgresContext {
     promotion(statements::add).tick();
     assertThat(state()).isEqualTo("PROMOTED");
     assertThat(statements).noneMatch(sql->sql.contains("insert into ouf_udp.lot_object") || sql.contains("d.payload::text"));
+    // Nor does it divide the lot again, or tell its equal rows apart.
+    assertThat(statements).noneMatch(sql->sql.contains("select row_ordinal,handoff_id from") || sql.contains("from ouf_udp.lot_row"));
     assertThat(count("lot_visible_object")).isEqualTo(ROWS*4);
   }
 

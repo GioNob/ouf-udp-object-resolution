@@ -95,7 +95,7 @@ class DigestsTest {
   @Test void equalRowsAreNumberedInTheOrderOfTheFile(){
     var index=new LotIndex(id->id);
     for(long row=4_999;row>=0;row--)index.occurrence(LotContract.hash(row%3==0?"same":"row "+row),row);
-    index.settle(k->null);
+    index.enumerate();
     for(long row=0;row<5_000;row++)assertThat(index.number(row)).isEqualTo(row%3==0?(int)(row/3)+1:1);
   }
 
@@ -116,7 +116,7 @@ class DigestsTest {
       }
       rows.forEach((row,content)->whole.occurrence(content,row));
       whole.repeated().stream().filter(row->without.contains((long)row)).forEach(whole::single);
-      whole.settle(k->null);
+      whole.enumerate();
       for(long from=0,until;from<3_000;from=until){
         until=Math.min(3_000,from+1+random.nextInt(900));
         arriving.following(rows.subMap(from,until),asked->asked.stream().filter(row->!without.contains(row)).collect(Collectors.toSet()));

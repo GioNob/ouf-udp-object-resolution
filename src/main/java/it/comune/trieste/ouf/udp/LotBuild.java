@@ -202,15 +202,15 @@ final class LotBuild {
     boolean controlled=CodelistValueVerifier.present(bundle);
     check(!controlled || pending!=null);
     // An element that depends on another row needs the whole lot before its own turn.
-    check(arrivals==null || !LotGraph.crossing(bundle));
-    var parts=arrivals==null?timed(Stage.PLACES,this::parts):null;
+    boolean crossing=LotGraph.crossing(bundle);
+    check(arrivals==null || !crossing);
+    var first=crossing?timed(Stage.PLACES,this::parts):null;
     var index=new LotIndex(urban->uuid("revision",visible,urban.toString()));
     boolean numbered=controlled && elements.csv;
-    if(LotGraph.crossing(bundle))each(parts,part->room(part,()->timed(Stage.IDENTITY,()->{
+    if(crossing)each(first,part->room(part,()->timed(Stage.IDENTITY,()->{
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
       positions(part,graph::identify);
     })));
-    if(numbered && arrivals==null)numbers(index);
     var before=new Digests(2);
     var identities=new Total();
     var links=new Total();
@@ -230,8 +230,12 @@ final class LotBuild {
       return urban[0];
     });
     var shared=elements.shared();
-    String inputs=hash(List.of(VERSION,key.ref(),hash(elements.publication),shared,identities.toString(),links.toString()));
+    // Parts of another size would write again the rows of those already there.
+    String inputs=hash(List.of(VERSION,String.valueOf(size),key.ref(),hash(elements.publication),shared,identities.toString(),links.toString()));
     if(begin(inputs,shared))return built(inputs);
+    // Only for who still has something to write.
+    var parts=crossing?first:arrivals==null?timed(Stage.PLACES,this::parts):null;
+    if(numbered && arrivals==null)numbers(index);
     var written=new HashSet<>(db.sql("select part from ouf_udp.lot_build_part where visible_hash=:h").param("h",visible)
         .query(UUID.class).list());
     LOG.info("UDP_LOT_BUILD_PARTS lot={} attempt={} parts={} already={}",key.id(),fence,parts==null?"arriving":parts.size(),written.size());
@@ -292,10 +296,12 @@ final class LotBuild {
   // The elements of the lot no longer change. The withdrawals can: read them first, so that one arriving now is noticed.
   private Built built(String inputs){
     String withdrawals=withdrawals(db,key);
+    // The second question reads the whole lot: it is asked only where something has ever been withdrawn.
     return new Built(visible,inputs,fence,withdrawals,db.sql("""
-        select exists(select from ouf_udp.lot_tombstone t join ouf_udp.lot_delivery d on d.candidate_id=:id
-          and d.item->>'typeCode'=t.type_code and d.item->>'sourceObjectId'=t.object_id
-          where t.partition_id=:p and d.payload->>'operation'='UPSERT')
+        select case when exists(select from ouf_udp.lot_tombstone where partition_id=:p) then
+          exists(select from ouf_udp.lot_tombstone t join ouf_udp.lot_delivery d on d.candidate_id=:id
+            and d.item->>'typeCode'=t.type_code and d.item->>'sourceObjectId'=t.object_id
+            where t.partition_id=:p and d.payload->>'operation'='UPSERT') else false end
         """).param("id",key.id()).param("p",key.partition()).query(Boolean.class).single());
   }
   static String withdrawals(JdbcClient db,LotIntake.Scope key){
@@ -489,10 +495,12 @@ final class LotBuild {
           .query(rs->{index.occurrence(content(rs.getString(2),rs.getString(3)),rs.getLong(1));})));
     timed(Stage.IDENTITY,()->{
       var plain=index.repeated();
-      if(plain.isEmpty())return;
-      stream(db,tx,"select row_ordinal from ouf_udp.lot_delivery where candidate_id=:id and jsonb_exists(payload,'codeResolutions')",
-          Map.of("id",key.id()),rs->plain.clear(rs.getInt(1)));
-      plain.stream().forEach(index::single);
+      if(!plain.isEmpty()){
+        stream(db,tx,"select row_ordinal from ouf_udp.lot_delivery where candidate_id=:id and jsonb_exists(payload,'codeResolutions')",
+            Map.of("id",key.id()),rs->plain.clear(rs.getInt(1)));
+        plain.stream().forEach(index::single);
+      }
+      index.enumerate();
     });
   }
 

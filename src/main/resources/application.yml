@@ -108,6 +108,8 @@ ouf.udp.lot-bulk:
   abandon-minutes: ${OUF_UDP_LOT_BULK_ABANDON_MINUTES:60}
   # Parts of a lot written at the same time before its publication. Each one uses a connection.
   publish-workers: ${OUF_UDP_LOT_BULK_PUBLISH_WORKERS:4}
+  # Elements of each of these parts. Together they take at most a sixth of the heap: smaller parts, more of them at work.
+  publish-part-elements: ${OUF_UDP_LOT_BULK_PUBLISH_PART_ELEMENTS:1000}
   # Prepare a file while its groups are still arriving, instead of after the last one. Nothing is visible any earlier.
   # Each of its workers uses a connection too, next to those of the groups. After the last group publish-workers count.
   ahead.enabled: ${OUF_UDP_LOT_BULK_AHEAD_ENABLED:false}
