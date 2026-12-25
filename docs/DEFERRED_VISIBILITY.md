@@ -68,8 +68,9 @@ non riapre un pin ritirato. Nessun produttore viene configurato dalla migrazione
 * `POST /api/internal/v1/udp/lot-handoffs` richiede `udp.candidate.write` sul run.
   L'ACK 201 segue il commit di busta, manifesto parziale, custodia del riferimento
   RAW e stato di ripresa. Un solo `Idempotency-Key` per handoff, conservato con
-  la ricevuta e un indice univoco sul digest per tenant e fonte. Il riuso
-  divergente è conflitto.
+  la ricevuta: coincide con l'handoff (API) o con la sua occorrenza nel lotto
+  (file), quindi lo rendono unico la chiave primaria e `lot_occurrence`. Una
+  chiave di altra forma è rifiutata, un contenuto diverso è conflitto.
 * `POST /api/internal/v1/udp/lot-outcomes` richiede `ouf.udp.lot-outcome.write`.
   Per CSV serve un solo `Idempotency-Key` uguale a `outcomeHash`, verificato
   prima di registrare conflitti. Per COMPLETE gli ordinali coprono tutto il
