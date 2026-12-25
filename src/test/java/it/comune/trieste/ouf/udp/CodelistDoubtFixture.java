@@ -23,6 +23,8 @@ final class CodelistDoubtFixture {
   /** Objects that already carry a value for the property, so that no link can be added. */
   final Set<UUID> occupied=new HashSet<>();
   private int revision,sequence;
+  /** A vertical API gives an unchanged record with the revision it already had. */
+  boolean sameRevision;
 
   CodelistDoubtFixture(JdbcClient db,TransactionTemplate tx,CodelistPendingRepository pending,String tenant,String label,
       String contextLabel)throws Exception{
@@ -173,7 +175,7 @@ final class CodelistDoubtFixture {
         p.putObject("codeResolutions").set(iri(),proof(row));
         p.putObject("canonicalPayload");
         if(api){
-          observation(p,row.object(),sequence);
+          observation(p,row.object(),sameRevision?1:sequence);
           db.sql("""
               insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,occurrence_key,root_id)
               values(:h,:c,gen_random_uuid(),'{}','{}',:raw,:h,:h,:h,:h,:root)
