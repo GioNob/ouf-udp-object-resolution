@@ -176,8 +176,10 @@ final class CsvLocalKey {
       }
     }
 
-    void verify(){
+    void verify(){verify(false);}
+    void verify(boolean hasCodes){
       require(!groups.isEmpty(),USAGE);
+      if(hasCodes)return;
       for(var entries:groups.values()){
         var tuples=new HashSet<List<String>>();
         for(var entry:entries.values())tuples.add(entry.tuple());

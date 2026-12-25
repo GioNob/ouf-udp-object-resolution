@@ -237,8 +237,10 @@ class VisibilityPostgresTest extends LotPostgresContext {
     assertThat(texts(now.at("/open/columns"))).isNotEmpty().doesNotContain(TITLE);
     closed(csv);
     var after=readings(csv,PUBLIC);
-    assertThat(after.get("receipt").size()).isEqualTo(6);
-    assertThat(after.get(CsvLinks.CONTRACT).size()).isEqualTo(7);
+    assertThat(after.get("receipt").size()).isEqualTo(7);
+    assertThat(after.get(CsvLinks.CONTRACT).size()).isEqualTo(8);
+    for(String kind:List.of("receipt",PAGES.getFirst(),CsvLinks.CONTRACT))
+      assertThat(after.get(kind).path("heldRows").asInt(-1)).isZero();
     assertThat(after.get("links").path("count").asInt(0)).isZero();
     // Who may read reserved data still finds everything, and with the label it has now.
     var still=readings(csv,INNER);

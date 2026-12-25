@@ -272,7 +272,7 @@ class PublishedNamesTest {
     var labels=mock(ConceptLabels.class);
     var service=mock(GovernedServingService.class);
     var request=PublishedDataTest.selector();
-    var page=new LotServing.PublishedPage("ouf.published-data.v1",str(request,"publicationRef"),hash("v"),1,
+    var page=new LotServing.PublishedPage("ouf.published-data.v1",str(request,"publicationRef"),hash("v"),1,0,
         List.of(new LotServing.Column(P)),List.of(new LotServing.Item(new UUID(0,1),Map.of(P,TextNode.valueOf("urn:x")))),null);
     when(service.published(any(),any())).thenReturn(page);
     assertThat(read(labels,request,service)).isEqualTo(JSON.valueToTree(page));

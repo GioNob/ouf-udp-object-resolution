@@ -649,9 +649,10 @@ final class LotPromotion {
   private void write(Claim claim,Prepared prepared,String visible,String serialized){
     var key=claim.scope();
     db.sql("""
-        insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
-        values(:h,:id,:p,:seq,cast(:doc as jsonb))
+        insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document,held_rows)
+        values(:h,:id,:p,:seq,cast(:doc as jsonb),:held)
         """).param("h",visible).param("id",key.id()).param("p",key.partition())
+        .param("held","CSV".equals(claim.bundle().at("/source/mode").asText())?LotOccurrence.heldRows(claim.event()):0)
         .param("seq",claim.event().at("/lot/sequenceNo").longValue()).param("doc",serialized).update();
     var objects=new HashMap<String,JsonNode>();
     prepared.document().get("objects").properties().forEach(e->objects.put(e.getKey(),e.getValue()));
@@ -699,6 +700,10 @@ final class LotPromotion {
           and o.urban_object_id in (a.source::uuid,a.target::uuid))
         """).param("h",visible).param("t",key.tenant()).param("s",key.source()).update();
     check(objectCount==prepared.document().get("objects").size() && edgeCount==prepared.document().get("edges").size());
+    if(prepared.document().has("openLinks")){
+      LotBuild.openLinks(db,visible,prepared.document().get("openLinks"));
+      LotBuild.finishOpenLinks(db,visible);
+    }
     if(classes!=null){
       objects.keySet().forEach(classes::add);
       for(var edge:prepared.document().get("edges"))

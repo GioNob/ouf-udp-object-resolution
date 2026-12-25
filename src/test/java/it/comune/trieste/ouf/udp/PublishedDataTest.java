@@ -74,7 +74,7 @@ class PublishedDataTest {
       assertThat(res.getStatus()).isEqualTo(403);
     }
     verifyNoInteractions(service);
-    var page=new LotServing.PublishedPage("ouf.published-data.v1",str(body,"publicationRef"),hash("v"),1,
+    var page=new LotServing.PublishedPage("ouf.published-data.v1",str(body,"publicationRef"),hash("v"),1,0,
         List.of(new LotServing.Column("urn:p")),List.of(new LotServing.Item(UUID.randomUUID(),Map.of("urn:p",JSON.valueToTree(1)))),null);
     when(service.published(eq(body),any())).thenReturn(page).thenThrow(LotServing.invisible())
         .thenThrow(new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT))

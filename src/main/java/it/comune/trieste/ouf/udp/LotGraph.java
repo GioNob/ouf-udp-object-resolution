@@ -163,6 +163,15 @@ final class LotGraph {
   private final Map<String,Long> representedValues=new HashMap<>();
   private final Set<List<String>> edges=new LinkedHashSet<>();
   private final List<Object> suspendedEdges=new ArrayList<>();
+  // An unmatched recordGroup is a reference, never a new object or a traversable edge.
+  private final boolean hasCodes;
+  private final Set<String> openAliases=new HashSet<>();
+  private final com.fasterxml.jackson.databind.node.ArrayNode openLinks=JSON.createArrayNode();
+  private boolean partHasOpenLinks;
+
+  private boolean openAlias(Contribution c){
+    return !openAliases.isEmpty() && openAliases.contains(c.handoff());
+  }
   private final Set<List<String>> inverse=new LinkedHashSet<>();
   private final Set<String> triples=new TreeSet<>();
   private final Set<String> expected=new TreeSet<>();
@@ -182,6 +191,7 @@ final class LotGraph {
     this.csvColumns=csvColumns;
     this.base=base;
     csv="CSV".equals(bundle.at("/source/mode").asText());
+    hasCodes=csv && (lot==null?LotOccurrence.hasCodes(event):lot.hasCodes);
     local=CsvLocalKey.present(bundle)?new CsvLocalKey.Index():null;
     csvReviews=csv?index(event.path("reviews"),"field"):Map.of();
     this.bundle=bundle;
@@ -292,7 +302,13 @@ final class LotGraph {
     var p=projections.get(c.type());
     var step=nodes.get(str(p,"node")).get("path").get(p.get("step").intValue()-1);
     var k=key(p,step,c.record(),c.position().indices());
-    if(step.has("recordGroup"))return new Contribution(resolve(recordTargets,k),c.payload(),c.record());
+    if(step.has("recordGroup")){
+      if(hasCodes && k!=null && !recordTargets.containsKey(k)){
+        openAliases.add(c.handoff());
+        return c;
+      }
+      return new Contribution(resolve(recordTargets,k),c.payload(),c.record());
+    }
     if(k==null)return c;
     var prior=canonical.get(k);
     if(prior!=null){
@@ -501,6 +517,9 @@ final class LotGraph {
   }
 
   private void properties(Contribution c,String id){
+    var bindingKind=lot==null?null:lot.kind(c.binding());
+    if(bindingKind==LotIndex.Kind.OPEN)openAliases.add(c.handoff());
+    boolean open=openAlias(c);
     var actual=c.payload().path("canonicalPayload");
     check(actual.isObject());
     var accepted=JSON.createObjectNode();
@@ -627,6 +646,8 @@ final class LotGraph {
       if("IDENTITY".equals(str(target,"role")))check(!LotValues.missing(value));
       if(value==null)continue;
       check(!value.isNull());
+      // Validate and count the projection, without publishing any property of the absent endpoint.
+      if(open)continue;
       if("Point".equals(value.path("type").asText()))geometries.put(hash(List.of(id,iri)),value);
       if(lot==null)expected.add(hash(List.of(id,iri,value)));
       accepted.set(iri,value);
@@ -635,17 +656,17 @@ final class LotGraph {
       if(local!=null)CsvLocalKey.require(allowed.contains(k),CsvLocalKey.MATERIALIZED);
       else check(allowed.contains(k));
     });
+    if(open)return;
     var classIri=lot==null?null:classIri(c);
     if(lot!=null){
       var labels=c.payload().get("dataAccessLabels");
-      var kind=lot.kind(c.binding());
-      if(kind==LotIndex.Kind.GROUP){
+      if(bindingKind==LotIndex.Kind.GROUP){
         lot.reference(c.urban(),classIri,labels,accepted);
         return;
       }
       if(!states.isEmpty())conceptStates.put(id,states);
       if(lot.shared(c.urban()))lot.same(c.urban(),hash(List.of(accepted,labels,states)));
-      if(kind==LotIndex.Kind.ALIAS){
+      if(bindingKind==LotIndex.Kind.ALIAS){
         aliases.add(c.binding());
         return;
       }
@@ -712,10 +733,16 @@ final class LotGraph {
 
   private void link(Contribution parent,Contribution child,JsonNode p,JsonNode step,List<Integer> indices,
                     List<List<String>> requires,boolean content){
-    if(parent==null)throw new Unresolved("NO_MATCH");
+    if(parent==null || openAlias(parent))throw new Unresolved("NO_MATCH");
     var k=key(p,step,parent.record(),indices);
     UUID target=child==null?null:child.urban();
     if(k!=null){
+      if(hasCodes && step.has("recordGroup") && !known(k)){
+        check(child==null || openAlias(child));
+        openLinks.addObject().put("origin",parent.urban().toString()).put("relation",str(step,"propertyIri"))
+            .put("direction",str(step,"direction")).put("fingerprint",digest(k));
+        return;
+      }
       if(step.has("identityScope") && !step.has("recordGroup")){
         var matches=lot==null?available.getOrDefault(digest(k),List.of()):List.<External>of();
         if(matches.size()>1)throw new Unresolved("MULTIPLE_MATCHES");
@@ -752,6 +779,7 @@ final class LotGraph {
     check(inverse.add(List.of(to,iri,from)));
   }
 
+  private boolean known(Key k){return lot==null?keys.containsKey(k):lot.known(digest(k));}
   private UUID resolve(Key k){return lot==null?resolve(keys,k):lot.target(digest(k));}
 
   // CSV key comparisons use only Unicode trim, before any reader normalization.
@@ -795,7 +823,7 @@ final class LotGraph {
     for(var name:inputs){
       var target=fields.get(name).get("target");
       var source=row.get(new Slot(terminal(str(target,"node")),List.of()));
-      if(source==null)continue;
+      if(source==null || openAlias(source))continue;
       var object=(ObjectNode)objects.get(source.urban().toString());
       String type=object==null?classIri(source).asText():str(object,"classIri");
       String revision=lot!=null?lot.revision.apply(source.urban()).toString():
@@ -822,10 +850,11 @@ final class LotGraph {
     }
     complete(input.size());
     var ordered=new ArrayList<>(input);
-    if(!prepared)canonicalize(ordered);
+    if(!prepared && hasCodes)prepareIdentities(ordered);
+    else if(!prepared)canonicalize(ordered);
     contributions(ordered);
-    csvKeys.values().forEach(tuples->check(minimal(tuples)));
-    if(local!=null)local.verify();
+    if(!hasCodes)csvKeys.values().forEach(tuples->check(minimal(tuples)));
+    if(local!=null)local.verify(hasCodes);
     check(rows.size()+deletedRoots==event.get("represented").longValue());
     links();
     for(var edge:edges)check(triples.add(hash(edge)));
@@ -836,6 +865,7 @@ final class LotGraph {
         "inverse",inverse,"geometries",geometries,"aggregates",counts,"proofs",proofs,"nativeLists",localLists,"stableKeys",stableKeys));
     result.set("dependencies",JSON.valueToTree(dependencies));
     if(!suspendedEdges.isEmpty())result.set("suspendedEdges",JSON.valueToTree(suspendedEdges));
+    if(!openLinks.isEmpty())result.set("openLinks",openLinks);
     result.get("objects").forEach(LotGraph::nativeValues);
     var geometryIndex=(ObjectNode)result.get("geometries");
     geometryIndex.fields().forEachRemaining(e->e.setValue(LotValues.nativeValue(e.getValue())));
@@ -884,7 +914,8 @@ final class LotGraph {
         if(c.type().equals(root))deletedRoots++;
         continue;
       }
-      check(c.record().isObject() && (lot!=null || bindings.put(c.binding(),c.urban())==null));
+      check(c.record().isObject());
+      if(lot==null && !openAlias(c))check(bindings.put(c.binding(),c.urban())==null);
       var group=group(c.record());
       check(at.group().equals(str(group,"id")));
       properties(c,c.urban().toString());
@@ -961,7 +992,7 @@ final class LotGraph {
           try{
             link(row.get(new Slot(parent,indices.subList(0,prefix))),child,p,hop,indices,requires,content);
           }catch(Unresolved missingEndpoint){
-            if(requires.isEmpty())throw missingEndpoint;
+            if(requires.isEmpty() || hasCodes && group)throw missingEndpoint;
             // Keep the remaining lot publishable, but never close a dependency
             // whose endpoint could not be uniquely pinned in this generation.
             suspendedEdges.add(Map.of("requires",requires));
@@ -1115,12 +1146,15 @@ final class LotGraph {
   Map<String,JsonNode> objects(){return objects;}
   Set<List<String>> edges(){return edges;}
   List<Object> suspendedEdges(){return suspendedEdges;}
+  JsonNode openLinks(){return openLinks;}
+  boolean hasOpenLinks(){return partHasOpenLinks || !openLinks.isEmpty();}
   Map<String,String> dependencies(){return dependencies;}
   Map<String,JsonNode> localLists(){return localLists;}
   Map<String,Long> counts(){return counts;}
 
   /** Adds the observations of a part. Its rows are not needed any more. */
   synchronized void absorb(LotGraph part){
+    partHasOpenLinks|=part.hasOpenLinks();
     represented+=part.rows.size();
     repeated+=part.aliases.size();
     deleted+=part.deleted;

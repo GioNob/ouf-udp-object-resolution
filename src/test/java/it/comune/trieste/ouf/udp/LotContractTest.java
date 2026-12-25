@@ -89,6 +89,79 @@ class LotContractTest {
       assertThatThrownBy(()->read(bad)).isInstanceOf(IllegalArgumentException.class);
   }
 
+  @Test void onlyKnownCodesCanOccupyAnAttestedPosition() throws Exception {
+    var candidate=CsvLocalKeyTest.candidate(CsvLocalKeyTest.vector(2).get("revision1"));
+    var asset=(ObjectNode)candidate.get("asset");
+    var groups=asset.withArray("rowGroups");
+    for(String reason:List.of("!NO_GROUP","!KEY_REPEATED","!COLUMN_COUNT","!KEY_MISSING",
+        "!HEADER_REPEATED","!NODE_KEY_MISSING","!NOT_A_RECORD","!IDENTICAL_COPY")){
+      groups.set(0,JSON.getNodeFactory().textNode(reason));
+      LotOccurrence.verifyAsset(candidate,asset);
+    }
+    for(String other:List.of("!UNKNOWN","!KEY_MISSING ","!node_key_missing","unlisted")){
+      groups.set(0,JSON.getNodeFactory().textNode(other));
+      assertThatThrownBy(()->LotOccurrence.verifyAsset(candidate,asset)).hasMessage("UDP_LOT_INVALID");
+    }
+    groups.set(0,JSON.getNodeFactory().textNode("!NO_GROUP"));
+    for(String key:List.of("id","reason")){
+      var changed=candidate.deepCopy();
+      ((ObjectNode)changed.at("/mapping/groups/0")).put(key,"!NO_GROUP");
+      if(key.equals("id"))((ObjectNode)changed.get("asset")).putArray("rowGroups").add("!NO_GROUP").add("!NO_GROUP").add("!NO_GROUP");
+      assertThatThrownBy(()->LotOccurrence.verifyAsset(changed,changed.get("asset"))).hasMessage("UDP_LOT_INVALID");
+    }
+  }
+
+  @Test void typedReferencesUseTheReaderAndKeepAmbiguityEvenWithCodes(){
+    var numbers=references("INTEGER_V1",List.of("8","7"));
+    assertThat(numbers.get("edges")).hasSize(1);
+    assertThat(numbers.has("openLinks")).isFalse();
+    var text=references("IDENTITY",List.of("8","7"));
+    assertThat(text.get("edges")).isEmpty();
+    assertThat(text.get("openLinks")).hasSize(1);
+    var mixed=references("IDENTITY",List.of("8","7","07"));
+    assertThat(mixed.get("edges")).hasSize(1);
+    assertThat(mixed.get("openLinks")).hasSize(1);
+    assertThatThrownBy(()->references("INTEGER_V1",List.of("8","7","07")))
+        .isInstanceOf(LotGraph.Unresolved.class).hasMessage("MULTIPLE_MATCHES");
+  }
+
+  // A root can carry the foreign key itself, without an alias handoff.
+  private static JsonNode references(String reader,List<String> keys){
+    var mapping=vector("esempi/bundle-esclusione");
+    var group=mapping.at("/groups/0");
+    for(var leaf:mapping.get("include"))((ObjectNode)leaf).put("reader",reader);
+    String key=str(mapping.at("/include/0"),"field"),ref=str(mapping.at("/include/1"),"field");
+    var node=mapping.withArray("nodes").addObject().put("id","peer").put("parent","record").put("portion","");
+    node.putArray("path").addObject().put("classIri",str(group,"classIri")).put("direction","FORWARD")
+        .put("recordGroup",str(group,"id")).put("propertyIri","urn:related").putArray("key").add(ref);
+    mapping.withArray("projections").addObject().put("node","peer").put("step",1)
+        .put("typeCode","PEER").put("resolutionStrategy","CANONICAL_KEY");
+    var event=JSON.createObjectNode().put("status","COMPLETE").put("rows",keys.size()+1)
+        .put("represented",keys.size()).put("handoffCount",keys.size());
+    event.putObject("lot");
+    event.putArray("reviews");
+    event.putArray("measures");
+    event.putArray("excluded").addObject().put("reason","!NOT_A_RECORD").put("count",1);
+    var items=new ArrayList<LotGraph.Contribution>();
+    for(String value:keys){
+      var raw=JSON.createObjectNode().put(key,value).putNull(ref);
+      if(items.isEmpty())raw.put(ref,"07");
+      if(items.size()==1 && keys.size()==3)raw.put(ref,"99");
+      var p=JSON.createObjectNode().put("operation","UPSERT").put("handoffId",value).put("lineageId",value);
+      p.putObject("sourceIdentity").put("typeCode",str(mapping.get("scope"),"typeCode")).put("sourceObjectId",value);
+      p.putArray("dataAccessLabels");
+      p.putObject("lotOccurrence").put("ordinal",items.size()).put("group",str(group,"id")).put("node","record")
+          .put("step",0).putArray("indices");
+      var values=p.putObject("canonicalPayload");
+      for(var leaf:mapping.get("include")){
+        var typed=LotValues.lotScalar(reader,raw.get(str(leaf,"field")));
+        if(typed!=null)values.set(str(leaf.get("target"),"propertyIri"),typed);
+      }
+      items.add(new LotGraph.Contribution(UUID.randomUUID(),p,raw));
+    }
+    return LotParts.build(items,Map.of(),mapping,event);
+  }
+
   @Test void lateCanonicalKeyRequiresUniqueScopedTarget(){
     var k=new LotGraph.Key("a","b","scope",List.of(read("\"01\"")));
     var other=new LotGraph.Key("a","b","elsewhere",k.parts());

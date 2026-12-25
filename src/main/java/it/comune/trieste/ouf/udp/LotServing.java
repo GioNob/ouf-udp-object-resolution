@@ -70,10 +70,10 @@ final class LotServing {
     return db.sql(select+filter).param("tenant",auth.tenantId()).param("csvRule",csvRule(auth.tenantId()));
   }
 
-  record CsvReceipt(String publicationRef,String lotId,long sequenceNo,String visibleHash,int count,String state){}
+  record CsvReceipt(String publicationRef,String lotId,long sequenceNo,String visibleHash,int count,int heldRows,String state){}
   /** @param visibleHash the key of its rows, never shown
    * @param shown what readers receive as visibleHash: it changes also with who may see the data */
-  record Generation(String lotId,long sequence,String visibleHash,int represented,String shown){}
+  record Generation(String lotId,long sequence,String visibleHash,int represented,String shown,int heldRows){}
 
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}")
   int csvMaxRows=10000;
@@ -91,10 +91,11 @@ final class LotServing {
     var matches=db.sql("""
         select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer,
           ouf_udp.read_hash(g.visible_hash,s.read_number,
-            (select v.state_hash from ouf_udp.publication_visibility_current v where v.partition_id=s.id))
+            (select v.state_hash from ouf_udp.publication_visibility_current v where v.partition_id=s.id)),version.held_rows
         from ouf_udp.lot_candidate c join ouf_udp.lot_partition s on s.id=c.partition_id
         -- Asked for one generation at a time, the view never opens the others.
         cross join lateral (select * from ouf_udp.lot_current x where x.visible_hash=s.visible_hash and x.candidate_id=c.id offset 0) g
+        join ouf_udp.lot_generation version on version.visible_hash=g.visible_hash
         join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
         join ouf_udp.lot_installation i on i.bundle_ref=p.bundle_ref
         join ouf_udp.lot_install_job j on j.attestation_ref=i.attestation_ref
@@ -108,7 +109,7 @@ final class LotServing {
         """).param("tenant",tenant).param("source",str(selector,"sourceId"))
         .param("publication",str(selector,"publicationRef")).param("practice",str(selector,"practiceRef"))
         .param("type",str(selector,"canonicalType"))
-        .query((rs,i)->new Generation(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getInt(4),rs.getString(5))).list();
+        .query((rs,i)->new Generation(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getInt(4),rs.getString(5),rs.getInt(6))).list();
     if(matches.size()!=1)throw invisible();
     return matches.getFirst();
   }
@@ -119,7 +120,7 @@ final class LotServing {
 
   record Column(String propertyIri){}
   record Item(UUID id,Map<String,JsonNode> values){}
-  record PublishedPage(String contract,String publicationRef,String visibleHash,int count,
+  record PublishedPage(String contract,String publicationRef,String visibleHash,int count,int heldRows,
                        List<Column> columns,List<Item> items,
                        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)
                        String nextCursor){}
@@ -228,16 +229,16 @@ final class LotServing {
       while(!items.isEmpty()){
         String next=more?encode(receipt.visibleHash(),items.getLast().id()):null;
         var envelope=new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),
-            receipt.count(),headers,List.of(),next);
+            receipt.count(),receipt.heldRows(),headers,List.of(),next);
         if(jsonBytes(envelope)+prefixBytes.getLast()<=PAGE_BYTES)
           return new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),
-              receipt.count(),headers,items,next);
+              receipt.count(),receipt.heldRows(),headers,items,next);
         items.removeLast();
         prefixBytes.removeLast();
         more=true;
       }
       if(more)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,ROW_TOO_LARGE);
-      return new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),receipt.count(),headers,items,null);
+      return new PublishedPage(CONTRACT,receipt.publicationRef(),receipt.visibleHash(),receipt.count(),receipt.heldRows(),headers,items,null);
     }
   }
 
@@ -303,7 +304,7 @@ final class LotServing {
       throw invisible();
     }
     if(count==0)throw invisible();
-    return new CsvReceipt(str(selector,"publicationRef"),pinned.lotId(),pinned.sequence(),pinned.shown(),count,"VISIBLE");
+    return new CsvReceipt(str(selector,"publicationRef"),pinned.lotId(),pinned.sequence(),pinned.shown(),count,pinned.heldRows(),"VISIBLE");
   }
 
   /** One property of an object. Before the classification of the columns the labels were those of the whole object. */

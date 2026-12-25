@@ -108,7 +108,7 @@ final class LotOverview {
     return projected || !Collections.disjoint(readable,kind.present())?Extent.SOME:Extent.NONE;
   }
 
-  /** How many rows show at least one property. */
+  /** Readable roots only. Held rows belong to the pinned generation, independent of the reader's grants. */
   long rows(String capability){
     long rows=0;
     for(var kind:roots())rows+=switch(extent(kind,capability)){
@@ -153,6 +153,7 @@ final class LotOverview {
    * How many links the reader can follow from the rows of the file. A link exists only below the row that made it, so when
    * a step of the plan is open for every object that has it, all its links are reached. Empty when a step is open for some
    * objects only, or when links wait for a value or end in another generation: then each one must be followed.
+   * Open record references have no endpoint and never enter the link classes or the traversal.
    */
   OptionalLong links(Map<Position,List<Step>> plan,String capability){
     if(lots.db.sql("""

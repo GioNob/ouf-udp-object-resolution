@@ -26,6 +26,7 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
   @Test void tenThousandRows() throws Exception {measure(10_000);}
   @Test void hundredThousandElements() throws Exception {measure(25_000);}
   @Test void hundredThousandRows() throws Exception {measure(100_000);}
+  @Test void hundredThousandRowsWithHeldRows() throws Exception {measure(100_000,1_000);}
   @Test void tenThousandRowsInProduction() throws Exception {production(10_000);}
   @Test void hundredThousandRowsInProduction() throws Exception {production(100_000);}
   @Test void tenThousandRowsWithAVocabulary() throws Exception {coded(9_500);}
@@ -72,7 +73,7 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
     tx.executeWithoutResult(status->{
       // Nothing else may delete the rows of a generation.
       db.sql("set local session_replication_role=replica").update();
-      for(String table:List.of("lot_build_part","lot_build_result","lot_build_dependency","lot_edge","lot_external_edge","lot_suspended_edge",
+      for(String table:List.of("lot_build_part","lot_build_result","lot_build_dependency","lot_edge","lot_external_edge","lot_open_link","lot_suspended_edge",
           "lot_dependency","lot_stable_key","lot_local_concept","codelist_property_state","lot_waiting","lot_class","lot_presence","lot_link_class","lot_object","lot_build","lot_generation"))
         db.sql("delete from ouf_udp."+table).update();
     });
@@ -174,15 +175,20 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
   volatile java.util.function.Consumer<String> sending=sql->{};
   /** A lot whose groups are ready to be sent. */
   record Arriving(CsvLotFixture csv,BulkLot lot,LotGroupApi api,List<ObjectNode> groups){}
-  private Arriving arriving(int rows,boolean coded) throws Exception {return arriving(rows,coded,8_000,1_000,Integer.MAX_VALUE);}
   /** @param entries of the vocabulary @param size elements of a group @param distinct as in CsvLotFixture */
   Arriving arriving(int rows,boolean coded,int entries,int size,int distinct) throws Exception {
+    return arriving(rows,coded,entries,size,distinct,0);
+  }
+  private Arriving arriving(int rows,boolean coded,int entries,int size,int distinct,int held) throws Exception {
     var runtime=fixture;
     runtime.contract.linksChoice=true;
     runtime.gate.csvMaxRows=1_000_000;
     runtime.control.csvMaxRows=1_000_000;
     when(runtime.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
     var csv=coded?CsvLotFixture.manyCoded(runtime,head.partitionKey,rows,3,distinct):CsvLotFixture.manyLinked(runtime,head.partitionKey,rows,3);
+    var codes=new HashMap<Integer,String>();
+    for(int i=0;i<held;i++)codes.put(i*rows/held,"!KEY_MISSING");
+    if(held>0)csv.codes(codes);
     // Content of its own: the same one cannot be kept both open and restricted, and other tests keep it open.
     csv.commonRaw=runtime.lake.store("{\"kept\":\"restricted\"}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
         OffsetDateTime.now().plusDays(365),"benchmark");
@@ -206,9 +212,11 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
   }
 
   /** A closed lot, that nobody has prepared yet. */
-  private CsvLotFixture ready(int rows) throws Exception {return ready(rows,false);}
   private CsvLotFixture ready(int rows,boolean coded) throws Exception {
-    var arriving=arriving(rows,coded);
+    return ready(rows,coded,0);
+  }
+  private CsvLotFixture ready(int rows,boolean coded,int held) throws Exception {
+    var arriving=arriving(rows,coded,8_000,1_000,Integer.MAX_VALUE,held);
     var csv=arriving.csv();
     var lot=arriving.lot();
     var api=arriving.api();
@@ -240,7 +248,10 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
   }
 
   private void measure(int rows) throws Exception {
-    var csv=ready(rows);
+    measure(rows,0);
+  }
+  private void measure(int rows,int held) throws Exception {
+    var csv=ready(rows,false,held);
     var runtime=fixture;
     var claim=runtime.worker.claim();
     var prepared=timed("preparation outside the lock",()->runtime.worker.prepare(claim));
@@ -259,6 +270,9 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
     others(claim);
     for(String table:List.of("lot_object","lot_edge"))db.sql("analyze ouf_udp."+table).update();
     // As approved, then as after a decision that leaves everything open, then with a column and the links closed.
+    var receipt=reader().csvReceipt(csv.search,LotVisible.READER);
+    assertThat(receipt.heldRows()).isEqualTo(held);
+    assertThat(receipt.count()).isEqualTo(rows-held);
     readings("as approved",csv);
     var approved=CsvColumnAccess.classification(csv.mapping);
     var columns=new TreeSet<String>();

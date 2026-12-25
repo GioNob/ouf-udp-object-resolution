@@ -51,7 +51,8 @@ final class LotParts {
       if(n++%size==0)parts.add(new ArrayList<>());
       parts.getLast().addAll(row);
     }
-    var index=new LotIndex(id->UUID.nameUUIDFromBytes(id.toString().getBytes()));
+    var index=new LotIndex(id->UUID.nameUUIDFromBytes(id.toString().getBytes()),
+        "CSV".equals(bundle.at("/source/mode").asText()) && LotOccurrence.hasCodes(event));
     if(LotGraph.crossing(bundle))for(var part:parts){
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),columns,index);
       part.forEach(graph::identify);
@@ -73,6 +74,7 @@ final class LotParts {
       objects.putAll(graph.objects());
       graph.edges().forEach(e->edges.add(e.toString()));
       graph.suspendedEdges().forEach(e->suspended.add(named(JSON.valueToTree(e))));
+      graph.openLinks().forEach(e->suspended.add(named(e)));
       lists.putAll(graph.localLists());
       dependencies.putAll(graph.dependencies());
       whole.absorb(graph);
@@ -92,6 +94,7 @@ final class LotParts {
     document.get("edges").forEach(e->edges.add(List.of(e.get(0).asText(),e.get(1).asText(),e.get(2).asText()).toString()));
     var suspended=new TreeSet<String>();
     document.path("suspendedEdges").forEach(e->suspended.add(named(e)));
+    document.path("openLinks").forEach(e->suspended.add(named(e)));
     return content(objects,edges,suspended,document.get("nativeLists"),document.get("dependencies"),document.get("stableKeys"),
         document.get("aggregates"));
   }

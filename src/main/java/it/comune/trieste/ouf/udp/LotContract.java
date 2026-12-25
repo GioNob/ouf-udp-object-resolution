@@ -579,11 +579,14 @@ final class LotContract {
     boolean csv="CSV".equals(b.at("/source/mode").asText());
     check(x.has("pendingSummary")==CodelistValueVerifier.present(b));
     if(csv && complete){
-      // PASS has no deferred rules. Only approved EXCLUDE groups can account for absent roots.
+      // Only approved EXCLUDE groups and fixed row codes can account for absent roots.
       check(b.path("obligations").isEmpty() && x.path("results").isEmpty());
       var reasons=new HashSet<String>();
       for(var group:b.get("groups"))if("EXCLUDE".equals(str(group,"action")))reasons.add(str(group,"reason"));
-      for(var entry:x.get("excluded"))check(reasons.contains(str(entry,"reason")));
+      for(var entry:x.get("excluded")){
+        String reason=str(entry,"reason");
+        check(reasons.contains(reason) || LotOccurrence.code(reason));
+      }
       check(x.get("handoffCount").asLong()>=x.get("represented").asLong());
     }
     if(complete)check(x.path("duplicateRows").asLong()==0 && x.path("blocks").isEmpty());

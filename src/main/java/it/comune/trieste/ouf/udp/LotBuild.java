@@ -205,7 +205,8 @@ final class LotBuild {
     boolean crossing=LotGraph.crossing(bundle);
     check(arrivals==null || !crossing);
     var first=crossing?timed(Stage.PLACES,this::parts):null;
-    var index=new LotIndex(urban->uuid("revision",visible,urban.toString()));
+    boolean hasCodes=elements.csv && LotOccurrence.hasCodes(event);
+    var index=new LotIndex(urban->uuid("revision",visible,urban.toString()),hasCodes);
     boolean numbered=controlled && elements.csv;
     if(crossing)each(first,part->room(part,()->timed(Stage.IDENTITY,()->{
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
@@ -288,6 +289,7 @@ final class LotBuild {
     });
     timed(Stage.CLOSE,()->{
       var proofs=whole.conclude(event.get("handoffCount").longValue(),elements.readers,List.of(event.get("outcomeHash"),inputs));
+      if(whole.hasOpenLinks())finishOpenLinks(db,visible);
       complete(index,whole.counts(),proofs,epochs);
     });
     return built(inputs);
@@ -592,7 +594,7 @@ final class LotBuild {
 
   /** What an attempt writes, in the order in which it can be removed. */
   static final List<String> TABLES=List.of("lot_build_part","lot_build_result","lot_build_dependency","lot_edge","lot_external_edge",
-      "lot_suspended_edge","lot_dependency","lot_stable_key","lot_local_concept","codelist_property_state","lot_waiting","lot_class",
+      "lot_open_link","lot_suspended_edge","lot_dependency","lot_stable_key","lot_local_concept","codelist_property_state","lot_waiting","lot_class",
       "lot_presence","lot_link_class","lot_object");
 
   /** True when an earlier attempt had already completed the same content. */
@@ -601,9 +603,10 @@ final class LotBuild {
       check(db.sql("select count(*) from ouf_udp.lot_group where candidate_id=:id and state='RECEIVED' and rules is distinct from :rules")
           .param("id",key.id()).param("rules",LotBulk.RULES).query(Integer.class).single()==0);
       db.sql("""
-          insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document)
-          values(:h,:id,:p,:seq,jsonb_build_object('format',cast(:format as text))) on conflict do nothing
+          insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document,held_rows)
+          values(:h,:id,:p,:seq,jsonb_build_object('format',cast(:format as text)),:held) on conflict do nothing
           """).param("h",visible).param("id",key.id()).param("p",key.partition())
+          .param("held",elements.csv?LotOccurrence.heldRows(elements.event):0)
           .param("seq",elements.event.at("/lot/sequenceNo").longValue()).param("format",VERSION).update();
       // Under the lock of the source nothing is being published: all its results up to this position are committed.
       ApiQuarantineService.shareSource(db,key.tenant(),key.source());
@@ -665,6 +668,7 @@ final class LotBuild {
         """).param("h",visible).param("id",dependencies.keySet().toArray(String[]::new))
         .param("visible",dependencies.values().toArray(String[]::new)).update();
     suspended(graph.suspendedEdges());
+    openLinks(db,visible,graph.openLinks());
     edges(inside,dependencies,classes);
     if(classes!=null)classes.write(db,visible,part);
   }
@@ -694,6 +698,26 @@ final class LotBuild {
         """).param("h",visible).param("id",lists.keySet().toArray(String[]::new))
         .param("body",lists.values().stream().map(JsonNode::toString).toArray(String[]::new)).update();
     return classes;
+  }
+
+  static void openLinks(JdbcClient db,String visible,JsonNode links){
+    if(links.isEmpty())return;
+    db.sql("""
+        insert into ouf_udp.lot_open_link(visible_hash,origin,relation_iri,direction,key_hash,link_hash)
+        select :h,x.origin,x.relation,x.direction,x.fingerprint,
+          sha256(convert_to(jsonb_build_array(x.origin,x.relation,x.direction,x.fingerprint)::text,'UTF8'))
+        from jsonb_to_recordset(cast(:links as jsonb)) as x(origin uuid,relation text,direction text,fingerprint text)
+        order by 6 on conflict do nothing
+        """).param("h",visible).param("links",links.toString()).update();
+  }
+
+  static void finishOpenLinks(JdbcClient db,String visible){
+    db.sql("analyze ouf_udp.lot_open_link").update();
+    // An origin can be owned by another part. Check it after all objects have been written.
+    check(db.sql("""
+        select not exists(select from ouf_udp.lot_open_link l where l.visible_hash=:h and not exists(
+          select from ouf_udp.lot_object o where o.visible_hash=l.visible_hash and o.urban_object_id=l.origin))
+        """).param("h",visible).query(Boolean.class).single());
   }
 
   private void suspended(List<Object> edges){

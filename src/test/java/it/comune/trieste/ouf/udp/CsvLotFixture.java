@@ -68,7 +68,7 @@ final class CsvLotFixture {
 
   /** Every row is one root and a chain of as many objects. */
   static CsvLotFixture manyLinked(LotRuntimeTest runtime,String partition,int count,int linked) throws Exception {
-    return new CsvLotFixture(runtime,partition,count,Set.of("sigla","titolo"),null,true,linked,Integer.MAX_VALUE);
+    return new CsvLotFixture(runtime,partition,count,linkedFields(),null,true,linked,Integer.MAX_VALUE);
   }
 
   /** The same with a third column on the second object, that coded() turns into a value of a vocabulary. */
@@ -167,6 +167,18 @@ final class CsvLotFixture {
 
   private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples,Boolean links,
                         int linked,int distinct) throws Exception {
+    this(runtime,partition,count,opened,samples,links,linked,distinct,null);
+  }
+
+  private static Set<String> linkedFields(){return Set.of("sigla","titolo");}
+
+  interface Example {void configure(ObjectNode mapping,ObjectNode plan,JsonNode rows);}
+  CsvLotFixture(LotRuntimeTest runtime,String partition,int count,boolean links,Example example) throws Exception {
+    this(runtime,partition,count,linkedFields(),null,links?Boolean.TRUE:null,1,Integer.MAX_VALUE,example);
+  }
+
+  private CsvLotFixture(LotRuntimeTest runtime,String partition,int count,Set<String> opened,JsonNode samples,Boolean links,
+                        int linked,int distinct,Example example) throws Exception {
     this.runtime=runtime;
     counted=linked>1;
     practice=UUID.randomUUID().toString();
@@ -247,6 +259,10 @@ final class CsvLotFixture {
         }
         else row.put("lista","A").put("voce","X");
       }
+      if(example!=null){
+        example.configure(mapping,(ObjectNode)model.get("plan"),rows);
+        ((ObjectNode)model.at("/result/binding")).put("planHash",hash(model.get("plan")));
+      }
       ((ObjectNode)source.get("observed")).put("rowCount",count).put("fileHash",hash(rows));
     }
     source.put("sourceId",SOURCE);
@@ -325,6 +341,10 @@ final class CsvLotFixture {
 
   // Rebind the common publication to the existing PostgreSQL tenant and lake.
   CsvLotFixture(LotRuntimeTest runtime,String partition,int vector,int revision) throws Exception {
+    this(runtime,partition,vector,revision,0);
+  }
+
+  CsvLotFixture(LotRuntimeTest runtime,String partition,int vector,int revision,int compositeRows) throws Exception {
     this.runtime=runtime;
     columns=true;
     counted=false;
@@ -339,11 +359,34 @@ final class CsvLotFixture {
     asset.setAll((ObjectNode)r.get("asset"));
     var pub=(ObjectNode)candidate.get("publication");
     var model=(ObjectNode)candidate.at("/evidence/model");
+    if(compositeRows!=0){
+      var data=(com.fasterxml.jackson.databind.node.ArrayNode)rows;
+      if(compositeRows==4)data.insert(1,data.get(1).<JsonNode>deepCopy());
+      else data.remove(1);
+      String file=hash(data);
+      var observed=(ObjectNode)model.at("/source/observed");
+      observed.put("fileHash",file).put("rowCount",data.size());
+      observed.get("columns").properties().forEach(e->{
+        var frequencies=new TreeMap<String,Integer>();
+        data.forEach(row->frequencies.merge(str(row,e.getKey()),1,Integer::sum));
+        ((ObjectNode)e.getValue()).put("distinctCount",frequencies.size()).put("frequenciesHash",hash(frequencies));
+      });
+      ((ObjectNode)index(model.get("evidence"),"id").get("file")).put("detail",file);
+      ((ObjectNode)pub.at("/extractionProfile/runtime")).put("contentHash",file);
+      var hashes=asset.put("fileHash",file).putArray("rowHashes");
+      var groups=asset.putArray("rowGroups");
+      data.forEach(row->{hashes.add(hash(row));groups.add(mapping.at("/groups/0/id"));});
+      codes(compositeRows==4?Map.of(1,"!KEY_REPEATED",2,"!KEY_REPEATED"):Map.of());
+    }
     var binding=(ObjectNode)model.at("/result/binding");
     binding.put("profileHash",hash(model.get("source"))).put("basisHash",unsigned(model,"result"));
     ((ObjectNode)model.at("/result/approval")).set("basisHash",binding.get("basisHash"));
     for(String k:List.of("binding","approval"))((ObjectNode)mapping.get("model")).set(k,model.get("result").get(k));
     var review=(ObjectNode)r.get("reviewInput");
+    if(compositeRows!=0){
+      review.set("model",model);
+      ((ObjectNode)review.get("pin")).set("fileHash",asset.get("fileHash"));
+    }
     ((ObjectNode)review.at("/model/result")).set("binding",binding);
     String config=hash(review);
     for(String path:List.of("/publication","/mapping","/evidence","/evidence/thsApproval","/evidence/nativeDecision"))
@@ -438,7 +481,16 @@ final class CsvLotFixture {
   /** Set by a test that replaces the references: thousands of copies in the lake would only cost time. */
   LakeCatalogRepository.LakeObject commonRaw;
 
+  void codes(Map<Integer,String> codes){
+    codes.forEach((ordinal,reason)->asset.withArray("rowGroups").set(ordinal,JSON.getNodeFactory().textNode(reason)));
+    candidate.set("asset",asset.deepCopy());
+  }
+
   void prepare(int sequence,String base) throws Exception {
+    prepare(sequence,base,asset.get("rowGroups"));
+  }
+
+  void prepare(int sequence,String base,JsonNode sentGroups) throws Exception {
     var lot=query.deepCopy().put("lotId",UUID.randomUUID().toString()).put("ingestionRunId",UUID.randomUUID().toString())
         .put("sequenceNo",sequence).put("baseVisibleHash",base);
     lot.set("bundleHash",mapping.get("bundleHash"));
@@ -447,7 +499,18 @@ final class CsvLotFixture {
     ObjectNode refs=candidate.at("/publication/extractionProfile/runtime/execution").deepCopy();
     refs.retain("sourceSchemaRef","adapterProfileRef","semanticPublicationSetRef","authorityPolicyRef","mappingRefs");
     refs.put("bundleRef",ref);
-    for(int ordinal=0;ordinal<rows.size();ordinal++)for(var projection:mapping.get("projections")){
+    var excluded=new TreeMap<String,Integer>();
+    var included=new ArrayList<JsonNode>();
+    var ordinals=new BitSet(rows.size());
+    for(int n=0;n<rows.size();n++){
+      String group=sentGroups.get(n).asText();
+      if(group.startsWith("!"))excluded.merge(group,1,Integer::sum);
+      else{
+        included.add(rows.get(n));
+        ordinals.set(n);
+      }
+    }
+    for(int ordinal=ordinals.nextSetBit(0);ordinal>=0;ordinal=ordinals.nextSetBit(ordinal+1))for(var projection:mapping.get("projections")){
       var row=rows.get(ordinal);
       String node=str(projection,"node"),type=str(projection,"typeCode");
       int step=projection.get("step").intValue();
@@ -502,18 +565,19 @@ final class CsvLotFixture {
     }
     manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
     outcome.put("contract","ouf.lot-outcome.v1").put("status","COMPLETE").put("handoffCount",manifest.size())
-        .put("handoffsHash",hash(manifest)).put("rows",rows.size()).put("represented",rows.size()).put("duplicateRows",0);
+        .put("handoffsHash",hash(manifest)).put("rows",rows.size()).put("represented",included.size()).put("duplicateRows",0);
     outcome.set("lot",lot);
     for(String field:List.of("excluded","blocks","anomalies","reviews","results"))outcome.putArray(field);
+    excluded.forEach((reason,n)->outcome.withArray("excluded").addObject().put("reason",reason).put("count",n));
     var measures=outcome.putArray("measures");
     for(var leaf:mapping.get("include")){
       String field=str(leaf,"field");
       var counts=new TreeMap<String,Integer>();
-      rows.forEach(row->counts.merge(hash(ValueWhitespace.trim(row.get(field).textValue())),1,Integer::sum));
-      var metric=measures.addObject().put("field",field).put("observations",rows.size()).put("missing",0).put("distinct",counts.size());
+      included.forEach(row->counts.merge(hash(ValueWhitespace.trim(row.get(field).textValue())),1,Integer::sum));
+      var metric=measures.addObject().put("field",field).put("observations",included.size()).put("missing",0).put("distinct",counts.size());
       var buckets=metric.putArray("distribution");
       if(!counted)counts.forEach((key,count)->buckets.addObject().put("bucketHash",key).put("count",count.intValue()));
-      metric.putObject("coverage").put("matched",counts.size()).put("matchedRows",rows.size()).put("unmatched",0)
+      metric.putObject("coverage").put("matched",counts.size()).put("matchedRows",included.size()).put("unmatched",0)
           .put("unmatchedRows",0).put("ambiguous",0).put("ambiguousRows",0);
       if(vocabulary!=null && field.equals(CODED))summary(metric,counts);
     }

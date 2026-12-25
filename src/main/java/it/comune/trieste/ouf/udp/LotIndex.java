@@ -25,8 +25,8 @@ import java.util.function.*;
  * what was written different from this.
  */
 final class LotIndex {
-  /** OWN gives the object its content. ALIAS repeats it, and must be equal. GROUP refers to the object of another row. */
-  enum Kind {OWN,ALIAS,GROUP}
+  /** OWN gives the content. ALIAS repeats it. GROUP identifies another row. OPEN has no target object. */
+  enum Kind {OWN,ALIAS,GROUP,OPEN}
   interface Stable {void key(String key,String binding,UUID urban);}
   private static final Kind[] KINDS=Kind.values();
   private static final UUID NONE=new UUID(0,0),SEVERAL=new UUID(0,1);
@@ -54,7 +54,12 @@ final class LotIndex {
   private final Digests values=new Digests(3);
   private final Map<String,Tuples> tuples=new ConcurrentHashMap<>();
 
-  LotIndex(UnaryOperator<UUID> revision){this.revision=revision;}
+  final boolean hasCodes;
+  LotIndex(UnaryOperator<UUID> revision){this(revision,false);}
+  LotIndex(UnaryOperator<UUID> revision,boolean hasCodes){
+    this.revision=revision;
+    this.hasCodes=hasCodes;
+  }
 
   private static void put(long[] table,int at,UUID id){
     table[at]=id.getMostSignificantBits();
@@ -244,7 +249,12 @@ final class LotIndex {
   void settle(Function<Digest,UUID> before){
     canonicals.each(true,(chunk,at,keyed,scoped)->{
       if(!keyed)throw new LotGraph.Unresolved("NO_MATCH");
-      var target=target(Canonicals.digest(chunk,at+4));
+      var key=Canonicals.digest(chunk,at+4);
+      if(hasCodes && !keys.contains(key)){
+        identity(Canonicals.digest(chunk,at),id(chunk,at+8),Kind.OPEN);
+        return;
+      }
+      var target=target(key);
       targets.add(Digest.of(target));
       identity(Canonicals.digest(chunk,at),target,Kind.GROUP);
     });
@@ -409,7 +419,10 @@ final class LotIndex {
     values(urban,classIri,labels,properties,REFERENCE);
   }
 
-  void unique(String space,List<String> tuple){tuples.computeIfAbsent(space,k->new Tuples(tuple.size())).add(tuple);}
+  void unique(String space,List<String> tuple){
+    // Always check the full tuple. A partial sample needs no indexes of smaller combinations.
+    tuples.computeIfAbsent(space,k->new Tuples(hasCodes?0:tuple.size())).add(tuple);
+  }
 
   // --- The whole ---
 
@@ -421,6 +434,7 @@ final class LotIndex {
     // What a reference says is said by its root too.
     values.each((property,table,at)->check((table[at+2]&ROOT)!=0));
     if(local)CsvLocalKey.require(tuples.keySet().stream().anyMatch(LotIndex::local),CsvLocalKey.USAGE);
+    if(hasCodes)return;
     tuples.forEach((space,all)->{
       if(local(space))CsvLocalKey.require(all.minimal(),CsvLocalKey.NOT_MINIMAL);
       else check(all.minimal());

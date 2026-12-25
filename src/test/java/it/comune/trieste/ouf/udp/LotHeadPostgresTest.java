@@ -616,6 +616,10 @@ class LotHeadPostgresTest extends LotPostgresContext {
   }
 
   CsvLotFixture localCsv(int vector,int revision) throws Exception {
+    return localCsv(vector,revision,0);
+  }
+
+  CsvLotFixture localCsv(int vector,int revision,int compositeRows) throws Exception {
     fixture.contract=new LotContract(fixture.validator,true);
     fixture.gate=new LotCompatibility(fixture.authorization,fixture.contract,fixture.owner,db,tx);
     fixture.gate.head=head;
@@ -626,7 +630,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     fixture.intake.head=head;
     fixture.worker=new LotPromotion(db,tx,fixture.contract,fixture.owner,fixture.nativeIntake,fixture.materializer);
     fixture.worker.head=head;
-    return installOwner(new CsvLotFixture(fixture,head.partitionKey,vector,revision),configureOwner());
+    return installOwner(new CsvLotFixture(fixture,head.partitionKey,vector,revision,compositeRows),configureOwner());
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -1144,7 +1148,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single()).isZero();
   }
 
-  private void completeOwner(CsvLotFixture csv){
+  void completeOwner(CsvLotFixture csv){
     fixture.intake.ownerAccept(csv.outcome,false,null,null,List.of(str(csv.outcome,"outcomeHash")),()->{});
     reconcile(csv.deliveries,d->deliverOwner(csv,d));
   }

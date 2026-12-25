@@ -365,7 +365,8 @@ final class CsvLinks {
   JsonNode page(){
     load();
     var result=JSON.createObjectNode().put("contract",CONTRACT).put("publicationRef",str(selector,"publicationRef"))
-        .put("visibleHash",pinned.shown()).put("count",total).put("linksRestricted",restricted).putNull("nextCursor");
+        .put("visibleHash",pinned.shown()).put("count",total).put("heldRows",pinned.heldRows())
+        .put("linksRestricted",restricted).putNull("nextCursor");
     var items=result.putArray("items");
     int used=jsonBytes(result);
     int size=Math.min(50,selector.path("pageSize").asInt(50));

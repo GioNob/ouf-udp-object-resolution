@@ -75,6 +75,25 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     }
   }
 
+  // Fixed wire values. Copies and non-records affect the sample but are not held rows.
+  private static final Set<String> HELD=Set.of("!COLUMN_COUNT","!HEADER_REPEATED","!NO_GROUP",
+      "!KEY_MISSING","!KEY_REPEATED","!NODE_KEY_MISSING");
+  static boolean code(String reason){
+    return HELD.contains(reason) || "!NOT_A_RECORD".equals(reason) || "!IDENTICAL_COPY".equals(reason);
+  }
+
+  // For a complete CSV, verifyOutcome proves that this histogram is exactly that of the attested rowGroups.
+  static boolean hasCodes(JsonNode event){
+    for(var entry:event.path("excluded"))if(code(str(entry,"reason")))return true;
+    return false;
+  }
+
+  static int heldRows(JsonNode event){
+    int held=0;
+    for(var entry:event.path("excluded"))if(HELD.contains(str(entry,"reason")))held+=entry.get("count").intValue();
+    return held;
+  }
+
   // The file owner supplies H of every INCLUDE projection in the original order,
   // including slots before exclusions. The ingestion sender cannot set these pins.
   static void verifyAsset(JsonNode candidate,JsonNode asset){
@@ -83,9 +102,11 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     if(candidate.has("asset") || asset.has("rowGroups")){
       LotCompatibility.exact(asset,"fileHash","unitProfileRef","rowHashes","rowGroups");
       var groups=index(candidate.at("/mapping/groups"),"id");
+      for(var group:groups.values())
+        check(!str(group,"id").startsWith("!") && !group.path("reason").asText().startsWith("!"));
       var ordered=asset.get("rowGroups");
       check(ordered.isArray() && ordered.size()==asset.get("rowHashes").size());
-      for(var id:ordered)check(id.isTextual() && groups.containsKey(id.textValue()));
+      for(var id:ordered)check(id.isTextual() && (groups.containsKey(id.textValue()) || code(id.textValue())));
     }else LotCompatibility.exact(asset,"fileHash","unitProfileRef","rowHashes");
     var source=candidate.at("/evidence/model/source");
     var count=source.at("/observed/rowCount");
@@ -115,7 +136,13 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     var expected=new HashMap<String,Long>();
     long included=0;
     for(int n=0;n<rows;n++){
-      var group=groups.get(ordered.get(n).textValue());
+      var id=ordered.get(n);
+      check(id.isTextual());
+      if(code(id.textValue())){
+        expected.merge(id.textValue(),1L,Long::sum);
+        continue;
+      }
+      var group=groups.get(id.textValue());
       check(group!=null);
       if("EXCLUDE".equals(str(group,"action")))expected.merge(str(group,"reason"),1L,Long::sum);
       else included++;
