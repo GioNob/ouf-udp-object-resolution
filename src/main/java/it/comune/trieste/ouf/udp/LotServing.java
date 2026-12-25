@@ -31,15 +31,27 @@ final class LotServing {
   @org.springframework.beans.factory.annotation.Autowired(required=false) LocalAuthorization policy;
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.mapping-reader:}") String reader="";
 
-  // Without the rule Onboarding can no longer tell UDP to hide the data: the policy read here decides.
-  // An unreadable policy changes nothing, because it already refuses every request of a person.
+  // This replica can serve OWNER data only under its own current identity.
   private boolean csvRule(String tenant){
-    if(policy==null)return true;
-    AuthorizationPolicy.PolicyBundle active;
-    try{active=policy.currentSnapshot().bundle();}
-    catch(SecurityException unreadable){return true;}
-    return RuntimeIntakeAuthorization.csvRule(active,tenant,"udp",reader,"ouf.onboarding.configuration.read",
-        "published-configuration");
+    if(reader.isBlank())return false;
+    try{
+      var active=RuntimeIntakeAuthorization.activePolicy(policy);
+      boolean allowed=RuntimeIntakeAuthorization.mappingReader(active.bundle(),tenant,"udp",reader);
+      if(!active.sha256().equals(RuntimeIntakeAuthorization.activePolicy(policy).sha256()))
+        throw policyUnavailable("UDP_POLICY_UNAVAILABLE");
+      return allowed;
+    }catch(SecurityException unreadable){throw policyUnavailable("UDP_POLICY_UNAVAILABLE");}
+  }
+
+  static ResponseStatusException policyUnavailable(String reason){
+    return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,reason){
+      @Override public org.springframework.http.HttpHeaders getHeaders(){
+        var headers=new org.springframework.http.HttpHeaders();
+        headers.set("Retry-After","5");
+        headers.setCacheControl("no-store");
+        return headers;
+      }
+    };
   }
 
   static JsonNode stored(String body){
@@ -50,10 +62,11 @@ final class LotServing {
   private static final String SELECT="""
       select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
         'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
-        body::text as lot_body,visible_hash,recorded_at,bundle_ref%s
-      from ouf_udp.codelist_visible_object v where tenant_id=:tenant
-        and (:csvRule or not exists(select from ouf_udp.lot_attestation a where a.tenant_id=v.tenant_id
-          and a.source_id=v.source_id and a.bundle_ref=v.bundle_ref and a.capabilities->>'sourceBinding'='OWNER'))
+        body::text as lot_body,visible_hash,recorded_at,bundle_ref,binding.owned as _csv_owner%s
+      from ouf_udp.codelist_visible_object v
+      cross join lateral (select exists(select from ouf_udp.lot_attestation a where a.tenant_id=v.tenant_id
+        and a.source_id=v.source_id and a.bundle_ref=v.bundle_ref and a.capabilities->>'sourceBinding'='OWNER') as owned) binding
+      where tenant_id=:tenant and (:csvRule or not binding.owned)
       """;
 
   private JdbcClient.StatementSpec rows(String filter,ServingAuthorizationContext auth){
@@ -68,6 +81,19 @@ final class LotServing {
              and d.handoff_id=v.body->>'handoffId') end as concept_node
         """);
     return db.sql(select+filter).param("tenant",auth.tenantId()).param("csvRule",csvRule(auth.tenantId()));
+  }
+
+  static boolean ownerRow(Map<String,Object> row){return Boolean.TRUE.equals(row.get("_csv_owner"));}
+
+  // Recheck after the query, only for results that depend on the CSV rule.
+  List<Map<String,Object>> visibleRows(JdbcClient.StatementSpec query,ServingAuthorizationContext auth){
+    var rows=query.query().listOfRows();
+    if(rows.stream().noneMatch(LotServing::ownerRow) || csvRule(auth.tenantId()))return rows;
+    return rows.stream().filter(row->!ownerRow(row)).toList();
+  }
+
+  void requireReader(String tenant){
+    if(!csvRule(tenant))throw invisible();
   }
 
   record CsvReceipt(String publicationRef,String lotId,long sequenceNo,String visibleHash,int count,int heldRows,String state){}
@@ -91,7 +117,9 @@ final class LotServing {
     var matches=db.sql("""
         select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer,
           ouf_udp.read_hash(g.visible_hash,s.read_number,
-            (select v.state_hash from ouf_udp.publication_visibility_current v where v.partition_id=s.id)),version.held_rows
+            (select v.state_hash from ouf_udp.publication_visibility_current v where v.partition_id=s.id)),version.held_rows,
+          exists(select from ouf_udp.lot_attestation a where a.attestation_ref=i.attestation_ref
+            and a.capabilities->>'sourceBinding'='OWNER')
         from ouf_udp.lot_candidate c join ouf_udp.lot_partition s on s.id=c.partition_id
         -- Asked for one generation at a time, the view never opens the others.
         cross join lateral (select * from ouf_udp.lot_current x where x.visible_hash=s.visible_hash and x.candidate_id=c.id offset 0) g
@@ -109,7 +137,11 @@ final class LotServing {
         """).param("tenant",tenant).param("source",str(selector,"sourceId"))
         .param("publication",str(selector,"publicationRef")).param("practice",str(selector,"practiceRef"))
         .param("type",str(selector,"canonicalType"))
-        .query((rs,i)->new Generation(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getInt(4),rs.getString(5),rs.getInt(6))).list();
+        .query((rs,i)->{
+          // Also checked at the end of scans, including counts served entirely by LotOverview.
+          if(rs.getBoolean(7))requireReader(tenant);
+          return new Generation(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getInt(4),rs.getString(5),rs.getInt(6));
+        }).list();
     if(matches.size()!=1)throw invisible();
     return matches.getFirst();
   }
@@ -345,8 +377,8 @@ final class LotServing {
               order by urban_object_id limit :size
               """).param("hash",pinned.visibleHash()).param("type",str(selector,"canonicalType"))
               .param("after",after,Types.OTHER).param("size",size).query(UUID.class).list();
-          page=ids.isEmpty()?List.of():rows(" and visible_hash=:hash and urban_object_id=any(:ids) order by urban_object_id",auth,conceptNode)
-              .param("hash",pinned.visibleHash()).param("ids",ids.toArray(UUID[]::new)).query().listOfRows();
+          page=ids.isEmpty()?List.of():visibleRows(rows(" and visible_hash=:hash and urban_object_id=any(:ids) order by urban_object_id",auth,conceptNode)
+              .param("hash",pinned.visibleHash()).param("ids",ids.toArray(UUID[]::new)),auth);
           next=0;
           read+=page.size();
           last=ids.size()<size;
@@ -366,11 +398,10 @@ final class LotServing {
   Optional<Map<String,Object>> current(UUID id,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return Optional.empty();
     // One look for each partition, in its generation in place, however many loads came before.
-    return rows("""
+    return visibleRows(rows("""
          and urban_object_id=:id and visible_hash=any(array(select s.visible_hash from ouf_udp.lot_partition s
            where exists(select from ouf_udp.lot_object o where o.visible_hash=s.visible_hash and o.urban_object_id=:id offset 0)))
-        """,auth).param("id",id)
-        .query().listOfRows().stream().findFirst();
+        """,auth).param("id",id),auth).stream().findFirst();
   }
 
   /** The first objects of a type, with the generations in place that hold them.
@@ -407,12 +438,12 @@ final class LotServing {
     for(int size=limit;;size=Math.min(roots,size*2)){
       var ids=places(type,after,size,publication);
       if(!ids.isEmpty()){
-        found.addAll(rows("""
+        found.addAll(visibleRows(rows("""
              and canonical_type=:type and (cast(:publication as text) is null or bundle_ref=:publication)
              and urban_object_id=any(:ids) and visible_hash=any(:places) order by urban_object_id
             """,auth).param("type",type).param("publication",publication,Types.VARCHAR)
             .param("ids",ids.stream().map(Map.Entry::getKey).toArray(UUID[]::new))
-            .param("places",ids.stream().flatMap(e->Arrays.stream(e.getValue())).distinct().toArray(String[]::new)).query().listOfRows());
+            .param("places",ids.stream().flatMap(e->Arrays.stream(e.getValue())).distinct().toArray(String[]::new)),auth));
         after=ids.getLast().getKey();
       }
       if(ids.size()<size || found.size()>=limit)return found.subList(0,Math.min(limit,found.size()));
@@ -426,12 +457,14 @@ final class LotServing {
   }
 
   boolean live(Map<String,Object> row,ServingAuthorizationContext auth){
-    return "HUMAN".equals(auth.principalType()) && db.sql("""
-        select exists(select from ouf_udp.lot_current g where tenant_id=:t and visible_hash=:h
-          and (:csvRule or not exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_attestation a using(bundle_ref)
-            where c.id=g.candidate_id and a.tenant_id=g.tenant_id and a.source_id=g.source_id
-              and a.capabilities->>'sourceBinding'='OWNER')))
-        """).param("t",auth.tenantId()).param("csvRule",csvRule(auth.tenantId())).param("h",row.get("visible_hash")).query(Boolean.class).single();
+    if(!"HUMAN".equals(auth.principalType()))return false;
+    var owner=db.sql("""
+        select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_attestation a using(bundle_ref)
+          where c.id=g.candidate_id and a.tenant_id=g.tenant_id and a.source_id=g.source_id
+            and a.capabilities->>'sourceBinding'='OWNER')
+        from ouf_udp.lot_current g where tenant_id=:t and visible_hash=:h
+        """).param("t",auth.tenantId()).param("h",row.get("visible_hash")).query(Boolean.class).optional();
+    return owner.isPresent() && (!owner.get() || csvRule(auth.tenantId()));
   }
 
   // Inputs can be suppressed by materialization (e.g. a local vocabulary).
@@ -594,6 +627,7 @@ final class LotServing {
     }
     boolean partial=items.size()!=Math.min(rows.size(),size);
     String next=!partial && rows.size()>size?cursor(items.getLast().get("revision_no")):null;
+    if((ownerRow(current) || body.has("columnAccess")) && !live(current,auth))throw invisible();
     return new GovernedServingService.Page<>(items,next,partial);
   }
 
@@ -620,7 +654,7 @@ final class LotServing {
         return permits(origin,auth,cap,"object",id,scope) && permits(origin,auth,"lineage.raw.read","object",id,scope);
       });
     }
-    if(columns && !live(origin,auth))throw invisible();
+    if((ownerRow(origin) || columns) && !live(origin,auth))throw invisible();
     return result;
   }
 
@@ -676,6 +710,7 @@ final class LotServing {
     }
     boolean partial=visible.size()!=Math.min(size,edges.size());
     String next=more&&!partial?cursor(visible.getLast().get("relationship_id")):null;
+    if((ownerRow(origin) || columns) && !live(origin,auth))throw invisible();
     return new GovernedServingService.Page<>(visible,next,partial);
   }
 

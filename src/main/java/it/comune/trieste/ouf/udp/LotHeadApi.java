@@ -26,7 +26,7 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
   @PostMapping(path=PATH,consumes=MediaType.APPLICATION_JSON_VALUE)
   ResponseEntity<?> read(@PathVariable("reader") String reader,HttpServletRequest request){
     return response(()->{
-      // All three readers retain the pinned workload and certificate boundary, also for CSV.
+      // The route fixes the role. CSV checks the producer again after the database read.
       String capability="ouf.udp.lot."+reader.toLowerCase(Locale.ROOT)+".head.read";
       auth.admitPeriodic(request,reader,capability);
       var query=body(request);
@@ -37,8 +37,11 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
       str(query,"partitionKey");
       String tenant=auth.require(request,capability,str(scope,"sourceId"),null);
       if(!tenant.equals(str(scope,"tenant")))throw LotHead.denied();
-      if(auth.ownerBound(request))head.requireOwner(scope);
-      return head.readHead(query);
+      boolean owner=auth.ownerBound(request);
+      if(owner)head.requireOwner(scope);
+      var result=head.readHead(query);
+      if(owner)auth.require(request,capability,str(scope,"sourceId"),null);
+      return result;
     });
   }
 
@@ -56,6 +59,8 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
     }catch(CodelistV2.Unsupported unsupported){
       return ResponseEntity.unprocessableEntity().cacheControl(CacheControl.noStore())
           .body(java.util.Map.of("code",CodelistV2.UNSUPPORTED));
+    }catch(PublicationAccessFailure unavailable){
+      return new CsvOwnerFailures().failure(unavailable);
     }catch(IllegalArgumentException malformed){
       return ResponseEntity.badRequest().cacheControl(CacheControl.noStore()).build();
     }catch(ResponseStatusException denied){

@@ -277,9 +277,9 @@ final class CsvLinks {
       lots.db.sql("""
           select urban_object_id::text,dependency_hash from ouf_udp.lot_dependency where visible_hash=:h and urban_object_id in (:met)
           """).param("h",pinned.visibleHash()).param("met",batch).query(rs->{dependencies.put(rs.getString(1),rs.getString(2));});
-      var rows=lots.rows("""
+      var rows=lots.visibleRows(lots.rows("""
            and bundle_ref=:ref and urban_object_id in (:ids) and visible_hash=any(:homes)
-          """,auth,false).param("ref",str(selector,"publicationRef")).param("ids",batch).param("homes",homes(batch)).query().listOfRows();
+          """,auth,false).param("ref",str(selector,"publicationRef")).param("ids",batch).param("homes",homes(batch)),auth);
       for(var row:rows){
         var vertex=new Vertex(row,stored((String)row.get("lot_body")));
         String expected=dependencies.getOrDefault(vertex.id().toString(),pinned.visibleHash());

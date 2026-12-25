@@ -100,7 +100,7 @@ class LotReadingTest extends LotPostgresContext {
     db.sql("analyze").update();
     // A small table would be read whole whatever is asked.
     db.sql("set local enable_seqscan=off").update();
-    var lots=new LotServing(db);
+    var lots=LotHeadPostgresTest.serving(db);
     lots.linksChoice=true;
     var costs=new LinkedHashMap<String,Long>();
     var id=db.sql("select urban_object_id from ouf_udp.lot_object where canonical_type<>'urn:x' limit 1").query(UUID.class).single();
@@ -166,7 +166,7 @@ class LotReadingTest extends LotPostgresContext {
       db.sql("set local enable_seqscan=off").update();
       var expected=db.sql("select distinct urban_object_id from ouf_udp.lot_object where canonical_type='urn:everywhere' order by 1")
           .query(UUID.class).list();
-      var lots=new LotServing(db);
+      var lots=LotHeadPostgresTest.serving(db);
       var found=new ArrayList<UUID>();
       UUID after=null;
       for(int page=0;page<4;page++){
@@ -243,7 +243,7 @@ class LotReadingTest extends LotPostgresContext {
     var found=new ArrayList<UUID>();
     for(int before=-1;before<found.size();){
       before=found.size();
-      new LotServing(db).search("urn:x",found.isEmpty()?null:found.getLast(),size,publication,LotVisible.READER)
+      LotHeadPostgresTest.serving(db).search("urn:x",found.isEmpty()?null:found.getLast(),size,publication,LotVisible.READER)
           .forEach(row->found.add((UUID)row.get("urban_object_id")));
     }
     return found;

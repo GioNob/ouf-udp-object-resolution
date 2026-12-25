@@ -133,6 +133,10 @@ public class ServingApi {
     try{var owner=it.comune.trieste.ouf.authorization.OwnerAuthorization.bind(r);
       String correlation=r.getAttribute("ouf.correlationId") instanceof String value&&!value.isBlank()?value:UUID.randomUUID().toString();
       return new ServingAuthorizationContext(owner.principal().actorType().name(),owner.principal().subjectId(),owner.principal().tenantId(),owner.candidates(),Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED"),owner.decisionRef(),correlation,owner);
-    }catch(SecurityException e){throw new ResponseStatusException(HttpStatus.FORBIDDEN,e.getMessage());}
+    }catch(SecurityException e){
+      if("NO_POLICY_BUNDLE".equals(e.getMessage()) || "STALE_POLICY_BUNDLE".equals(e.getMessage()))
+        throw LotServing.policyUnavailable(e.getMessage());
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN,e.getMessage());
+    }
   }
 }

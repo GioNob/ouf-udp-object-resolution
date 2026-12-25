@@ -33,11 +33,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   @Override public void afterSingletonsInstantiated(){
     if(!permitsNotBefore.isBlank())try{OffsetDateTime.parse(permitsNotBefore);}
     catch(java.time.DateTimeException malformed){throw new IllegalStateException("UDP_PERMITS_NOT_BEFORE_INVALID");}
-    if(udpReader.isBlank() || ingestionReader.isBlank() || udpReader.equals(ingestionReader)
-        || db.sql("""
-            select exists(select from ouf_udp.lot_v62 where producer='AUTHORIZATION'
-              and (case when producer='AUTHORIZATION' then scope::jsonb->>2 end) is distinct from (case when applies then :u else :i end))
-            """).param("u",udpReader).param("i",ingestionReader).query(Boolean.class).single())
+    if(udpReader.isBlank() || ingestionReader.isBlank() || udpReader.equals(ingestionReader))
       throw new IllegalStateException("UDP_MAPPING_READER_INVALID");
   }
 
@@ -272,12 +268,14 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         if(!denied && (!expiry.isAfter(effective) || expiry.isAfter(effective.plusHours(24))))
           return applies?fault(e,false):null;
         boolean late=!denied && (effective.isAfter(now) || !expiry.isAfter(now));
+        // For each producer and publication, applies identifies the validated recipient role.
+        // The serialized scope (including whitespace) remains part of the immutable wire evidence.
         if(db.sql("""
             select exists(select from ouf_udp.lot_v62 where producer=:p and tenant_id=:t and source_id=:s
-              and bundle_ref=:bundle and applies=:applies and (scope<>:scope or (authority_seq=:n and not :late) or version_id<>:uuid
+              and bundle_ref=:bundle and applies=:applies and ((authority_seq=:n and not :late) or version_id<>:uuid
                 or (authority_seq<:n and (authority_version>=:v or withdrawal_head>:head))
                 or (authority_seq>:n and (authority_version<=:v or withdrawal_head<:head))))
-            """).param("p",e.producer()).param("t",e.tenant()).param("s",e.source()).param("scope",str(b,"scope"))
+            """).param("p",e.producer()).param("t",e.tenant()).param("s",e.source())
             .param("late",late).param("bundle",e.ref()).param("applies",applies)
             .param("uuid",version).param("n",number).param("v",revision).param("head",head).query(Boolean.class).single())
           return applies?fault(e,false):null;
@@ -349,13 +347,13 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
       check("PUBLISH".equals(str(b,"operation")) && scope.equals("PUBLISH:"+e.ref()));
       return true;
     }
-    if(udpReader.isBlank() || ingestionReader.isBlank() || udpReader.equals(ingestionReader))throw forbidden();
     var parts=read(scope);
     check("MAPPING_READ".equals(str(b,"operation")) && parts.isArray() && parts.size()==3
         && "MAPPING_READ".equals(parts.get(0).textValue()) && e.ref().equals(parts.get(1).textValue()));
-    String reader=parts.get(2).textValue();
-    if(!udpReader.equals(reader) && !ingestionReader.equals(reader))throw forbidden();
-    return udpReader.equals(reader);
+    String role=parts.get(2).textValue();
+    if("UDP".equals(role))return true;
+    if("INGESTION_RUNTIME".equals(role))return false;
+    throw forbidden();
   }
 
   private Map<String,Object> fault(Event e,boolean sourceWide){

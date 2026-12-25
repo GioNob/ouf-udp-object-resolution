@@ -311,7 +311,7 @@ class LotRuntimeTest {
   }
 
   private void authority(String producer,long sequence,boolean denied){
-    var event=grant(producer,sequence,denied,"synthetic-u");
+    var event=grant(producer,sequence,denied,"UDP");
     var channel=producer.toLowerCase(Locale.ROOT);
     var ack=send(channel,"decisions",event);
     assertThat(lookup(channel,"decisions",event)).isEqualTo(((ObjectNode)ack).put("duplicate",true));
@@ -320,7 +320,7 @@ class LotRuntimeTest {
   @Test void independentReaderDenialDoesNotRevokeUdpAndLateAllowCannotRestoreIt(){
     stage();
     worker.tick();
-    var deny=grant("AUTHORIZATION",2,true,"synthetic-i");
+    var deny=grant("AUTHORIZATION",2,true,"INGESTION_RUNTIME");
     send("authorization","decisions",deny);
     assertThat(current()).isOne();
     assertThat(db.sql("select count(*) from ouf_udp.lot_authority_event").query(Long.class).single()).isEqualTo(2);
@@ -330,7 +330,7 @@ class LotRuntimeTest {
         .isInstanceOf(ResponseStatusException.class);
     authority("AUTHORIZATION",3,true);
     assertThat(current()).isZero();
-    var obsolete=grant("AUTHORIZATION",2,false,"synthetic-u");
+    var obsolete=grant("AUTHORIZATION",2,false,"UDP");
     assertThat(str(lookup("authorization","decisions",obsolete),"status")).isEqualTo("ABSENT");
     assertThat(deliver("authorization","decisions",obsolete).getStatusCode().value()).isEqualTo(409);
     assertThat(str(lookup("authorization","decisions",obsolete),"status")).isEqualTo("ABSENT");
@@ -346,14 +346,14 @@ class LotRuntimeTest {
     var future=grant("ONBOARDING",2,false,"").put("withdrawalHead",2);
     send("onboarding","decisions",future);
     assertThat(current()).isZero();
-    var ttl=grant("AUTHORIZATION",2,false,"synthetic-u").put("freshUntil",OffsetDateTime.now().plusHours(25).toString());
+    var ttl=grant("AUTHORIZATION",2,false,"UDP").put("freshUntil",OffsetDateTime.now().plusHours(25).toString());
     assertThat(deliver("authorization","decisions",ttl).getStatusCode().value()).isEqualTo(409);
     assertThat(db.sql("select count(*) from ouf_udp.lot_authority_fault").query(Long.class).single()).isOne();
   }
 
   private ObjectNode timed(String producer,long sequence,int fromSeconds,int untilSeconds){
     var now=OffsetDateTime.now();
-    return grant(producer,sequence,false,"synthetic-u").put("effectiveAt",now.plusSeconds(fromSeconds).toString())
+    return grant(producer,sequence,false,"UDP").put("effectiveAt",now.plusSeconds(fromSeconds).toString())
         .put("freshUntil",now.plusSeconds(untilSeconds).toString());
   }
   private void refused(String producer,ObjectNode event){
@@ -400,7 +400,7 @@ class LotRuntimeTest {
     stage();
     worker.tick();
     refused("AUTHORIZATION",timed("AUTHORIZATION",2,-35,-5).put("scope",
-        str(grant("AUTHORIZATION",2,false,"synthetic-i"),"scope")));
+        str(grant("AUTHORIZATION",2,false,"INGESTION_RUNTIME"),"scope")));
     assertThat(current()).isOne();
     var other=timed("AUTHORIZATION",2,-35,-5).put("version",UUID.randomUUID().toString());
     assertThat(deliver("authorization","decisions",other).getBody()).isNull();
@@ -445,7 +445,50 @@ class LotRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.lot_authorized").query(Long.class).single()).isOne();
     control.afterSingletonsInstantiated();
     control.udpReader="another-reader";
+    control.afterSingletonsInstantiated();
+    control.ingestionReader=control.udpReader;
     assertThatThrownBy(control::afterSingletonsInstantiated).hasMessage("UDP_MAPPING_READER_INVALID");
+    control.ingestionReader=" ";
+    assertThatThrownBy(control::afterSingletonsInstantiated).hasMessage("UDP_MAPPING_READER_INVALID");
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"C","A"})
+  void oneStreamPerRoleAcrossRestartsAndLostReceipts(String last){
+    stage();
+    worker.tick();
+    var pending=new LinkedHashMap<ObjectNode,JsonNode>();
+    int n=1;
+    for(String client:List.of("A","B",last)){
+      control=new LotControl(authorization,contract,db,tx);
+      control.udpReader="udp-"+client;
+      control.ingestionReader="ingestion-"+client;
+      control.afterSingletonsInstantiated();
+      pending.forEach((event,ack)->{
+        var found=lookup("authorization","decisions",event);
+        assertThat(found.get("receiptRef")).isEqualTo(ack.get("receiptRef"));
+        assertThat(found.path("duplicate").asBoolean()).isTrue();
+        assertThat(send("authorization","decisions",event)).isEqualTo(found);
+      });
+      for(String id:List.of(control.udpReader,control.ingestionReader))
+        assertThatThrownBy(()->deliver("authorization","decisions",grant("AUTHORIZATION",9,false,id)))
+            .isInstanceOf(ResponseStatusException.class);
+      ++n;
+      for(String role:List.of("UDP","INGESTION_RUNTIME")){
+        var event=grant("AUTHORIZATION",role.equals("UDP")?n:n-1,false,role);
+        if(n%2==0)event.put("scope",read(str(event,"scope")).toString());
+        assertThat(str(lookup("authorization","decisions",event),"status")).isEqualTo("ABSENT");
+        pending.put(event,send("authorization","decisions",event));
+      }
+      assertThat(current()).isOne();
+      assertThat(faults()).isZero();
+    }
+    for(boolean applies:List.of(true,false))
+      assertThat(db.sql("""
+          select authority_seq from ouf_udp.lot_v62 where producer='AUTHORIZATION' and applies=:applies
+          order by authority_seq
+          """).param("applies",applies).query(Long.class).list())
+          .containsExactlyElementsOf(applies?List.of(1L,2L,3L,4L):List.of(1L,2L,3L));
   }
 
   @Test void gatewayWithdrawalVectorReconcilesThroughPostWithSameKey() throws Exception {

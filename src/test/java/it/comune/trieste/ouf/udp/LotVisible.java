@@ -87,7 +87,7 @@ final class LotVisible {
   }
 
   private void serving(Map<String,List<String>> out,JsonNode selector){
-    var lots=new LotServing(db);
+    var lots=LotHeadPostgresTest.serving(db);
     lots.linksChoice=true;
     lots.csvMaxRows=1_000_000;
     var read=new ArrayList<String>();

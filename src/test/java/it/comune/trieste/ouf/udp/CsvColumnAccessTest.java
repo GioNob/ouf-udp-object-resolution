@@ -326,6 +326,7 @@ class CsvColumnAccessTest {
     var current=mock(JdbcClient.MappedQuerySpec.class);
     when(sql.query(Boolean.class)).thenReturn(current);
     when(current.single()).thenReturn(true);
+    when(current.optional()).thenReturn(Optional.of(false)); // current generation without OWNER binding
     return db;
   }
 

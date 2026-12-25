@@ -483,7 +483,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     fixture.intake.accept(candidate,false,null);
     var claim=Objects.requireNonNull(fixture.worker.claim());
     var prepared=fixture.worker.prepare(claim);
-    var deny=fixture.grant("AUTHORIZATION",1,true,"synthetic-i");
+    var deny=fixture.grant("AUTHORIZATION",1,true,"INGESTION_RUNTIME");
     assertThat(status(fixture.deliver("authorization","decisions",deny))).isEqualTo(200);
     assertThatThrownBy(()->tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared)))
         .isInstanceOf(ResponseStatusException.class);
@@ -513,7 +513,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     fixture.gate.installNext();
     assertThat(proof(installed("ONBOARDING",fixture.installedQuery))).isEqualTo(fixture.installedQuery.deepCopy().put("state","INSTALLED"));
     fixture.setupPending(head);
-    assertThat(status(fixture.deliver("authorization","decisions",fixture.grant("AUTHORIZATION",2,true,"synthetic-u")))).isEqualTo(200);
+    assertThat(status(fixture.deliver("authorization","decisions",fixture.grant("AUTHORIZATION",2,true,"UDP")))).isEqualTo(200);
     assertThat(status(installed("AUTHORIZATION",fixture.installedQuery))).isEqualTo(403);
   }
 
@@ -660,7 +660,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
         select count(*) from ouf_udp.lot_delivery d join ouf_udp.lot_visible_object o on d.urban_id=o.urban_object_id
         where d.candidate_id=:id
         """).param("id",stale.scope().id()).query(Integer.class).single()).isEqualTo(csv.rows.size());
-    var service=new LotServing(db);
+    var service=LotHeadPostgresTest.serving(db);
     var caps=Set.of("urban.object.search","urban.object.read","urban.object.history.read","lineage.object.read");
     var reader=new ServingAuthorizationContext("HUMAN","reader",TENANT,caps,Set.of("OPEN"),"d","r");
     var granted=new ServingAuthorizationContext("HUMAN","reader",TENANT,caps,Set.of("OPEN","RESTRICTED"),"d","r");
@@ -932,7 +932,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     for(var d:csv.deliveries)assertThat(d.at("/payload/dataAccessLabels").size()).isEqualTo(choice?1:2);
     completeOwner(csv);
     fixture.worker.tick();
-    var lots=new LotServing(db);
+    var lots=LotHeadPostgresTest.serving(db);
     lots.linksChoice=true;
     var request=publishedQuery(csv).put("contract",CsvLinks.CONTRACT).put("pageSize",1);
     var caps=Set.of("urban.object.search","urban.object.read","urban.relationship.read","urban.object.related_search");
@@ -1001,7 +1001,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     var csv=ownerCsv(false,Set.of("titolo"));
     completeOwner(csv);
     fixture.worker.tick();
-    var serving=new LotServing(db);
+    var serving=LotHeadPostgresTest.serving(db);
     var request=publishedQuery(csv).put("pageSize",1);
     var grant=new ServingAuthorizationContext("HUMAN","reader",TENANT,Set.of("urban.object.search"),
         Set.of("OPEN","RESTRICTED"),"d","r");
@@ -1025,7 +1025,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     fixture.intake.outcome(csv.outcome,List.of(str(csv.outcome,"outcomeHash")));
     reconcile(csv.deliveries,csv::accept);
     fixture.worker.tick();
-    var serving=new LotServing(db);
+    var serving=LotHeadPostgresTest.serving(db);
     var request=publishedQuery(csv);
     var receipt=serving.csvReceipt(csv.search,human());
     assertThat(receipt.count()).isEqualTo(240);
@@ -1078,7 +1078,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     var csv=ownerCsv(false,Set.of("titolo"));
     completeOwner(csv);
     fixture.worker.tick();
-    var service=new LotServing(db);
+    var service=LotHeadPostgresTest.serving(db);
     var caps=Set.of("urban.object.search","urban.object.read","urban.object.history.read","lineage.object.read","lineage.property.read");
     var reader=new ServingAuthorizationContext("HUMAN","reader",TENANT,caps,Set.of("OPEN"),"d","r");
     var granted=new ServingAuthorizationContext("HUMAN","reader",TENANT,caps,Set.of("OPEN","RESTRICTED"),"d","r");
@@ -1109,7 +1109,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     var csv=ownerCsv(false,Set.of());
     completeOwner(csv);
     fixture.worker.tick();
-    var service=new LotServing(db);
+    var service=LotHeadPostgresTest.serving(db);
     var grant=new ServingAuthorizationContext("HUMAN","reader",TENANT,Set.of("urban.object.search"),Set.of("RESTRICTED"),"d","r");
     assertThat(service.csvReceipt(csv.search,grant).count()).isEqualTo(2);
     var page=service.published(publishedQuery(csv).put("pageSize",1),grant);
@@ -1713,7 +1713,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     db.sql("update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=null").update();
     fixture.worker.runs=remote;
     fixture.worker.tick();
-    var serving=new LotServing(db);
+    var serving=LotHeadPostgresTest.serving(db);
     assertThat(serving.csvReceipt(csv.search,human()).state()).isEqualTo("VISIBLE");
     var denied=new ServingAuthorizationContext("HUMAN","other",TENANT,Set.of("urban.object.search"),Set.of(),"d","r");
     assertThatThrownBy(()->serving.csvReceipt(csv.search,denied)).isInstanceOf(ResponseStatusException.class);
@@ -1730,7 +1730,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(csv.decide("ONBOARDING",2,true)).isEqualTo(200);
     tx.executeWithoutResult(status->fixture.worker.publish(claim,prepared));
     assertThat(current()).isZero();
-    assertThatThrownBy(()->new LotServing(db).csvReceipt(csv.search,human())).isInstanceOf(ResponseStatusException.class);
+    assertThatThrownBy(()->LotHeadPostgresTest.serving(db).csvReceipt(csv.search,human())).isInstanceOf(ResponseStatusException.class);
   }
 
   @Test void ownerDenialIsRespectedAndTheLotResumesWhenThePermissionReturns() throws Exception {
@@ -1753,7 +1753,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
         .put("grantHash",hash("grant "+str(csv.outcome.get("lot"),"lotId")))
         .put("bundleRef",csv.ref))).when(fixture.owner).ownerRead(eq("lot-runs"),any());
     fixture.worker.tick();
-    assertThat(new LotServing(db).csvReceipt(csv.search,human()).state()).isEqualTo("VISIBLE");
+    assertThat(LotHeadPostgresTest.serving(db).csvReceipt(csv.search,human()).state()).isEqualTo("VISIBLE");
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
   }
 
@@ -1762,7 +1762,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     var csv=ownerCsv();
     completeOwner(csv);
     fixture.worker.tick();
-    var serving=new LotServing(db);
+    var serving=LotHeadPostgresTest.serving(db);
     var before=serving.csvReceipt(csv.search,human());
     assertThat(before.count()).isEqualTo(csv.rows.size());
     db.sql("alter table ouf_udp.lot_authority_event disable trigger lot_authority_immutable").update();
@@ -1780,6 +1780,20 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(csv.decide("ONBOARDING",2,false)).isEqualTo(200);
     assertThat(serving.csvReceipt(csv.search,human())).isEqualTo(before);
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
+  private static LocalAuthorization healthyPolicy(){
+    var engine=mock(LocalAuthorization.class);
+    when(engine.health()).thenReturn(new LocalAuthorization.AuthorizationHealth(true,"policy",1,Instant.now(),null));
+    return engine;
+  }
+
+  static LotServing serving(JdbcClient db){
+    var serving=new LotServing(db);
+    serving.reader="synthetic-u";
+    serving.policy=healthyPolicy();
+    when(serving.policy.currentSnapshot()).thenReturn(policy(csvRule(TENANT)));
+    return serving;
   }
 
   private static AuthorizationPolicy.Grant csvRule(String tenant){
@@ -1805,7 +1819,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
     completeOwner(csv);
     var serving=new LotServing(db);
     serving.reader="synthetic-u";
-    serving.policy=mock(LocalAuthorization.class);
+    serving.policy=healthyPolicy();
     java.util.function.Consumer<LocalAuthorization.PolicySnapshot> active=p->doReturn(p).when(serving.policy).currentSnapshot();
     active.accept(policy());
     // Loading goes on: only what people read depends on the rule.
@@ -1833,7 +1847,48 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(serving.csvReceipt(csv.search,human())).isEqualTo(receipt);
     assertThat(serving.current(id,human())).isPresent();
     doThrow(new SecurityException("STALE_POLICY_BUNDLE")).when(serving.policy).currentSnapshot();
-    assertThat(serving.csvReceipt(csv.search,human())).as("as today: the request itself is refused earlier").isEqualTo(receipt);
+    assertThatThrownBy(()->serving.csvReceipt(csv.search,human())).isInstanceOfSatisfying(ResponseStatusException.class,
+        error->assertThat(error.getStatusCode().value()).isEqualTo(503));
+    active.accept(policy(csvRule(TENANT)));
+    assertThat(serving.csvReceipt(csv.search,human())).isEqualTo(receipt);
+  }
+
+  @Test void rotationKeepsTheSameRowsAndFencesAnInFlightRead() throws Exception {
+    var csv=ownerCsv();
+    completeOwner(csv);
+    fixture.worker.tick();
+    var first=new LotServing(db);
+    first.reader=fixture.control.udpReader;
+    var second=new LotServing(db);
+    second.reader="replacement";
+    var old=csvRule(TENANT);
+    var next=CsvOwnerBoundaryTest.reader(TENANT,"udp",second.reader,":2");
+    var active=new java.util.concurrent.atomic.AtomicReference<>(policy(old));
+    first.policy=second.policy=healthyPolicy();
+    when(first.policy.currentSnapshot()).thenAnswer(call->active.get());
+    var receipt=first.csvReceipt(csv.search,human());
+    active.set(policy(old,next));
+    fixture.control.udpReader=second.reader;
+    fixture.control.ingestionReader="replacement-ingestion";
+    fixture.control.afterSingletonsInstantiated();
+    assertThat(second.csvReceipt(csv.search,human())).isEqualTo(receipt);
+    var during=spy(human());
+    doAnswer(call->{
+      active.set(policy(next));
+      return call.callRealMethod();
+    }).when(during).permits(anyString(),anyString(),any(),anyString(),anyMap());
+    assertThatThrownBy(()->first.csvReceipt(csv.search,during)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    verify(during,atLeastOnce()).permits(anyString(),anyString(),any(),anyString(),anyMap());
+    assertThatThrownBy(()->first.csvReceipt(csv.search,human())).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    assertThat(second.csvReceipt(csv.search,human())).isEqualTo(receipt);
+    var veto=new Grant("revoked",next.capabilityId(),TENANT,null,second.reader,null,next.validFrom(),next.validUntil(),
+        new GrantConstraints("DENY",null,null,null,null,null,null,null,null,null));
+    active.set(policy(old,next,veto));
+    assertThatThrownBy(()->second.csvReceipt(csv.search,human())).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    assertThat(first.csvReceipt(csv.search,human())).isEqualTo(receipt);
+    active.set(policy(CsvOwnerBoundaryTest.reader(TENANT,"ingestion",second.reader,"")));
+    assertThatThrownBy(()->second.csvReceipt(csv.search,human())).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+    assertThat(current()).isOne();
   }
 
   @Test void expiredCompatibilityProofStillPreventsPromotion() throws Exception {
@@ -1897,6 +1952,61 @@ class LotHeadPostgresTest extends LotPostgresContext {
     return fixture.intake.outcome(event,List.of(str(event,"outcomeHash")));
   }
 
+  private static void ingestionRole(LocalAuthorization engine,String client) throws Exception {
+    var active=engine.currentSnapshot().bundle();
+    TestAuthorization.install(engine,new PolicyBundle(active.bundleId(),active.version()+1,Instant.now(),
+        List.of(active.capabilities().getFirst(),CsvOwnerBoundaryTest.configuration()),
+        List.of(active.grants().getFirst(),CsvOwnerBoundaryTest.reader(TENANT,"ingestion",client,""))));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void lostPolicyOrRevocationBeforeCommitLeavesNoOutcome(boolean revoked) throws Exception {
+    var csv=ownerCsv();
+    var r=request("INGESTION",LotApi.WRITE,csv.outcome);
+    auth.deferred=true;
+    var gateway=certificate("GATEWAY");
+    auth.gatewayCertificate=RuntimeIntakeAuthorization.fingerprint(gateway);
+    r.addHeader("X-OUF-Source-Binding","OWNER");
+    r.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{gateway});
+    var engine=(LocalAuthorization)r.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+    ingestionRole(engine,client("INGESTION"));
+    var security=org.springframework.security.core.context.SecurityContextHolder.getContext();
+    var previous=security.getAuthentication();
+    var jwt=org.springframework.security.oauth2.jwt.Jwt.withTokenValue("fixture").header("alg","RS256")
+        .expiresAt(Instant.now().plusSeconds(120)).build();
+    try{
+      security.setAuthentication(new UdpIamSecurityConfiguration.TrustedJwtToken(jwt,
+          (TrustedPrincipal)r.getUserPrincipal(),List.of()));
+      auth.admitIngestion(r,LotApi.WRITE);
+      Runnable authorize=()->auth.require(r,LotApi.WRITE,SOURCE,str(csv.outcome.get("lot"),"ingestionRunId"));
+      java.util.function.Supplier<LotIntake.Ack> accept=()->fixture.intake.ownerAccept(csv.outcome,false,null,null,
+          List.of(str(csv.outcome,"outcomeHash")),authorize);
+      var failure=catchThrowable(()->tx.executeWithoutResult(status->{
+        // Registered first, just before the real CsvOwnerClient commit checks.
+        RuntimeIntakeAuthorization.beforeCommit(()->{
+          assertThat(db.sql("select count(*) from ouf_udp.lot_candidate where receipt is not null")
+              .query(Integer.class).single()).isOne();
+          if(!revoked)engine.refreshFailure("POLICY_REFRESH_FAILURE");
+          else try{ingestionRole(engine,"replacement");}catch(Exception error){throw new AssertionError(error);}
+        });
+        assertThat(accept.get().duplicate()).isFalse();
+      }));
+      if(revoked)assertThat(failure).isInstanceOfSatisfying(ResponseStatusException.class,
+          denied->assertThat(denied.getStatusCode().value()).isEqualTo(403));
+      else assertThat(failure).isInstanceOfSatisfying(PublicationAccessFailure.class,
+          wait->assertThat(wait.retryable()).isTrue());
+      assertThat(db.sql("select count(*) from ouf_udp.lot_candidate").query(Integer.class).single()).isZero();
+      if(revoked)assertThatThrownBy(accept::get).isInstanceOf(ResponseStatusException.class);
+      else{
+        ingestionRole(engine,client("INGESTION"));
+        var saved=accept.get();
+        assertThat(saved.duplicate()).isFalse();
+        assertThat(accept.get()).isEqualTo(new LotIntake.Ack(saved.ref(),true));
+      }
+    }finally{security.setAuthentication(previous);}
+  }
+
   private void assertOwnerOrigin(CsvLotFixture csv) throws Exception {
     auth.deferred=true;
     var gateway=certificate("GATEWAY");
@@ -1911,6 +2021,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
         r.addHeader("X-OUF-Source-Binding","OWNER");
         if(!reader.equals("INGESTION"))CsvOwnerBoundaryTest.policy(r,scope(reader,"head"),
             CsvOwnerBoundaryTest.executionGrant(TENANT,reader.toLowerCase(Locale.ROOT),client(reader),scope(reader,"head")));
+        else ingestionRole((LocalAuthorization)r.getServletContext().getAttribute(ServletAuthorization.RUNTIME),client(reader));
         r.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{gateway});
         var jwt=org.springframework.security.oauth2.jwt.Jwt.withTokenValue("fixture").header("alg","RS256")
             .expiresAt(Instant.now().plusSeconds(60)).build();

@@ -464,9 +464,9 @@ final class CsvLotFixture {
     return decide(producer,sequence,denied,OffsetDateTime.now().minusMinutes(1));
   }
   int decide(String producer,long sequence,boolean denied,OffsetDateTime effective){
-    var grant=runtime.grant(producer,sequence,denied,runtime.control.udpReader).put("effectiveAt",effective.toString());
+    var grant=runtime.grant(producer,sequence,denied,"UDP").put("effectiveAt",effective.toString());
     grant.put("bundleRef",ref).put("version",practice).put("scope",producer.equals("ONBOARDING")?"PUBLISH:"+ref:
-        JSON.valueToTree(List.of("MAPPING_READ",ref,runtime.control.udpReader)).toString()).set("configRevision",mapping.get("configRevision"));
+        JSON.valueToTree(List.of("MAPPING_READ",ref,"UDP")).toString()).set("configRevision",mapping.get("configRevision"));
     return runtime.deliver(producer.toLowerCase(Locale.ROOT),"decisions",grant).getStatusCode().value();
   }
 

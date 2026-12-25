@@ -168,7 +168,7 @@ class VisibilityPostgresTest extends LotPostgresContext {
 
   private LotServing lots(){return lots(db);}
   private static LotServing lots(JdbcClient db){
-    var lots=new LotServing(db);
+    var lots=LotHeadPostgresTest.serving(db);
     lots.linksChoice=true;
     lots.csvMaxRows=1_000_000;
     return lots;

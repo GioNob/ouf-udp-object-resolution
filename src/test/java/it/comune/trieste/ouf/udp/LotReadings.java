@@ -40,7 +40,7 @@ final class LotReadings {
 
   /** Every page of the table, with its links and without, the receipt and the count of the links. */
   static List<JsonNode> of(JdbcClient db,JsonNode selector,ServingAuthorizationContext auth){
-    var lots=new LotServing(db);
+    var lots=LotHeadPostgresTest.serving(db);
     lots.linksChoice=true;
     lots.csvMaxRows=1_000_000;
     var answers=new ArrayList<JsonNode>();

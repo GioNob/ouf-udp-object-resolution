@@ -11,6 +11,7 @@ import java.security.cert.X509Certificate;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
 class CsvOwnerBoundaryTest {
@@ -61,6 +62,17 @@ class CsvOwnerBoundaryTest {
     auth.admit(request,"datalake.write");
   }
 
+  @Test void missingPolicyDelaysTheReadBeforeTheFirstRow(){
+    var request=new MockHttpServletRequest();
+    request.setUserPrincipal(TestAuthorization.principal("reader","HUMAN",Set.of("urban.object.read")));
+    assertThatThrownBy(()->ServingApi.context(request)).isInstanceOfSatisfying(ResponseStatusException.class,error->{
+      assertThat(error.getStatusCode().value()).isEqualTo(503);
+      assertThat(error.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+    });
+    TestAuthorization.bind(request,"reader","HUMAN",Set.of("urban.object.read"));
+    ServingApi.context(request).require("urban.object.read");
+  }
+
   private void bearer(MockHttpServletRequest request,Instant expires){
     var jwt=Jwt.withTokenValue("fixture").header("alg","RS256").expiresAt(expires).build();
     SecurityContextHolder.getContext().setAuthentication(new UdpIamSecurityConfiguration.TrustedJwtToken(
@@ -68,7 +80,14 @@ class CsvOwnerBoundaryTest {
   }
 
   private MockHttpServletRequest ownerRequest() throws Exception {
+    return ownerRequest("ingestion");
+  }
+
+  private MockHttpServletRequest ownerRequest(String client) throws Exception {
     var request=request("OWNER");
+    request.setUserPrincipal(TestAuthorization.principal(client,"SERVICE",Set.of("datalake.write")));
+    var runtime=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+    ingestionPolicy(runtime,2,"ingestion","next");
     request.setSecure(true);
     var cert=mock(X509Certificate.class);
     when(cert.getEncoded()).thenReturn(new byte[]{1,2});
@@ -81,6 +100,66 @@ class CsvOwnerBoundaryTest {
     request.addHeader("Idempotency-Key",raw.idempotencyKey());
     bearer(request,Instant.now().plusSeconds(120));
     return request;
+  }
+
+  static final String CONFIG="ouf.onboarding.configuration.read";
+
+  static AuthorizationPolicy.Grant reader(String tenant,String role,String client,String suffix){
+    var member=executionGrant(tenant,role,client,CONFIG);
+    return new AuthorizationPolicy.Grant(member.grantId()+suffix,CONFIG,tenant,null,client,null,
+        member.validFrom(),member.validUntil(),new AuthorizationPolicy.GrantConstraints("ALLOW",null,
+            "published-configuration",null,Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null));
+  }
+
+  static AuthorizationPolicy.CapabilityDescriptor configuration(){
+    return new AuthorizationPolicy.CapabilityDescriptor(CONFIG,"READ",CONFIG,Set.of(PrincipalContext.ActorType.SERVICE));
+  }
+
+  private static void ingestionPolicy(LocalAuthorization runtime,int version,String... clients) throws Exception {
+    var now=Instant.now();
+    var grants=new ArrayList<AuthorizationPolicy.Grant>();
+    for(int i=0;i<clients.length;i++)
+      grants.add(reader("tenant-a","ingestion",clients[i],i==0?"":":2"));
+    grants.add(reader("tenant-a","udp","reader",""));
+    // Even the wrong module and a client outside both roles have the ordinary write grant.
+    for(String id:List.of("ingestion","next","reader","other"))
+      grants.add(new AuthorizationPolicy.Grant("write-"+id,"datalake.write","tenant-a",null,id,null,
+          now.minusSeconds(30),now.plusSeconds(120)));
+    TestAuthorization.install(runtime,new AuthorizationPolicy.PolicyBundle("fixture",version,now,List.of(configuration(),
+        new AuthorizationPolicy.CapabilityDescriptor("datalake.write","EXECUTE","datalake.write",
+            Set.of(PrincipalContext.ActorType.SERVICE))),grants));
+  }
+
+  @Test void rotationNeedsTheCurrentIngestionRoleEvenWithAnOrdinaryWriteGrant() throws Exception {
+    for(String client:List.of("ingestion","next")){
+      var r=ownerRequest(client);
+      auth.admitIngestion(r,"datalake.write");
+      assertThat(auth.require(r,"datalake.write","roads",raw.runId())).isEqualTo("tenant-a");
+    }
+    for(String client:List.of("reader","other")){
+      var r=ownerRequest(client);
+      assertThatThrownBy(()->auth.admitIngestion(r,"datalake.write")).isInstanceOf(ResponseStatusException.class);
+      assertThatThrownBy(()->auth.require(r,"datalake.write","roads",raw.runId())).isInstanceOf(ResponseStatusException.class);
+    }
+  }
+
+  @Test void deliveryChecksAtCommitAndWaitsForVerifiablePolicy() throws Exception {
+    var r=ownerRequest();
+    var engine=(LocalAuthorization)r.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+    Runnable check=()->auth.require(r,"datalake.write","roads",raw.runId());
+    check.run();
+    engine.refreshFailure("POLICY_REFRESH_FAILURE");
+    assertThatThrownBy(check::run).isInstanceOfSatisfying(PublicationAccessFailure.class,
+        failure->assertThat(failure.retryable()).isTrue());
+    ingestionPolicy(engine,3,"ingestion","next");
+    check.run();
+    TransactionSynchronizationManager.initSynchronization();
+    try{
+      RuntimeIntakeAuthorization.beforeCommit(check);
+      ingestionPolicy(engine,4,"next");
+      assertThatThrownBy(()->TransactionSynchronizationManager
+          .getSynchronizations().forEach(sync->sync.beforeCommit(false))).isInstanceOf(ResponseStatusException.class);
+    }finally{TransactionSynchronizationManager.clearSynchronization();}
   }
 
   @Test void rawKeyMustBePresentAndMatchTheSingleHeader() throws Exception {
@@ -100,7 +179,7 @@ class CsvOwnerBoundaryTest {
     auth.require(request,"datalake.write","roads",raw.runId());
     var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
     var bundle=engine.currentSnapshot().bundle();
-    TestAuthorization.install(engine,new AuthorizationPolicy.PolicyBundle(bundle.bundleId(),2,Instant.now(),
+    TestAuthorization.install(engine,new AuthorizationPolicy.PolicyBundle(bundle.bundleId(),bundle.version()+1,Instant.now(),
         bundle.capabilities(),List.of()));
     assertThatThrownBy(()->auth.require(request,"datalake.write","roads",raw.runId()))
         .isInstanceOf(ResponseStatusException.class);

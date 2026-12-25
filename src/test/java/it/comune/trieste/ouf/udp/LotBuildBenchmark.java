@@ -295,7 +295,7 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
   }
 
   private LotServing reader(){
-    var lots=new LotServing(db);
+    var lots=LotHeadPostgresTest.serving(db);
     lots.csvMaxRows=1_000_000;
     lots.linksChoice=true;
     return lots;

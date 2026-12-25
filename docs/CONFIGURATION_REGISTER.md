@@ -68,7 +68,7 @@ riarma i budget e non sostituisce la prova di ritorno sul DB popolato.
 
 | Archivio o binding | Tipo e contenuto | Segreti | Cattura e ripristino |
 |---|---|---|---|
-| `ouf.udp.mapping-reader`, `ouf.udp.ingestion-workload` | Stringhe distinte obbligatorie per V62, lettore U e client I | No | Versionare con i binding di O e Authorization. Ripristinare gli stessi identificativi e verificare lo storico prima del traffico |
+| `ouf.udp.mapping-reader`, `ouf.udp.ingestion-workload` | Client attuali di UDP e Ingestion. Obbligatori e distinti nel profilo differito | No | Allineare credenziali e policy. Per i CSV con vincolo OWNER seguire la procedura di rotazione sotto la tabella |
 | `ouf.udp.deferred-visibility.draining` | Booleano di drenaggio del profilo differito, default false. Il profilo resta spento per default | No | Catturare per replica. Ripristinare a traffico chiuso e verificare coda, veti e ricevute |
 | Ingressi row-model, lot-control e lookup | Rotte private, limiti, grant, client e validazione del certificato descritti nella [qualifica](LOT_QUALIFICATION.md) | Nessun segreto nei descrittori. Chiavi TLS e credenziali IAM esterne | Salvare configurazioni versionate e riferimenti protetti. Ripristinare listener e grant per tenant e fonte, verificare mTLS e run prima del traffico |
 | Prova installed, report conflicts e approvazione THS | Binding privati per i due titolari, I e sessione HUMAN, origine THS e controllo CSRF | Nessun token o cookie da acquisire | Versionare percorsi e capacità con Gateway, riemettere sessioni e verificare dinieghi e hash in isolamento |
@@ -89,6 +89,30 @@ riarma i budget e non sostituisce la prova di ritorno sul DB popolato.
 | `lot_page_evidence`, `lot_human_approval`, `governance_audit`, `lot_conclusion` | SQL append-only, coppia handoff e pagina, digest, attore, decisione, disposizione e indice terminale | Nessun segreto previsto, identificativi riservati | Snapshot e WAL con consegne, catalogo, manifesti e byte RAW. Ripristinare insieme e verificare digest e univocità prima delle GET |
 | `OUF_LOT_VECTORS`, `src/test/resources/exchange` | Percorso facoltativo di test e quattro JSON sintetici | No | Conservare col sorgente e verificare i quattro H prima dell'importazione. Nessun caricamento in produzione |
 | Profilo D-080, fase restart-candidate | JSON e riferimenti esterni per il riavvio della stessa immagine candidata sul DB popolato | No nel JSON, profili esterni riservati | Catturare digest e profili separati, ripetere solo sul banco isolato con il driver corrispondente |
+
+### Cambiare un client per i CSV con vincolo OWNER
+
+Avviare UDP, Ingestion e Onboarding insieme nel laboratorio vuoto. Nel messaggio `MAPPING_READ` il terzo campo è
+`UDP` o `INGESTION_RUNTIME`. Ogni ruolo continua la propria sequenza per la pubblicazione. Conservare le ricevute
+e il client effettivo nell'audit. Non occorre elencare i vecchi client in configurazione.
+
+1. Aggiungere il nuovo client allo stesso ruolo nella policy del tenant. Lasciare attivo il precedente durante il passaggio.
+   Mantenere anche i permessi per le singole operazioni. Verificare che ogni replica abbia ricevuto la policy.
+2. Aggiornare le credenziali e la configurazione del servizio. Per UDP avviare le nuove repliche con il nuovo
+   `ouf.udp.mapping-reader`. Per Ingestion aggiornare anche `ouf.udp.ingestion-workload`. Verificare issuer, audience e certificati.
+3. Leggere con il nuovo client dati già pubblicati e controllare una consegna. Spostare il traffico sulle nuove repliche,
+   poi togliere il vecchio client dalla policy. Verificare che abbia perso l'accesso e che le righe siano ancora leggibili.
+4. Se manca una risposta, cercare prima la ricevuta con lo stesso identificativo e la stessa impronta. Riutilizzare il numero
+   solo dopo conferma dell'assenza. Con HTTP 503 rispettare `Retry-After` e ripetere la richiesta senza cambiare chiave o scadenze.
+
+UDP cerca il permesso CSV `ouf.onboarding.configuration.read` sulla risorsa `published-configuration` per il ruolo
+`udp` o `ingestion`. Per distinguere due membri UDP riconosce l'ID `csv-execution-v2:<UUID del tenant>:<ruolo>:<capacità>`
+e lo stesso ID con suffisso `:2`. Verificare questa convenzione con chi pubblica la policy prima dell'attivazione.
+
+**Se il client è compromesso**, revocarlo subito indicando da quando. Bloccarne il traffico anche al Gateway durante
+la propagazione della policy. UDP verifica la copia attiva locale a ogni effetto e sospende l'operazione se l'aggiornamento
+fallisce. Una revoca esterna ancora in transito resta sconosciuta a UDP. Onboarding decide se chiudere la fonte in base
+alla decorrenza della revoca e all'ultima sostituzione. Una fonte chiusa richiede una nuova approvazione.
 
 ## D-065 · Sprint 05 / 65 · prove INSTALLED e testa visibile
 

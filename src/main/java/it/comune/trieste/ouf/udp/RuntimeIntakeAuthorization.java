@@ -45,7 +45,7 @@ public class RuntimeIntakeAuthorization {
     if(owner){
       if(!distinct(List.of(onboardingWorkload,authorizationWorkload,ingestionWorkload)))throw denied();
     }else if(!periodicIdentityConfigured())throw denied();
-    admit(request,capability);
+    var principal=admittedPrincipal(request,capability);
     String client=switch(reader){
       case "ONBOARDING" -> onboardingWorkload;
       case "AUTHORIZATION" -> authorizationWorkload;
@@ -57,8 +57,9 @@ public class RuntimeIntakeAuthorization {
       case "AUTHORIZATION" -> authorizationCertificate;
       default -> ingestionCertificate;
     };
-    var principal=OwnerAuthorization.bind(request).principal();
-    if(!client.equals(principal.servicePrincipalId()) || !issuer.equals(principal.issuer())
+    if(owner && "INGESTION".equals(reader))admitCsvIngestion(request,principal);
+    else if(!client.equals(principal.servicePrincipalId()))throw denied();
+    if(!issuer.equals(principal.issuer())
         || !audience.equals(principal.audience()) || !principal.scopes().equals(Set.of(capability))
         || !owner && !pin.equals(fingerprint(certificate(request))))throw denied();
   }
@@ -147,19 +148,41 @@ public class RuntimeIntakeAuthorization {
     else checkWorkload(request,"udp.candidate.write");
   }
   void admitIngestion(HttpServletRequest request,String capability){
-    checkWorkload(request,capability);
+    var principal=checkWorkload(request,capability);
     certificate(request);
-    if(!OwnerAuthorization.bind(request).principal().scopes().contains(capability))
-      throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
+    if(!principal.scopes().contains(capability))throw denied();
   }
-  private void checkWorkload(HttpServletRequest request,String capability){
-    admit(request,capability);
-    if(ingestionWorkload.isBlank() || !ingestionWorkload.equals(OwnerAuthorization.bind(request).principal().servicePrincipalId()))
-      throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_RUNTIME_INTAKE_DENIED");
+  private PrincipalContext checkWorkload(HttpServletRequest request,String capability){
+    var principal=admittedPrincipal(request,capability);
+    if(ownerBound(request))admitCsvIngestion(request,principal);
+    else if(ingestionWorkload.isBlank() || !ingestionWorkload.equals(principal.servicePrincipalId()))throw denied();
+    return principal;
+  }
+
+  private void admitCsvIngestion(HttpServletRequest request,PrincipalContext principal){
+    try{
+      var active=activePolicy(engine(request));
+      requireIngestionRole(active.bundle(),principal.servicePrincipalId());
+    }catch(SecurityException failure){throw authorizationFailure(request,failure);}
+  }
+
+  private void requireIngestionRole(AuthorizationPolicy.PolicyBundle active,String client){
+    if(onboardingWorkload.equals(client) || authorizationWorkload.equals(client)
+        || !mappingReader(active,tenant,"ingestion",client))throw denied();
   }
   public void admit(HttpServletRequest request,String capability){
-    try{var owner=OwnerAuthorization.bind(request);ownerIdentity(request,capability,owner.principal());if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE||!owner.candidates().contains(capability))throw new SecurityException();}
-    catch(SecurityException failure){throw authorizationFailure(request,failure);}
+    admittedPrincipal(request,capability);
+  }
+
+  private PrincipalContext admittedPrincipal(HttpServletRequest request,String capability){
+    try{
+      var owner=OwnerAuthorization.bind(request);
+      var principal=owner.principal();
+      ownerIdentity(request,capability,principal);
+      if(tenant.isBlank() || !tenant.equals(principal.tenantId()) || principal.actorType()!=PrincipalContext.ActorType.SERVICE
+          || !owner.candidates().contains(capability))throw denied();
+      return principal;
+    }catch(SecurityException failure){throw authorizationFailure(request,failure);}
   }
 
   private ResponseStatusException authorizationFailure(HttpServletRequest request,SecurityException failure){
@@ -174,26 +197,68 @@ public class RuntimeIntakeAuthorization {
         });
   }
 
-  private static void currentIdentity(HttpServletRequest request,OwnerAuthorization owner){
-    var authentication=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
-    if(!(authentication instanceof UdpIamSecurityConfiguration.TrustedJwtToken bearer)
-        || bearer.getPrincipal()!=request.getUserPrincipal())throw denied();
-    // ServletAuthorization intentionally pins a request snapshot. Fail closed on policy drift,
-    // allowing a refresh of the very same immutable version.
-    var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
-    if(engine==null)throw PublicationAccessFailure.network();
-    var active=engine.currentSnapshot().bundle();
-    if(!owner.decisionRef().equals(active.bundleId()+":"+active.version()) || !bearer.validAt(java.time.Instant.now()))
-      throw denied();
+  private static LocalAuthorization engine(HttpServletRequest request){
+    if(request.getServletContext().getAttribute(ServletAuthorization.RUNTIME) instanceof LocalAuthorization engine)
+      return engine;
+    throw new SecurityException("NO_POLICY_BUNDLE");
   }
 
-  // Same member and same pinned snapshot that Ingestion verifies (MappingServiceIdentity).
-  // An unrelated generic ALLOW cannot stand in for the rule approved by the person.
-  private void requireExecutionRule(HttpServletRequest request,String client,String capability){
-    String role=client.equals(onboardingWorkload)?"onboarding":client.equals(authorizationWorkload)?"authorization":null;
-    if(role==null || onboardingWorkload.equals(authorizationWorkload))throw new SecurityException();
-    if(!csvRule(ServletAuthorization.resolve(request).snapshot().bundle(),tenant,role,client,capability,"source"))
-      throw new SecurityException();
+  // A failed refresh may leave a still unexpired copy installed. It cannot prove a current role.
+  static LocalAuthorization.PolicySnapshot activePolicy(LocalAuthorization engine){
+    if(engine==null)throw new SecurityException("NO_POLICY_BUNDLE");
+    var snapshot=engine.currentSnapshot();
+    var health=engine.health();
+    if(snapshot==null || health==null || !health.ready() || health.lastError()!=null
+        || health.version()!=snapshot.bundle().version() || !snapshot.bundle().bundleId().equals(health.bundleId()))
+      throw new SecurityException("STALE_POLICY_BUNDLE");
+    return snapshot;
+  }
+
+  private static void currentBearer(HttpServletRequest request){
+    var authentication=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+    if(!(authentication instanceof UdpIamSecurityConfiguration.TrustedJwtToken bearer)
+        || bearer.getPrincipal()!=request.getUserPrincipal() || !bearer.validAt(java.time.Instant.now()))throw denied();
+  }
+
+  private static void currentIdentity(HttpServletRequest request,OwnerAuthorization owner){
+    currentBearer(request);
+    // ServletAuthorization intentionally pins a request snapshot. Fail closed on policy drift,
+    // allowing a refresh of the very same immutable version.
+    var active=activePolicy(engine(request)).bundle();
+    if(!owner.decisionRef().equals(active.bundleId()+":"+active.version()))throw denied();
+  }
+
+  // Re-evaluate the exact operation on the current bundle. A rotation may change its version
+  // while keeping this producer authorized. The servlet snapshot alone cannot attest that.
+  private void requireCurrentCsv(HttpServletRequest request,PrincipalContext principal,String capability,
+                                 ResourceContext resource,String role){
+    var engine=engine(request);
+    var snapshot=activePolicy(engine);
+    var policy=snapshot.bundle();
+    var descriptor=policy.capabilities().stream().filter(c->capability.equals(c.capabilityId())).findFirst()
+        .orElseThrow(RuntimeIntakeAuthorization::denied);
+    if(!engine.evaluate(snapshot,principal,resource,capability,descriptor.operation()).allowed())throw denied();
+    if("ingestion".equals(role))requireIngestionRole(policy,principal.servicePrincipalId());
+    else if(!csvRule(policy,tenant,role,principal.servicePrincipalId(),capability,"source"))throw denied();
+    currentBearer(request);
+    if(!snapshot.sha256().equals(activePolicy(engine).sha256()))throw PublicationAccessFailure.network();
+  }
+
+  static boolean mappingReader(AuthorizationPolicy.PolicyBundle policy,String tenant,String role,String client){
+    String capability="ouf.onboarding.configuration.read";
+    if(client==null || client.isBlank() || policy.capabilities().stream().noneMatch(c->
+        capability.equals(c.capabilityId()) && c.allowedActors().contains(PrincipalContext.ActorType.SERVICE)))return false;
+    String resource="published-configuration";
+    if(!csvRule(policy,tenant,role,client,capability,resource))return false;
+    String other="udp".equals(role)?"ingestion":"udp";
+    if(csvRule(policy,tenant,other,client,capability,resource))return false;
+    // The mapping role is tenant-wide. An explicit veto on that service takes precedence.
+    var now=java.time.Instant.now();
+    return policy.grants().stream().noneMatch(g->tenant.equals(g.tenantId()) && capability.equals(g.capabilityId())
+        && client.equals(g.servicePrincipalId()==null?g.subjectId():g.servicePrincipalId())
+        && !now.isBefore(g.validFrom()) && now.isBefore(g.validUntil())
+        && g.constraints()!=null && "DENY".equals(g.constraints().effect())
+        && (g.constraints().resourceType()==null || resource.equals(g.constraints().resourceType())));
   }
 
   /** The member of the closed CSV rule of this tenant, present and valid now. */
@@ -204,7 +269,8 @@ public class RuntimeIntakeAuthorization {
     var now=java.time.Instant.now();
     var constraints=new AuthorizationPolicy.GrantConstraints("ALLOW",null,resourceType,null,
         Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null);
-    return policy.grants().stream().anyMatch(rule->id.equals(rule.grantId())
+    boolean reader="published-configuration".equals(resourceType);
+    return policy.grants().stream().anyMatch(rule->(id.equals(rule.grantId()) || reader && (id+":2").equals(rule.grantId()))
         && tenant.equals(rule.tenantId()) && client.equals(rule.servicePrincipalId())
         && capability.equals(rule.capabilityId()) && rule.subjectId()==null && rule.organizationId()==null
         && !now.isBefore(rule.validFrom()) && now.isBefore(rule.validUntil()) && constraints.equals(rule.constraints()));
@@ -230,21 +296,19 @@ public class RuntimeIntakeAuthorization {
       if(tenant.isBlank()||!tenant.equals(owner.principal().tenantId())||owner.principal().actorType()!=PrincipalContext.ActorType.SERVICE)throw new SecurityException();
       ownerIdentity(request,capability,owner.principal());
       var scope=new LinkedHashMap<String,String>();scope.put("module","UDP");if(source!=null)scope.put("sourceRef",source);if(run!=null)scope.put("jobRef",run);
-      boolean bound=ownerBound(request);
+      if(!ownerBound(request)){
+        owner.require(capability,new ResourceContext("ingestion-intake",source,tenant,null,scope));
+        return tenant;
+      }
       String client=owner.principal().servicePrincipalId(),type="ingestion-intake";
-      // The owners' CSV calls carry the closed rule published by Onboarding. Ingestion keeps its own grants.
-      boolean rule=bound && !ingestionWorkload.equals(client);
-      if(rule){
-        if(source==null || source.isBlank())throw new SecurityException();
-        requireExecutionRule(request,client,capability);
+      String role=client.equals(onboardingWorkload)?"onboarding":client.equals(authorizationWorkload)?"authorization":"ingestion";
+      if(!"ingestion".equals(role)){
+        if(source==null || source.isBlank() || onboardingWorkload.equals(authorizationWorkload))throw denied();
         type="source";
         scope.put("sourceMode","CSV");
         scope.put("sourceState","APPROVED");
       }
-      owner.require(capability,new ResourceContext(type,source,tenant,null,scope));
-      // Valid before and after: the approved member covers the instant of the decision too.
-      if(rule)requireExecutionRule(request,client,capability);
-      if(bound)currentIdentity(request,owner);
+      requireCurrentCsv(request,owner.principal(),capability,new ResourceContext(type,source,tenant,null,scope),role);
       return tenant;
     }catch(SecurityException failure){throw authorizationFailure(request,failure);}
   }

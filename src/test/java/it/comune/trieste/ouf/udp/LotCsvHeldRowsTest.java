@@ -26,7 +26,7 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
     owner.setup();
     runtime=owner.fixture;
     runtime.contract.linksChoice=true;
-    lots=new LotServing(db);
+    lots=LotHeadPostgresTest.serving(db);
     lots.linksChoice=true;
   }
 

@@ -404,7 +404,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     var row=db.sql("select canonical_type from ouf_udp.lot_visible_object limit 1").query(String.class).single();
     var ids=db.sql("select urban_object_id from ouf_udp.lot_object order by 1").query(UUID.class).list();
     var serving=new GovernedServingService(db,JSON,evidence);
-    org.springframework.test.util.ReflectionTestUtils.setField(serving,"lots",new LotServing(db));
+    org.springframework.test.util.ReflectionTestUtils.setField(serving,"lots",LotHeadPostgresTest.serving(db));
     // Nothing readable: more than a page at the beginning, some in the middle, and all of the last ones.
     Consumer<List<UUID>> hide=hidden->tx.executeWithoutResult(status->{
       db.sql("set local session_replication_role=replica").update();
@@ -828,7 +828,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
           values(:v,:d,gen_random_uuid(),:a,'urn:link',:b)
           """.formatted(grouped?"lot_external_edge":"lot_reference")).param("v",second).param("d",first).param("a",from).param("b",to).update();
     });
-    var lots=new LotServing(db);
+    var lots=LotHeadPostgresTest.serving(db);
     var origin=lots.current(from,LotVisible.READER).orElseThrow();
     assertThat(lots.relationships(origin,false,null,50,LotVisible.READER).items()).anyMatch(e->"urn:link".equals(e.get("relation_iri")));
     int readable=count("lot_readable_delivery");
@@ -901,7 +901,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     var lot=BulkLot.csv(csv);
     receive(lot,1_000);
     promoted(lot.id());
-    var lots=new LotServing(db);
+    var lots=LotHeadPostgresTest.serving(db);
     lots.linksChoice=true;
     assertThatThrownBy(()->lots.csvReceipt(csv.search,LotVisible.READER)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
     lots.csvMaxRows=20_000;
@@ -940,7 +940,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     var seen=new ArrayList<JsonNode>();
     for(int size:new int[]{1_000,1,7,23,-1_000,-1,-7,-23}){
       if(size==-1_000)withoutClasses();
-      var lots=new LotServing(db);
+      var lots=LotHeadPostgresTest.serving(db);
       lots.linksChoice=true;
       lots.roots=Math.abs(size);
       seen.add(JSON.valueToTree(List.of(lots.csvReceipt(csv.search,LotVisible.READER),lots.published(request,LotVisible.READER),
@@ -961,7 +961,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     var claim=worker.claim();
     var prepared=worker.prepare(claim);
     var pages=new AtomicInteger();
-    var lots=new LotServing(BulkLot.tapped(db,sql->{
+    var lots=LotHeadPostgresTest.serving(BulkLot.tapped(db,sql->{
       if(sql.contains(classes?"from ouf_udp.lot_class":"codelist_visible_object") && pages.incrementAndGet()==(classes?1:3))
         publish(worker,claim,prepared);
     }));

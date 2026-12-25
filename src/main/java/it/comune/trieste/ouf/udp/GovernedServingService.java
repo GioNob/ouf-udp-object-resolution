@@ -106,7 +106,7 @@ public class GovernedServingService {
     // The objects this person cannot read are passed over as if they were not there: they take no place in the page,
     // and the cursor is always that of an object shown. One more is looked for, so that a cursor always leads to something.
     var items=new ArrayList<Map<String,Object>>();
-    boolean more=false,ended=false;
+    boolean more=false,ended=false,ownerRows=false;
     long start=System.nanoTime();
     for(int step=size+1;!more && !ended && System.nanoTime()-start<searchMs*1_000_000;step=Math.min(SEARCH_STEP,step*2)){
       var query=db.sql(sql).param("t",auth.tenantId()).param("c",type).param("a",after,Types.OTHER).param("l",step);
@@ -122,6 +122,7 @@ public class GovernedServingService {
       for(var row:rows){
         var item=visible(row,type,capability,auth);
         if(item==null)continue;
+        ownerRows|=LotServing.ownerRow(row);
         if(more=items.size()==size)break;
         if(!row.containsKey("lot_body")){
           UUID revision=(UUID)row.get("current_revision_id");
@@ -139,7 +140,9 @@ public class GovernedServingService {
     // A visible result proves the reference through its current publication support.
     String verifiedPublicationRef=items.isEmpty()?null:publicationRef;
     var page=new SearchPage(items,nextCursor,redacted,SearchOutcome.forPage(nextCursor!=null,redacted,pollAfter,empty),pollAfter,verifiedPublicationRef);
-    return concepts==null?page:bounded(page);
+    var result=concepts==null?page:bounded(page);
+    if(ownerRows)lots.requireReader(auth.tenantId());
+    return result;
   }
 
   private static final int SEARCH_STEP=1_000;
