@@ -30,6 +30,7 @@ final class PublicationAccessFailure extends IllegalStateException {
   Instant retryNotBefore(){return retryNotBefore;}
   static PublicationAccessFailure network(){return new PublicationAccessFailure("UDP_PUBLICATION_UNAVAILABLE",true,null);}
   static PublicationAccessFailure invalid(){return new PublicationAccessFailure("UDP_PUBLICATION_RESPONSE_INVALID",false,null);}
+  static PublicationAccessFailure clock(){return new PublicationAccessFailure("UDP_PUBLICATION_CLOCK_SKEW",true,null);}
   static PublicationAccessFailure credential(){return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",false,null);}
   static PublicationAccessFailure credentialUnavailable(CodelistRetry.Cause read){
     return new PublicationAccessFailure("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE",true,null,read);

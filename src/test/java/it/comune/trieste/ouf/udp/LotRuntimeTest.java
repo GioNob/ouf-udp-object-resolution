@@ -1736,6 +1736,7 @@ class LotRuntimeTest {
         case "APPROVED" -> {}
         case "EXPIRED" -> answer.put("consentExpiresAt",java.time.Instant.now().minusSeconds(1).toString());
         case "STALE" -> answer.put("validUntil",System.currentTimeMillis()-1);
+        case "AHEAD" -> answer.put("validUntil",System.currentTimeMillis()+32000);
         case "LONG" -> answer.put("validUntil",System.currentTimeMillis()+60000);
         case "MISSING" -> answer.remove("consentExpiresAt");
         case "NUMERIC" -> answer.put("consentExpiresAt",System.currentTimeMillis()+60000);
@@ -1778,6 +1779,15 @@ class LotRuntimeTest {
     gate.installNext();
     assertThat(count("lot_installation")).isZero();
     assertThat(count("lot_recheck")).isZero();
+  }
+
+  @Test void aRecheckFromAClockALittleAheadIsUsed() throws Exception {
+    expiredInstallation();
+    var tolerance=org.springframework.util.ReflectionUtils.findField(PublishedRuntimeConfiguration.class,"ownerClockToleranceMs");
+    if(tolerance!=null)tolerance.setLong(owner,5000);
+    recheck("AHEAD");
+    gate.installNext();
+    assertThat(count("lot_installation")).isOne();
   }
 
   @Test void promotionVetoAfterRenewedInstallIsPermanent() throws Exception {

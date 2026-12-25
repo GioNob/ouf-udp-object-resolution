@@ -20,6 +20,8 @@ import org.springframework.stereotype.Component;
 @org.springframework.boot.context.properties.EnableConfigurationProperties(ReferenceBatchSettings.class)
 public class PublishedRuntimeConfiguration {
   @Value("${ouf.udp.execution.csv-token-directory:}") String csvTokens="";
+  /** How far the clock of the owner may be ahead of ours. The two modules can be on different machines. */
+  @Value("${ouf.udp.execution.owner-clock-tolerance-ms:5000}") long ownerClockToleranceMs=5000;
   @org.springframework.beans.factory.annotation.Autowired(required=false) LotContract lotContract;
   private final ReferenceBatchSettings limits;
   private URI codelistGateway;
@@ -371,6 +373,15 @@ public class PublishedRuntimeConfiguration {
   }
   private HttpResponse<byte[]> configuration(String path,boolean csv){
     return csv?exchange(path,null,"ouf.onboarding.configuration.read"):exchange(path,null);
+  }
+
+  /**
+   * The end, on our clock, of an answer that lasts 30 seconds at most. An owner whose clock is a little ahead declares more:
+   * it counts from the question, so a permission never lasts longer here than there.
+   */
+  static long ownerValidity(long declared,long asked,long now,long tolerance){
+    if(declared-30000>now+Math.max(tolerance,0))throw PublicationAccessFailure.clock();
+    return Math.min(declared,asked+30000);
   }
 
   byte[] ownerRead(String resource,JsonNode request){

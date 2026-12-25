@@ -26,6 +26,7 @@ record LotRecheck(UUID ref,String effect,UUID proof,OffsetDateTime until,Long co
     for(String key:List.of("scope","onboardingVersionId","configurationHash","configRevision","bundleHash"))
       request.set(key,b.get(key));
     JsonNode answer;
+    long asked=System.currentTimeMillis();
     try{answer=decode(owner.ownerRead("lot-candidates",request));}
     catch(IllegalArgumentException malformed){throw PublicationAccessFailure.invalid();}
     if(!request.equals(answer.path("request")))throw PublicationAccessFailure.invalid();
@@ -36,8 +37,8 @@ record LotRecheck(UUID ref,String effect,UUID proof,OffsetDateTime until,Long co
     if(!"APPROVED".equals(state) || answer.size()!=5 || !(expiry.isNull() || expiry.isTextual())
         || !answer.path("validUntil").isIntegralNumber() || !answer.path("validUntil").canConvertToLong())
       throw PublicationAccessFailure.invalid();
-    long end=answer.get("validUntil").longValue();
-    if(end>System.currentTimeMillis()+30000)throw PublicationAccessFailure.invalid();
+    long end=PublishedRuntimeConfiguration.ownerValidity(answer.get("validUntil").longValue(),asked,System.currentTimeMillis(),
+        owner.ownerClockToleranceMs);
     UUID proof;
     Long limit=null;
     try{
