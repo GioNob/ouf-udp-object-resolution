@@ -52,12 +52,12 @@ jobs:
           retention-days: 30
   java21-postgresql17:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     services:
       postgres:
         image: postgis/postgis:17-3.5-alpine
-        env: {POSTGRES_DB: ouf_udp, POSTGRES_USER: ouf_udp, POSTGRES_PASSWORD: ci-only-password}
-        ports: ['5432:5432']
+        env: {POSTGRES_DB: ouf_udp, POSTGRES_USER: ouf_udp, POSTGRES_PASSWORD: ci-only-password, PROJ_NETWORK: 'OFF'}
+        ports: ['127.0.0.1:5432:5432']
         options: >-
           --health-cmd "pg_isready -U ouf_udp -d ouf_udp" --health-interval 5s --health-timeout 5s --health-retries 12
     env:
@@ -74,6 +74,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate PET traceability overlay
         run: python3 scripts/ci/verify-pet-traceability.py
+      - name: Check installer evidence gate
+        run: python3 -B -m unittest discover -s tests -p test_installer_surefire.py
       - name: Test predecessor publication and retrieval offline
         run: python3 -B -m unittest discover -s tests -p test_predecessor.py
       - name: Validate deployed Flyway history
@@ -113,12 +115,34 @@ jobs:
           done
           cat "$RUNNER_TEMP/udp-minio.log"
           exit 1
-      - name: Verify and package
+      - name: Qualify installer on fresh databases, verify and package
+        env:
+          POSTGIS_CONTAINER: ${{ job.services.postgres.id }}
+          POSTGIS_PORT: ${{ job.services.postgres.ports[5432] }}
         run: |
+          set -euo pipefail
           source scripts/ci/maven-central-retry.sh
           export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }${central_retry_opts[*]}"
           bash scripts/install-authorization-sdk.sh
-          timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
+          fixture=$(mktemp -d "$RUNNER_TEMP/udp-install.XXXXXXXX")
+          trap 'rm -rf -- "$fixture"' EXIT
+          bash scripts/ci/prepare-installer-postgres.sh "$POSTGIS_CONTAINER" "$fixture" "$POSTGIS_PORT"
+          env -u OUF_UDP_DB_PASSWORD -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY \
+            OUF_UDP_INSTALL_TEST_DB_FILE="$fixture/focused.properties" \
+            timeout --signal=TERM --kill-after=30s 10m mvn -B -ntp -Dtest=UdpEmptyStartTest clean test
+          python3 scripts/ci/verify-installer-surefire.py target/surefire-reports
+          cp -r target/surefire-reports "$RUNNER_TEMP/installer-focused"
+          OUF_UDP_INSTALL_TEST_DB_FILE="$fixture/regression.properties" \
+            timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
+          python3 scripts/ci/verify-installer-surefire.py target/surefire-reports
+      - name: Preserve focused installer evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: udp-installer-focused-${{ github.run_id }}
+          path: ${{ runner.temp }}/installer-focused/
+          if-no-files-found: error
+          retention-days: 30
       - name: Build non-root container
         run: |
           bash scripts/ci/build-module-image.sh . \
