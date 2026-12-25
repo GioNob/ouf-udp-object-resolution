@@ -75,7 +75,13 @@ final class SchemaRules {
     var value=values.get(key);
     return value!=null?value:values.computeIfAbsent(key,read);
   }
-  private static Pattern pattern(String text){return known(PATTERNS,text,Pattern::compile);}
+  private static Pattern pattern(String text){return known(PATTERNS,text,SchemaRules::compile);}
+
+  // The JSON Pointer grammar of the contracts, whose bytes are frozen by shared digests. Java repeats a group by recursion
+  // and a path of a few thousand characters exhausts the stack. Each character has one reading only, so the possessive
+  // form accepts exactly the same texts without going back.
+  private static final String POINTER="^(?:/(?:[^~/]|~[01])*)*$",POSSESSIVE="^(?:/(?:[^~/]|~[01])*+)*+$";
+  private static Pattern compile(String text){return Pattern.compile(POINTER.equals(text)?POSSESSIVE:text);}
 
   private final class Rule {
     private final JsonNode schema;

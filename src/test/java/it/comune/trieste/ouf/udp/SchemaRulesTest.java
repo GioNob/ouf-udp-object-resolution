@@ -305,6 +305,38 @@ class SchemaRulesTest {
     for(String other:List.of("^a|b$","^a.b$","^(ab)+$","^[a-z&&[^b]]$","^a++$","^a\\$","^\\Sx$","\\S","^table:"))assertThat(PlainPattern.of(other)).as(other).isNull();
   }
 
+  // --- The paths ---
+
+  private static JsonNode grammar() throws IOException {
+    var text=JSON.readTree(SCHEMAS.resolve("deferred/ouf.mapping-bundle.v1.schema.json").toFile()).findValues("pattern").stream()
+        .map(JsonNode::textValue).filter(p->p!=null && p.contains("~[01]")).findFirst().orElseThrow();
+    return JSON.createObjectNode().put("type","string").put("pattern",text);
+  }
+
+  @Test void aLongPathIsReadLikeAShortOne() throws IOException {
+    var schema=grammar();
+    var rules=new SchemaRules(schema,schema,false,HERE,this::file);
+    for(String path:List.of("/"+"a".repeat(200_000),"/a~1b".repeat(50_000),"/".repeat(200_000))){
+      assertThat(answer(()->rules.validate(TextNode.valueOf(path)))).isEqualTo("valid");
+      assertThat(answer(()->rules.validate(TextNode.valueOf(path+"~2")))).startsWith("UDP_CONTRACT_INVALID");
+    }
+  }
+
+  @Test void thePathGrammarOfTheContractsIsUnchanged() throws IOException {
+    var schema=grammar();
+    var both=pair(schema,schema,false,HERE);
+    var texts=new ArrayList<>(List.of(""));
+    for(int start=0,length=1;length<=6;length++){
+      int end=texts.size();
+      for(int i=start;i<end;i++)for(char c:"/~02a\n".toCharArray())texts.add(texts.get(i)+c);
+      start=end;
+    }
+    assertThat(texts).hasSizeGreaterThan(50_000);
+    var answers=new HashSet<String>();
+    for(String text:texts)answers.add(both.same(TextNode.valueOf(text),"path"));
+    assertThat(answers).hasSize(2);
+  }
+
   @Test void anOrdinaryInstantIsReadByTheParser(){
     int ordinary=0;
     for(int n=0;n<200_000;n++){
