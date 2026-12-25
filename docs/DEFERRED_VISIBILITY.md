@@ -73,9 +73,11 @@ non riapre un pin ritirato. Nessun produttore viene configurato dalla migrazione
   chiave di altra forma è rifiutata, un contenuto diverso è conflitto.
   Dalla V75 la chiave primaria di una consegna è `(candidate_id,handoff_id)`: un
   caricamento scrive solo nelle proprie pagine, quindi la sua durata non cresce
-  con lo storico. L'handoff di un file è ricavato dall'occorrenza, che contiene
-  il lotto intero: non può esistere in due lotti, e `lot_delivery_handoff`
-  rifiuta ogni altro valore. L'handoff di un'interfaccia non dice il lotto:
+  con lo storico. L'handoff di un file è ricavato dall'occorrenza
+  (`lot_delivery_handoff`) e l'occorrenza dal lotto intero
+  (`lot_delivery_occurrence`, verificata a ogni scrittura dal codice e dal
+  database): lo stesso handoff non entra in due lotti. Per l'aggiornamento
+  vedi [Rilascio della V75](LOT_KEYS_RELEASE.md). L'handoff di un'interfaccia non dice il lotto:
   resta unico fra tutti con `lot_delivery_observation`, che contiene solo le
   consegne `api:`. Da un solo handoff si arriva alla consegna con la vista
   `lot_observation`; ogni altra query indica anche il lotto.
