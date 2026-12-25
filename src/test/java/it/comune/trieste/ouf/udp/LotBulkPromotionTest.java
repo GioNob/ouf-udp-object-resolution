@@ -456,6 +456,36 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(count("lot_recheck")).isOne();
   }
 
+  // --- The other periodic work ---
+
+  /** The scheduler has one thread for the whole module. */
+  @Test void aLargeLotNeverHoldsTheThreadOfTheScheduler() throws Exception {
+    var lot=ready(csv(12),1,null);
+    var arrived=new CountDownLatch(1);
+    var go=new CountDownLatch(1);
+    var claims=new AtomicInteger();
+    var worker=worker(sql->{
+      if(sql.contains("set fence=fence+1,attempts=attempts+1"))claims.incrementAndGet();
+      if(!sql.contains("select d.item::text"))return;
+      arrived.countDown();
+      try{go.await(60,TimeUnit.SECONDS);}catch(InterruptedException stopped){throw new IllegalStateException(stopped);}
+    },1);
+    var periodic=Arrays.stream(LotPromotion.class.getDeclaredMethods())
+        .filter(m->m.isAnnotationPresent(org.springframework.scheduling.annotation.Scheduled.class)).findFirst().orElseThrow();
+    periodic.setAccessible(true);
+    try(var scheduler=Executors.newSingleThreadExecutor()){
+      try{
+        for(int turn=0;turn<3;turn++)
+          scheduler.submit(()->periodic.invoke(worker)).get(20,TimeUnit.SECONDS);
+        assertThat(arrived.await(30,TimeUnit.SECONDS)).isTrue();
+        assertThat(state(lot.id())).startsWith("READY");
+        // Never two lots together in one process.
+        assertThat(claims).hasValue(1);
+      }finally{go.countDown();}
+      org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(60)).untilAsserted(()->assertThat(state(lot.id())).isEqualTo("PROMOTED"));
+    }
+  }
+
   // --- A long preparation ---
 
   /** The originals of a lot are read one by one: a slow storage must not make every attempt start again. */

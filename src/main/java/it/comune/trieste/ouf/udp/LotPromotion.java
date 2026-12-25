@@ -51,9 +51,30 @@ final class LotPromotion {
   record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event,boolean owner,boolean bulk){}
   record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof,LotRecheck renewal,LotBuild.Built built){}
 
+  // Not the thread of the scheduler: a large lot lasts minutes, and the other periodic work must go on.
+  private final java.util.concurrent.ExecutorService thread=java.util.concurrent.Executors.newSingleThreadExecutor(
+      Thread.ofPlatform().name("lot-promotion").daemon().factory());
+  private final java.util.concurrent.atomic.AtomicBoolean busy=new java.util.concurrent.atomic.AtomicBoolean();
+  private volatile boolean stopping;
+
   @Scheduled(fixedDelayString="${ouf.udp.execution.poll-delay-ms:1000}",
              initialDelayString="${ouf.udp.execution.initial-delay-ms:1000}")
-  public void tick(){
+  void schedule(){
+    if(stopping || !busy.compareAndSet(false,true))return;
+    thread.execute(()->{
+      try{tick();}
+      finally{busy.set(false);}
+    });
+  }
+
+  @jakarta.annotation.PreDestroy void close() throws InterruptedException {
+    stopping=true;
+    thread.shutdown();
+    thread.awaitTermination(10,java.util.concurrent.TimeUnit.SECONDS);
+  }
+
+  /** One lot at a time in each process. */
+  void tick(){
     worker.run(this::promoteNext);
   }
 
@@ -389,6 +410,7 @@ final class LotPromotion {
 
   /** The reservation of a long preparation. It ends by itself five minutes after the process that wrote it. */
   private void keep(Claim claim){
+    if(stopping)throw new LotBuild.Lost();
     if(db.sql("""
         update ouf_udp.lot_candidate c set due=clock_timestamp()+interval '5 minutes'
         where id=:id and state='READY' and fence=:f and due>clock_timestamp()
