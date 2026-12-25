@@ -48,7 +48,7 @@ else
   status=$?
   [[ $status == 10 ]] || exit "$status"
   case "$PREDECESSOR" in
-    256a0ef3e108cf95210d123eb2db248887e4e18f|482eff9c6e2b228b449e275794c369bdff95c735|d3fc066eb18f4c0ee86d7b67e0c9bdf1dfc6ba09)
+    256a0ef3e108cf95210d123eb2db248887e4e18f|482eff9c6e2b228b449e275794c369bdff95c735|d3fc066eb18f4c0ee86d7b67e0c9bdf1dfc6ba09|7c5832c0ce596f8bbecbc02138d123a365c3f16c)
       echo "Legacy source fixture only: $PREDECESSOR" | tee "$evidence/source-fixture.txt"
       build "$PREDECESSOR" ;;
     *) echo "Missing exact predecessor $PREDECESSOR" >&2; exit 1 ;;

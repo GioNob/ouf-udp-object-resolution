@@ -29,7 +29,7 @@ jobs:
           - schema: '45'
             revision: d3fc066eb18f4c0ee86d7b67e0c9bdf1dfc6ba09
           - schema: '46'
-            revision: 6c8c029b8eba32ddd1c61c445e1b41324b1d715e
+            revision: 78dd42bcb0864068a27f65c7bcf6b64d3b1489e0
           - schema: '47'
             revision: 7c5832c0ce596f8bbecbc02138d123a365c3f16c
     env:
