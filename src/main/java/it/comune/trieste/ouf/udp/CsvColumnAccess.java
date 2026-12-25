@@ -122,28 +122,25 @@ final class CsvColumnAccess {
     return result;
   }
 
-  private static boolean publicKeys(Collection<JsonNode> groups,Map<String,JsonNode> fields){
-    boolean included=false,local=false;
+  // The columns that tell the rows apart may stay reserved, and are never shown: a public description of the row is enough.
+  private static boolean publicRows(Collection<JsonNode> groups,Map<String,JsonNode> fields){
+    boolean included=false;
     for(var group:groups){
       if(!"INCLUDE".equals(group.path("action").textValue()))continue;
       included=true;
       if(group.path("key").isEmpty())return false;
-      for(var key:group.path("key")){
-        var leaf=fields.get(key.textValue());
-        if(leaf==null)return false;
-        if(CsvLocalKey.technical(leaf))local=true;
-        else if(!"OPEN".equals(str(leaf,"dataAccessLabel")))return false;
-      }
+      for(var key:group.path("key"))if(!fields.containsKey(key.textValue()))return false;
     }
-    return included && (!local || fields.values().stream().anyMatch(leaf->
+    return included && fields.values().stream().anyMatch(leaf->
         !CsvLocalKey.technical(leaf) && "record".equals(leaf.at("/target/node").textValue())
-        && "OPEN".equals(str(leaf,"dataAccessLabel"))));
+        && "OPEN".equals(str(leaf,"dataAccessLabel")));
   }
 
   // A nested leaf contributes to EVERY hop on the way to it. Parent columns,
-  // identity inputs and the direct keys of those hops constrain the entire path.
+  // identity inputs, the direct keys of those hops and the key of another row constrain the entire path.
   private static Map<String,Boolean> publicRelations(JsonNode mapping,Map<String,JsonNode> fields){
     var nodes=index(mapping.get("nodes"),"id");
+    var groups=index(mapping.get("groups"),"id");
     var publicNodes=new HashMap<String,Boolean>();
     for(var leaf:fields.values()){
       String node=str(leaf.get("target"),"node");
@@ -161,6 +158,8 @@ final class CsvColumnAccess {
         for(var hop:node.get("path")){
           path.add(str(hop,"propertyIri"));
           for(var key:hop.get("key"))open&="OPEN".equals(str(fields.get(key.textValue()),"dataAccessLabel"));
+          if(hop.has("recordGroup"))for(var key:groups.get(str(hop,"recordGroup")).get("key"))
+            open&="OPEN".equals(str(fields.get(key.textValue()),"dataAccessLabel"));
         }
         n=str(node,"parent");
       }
@@ -235,7 +234,7 @@ final class CsvColumnAccess {
     check(visited==inputs.size());
     var relations=access.putObject("relations");
     var groups=index(mapping.get("groups"),"id");
-    boolean eligible=linksChoice && choice(mapping) && publicKeys(groups.values(),fields);
+    boolean eligible=linksChoice && choice(mapping) && publicRows(groups.values(),fields);
     // Each OPEN leaf has already proved all its immediate inputs OPEN, over an acyclic graph.
     var openRelations=eligible?publicRelations(mapping,fields):Map.<String,Boolean>of();
     for(var node:mapping.get("nodes"))for(var hop:node.get("path")){

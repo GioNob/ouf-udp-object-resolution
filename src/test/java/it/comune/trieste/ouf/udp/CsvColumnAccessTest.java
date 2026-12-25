@@ -564,7 +564,7 @@ class CsvColumnAccessTest {
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({
       "true,false,false,true,OPEN","false,false,false,true,RESTRICTED",
-      "true,true,false,true,RESTRICTED","true,true,true,true,OPEN","true,false,false,false,RESTRICTED"})
+      "true,true,false,true,OPEN","true,true,true,true,OPEN","false,true,false,true,RESTRICTED","true,false,false,false,RESTRICTED"})
   void localRowKeyLinks(boolean nameOpen,boolean mixed,boolean partOpen,boolean choice,String expected) throws Exception {
     var b=CsvLotFixture.linked(runtime,"partition",choice).mapping;
     var key=(ObjectNode)b.at("/include/0");
@@ -586,6 +586,26 @@ class CsvColumnAccessTest {
     var rule=access.at("/relations/urn:related");
     assertThat(rule.path("label").asText()).isEqualTo(expected);
     for(String side:List.of("source","target"))assertThat(rule.path(side).size()).isZero();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"true,false,OPEN","false,false,RESTRICTED","true,true,RESTRICTED"})
+  void reservedRowKeyLinks(boolean nameOpen,boolean toAnotherRow,String expected) throws Exception {
+    var b=CsvLotFixture.linked(runtime,"partition",true).mapping;
+    var name=((ObjectNode)b.at("/include/1")).deepCopy().put("field","nome");
+    ((ObjectNode)name.get("target")).put("node","record").put("propertyIri","urn:name");
+    CsvLotFixture.classify(name,nameOpen);
+    b.withArray("include").add(name);
+    CsvLotFixture.classify((ObjectNode)b.at("/include/0"),false);
+    // A link to another row of the file tells the key of that row.
+    if(toAnotherRow)((ObjectNode)b.at("/nodes/0/path/0")).set("recordGroup",b.at("/groups/0/id"));
+    var access=CsvColumnAccess.classification(b);
+    assertThat(access.at("/relations/urn:related/label").asText()).isEqualTo(expected);
+    assertThat(access.at("/labels").get(CODE).asText()).isEqualTo("RESTRICTED");
+    if(toAnotherRow){
+      CsvLotFixture.classify((ObjectNode)b.at("/include/0"),true);
+      assertThat(CsvColumnAccess.classification(b).at("/relations/urn:related/label").asText()).isEqualTo("OPEN");
+    }
   }
 
   @Test void sharedIriInheritsEveryPathsRestrictions() throws Exception {
