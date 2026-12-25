@@ -183,6 +183,8 @@ final class LotPromotion {
             where r.id=:id and r.state='HELD' and exists(select"""+HELD+" and c.id=r.id)")
             .param("id",id).param("reasons",LotRetry.RESUMABLE).update();
       }catch(RuntimeException failure){
+        // Another lot has just taken its place: the next cycle does not look at this one any more.
+        if(failure instanceof org.springframework.dao.DuplicateKeyException)continue;
         if(!LotDatabaseFailure.rejectedData(failure)){
           postponeResume(failure);
           continue;
@@ -218,8 +220,8 @@ final class LotPromotion {
       from ouf_udp.lot_candidate c join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref and p.enabled and not p.revoked
       where c.state='HELD' and c.reason in (:reasons) and c.refused_hash is null
         and not exists(select from ouf_udp.lot_conflict f where f.candidate_id=c.id)
-        and not (%s or %s)
-        and not\s""".formatted(LotRetry.REVOKED.formatted("p"),LotRetry.CONFLICT.formatted("p"))+DISCARDED.formatted("c.id");
+        and not (%s or %s) and not %s
+        and not\s""".formatted(LotRetry.REVOKED.formatted("p"),LotRetry.CONFLICT.formatted("p"),LotPlace.TAKEN)+DISCARDED.formatted("c.id");
 
   private boolean requiresRecheck(String id){
     return db.sql("""

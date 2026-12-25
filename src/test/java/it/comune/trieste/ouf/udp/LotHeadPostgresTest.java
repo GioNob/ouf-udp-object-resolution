@@ -275,17 +275,166 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(db.sql("select count(*) from ouf_udp.lot_final").query(Long.class).single()).isZero();
   }
 
-  @Test void blockedWithoutBaseAndCollisionDoNotAttestOrigin() throws Exception {
+  @Test void blockedWithoutBaseLeavesTheOriginToTheNextLot() throws Exception {
     var blocked=LotContractTest.vector("esempi/esito-bloccato");
     blocked.set("lot",outcome(1,null).get("lot"));
     blocked.put("outcomeHash",unsigned(blocked,"outcomeHash"));
     assertThat(fixture.intake.accept(blocked,false,null)).isNotNull();
     assertThat(fixture.worker.claim()).isNull();
-    var contender=outcome(1,null);
-    empty(contender);
-    assertThat(fixture.intake.accept(contender,false,null)).isNull();
+    assertThat(proof(readHead("INGESTION",query)).path("sequenceNo").asLong()).isZero();
+    var next=outcome(1,null);
+    empty(next);
+    assertThat(fixture.intake.accept(next,false,null)).isNotNull();
+    assertThat(status(readHead("INGESTION",query))).isEqualTo(503);
+    fixture.worker.tick();
+    assertThat(proof(readHead("INGESTION",query)).path("visibleHash").asText()).isEqualTo(visible(next));
+    assertThat(reason(blocked)).isEqualTo("BLOCKED");
+  }
+
+  // --- A stopped lot gives its place back ---
+
+  private void stop(JsonNode closing,String reason){
+    assertThat(db.sql("update ouf_udp.lot_candidate set state='HELD',reason=:r,fence=fence+1 where id=:id and state in ('READY','WAITING')")
+        .param("r",reason).param("id",LotIntake.Scope.of(closing.get("lot")).id()).update()).isOne();
+  }
+  private ObjectNode emptyLot(int sequence,String base){
+    var closing=outcome(sequence,base);
+    empty(closing);
+    return closing;
+  }
+  private long living(int sequence){
+    return db.sql("select count(*) from ouf_udp.lot_candidate where (lot->>'sequenceNo')::int=:n and state<>'HELD'")
+        .param("n",sequence).query(Long.class).single();
+  }
+  private LotPromotion restarted(){
+    var worker=new LotPromotion(db,tx,fixture.contract,fixture.owner,fixture.nativeIntake,fixture.materializer);
+    worker.head=head;
+    return worker;
+  }
+
+  @Test void aStoppedLotGivesItsPlaceToTheNextAndStaysInTheHistory() throws Exception {
+    var first=promoteEmpty();
+    var stopped=emptyLot(2,hash("false base"));
+    assertThat(fixture.intake.accept(stopped,false,null)).isNotNull();
+    fixture.worker.tick();
+    assertThat(reason(stopped)).isEqualTo("STALE_BASE");
+    var next=emptyLot(2,visible(first));
+    assertThat(fixture.intake.accept(next,false,null)).isNotNull();
+    restarted().tick();
+    var now=proof(readHead("INGESTION",query));
+    assertThat(now.path("sequenceNo").asLong()).isEqualTo(2);
+    assertThat(now.path("visibleHash").asText()).isEqualTo(visible(next));
+    // A published lot gives nothing back, and the stopped one is still there with its reason and its receipt.
+    assertThat(fixture.intake.accept(emptyLot(2,visible(first)),false,null)).isNull();
+    assertThat(reason(stopped)).isEqualTo("STALE_BASE");
+    assertThat(fixture.intake.accept(stopped,false,null).duplicate()).isTrue();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_candidate").query(Long.class).single()).isEqualTo(3);
+    assertThat(proof(readHead("INGESTION",query))).isEqualTo(now);
+  }
+
+  @Test void aStoppedLotCannotComeBackOnceItsPlaceIsTaken() throws Exception {
+    var first=promoteEmpty();
+    var stopped=emptyLot(2,visible(first));
+    fixture.intake.accept(stopped,false,null);
+    stop(stopped,"EXHAUSTED"); // A reason of an earlier version, which the worker takes up again by itself.
+    var next=emptyLot(2,visible(first));
+    assertThat(fixture.intake.accept(next,false,null)).isNotNull();
+    String id=LotIntake.Scope.of(stopped.get("lot")).id();
+    var person=new TrustedHumanContext("HUMAN","reviewer",TENANT,Set.of(MaterializationRecoveryService.CAPABILITY),
+        "synthetic:decision","synthetic:request");
+    assertThatThrownBy(()->new LotRecovery(db,tx,mock(HumanReviewBrowserGuard.class)).apply(id,
+        new LotRecovery.Renewal(UUID.randomUUID(),1,"Dependency restored",3,3600),person,resource->{}))
+        .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+    assertThatThrownBy(()->db.sql("update ouf_udp.lot_candidate set state='READY' where id=:id").param("id",id).update())
+        .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+    for(int cycle=0;cycle<3;cycle++)restarted().tick();
+    assertThat(reason(stopped)).isEqualTo("EXHAUSTED");
+    assertThat(proof(readHead("INGESTION",query)).path("visibleHash").asText()).isEqualTo(visible(next));
+    assertThat(living(2)).isOne();
+  }
+
+  @Test void whoComesSecondNeverTakesAPlaceAlreadyTaken() throws Exception {
+    var first=promoteEmpty();
+    try(var pool=Executors.newFixedThreadPool(3)){
+      for(int turn=0;turn<12;turn++){
+        var stopped=emptyLot(2,visible(first));
+        assertThat(fixture.intake.accept(stopped,false,null)).isNotNull();
+        stop(stopped,"EXHAUSTED");
+        // One process takes the stopped lot up again while two others bring a new one.
+        var start=new CyclicBarrier(3);
+        var worker=restarted();
+        var racing=new ArrayList<Future<?>>();
+        racing.add(pool.submit(()->{start.await(10,TimeUnit.SECONDS);return worker.claim();}));
+        for(int i=0;i<2;i++){
+          var next=emptyLot(2,visible(first));
+          racing.add(pool.submit(()->{
+            start.await(10,TimeUnit.SECONDS);
+            try{return fixture.intake.accept(next,false,null);}
+            catch(ResponseStatusException later){
+              assertThat(later.getStatusCode().value()).isEqualTo(503);
+              return null;
+            }
+          }));
+        }
+        for(var one:racing)one.get(30,TimeUnit.SECONDS);
+        assertThat(living(2)).isLessThanOrEqualTo(1);
+        db.sql("update ouf_udp.lot_candidate set state='HELD',reason='STALE_BASE',fence=fence+1 where state in ('READY','WAITING')").update();
+      }
+    }
+    var last=emptyLot(2,visible(first));
+    assertThat(fixture.intake.accept(last,false,null)).isNotNull();
+    promoteWithTwoWorkers();
+    assertThat(proof(readHead("INGESTION",query)).path("visibleHash").asText()).isEqualTo(visible(last));
+    assertThat(living(2)).isOne();
+  }
+
+  @Test void theWithdrawalOfAStoppedLotIsCarriedByTheNextOne() throws Exception {
+    var first=outcome(1,null);
+    stageWithRelations(first);
+    fixture.worker.tick();
+    var stopped=outcome(2,visible(first));
+    var deletion=fixture.tombstone(stopped);
+    assertThat(fixture.intake.accept(deletion,true,str(deletion.get("item"),"handoffId"))).isNotNull();
     assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
-    assertThat(current()).isZero();
+    stop(stopped,"UDP_LOT_INVALID");
+    var base=proof(readHead("INGESTION",query));
+    assertThat(base.path("sequenceNo").asLong()).isOne();
+    assertThat(base.path("visibleHash").asText()).isEqualTo(visible(first));
+    assertThat(current()).isZero(); // What has been withdrawn stays hidden until the next publication.
+    var next=emptyLot(2,visible(first));
+    assertThat(fixture.intake.accept(next,false,null)).isNotNull();
+    fixture.worker.tick();
+    assertThat(current()).isOne();
+    assertThat(proof(readHead("INGESTION",query)).path("visibleHash").asText()).isEqualTo(visible(next));
+  }
+
+  @Test void stoppedLotsNeverFillTheSource() throws Exception {
+    var first=promoteEmpty();
+    var stopped=emptyLot(2,visible(first));
+    fixture.intake.accept(stopped,false,null);
+    stop(stopped,"STALE_BASE");
+    db.sql("""
+        insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot,state,reason)
+        select 'stopped-'||n,partition_id,bundle_ref,jsonb_set(lot,'{sequenceNo}',to_jsonb(1000+n)),'HELD','STALE_BASE'
+        from ouf_udp.lot_candidate cross join generate_series(1,128) n where id=:id
+        """).param("id",LotIntake.Scope.of(stopped.get("lot")).id()).update();
+    assertThat(fixture.intake.accept(emptyLot(2,visible(first)),false,null)).isNotNull();
+  }
+
+  @Test void aStoppedFileLeavesTheOriginToTheNextOne() throws Exception {
+    var csv=csv();
+    csv.prepare(1,null);
+    var stopped=csv.outcome.deepCopy();
+    assertThat(closeCsv(stopped)).isNotNull();
+    stop(stopped,"UDP_LOT_INVALID");
+    assertCsvHead(csv,null);
+    csv.deliveries.clear();
+    csv.prepare(1,null);
+    assertThat(closeCsv(csv.outcome)).isNotNull();
+    reconcile(csv.deliveries,csv::accept);
+    promoteWithTwoWorkers();
+    assertCsvHead(csv,csv.outcome);
+    assertThat(reason(stopped)).isEqualTo("UDP_LOT_INVALID");
   }
 
   @Test void changedDependencyAndIncompleteGraphCannotCommit() throws Exception {

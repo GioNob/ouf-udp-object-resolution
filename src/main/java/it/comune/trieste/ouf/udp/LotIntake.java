@@ -346,7 +346,7 @@ final class LotIntake {
   Refusal open(Scope key,JsonNode lot,boolean csv,boolean periodic,boolean retirement){
     if(draining && !retirement)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
     var existing=db.sql("""
-        select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq
+        select id from ouf_udp.lot_candidate where partition_id=:p and (lot->>'sequenceNo')::bigint=:seq and state<>'HELD'
         """).param("p",key.partition()).param("seq",lot.get("sequenceNo").longValue()).query(String.class).optional();
     if(existing.isPresent()){
       // A different CSV lot lost the sequence race. Its 409 must not quarantine
@@ -377,7 +377,10 @@ final class LotIntake {
         var pointer=current.getFirst();
         previousSequence=(Long)pointer.get("seq");
         previousHash=(String)pointer.get("visible_hash");
-        if(previousSequence<=0 || csv && (previousHash==null || Boolean.TRUE.equals(pointer.get("denied"))))
+        // Nothing published yet: the partition is there because of a lot that has been stopped.
+        boolean unpublished=previousSequence==0 && previousHash==null && LotPlace.released(db,key.partition());
+        if(previousSequence<=0 && !unpublished
+            || csv && (previousHash==null && !unpublished || Boolean.TRUE.equals(pointer.get("denied"))))
           throw LotHead.denied();
       }
       // The predecessor can still be promoted. Anything else never fits this sequence again.
@@ -391,15 +394,17 @@ final class LotIntake {
       boolean full=db.sql("""
           select count(*)>=128 or coalesce(sum(c.bytes),0)>=1073741824
           from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
-          where p.tenant_id=:t and p.source_id=:s and c.state<>'PROMOTED'
+          where p.tenant_id=:t and p.source_id=:s and c.state in ('WAITING','READY')
           """).param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single();
       if(full)throw new ResponseStatusException(HttpStatus.INSUFFICIENT_STORAGE);
     }
     db.sql("insert into ouf_udp.lot_partition(id) values(:p) on conflict do nothing")
         .param("p",key.partition()).update();
-    db.sql("""
-        insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:id,:p,:r,cast(:lot as jsonb))
-        """).param("id",key.id()).param("p",key.partition()).param("r",key.ref()).param("lot",lot.toString()).update();
+    // A stopped lot may be taken up again without the lock of the source: whoever comes second finds the place taken.
+    if(db.sql("""
+        insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:id,:p,:r,cast(:lot as jsonb)) on conflict do nothing
+        """).param("id",key.id()).param("p",key.partition()).param("r",key.ref()).param("lot",lot.toString()).update()==0)
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
     // Keep the withdrawal and its ACK without opening a slot for later positives.
     if(draining)hold(db,key.id(),"DRAINING");
     return null;

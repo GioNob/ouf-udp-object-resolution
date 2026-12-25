@@ -499,6 +499,39 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(state(late.id())).isEqualTo("HELD STALE_BASE");
   }
 
+  @Test void aLotStoppedAfterItsPreparationLeavesItsPlaceToAnotherGroupedOne() throws Exception {
+    var csv=csv(12);
+    promoted(ready(csv,1,null).id());
+    String first=current();
+    var stopped=ready(csv,2,first);
+    var worker=worker(sql->{},2);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    LotIntake.hold(db,stopped.id(),"CONFLICT");
+    var next=ready(csv,2,first);
+    // The one that had prepared it goes on: it has lost the lot, and nothing appears.
+    publish(worker,claim,prepared);
+    assertThat(current()).isEqualTo(first);
+    promoted(next.id());
+    assertThat(current()).isEqualTo(LotBuild.visible(next.outcome));
+    assertThat(state(stopped.id())).isEqualTo("HELD CONFLICT");
+    assertThat(count("lot_generation")).isEqualTo(3);
+    assertThat(count("lot_visible_object")).isEqualTo(12);
+  }
+
+  /** Too large for the single route, stopped until its groups are announced: another lot may arrive first. */
+  @Test void anAnnouncementDoesNotReopenALotWhosePlaceIsTaken() throws Exception {
+    var csv=csv(12);
+    csv.prepare(1,null);
+    var stopped=BulkLot.csv(csv);
+    assertThat(runtime.intake.outcome(stopped.outcome,List.of(str(stopped.outcome,"outcomeHash"))).ref()).isNotNull();
+    LotIntake.hold(db,stopped.id(),"CAPACITY");
+    promoted(ready(csv,1,null).id());
+    var answer=stopped.announce(api,stopped.manifest(true,stopped.groups(7)));
+    assertThat(answer.status()).as(answer.toString()).isEqualTo(409);
+    assertThat(state(stopped.id())).isEqualTo("HELD CAPACITY");
+  }
+
   private static final String FIRST=UUID.randomUUID().toString(),SECOND=UUID.randomUUID().toString();
 
   /** Two lots of an interface: the second one repeats some records, and retires one. */

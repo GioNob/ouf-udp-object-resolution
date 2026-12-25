@@ -267,7 +267,22 @@ si rivaluta quando avanza la generazione del bundle. La verifica del contatore
 sotto lock copre anche un arrivo concorrente durante la preparazione.
 I riferimenti esterni dipendono dalla generazione visibile precisa. Il cambio
 o ritiro del referente esclude anche i derivati fino a nuova riconciliazione. Ambiguità, prova mancante o errore permanente isolano il lotto.
-L'unicità della sequenza impedisce di aggirare un buco cambiando ID.
+La sequenza impedisce di aggirare un buco cambiando ID. In un posto della
+sequenza vive un solo lotto alla volta (indice `lot_sequence`, V76):
+
+| Posto | Evento | Nuovo stato |
+|---|---|---|
+| libero | Ammissione di un lotto | occupato da un lotto WAITING o READY |
+| occupato | Il lotto si ferma (HELD) senza essere stato pubblicato | libero; il lotto fermato resta registrato |
+| libero | Il lotto fermato riprende, se la causa non è definitiva | occupato di nuovo da quel lotto |
+| libero | Ammissione di un altro lotto | occupato; il lotto fermato non può più riprendere |
+| occupato | Pubblicazione | PROMOTED, non si libera mai |
+
+Fra due processi decide l'indice del database: chi arriva secondo trova il posto
+occupato. La testa letta dal mittente resta l'ultima pubblicazione. Se il lotto
+fermato portava una cancellazione, la testa indica comunque da dove ripartire,
+ma i dati ritirati restano nascosti fino alla pubblicazione seguente. I lotti
+fermati non contano nel limite dei lotti pendenti della fonte.
 La cancellazione nega l'intera partizione dipendente in attesa del ricalcolo.
 
 Limiti interni di un lotto della strada singola: 10.000 consegne, 64 MiB di documenti e
