@@ -26,7 +26,8 @@ class LotReceiptBenchmark extends LotBuildBenchmark {
     return Arrays.stream(Objects.requireNonNullElse(System.getenv("OUF_RECEIPT_"+name),otherwise).split(",")).map(Integer::valueOf).toList();
   }
 
-  /** In a process with the memory of an installation, on a database that waits for its disk or not. OUF_RECEIPT_HEAP, OUF_RECEIPT_VOCABULARIES. */
+  /** In a process with the memory of an installation, on a database that waits for its disk or not. OUF_RECEIPT_HEAP, OUF_RECEIPT_GC,
+   * OUF_RECEIPT_VOCABULARIES, OUF_RECEIPT_DISK_MS. */
   @Test void inAnInstallation() throws Exception {
     int rows=setting("ROWS","25000").getFirst();
     var arriving=arriving(rows,true,8_000,1_000,Integer.MAX_VALUE);
@@ -182,6 +183,7 @@ class LotReceiptBenchmark extends LotBuildBenchmark {
   static jdk.jfr.Recording record(){
     var recording=new jdk.jfr.Recording();
     recording.enable("jdk.ExecutionSample").withPeriod(java.time.Duration.ofMillis(10));
+    recording.enable("jdk.ObjectAllocationSample").with("throttle","2000/s").withStackTrace();
     recording.start();
     return recording;
   }
@@ -191,6 +193,8 @@ class LotReceiptBenchmark extends LotBuildBenchmark {
     var file=Files.createTempFile("lot-receipt",".jfr");
     var on=new HashMap<String,Integer>();
     var top=new HashMap<String,Integer>();
+    // Where the memory is asked for: by our nearest method, and by class.
+    var memory=new HashMap<String,Long>();
     int all=0;
     try{
       recording.stop();
@@ -198,8 +202,18 @@ class LotReceiptBenchmark extends LotBuildBenchmark {
       recording.close();
       try(var events=new jdk.jfr.consumer.RecordingFile(file)){
         while(events.hasMoreEvents()){
-          var trace=events.readEvent().getStackTrace();
+          var event=events.readEvent();
+          var trace=event.getStackTrace();
           if(trace==null)continue;
+          if(event.getEventType().getName().equals("jdk.ObjectAllocationSample")){
+            long weight=event.getLong("weight");
+            var ours=trace.getFrames().stream().map(f->f.getMethod()).filter(m->m.getType().getName().startsWith(OURS)).findFirst();
+            if(ours.isEmpty())continue;
+            memory.merge("by "+ours.get().getType().getName().substring(OURS.length())+"."+ours.get().getName(),weight,Long::sum);
+            memory.merge("of "+event.getClass("objectClass").getName(),weight,Long::sum);
+            memory.merge("all",weight,Long::sum);
+            continue;
+          }
           var names=new LinkedHashSet<String>();
           for(var frame:trace.getFrames()){
             String type=frame.getMethod().getType().getName(),method=frame.getMethod().getName();
@@ -219,6 +233,8 @@ class LotReceiptBenchmark extends LotBuildBenchmark {
     for(var shares:List.of(on,top))
       shares.entrySet().stream().sorted(Map.Entry.<String,Integer>comparingByValue().reversed()).limit(shares==on?most:most/2)
           .forEach(one->lines.add(String.format(Locale.ROOT,"%5.1f%% %s%s",100.0*one.getValue()/samples,shares==on?"":"ends in ",one.getKey())));
+    memory.entrySet().stream().sorted(Map.Entry.<String,Long>comparingByValue().reversed()).limit(most)
+        .forEach(one->lines.add(String.format(Locale.ROOT,"%5.1f%% of the memory %s",100.0*one.getValue()/memory.get("all"),one.getKey())));
     return lines;
   }
 }

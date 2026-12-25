@@ -29,7 +29,7 @@ final class LotReceiptProcess {
     Files.writeString(directory.resolve("input.json"),input.toString());
     var arguments=directory.resolve("java.args");
     // Serial is what the JVM chooses by itself in a container below 1792 MB.
-    Files.writeString(arguments,String.join("\n","-Xmx"+heap,"-XX:+UseSerialGC","-XX:+ExitOnOutOfMemoryError","-cp",
+    Files.writeString(arguments,String.join("\n","-Xmx"+heap,Objects.requireNonNullElse(System.getenv("OUF_RECEIPT_GC"),"-XX:+UseSerialGC"),"-XX:+ExitOnOutOfMemoryError","-cp",
         '"'+System.getProperty("java.class.path").replace("\\","\\\\")+'"',LotReceiptProcess.class.getName(),
         '"'+directory.toString().replace("\\","\\\\")+'"',vocabularies+"",senders+"",turns+"",profile+""));
     var process=new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),"@"+arguments)
