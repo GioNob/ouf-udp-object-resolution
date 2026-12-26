@@ -205,7 +205,7 @@ final class LotBuild {
     boolean crossing=LotGraph.crossing(bundle);
     check(arrivals==null || !crossing);
     var first=crossing?timed(Stage.PLACES,this::parts):null;
-    boolean hasCodes=elements.csv && LotOccurrence.hasCodes(event);
+    boolean hasCodes=lifecycle.missing() || elements.csv && LotOccurrence.hasCodes(event);
     var index=new LotIndex(urban->uuid("revision",visible,urban.toString()),hasCodes);
     boolean numbered=controlled && elements.csv;
     if(crossing)each(first,part->room(part,()->timed(Stage.IDENTITY,()->{

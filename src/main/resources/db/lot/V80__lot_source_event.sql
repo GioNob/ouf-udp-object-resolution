@@ -40,4 +40,5 @@ where d.occurrence_key is not null
     and t.type_code=d.item->>'typeCode' and t.object_id=d.item->>'sourceObjectId'
     and t.handoff_id<>d.handoff_id
     and (t.origin<>'SOURCE' or (c.lot->>'sequenceNo')::bigint<t.seq
-      or ((c.lot->>'sequenceNo')::bigint=t.seq and t.candidate_id<>c.id)));
+      -- The withdrawal of a stopped lot never hides the lot published in its place.
+      or ((c.lot->>'sequenceNo')::bigint=t.seq and t.candidate_id<>c.id and c.state<>'PROMOTED')));

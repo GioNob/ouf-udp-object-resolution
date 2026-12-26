@@ -649,8 +649,10 @@ final class LotServing {
             and e.urban_id=:id and e.outcome='RETIRED'),
         numbered as (
           select urban_object_id,canonical_type,current_revision_id,status,visible_hash,recorded_at,lot_body,_policy_source,_policy_job,
-            seq+row_number() over(order by seq,status desc,revision,recorded_at,current_revision_id)
-              -dense_rank() over(order by seq) as revision
+            -- Without withdrawals the numbers are those of the object, always.
+            case when bool_or(status='RETIRED') over() then
+              seq+row_number() over(order by seq,status desc,revision,recorded_at,current_revision_id)
+                -dense_rank() over(order by seq) else revision end as revision
           from versions)
         select * from numbered where revision<:before
           and (cast(:asOf as timestamptz) is null or recorded_at<=:asOf)

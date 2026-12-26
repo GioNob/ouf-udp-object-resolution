@@ -533,14 +533,18 @@ final class LotIntake {
         select :p,i.type,i.root_id,:seq,:id,min(i.handoff_id),'SOURCE' from incoming i
         where not exists(
           select from ouf_udp.lot_delivery d join ouf_udp.lot_candidate c on c.id=d.candidate_id
-          where d.source_clock is not null and d.root_id=i.root_id and d.item->>'typeCode'=i.type
+          left join ouf_udp.lot_source_event e on e.candidate_id=d.candidate_id and e.handoff_id=d.handoff_id
+          where (e.outcome is null or e.outcome not in ('SUPERSEDED','CONFLICT'))
+            and d.source_clock is not null and d.root_id=i.root_id and d.item->>'typeCode'=i.type
             and c.partition_id=:p and c.state='PROMOTED'
             and (d.source_clock<>i.source_clock or d.payload#>>'{apiObservation,epoch}' is distinct from i.epoch
               or (d.payload#>>'{sourceIdentity,sourceRevision}')::bigint>=i.revision))
         group by i.type,i.root_id
         on conflict(partition_id,type_code,object_id) do update
           set seq=excluded.seq,candidate_id=excluded.candidate_id,handoff_id=excluded.handoff_id
-        where ouf_udp.lot_tombstone.origin='SOURCE' and excluded.seq>ouf_udp.lot_tombstone.seq
+        -- A marker already at this place belongs to a stopped lot: the lot that replaces it takes it over.
+        where ouf_udp.lot_tombstone.origin='SOURCE' and (excluded.seq>ouf_udp.lot_tombstone.seq
+          or excluded.seq=ouf_udp.lot_tombstone.seq and excluded.candidate_id<>ouf_udp.lot_tombstone.candidate_id)
         """).param("p",key.partition()).param("seq",sequence).param("id",key.id()).param("h",handoffs.toArray(String[]::new)).update();
     if(changed>0)db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",key.partition()).update();
   }

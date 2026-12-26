@@ -963,6 +963,197 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat((String)current.get("lot_body")).contains("ANONYMOUS","OPEN");
   }
 
+  private List<ObjectNode> without(ObjectNode event,JsonNode ordinal){
+    var rows=runtime.deliveries(event);
+    rows.removeIf(d->ordinal.equals(d.at("/payload/lotOccurrence/ordinal")));
+    return rows;
+  }
+  private ObjectNode removal(ObjectNode event,int revision){
+    var gone=runtime.tombstone(event);
+    revision(gone,revision);
+    return gone;
+  }
+  /** The same row sent twice in the lot: with its contents and as a deletion. */
+  private List<ObjectNode> both(ObjectNode event,int upsert,int deletion){
+    event.put("rows",3).put("represented",3);
+    var gone=runtime.tombstone(event);
+    var ordinal=gone.at("/payload/lotOccurrence/ordinal").deepCopy();
+    var rows=runtime.deliveries(event);
+    for(var d:rows)if(ordinal.equals(d.at("/payload/lotOccurrence/ordinal")))revision(d,upsert);
+    String lineage=UUID.randomUUID().toString();
+    ((ObjectNode)gone.get("item")).put("lineageId",lineage);
+    ((ObjectNode)gone.get("payload")).put("lineageId",lineage);
+    ((ObjectNode)gone.at("/payload/lotOccurrence")).put("ordinal",2);
+    revision(gone,deletion);
+    rows.add(gone);
+    return rows;
+  }
+  /** What Ingestion asks of every outcome before it closes a lot. */
+  private void understood(ObjectNode event){
+    // The state of the shared context does not depend on the tests that ran before.
+    org.springframework.test.util.ReflectionTestUtils.setField(runtime.nativeIntake,"deferred",true);
+    var items=(List<?>)runtime.nativeIntake.outcomes(TENANT,SOURCE,event.at("/lot/ingestionRunId").asText(),0,100).get("items");
+    assertThat(items).hasSize(event.get("handoffCount").intValue());
+    for(var item:items){
+      var entry=(Map<?,?>)item;
+      if(entry.get("urbanObjectId")==null)assertThat(entry.get("outcome")).isEqualTo("RETIRED");
+      var status=runtime.nativeIntake.handoff((String)entry.get("handoffId"));
+      assertThat(status.get("outcome")).isEqualTo(entry.get("outcome")).isNotEqualTo("CONFLICT");
+      assertThat(status.get("state")).isEqualTo("PROCESSED");
+      assertThat(status.get("failure_code")).isNull();
+    }
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void ingestionUnderstandsEveryRowThatWasNotApplied(boolean grouped) throws Exception {
+    twoLots(grouped,false);
+    var late=sequence(3);
+    load(late,runtime.deliveries(late),grouped);
+    understood(late);
+    var again=sequence(4);
+    var gone=removal(again,2);
+    var rows=without(again,gone.at("/payload/lotOccurrence/ordinal"));
+    rows.add(gone);
+    load(again,rows,grouped);
+    understood(again);
+    var pair=sequence(5);
+    load(pair,both(pair,4,4),grouped);
+    understood(pair);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_source_event where reason='SOURCE_ORDER_UNDECIDABLE'")
+        .query(Integer.class).single()).isEqualTo(2);
+  }
+
+  /** The lot that withdrew the row is stopped, another one takes its place. */
+  @ParameterizedTest @ValueSource(strings={"DELETED","RECREATED","OLD"})
+  void aWithdrawalOfAStoppedLotDoesNotBlockTheRowForEver(String then) throws Exception {
+    var first=sequence(1);
+    load(first,runtime.deliveries(first),false);
+    var stopped=sequence(2);
+    var gone=removal(stopped,2);
+    String code=gone.at("/item/sourceObjectId").asText();
+    UUID id=Objects.requireNonNull(active(code));
+    assertThat(runtime.intake.accept(gone,true,str(gone.get("item"),"handoffId"),null).ref()).isNotNull();
+    assertThat(count("lot_tombstone")).isOne();
+    db.sql("update ouf_udp.lot_candidate set state='HELD',reason='SYNTHETIC' where id=:id")
+        .param("id",LotIntake.Scope.of(stopped.get("lot")).id()).update();
+    // The withdrawal keeps the data closed until the next publication, whose base is the same.
+    assertThat(current()).isNull();
+    var next=sequence(2);
+    ((ObjectNode)next.get("lot")).set("baseVisibleHash",stopped.at("/lot/baseVisibleHash"));
+    var ordinal=gone.at("/payload/lotOccurrence/ordinal");
+    var rows=then.equals("DELETED")?without(next,ordinal):runtime.deliveries(next);
+    if(then.equals("DELETED"))rows.add(removal(next,2));
+    if(then.equals("RECREATED"))for(var d:rows)if(ordinal.equals(d.at("/payload/lotOccurrence/ordinal")))revision(d,3);
+    load(next,rows,true);
+    understood(next);
+    if(then.equals("RECREATED"))assertThat(active(code)).isEqualTo(id);
+    else assertThat(active(code)).isNull();
+    if(!then.equals("DELETED"))return;
+    var retired=LotHeadPostgresTest.serving(db).current(id,LotVisible.READER).orElseThrow();
+    assertThat(retired).containsEntry("status","RETIRED");
+    var back=sequence(3);
+    rows=runtime.deliveries(back);
+    for(var d:rows)if(ordinal.equals(d.at("/payload/lotOccurrence/ordinal")))revision(d,3);
+    load(back,rows,false);
+    assertThat(active(code)).isEqualTo(id);
+  }
+
+  /** The events of a lot that could not be decided do not count against the deletion that follows. */
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void anUndecidableLotDoesNotLoseTheDeletionThatFollows(boolean grouped) throws Exception {
+    var first=sequence(1);
+    var ordinal=runtime.tombstone(first).at("/payload/lotOccurrence/ordinal");
+    var rows=runtime.deliveries(first);
+    for(var d:rows)if(ordinal.equals(d.at("/payload/lotOccurrence/ordinal")))revision(d,2);
+    load(first,rows,grouped);
+    // The deletion has the revision of the contents already published, and nobody can tell which came first.
+    var pair=sequence(2);
+    load(pair,both(pair,5,2),grouped);
+    var deletion=sequence(3);
+    var gone=removal(deletion,4);
+    String code=gone.at("/item/sourceObjectId").asText();
+    rows=without(deletion,ordinal);
+    rows.add(gone);
+    load(deletion,rows,grouped);
+    assertThat(active(code)).isNull();
+    var late=sequence(4);
+    rows=runtime.deliveries(late);
+    for(var d:rows)if(ordinal.equals(d.at("/payload/lotOccurrence/ordinal")))revision(d,2);
+    load(late,rows,grouped);
+    assertThat(active(code)).isNull();
+    assertThat(count("lot_visible_object")).isEqualTo(2);
+  }
+
+  /** @param kind which event the lot brings for the row: none of them can be applied */
+  @ParameterizedTest @ValueSource(strings={"UNDECIDABLE","OLDER"})
+  void aRowThatIsNotAppliedKeepsItsLinkedObjects(String kind) throws Exception {
+    for(boolean grouped:List.of(false,true)){
+      LotVisible.forget(db,tx);
+      var first=sequence(1);
+      var gone=runtime.tombstone(first);
+      var ordinal=gone.at("/payload/lotOccurrence/ordinal");
+      var rows=runtime.deliveries(first);
+      for(var d:rows)if(ordinal.equals(d.at("/payload/lotOccurrence/ordinal")))revision(d,3);
+      load(first,rows,grouped);
+      var id=Objects.requireNonNull(active(gone.at("/item/sourceObjectId").asText()));
+      String linked="""
+          select e.source_object_id||e.relation_iri||e.target_object_id||(select string_agg(o.body->>'properties','' order by o.urban_object_id)
+            from ouf_udp.lot_object o where o.visible_hash=e.visible_hash and o.urban_object_id in (e.source_object_id,e.target_object_id))
+          from ouf_udp.lot_edge e join ouf_udp.lot_current using(visible_hash) where :id in (e.source_object_id,e.target_object_id) order by 1
+          """;
+      var before=db.sql(linked).param("id",id).query(String.class).list();
+      assertThat(before).isNotEmpty();
+      int objects=count("lot_visible_object"),edges=db.sql("select count(*) from ouf_udp.lot_edge").query(Integer.class).single();
+      // Twice: what was kept is kept again.
+      for(int n=2;n<=3;n++){
+        var next=sequence(n);
+        List<ObjectNode> sent;
+        if(kind.equals("UNDECIDABLE"))sent=both(next,4,4);
+        else{
+          var old=removal(next,2);
+          sent=without(next,ordinal);
+          sent.add(old);
+        }
+        load(next,sent,grouped);
+        assertThat(db.sql(linked).param("id",id).query(String.class).list()).isEqualTo(before);
+        assertThat(count("lot_visible_object")).isEqualTo(objects);
+        assertThat(db.sql("select count(*) from ouf_udp.lot_edge join ouf_udp.lot_current using(visible_hash)")
+            .query(Integer.class).single()).isEqualTo(edges);
+        understood(next);
+      }
+    }
+  }
+
+  /** The revocation of a version already replaced says nothing of the objects of the version in its place. */
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void onlyTheRevocationOfTheVisibleVersionClosesItsObjects(boolean replaced) throws Exception {
+    var first=sequence(1);
+    load(first,runtime.deliveries(first),true);
+    var second=sequence(2);
+    load(second,runtime.deliveries(second),true);
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("""
+          insert into ouf_udp.lot_profile select (jsonb_populate_record(p,jsonb_build_object('bundle_ref','old','revoked',true,
+            'bundle',jsonb_set(p.bundle,'{scope,bundleRef}','"old"')))).* from ouf_udp.lot_profile p
+          """).update();
+      db.sql("update ouf_udp.lot_candidate set bundle_ref='old' where id=:id")
+          .param("id",LotIntake.Scope.of(first.get("lot")).id()).update();
+      db.sql("""
+          insert into ouf_udp.lot_control(producer,event_id,tenant_id,source_id,bundle_ref,kind,body_hash,source_seq,version_id,effective_at,received_at)
+          select 'ONBOARDING',gen_random_uuid(),tenant_id,source_id,'old','withdrawal','x',1,gen_random_uuid(),now(),
+            (select min(published_at) from ouf_udp.lot_build)+case when :replaced then interval '1 hour' else interval '-1 hour' end
+          from ouf_udp.lot_profile where bundle_ref='old'
+          """).param("replaced",replaced).update();
+    });
+    var third=sequence(3);
+    load(third,runtime.deliveries(third),true);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_source_event where reason='REVOKED'").query(Integer.class).single()>0)
+        .isEqualTo(!replaced);
+    if(replaced)assertThat(count("lot_visible_object")).isEqualTo(4);
+    else assertThat(count("lot_visible_object")).isZero();
+  }
+
   @Test void anotherLivePartitionStillResolvesTheSharedObject() throws Exception {
     var first=sequence(1);
     load(first,runtime.deliveries(first),true);
@@ -1032,6 +1223,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
           cross join lateral generate_series(1,case when d.positive then 99999 else 999 end) i
           cross join lateral jsonb_populate_record(null::ouf_udp.lot_delivery,to_jsonb(d)||jsonb_build_object(
             'root_id','key-'||i,'handoff_id','api:'||encode(sha256(convert_to(d.handoff_id||i,'UTF8')),'hex'),
+            'idempotency_key','api:'||encode(sha256(convert_to(d.handoff_id||i,'UTF8')),'hex'),
             'receipt',gen_random_uuid(),'urban_id',gen_random_uuid(),'key_digest',gen_random_uuid()::text,
             'occurrence_key',gen_random_uuid()::text,'row_ref',gen_random_uuid()::text,
             'item',d.item||jsonb_build_object('sourceObjectId','key-'||i),

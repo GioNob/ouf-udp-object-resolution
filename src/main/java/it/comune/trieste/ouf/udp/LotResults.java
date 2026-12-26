@@ -49,8 +49,10 @@ final class LotResults {
       var before=prior.get(i);
       check(epoch==null || epoch.equals(observation.epoch()));
       var item=items.get(i);
+      // For the rest of the lot a row that stops is an event not applied. Its reason is in lot_source_event.
       if(item.decision()!=null && (item.excluded() || item.position().step()==0))
-        outcomes[i]=item.decision().outcome().name();
+        outcomes[i]=(item.decision().outcome()==ApiObservation.Outcome.CONFLICT?ApiObservation.Outcome.SUPERSEDED
+            :item.decision().outcome()).name();
       else outcomes[i]=decide(observation,before==null?null:ApiObservation.parse(map(read((String)before.get("payload")))),
           before==null?null:(UUID)before.get("urban_object_id")).name();
       revisions[i]=observation.revision();

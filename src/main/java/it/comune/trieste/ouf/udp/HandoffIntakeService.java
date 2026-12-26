@@ -166,21 +166,28 @@ public class HandoffIntakeService {
     return true;
   }
 
+  // Ingestion accepts an outcome without an object only for a withdrawal.
+  private static final String IDENTITY="""
+      case when x.urban_object_id is not null or x.outcome='RETIRED' then x.urban_object_id else (
+        select coalesce(e.urban_id,d.urban_id) from ouf_udp.lot_delivery d
+          left join ouf_udp.lot_source_event e using(candidate_id,handoff_id)
+        where d.candidate_id=%s.candidate_id and d.handoff_id=x.handoff_id) end
+      """;
   Map<String,Object> outcomes(String tenant,String source,String run,long after,int limit){
     String feed=deferred ? """
         (select * from ouf_udp.api_handoff_outcome_feed
-         union all select position,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id
+         union all select position,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,%1$s
            from ouf_udp.lot_final x where exists(
              select from ouf_udp.lot_readable_delivery d where d.candidate_id=x.candidate_id and d.handoff_id=x.handoff_id offset 0)
          -- A grouped lot has a contiguous block: its page is read by place, never by a scan of the lot.
          union all select b.results_from+x.ordinal,x.handoff_id,x.tenant_id,x.source_id,x.ingestion_run_id,x.source_object_id,
-             x.revision,x.outcome,x.urban_object_id
+             x.revision,x.outcome,%2$s
            from ouf_udp.lot_build b join ouf_udp.lot_candidate c on c.id=b.candidate_id cross join lateral (
              select * from ouf_udp.lot_build_result r where r.visible_hash=b.visible_hash and r.ordinal>:after-b.results_from
                and exists(select from ouf_udp.lot_readable_delivery d where d.candidate_id=b.candidate_id and d.handoff_id=r.handoff_id offset 0)
              order by r.ordinal limit :lim) x
            where b.state='PUBLISHED' and b.results>0 and c.lot->>'ingestionRunId'=:run) f
-        """ : "ouf_udp.api_handoff_outcome_feed";
+        """.formatted(IDENTITY.formatted("x"),IDENTITY.formatted("b")) : "ouf_udp.api_handoff_outcome_feed";
     var rows=db.sql("""
         select position,handoff_id as "handoffId",outcome,source_object_id as "sourceObjectId",
           revision::text as "sourceRevision",urban_object_id as "urbanObjectId"
@@ -200,9 +207,9 @@ public class HandoffIntakeService {
           select d.handoff_id,d.source_id,d.payload->>'ingestionRunId' as ingestion_run_id,
             d.payload->>'ingestionId' as ingestion_id,d.item->>'typeCode' as type_code,
             d.item->>'sourceObjectId' as source_object_id,d.payload->>'contentHash' as content_hash,
-            d.receipt::text as receipt_ref,case when d.state='HELD' or f.outcome='CONFLICT' then 'QUARANTINED'
+            d.receipt::text as receipt_ref,case when d.state='HELD' then 'QUARANTINED'
               when f.outcome is not null then 'PROCESSED' else 'DURABLE' end as state,
-            coalesce(e.reason,d.reason) as failure_code,f.outcome
+            d.reason as failure_code,f.outcome,e.reason as row_reason
           from ouf_udp.lot_readable_delivery d left join ouf_udp.lot_result f using(candidate_id,handoff_id)
           left join ouf_udp.lot_source_event e using(candidate_id,handoff_id)
           where d.candidate_id=(select candidate_id from ouf_udp.lot_observation where handoff_id=:h) and d.handoff_id=:h and d.tenant_id=:t and jsonb_exists(d.payload,'apiObservation')
@@ -210,6 +217,8 @@ public class HandoffIntakeService {
       if(!lot.isEmpty()){
         var result=new LinkedHashMap<>(lot.getFirst());
         if(result.get("outcome")==null)result.remove("outcome");
+        // Why this row alone was not applied. A failure code would stop the whole lot in Ingestion.
+        if(result.get("row_reason")==null)result.remove("row_reason");
         result.put("conclusions",db.sql("""
             select c.decision_ref::text as "decisionRef",c.disposition,c.occurrence_ref as "occurrenceRef",
               c.item_sha256 as "itemSha256"

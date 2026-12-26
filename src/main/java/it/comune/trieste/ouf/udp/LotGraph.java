@@ -198,11 +198,16 @@ final class LotGraph {
   }
 
   LotGraph(JsonNode bundle,JsonNode event,JsonNode base,JsonNode csvColumns,LotIndex lot){
+    this(bundle,event,base,csvColumns,lot,false);
+  }
+
+  /** @param missing some rows of an interface are not shown: a reference to them stays open, as for the held rows of a file */
+  LotGraph(JsonNode bundle,JsonNode event,JsonNode base,JsonNode csvColumns,LotIndex lot,boolean missing){
     this.lot=lot;
     this.csvColumns=csvColumns;
     this.base=base;
     csv="CSV".equals(bundle.at("/source/mode").asText());
-    hasCodes=csv && (lot==null?LotOccurrence.hasCodes(event):lot.hasCodes);
+    hasCodes=lot==null?missing || csv && LotOccurrence.hasCodes(event):lot.hasCodes;
     local=CsvLocalKey.present(bundle)?new CsvLocalKey.Index():null;
     csvReviews=csv?index(event.path("reviews"),"field"):Map.of();
     this.bundle=bundle;
@@ -670,7 +675,8 @@ final class LotGraph {
     if(open)return;
     var classIri=lot==null?null:classIri(c);
     if(lot!=null){
-      var labels=c.labels();
+      // The labels sent are compared, those of the earlier periods are only added to the object.
+      var labels=c.payload().get("dataAccessLabels");
       if(bindingKind==LotIndex.Kind.GROUP){
         lot.reference(c.urban(),classIri,labels,accepted);
         return;
@@ -689,7 +695,7 @@ final class LotGraph {
     if(existing!=null){
       if(existing.path("typeCode").asText().equals(c.type()) && aliases.contains(c.binding())){
         if(!existing.get("properties").equals(accepted)
-            || !existing.get("labels").equals(c.labels())
+            || !sent.getOrDefault(id,existing.get("labels")).equals(c.payload().get("dataAccessLabels"))
             || !Objects.equals(existing.get("conceptStatus"),states.isEmpty()?null:states))
           throw new Unresolved("MULTIPLE_MATCHES");
         return;
@@ -698,7 +704,7 @@ final class LotGraph {
       var projection=projections.get(c.type());
       var hop=nodes.get(str(projection,"node")).get("path").get(c.position().step()-1);
       check(hop.has("recordGroup") && existing.get("classIri").equals(hop.get("classIri"))
-          && existing.get("labels").equals(c.labels()));
+          && sent.getOrDefault(id,existing.get("labels")).equals(c.payload().get("dataAccessLabels")));
       accepted.fields().forEachRemaining(e->check(e.getValue().equals(existing.get("properties").get(e.getKey()))));
       return;
     }
@@ -707,11 +713,13 @@ final class LotGraph {
     check(objects.put(id,JSON.valueToTree(Map.of("typeCode",c.type(),"classIri",classIri,
         "properties",accepted,"decimalLexemes",decimalLexemes,"handoffId",c.handoff(),"lineageId",c.payload().get("lineageId"),
         "labels",c.labels())))==null);
+    if(c.decision()!=null)sent.put(id,c.payload().get("dataAccessLabels"));
     if(!states.isEmpty())((ObjectNode)objects.get(id)).set("conceptStatus",states);
     types.computeIfAbsent(c.type(),ignored->new ArrayList<>()).add(id);
     counts.merge(c.type(),1L,Long::sum);
   }
 
+  private final Map<String,JsonNode> sent=new HashMap<>();
   private JsonNode classIri(Contribution c){
     if(c.type().equals(terminal("record")))return group(c.record()).get("classIri");
     var p=projections.get(c.type());

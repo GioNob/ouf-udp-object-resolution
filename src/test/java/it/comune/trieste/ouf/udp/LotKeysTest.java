@@ -137,6 +137,7 @@ class LotKeysTest extends LotPostgresContext {
           and a.attname is distinct from 'candidate_id' and a.attname is distinct from 'visible_hash'
         """).query(String.class).list()).containsExactlyInAnyOrder(
             "lot_delivery_observation",      // only the elements of an interface
+            "lot_source_rows",               // only the rows of an interface: the last event of a row may be in any earlier lot
             "codelist_property_state_pkey",  // identifiers in order of time
             "codelist_revision",             // only the objects without a lot
             "codelist_same_row");            // the same row of the source in different loads
@@ -215,6 +216,9 @@ class LotKeysTest extends LotPostgresContext {
       old.sql("alter table ouf_udp.lot_delivery validate constraint lot_delivery_handoff").update();
       refused(file?"23514":"23505",file?"lot_delivery_handoff":"duplicate key",
           ()->again(old,file?"{\"handoff_id\":\""+UUID.randomUUID()+"\"}":"{}"));
+
+      // The service starts only after all the migrations: this code never writes in the tables as they were at V75.
+      org.flywaydb.core.Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source).load().migrate();
 
       // The sender did not get the first answer, and goes on.
       var next=api(old,work);

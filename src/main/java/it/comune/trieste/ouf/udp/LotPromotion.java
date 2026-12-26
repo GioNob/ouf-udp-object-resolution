@@ -314,7 +314,7 @@ final class LotPromotion {
         where g.partition_id=:p and g.visible_hash=:h and c.bundle_ref=:ref
         """).param("p",claim.scope().partition()).param("h",event.at("/lot/baseVisibleHash").textValue(),java.sql.Types.VARCHAR)
         .param("ref",claim.scope().ref()).query(String.class).optional().map(LotContract::read).orElseGet(JSON::createObjectNode);
-    var graph=new LotGraph(b,event,base,columns);
+    var graph=new LotGraph(b,event,base,columns,null,lifecycle.missing());
     if(grouped)external.forEach(x->graph.available(x.getKey(),x.getValue().urban(),x.getValue().visible()));
     else{
       var others=db.sql("""
