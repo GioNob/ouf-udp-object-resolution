@@ -403,6 +403,32 @@ class LotAlignmentTest {
     assertThatThrownBy(()->LotCompatibility.plan(b)).isInstanceOf(IllegalArgumentException.class);
   }
 
+  @Test void aReferenceToARowThatIsNotShownStaysOpenWithoutStoppingTheLot(){
+    var b=vector("esempi/bundle-attesa");
+    var hop=(ObjectNode)b.at("/nodes/0/path/0");
+    hop.put("recordGroup","all").put("classIri",str(b.get("roots"),"record")).putArray("key").add("/codice");
+    ((ObjectNode)b.at("/projections/1")).put("resolutionStrategy","CANONICAL_KEY")
+        .put("classIri",str(b.get("roots"),"record")).put("onNoMatch","QUARANTINE_RELATION");
+    ((ObjectNode)b.at("/include/2/target")).put("node","record");
+    ((ObjectNode)b.at("/include/3/target")).put("node","record");
+    var raw=read("{\"sigla\":\"A\",\"codice\":\"B\"}");
+    var first=item(raw,"MOD","record",0,null,JSON.createObjectNode()
+        .put(str(b.at("/include/0/target"),"propertyIri"),"A").put(str(b.at("/include/2/target"),"propertyIri"),"B"));
+    var ref=item(raw,"ente1","ente",1,null,JSON.createObjectNode());
+    var second=item(read("{\"sigla\":\"B\"}"),"MOD","record",0,null,
+        JSON.createObjectNode().put(str(b.at("/include/0/target"),"propertyIri"),"B"));
+    ((ObjectNode)second.payload().get("lotOccurrence")).put("ordinal",1);
+    var hidden=new LotGraph.Contribution(second.urban(),second.payload(),second.record(),new LotLifecycle.Decision(second.handoff(),
+        second.urban(),second.payload().get("dataAccessLabels"),ApiObservation.Outcome.SUPERSEDED,"OLDER_SOURCE_REVISION",false));
+    var items=new ArrayList<>(List.of(ref,first,hidden));
+    var graph=new LotGraph(b,event(3).put("rows",2).put("represented",2),JSON.createObjectNode(),JSON.createObjectNode(),null,true);
+    graph.prepareIdentities(items);
+    var built=graph.build(items);
+    assertThat(built.get("objects").size()).isOne();
+    assertThat(built.get("edges").size()).isZero();
+    assertThat(built.get("openLinks").size()).isOne();
+  }
+
   @Test void csvSpecificBeforeResidualOverlapsAndBadKeysFail() throws Exception {
     var bundle=vector("esempi/bundle-liste");
     var row=LotGiro25Test.exchange("lot-control").at("/csvInclude/0");

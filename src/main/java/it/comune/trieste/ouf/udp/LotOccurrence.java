@@ -275,7 +275,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     }
   }
 
-  record Proof(String row,String key,String root,JsonNode properties){}
+  record Proof(String row,String key,String root,JsonNode properties,String clock){}
   static Proof verify(JsonNode bundle,JsonNode lot,JsonNode payload,JsonNode raw,LakeCatalogRepository.LakeObject lake){
     return verify(new LotPins(bundle),new Rows(lot,bundle),lot,payload,raw,lake);
   }
@@ -286,6 +286,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     String object=str(identity,"sourceObjectId"),row=rows.of(at),key=at.key(row);
     String root;
     boolean api=pins.schema;
+    String clock=api && at.step==0?(raw.has("revision")?"REVISION":"CHANGED_AT"):null;
     check(api==payload.has("apiObservation") && raw.isObject());
     boolean upsert="UPSERT".equals(str(payload,"operation"));
     if(api){
@@ -331,7 +332,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
         if(!portion.isEmpty())check(!value(raw,portion,at.indices,false).isMissingNode());
       }
     }
-    return new Proof(row,key,root,raw);
+    return new Proof(row,key,root,raw,clock);
   }
 
   private static void included(JsonNode value,String pointer,Set<String> fields){

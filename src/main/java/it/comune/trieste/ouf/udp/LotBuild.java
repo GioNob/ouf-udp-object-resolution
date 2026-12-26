@@ -51,8 +51,7 @@ final class LotBuild {
   }
   /** How a lot still arriving is followed. @param workers threads until its last group, then all the others too */
   record Arrivals(int workers,java.time.Duration idle){}
-  /** @param withdrawals what the source had withdrawn when retired was computed: a cheap comparison for the publication */
-  record Built(String visible,String inputs,long fence,String withdrawals,boolean retired){}
+  record Built(String visible,String inputs,long fence,LotLifecycle lifecycle,boolean retired){}
   /** @param from the place of its first element among those of the lot @param bytes what its texts take */
   private record Part(long from,Handoffs handoffs,long bytes){
     // The order of the elements is fixed: the ends and the number tell which they are.
@@ -201,16 +200,17 @@ final class LotBuild {
     var event=elements.event;
     boolean controlled=CodelistValueVerifier.present(bundle);
     check(!controlled || pending!=null);
+    var lifecycle=LotLifecycle.plan(db,key,elements.csv);
     // An element that depends on another row needs the whole lot before its own turn.
     boolean crossing=LotGraph.crossing(bundle);
     check(arrivals==null || !crossing);
     var first=crossing?timed(Stage.PLACES,this::parts):null;
-    boolean hasCodes=elements.csv && LotOccurrence.hasCodes(event);
+    boolean hasCodes=lifecycle.missing() || elements.csv && LotOccurrence.hasCodes(event);
     var index=new LotIndex(urban->uuid("revision",visible,urban.toString()),hasCodes);
     boolean numbered=controlled && elements.csv;
     if(crossing)each(first,part->room(part,()->timed(Stage.IDENTITY,()->{
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
-      positions(part,graph::identify);
+      positions(part,c->graph.identify(lifecycle.apply(c)));
     })));
     var before=new Digests(2);
     var identities=new Total();
@@ -232,8 +232,8 @@ final class LotBuild {
     });
     var shared=elements.shared();
     // Parts of another size would write again the rows of those already there.
-    String inputs=hash(List.of(VERSION,String.valueOf(size),key.ref(),hash(elements.publication),shared,identities.toString(),links.toString()));
-    if(begin(inputs,shared))return built(inputs);
+    String inputs=hash(List.of(VERSION,lifecycle.digest(),String.valueOf(size),key.ref(),hash(elements.publication),shared,identities.toString(),links.toString()));
+    if(begin(inputs,shared))return built(inputs,lifecycle);
     // Only for who still has something to write.
     var parts=crossing?first:arrivals==null?timed(Stage.PLACES,this::parts):null;
     if(numbered && arrivals==null)numbers(index);
@@ -250,9 +250,9 @@ final class LotBuild {
       var roots=new HashMap<String,String>();
       var places=new HashMap<String,Integer>();
       for(var e:read){
-        var c=e.contribution();
+        var c=lifecycle.apply(e.contribution());
         places.put(c.handoff(),items.size());
-        items.add(new LotGraph.Contribution(index.urban(c.binding(),c.urban()),c.payload(),c.record()));
+        items.add(c.resolved(index.urban(c.binding(),c.urban())));
         roots.put(c.handoff(),e.root());
       }
       var graph=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
@@ -268,7 +268,7 @@ final class LotBuild {
       if(!written.contains(part.id()))tx.executeWithoutResult(status->{
         guard();
         write(graph,found.inside(),part.id());
-        if(controlled)timed(Stage.VALUES,()->pending.write(bundle,key.partition(),visible,items,c->elements.csv
+        if(controlled)timed(Stage.VALUES,()->pending.write(bundle,key.partition(),visible,items.stream().filter(c->!c.excluded()).toList(),c->elements.csv
             ?CodelistPendingRepository.numbered(CodelistPendingRepository.content(bundle,c.record()),index.number(c.position().ordinal()))
             :roots.get(c.handoff())));
         LotResults.stage(db,key,visible,observed,handoff->Math.toIntExact(part.from()+places.get(handoff)));
@@ -292,25 +292,12 @@ final class LotBuild {
       if(whole.hasOpenLinks())finishOpenLinks(db,visible);
       complete(index,whole.counts(),proofs,epochs);
     });
-    return built(inputs);
+    return built(inputs,lifecycle);
   }
 
-  // The elements of the lot no longer change. The withdrawals can: read them first, so that one arriving now is noticed.
-  private Built built(String inputs){
-    String withdrawals=withdrawals(db,key);
-    // The second question reads the whole lot: it is asked only where something has ever been withdrawn.
-    return new Built(visible,inputs,fence,withdrawals,db.sql("""
-        select case when exists(select from ouf_udp.lot_tombstone where partition_id=:p) then
-          exists(select from ouf_udp.lot_tombstone t join ouf_udp.lot_delivery d on d.candidate_id=:id
-            and d.item->>'typeCode'=t.type_code and d.item->>'sourceObjectId'=t.object_id
-            where t.partition_id=:p and d.payload->>'operation'='UPSERT') else false end
-        """).param("id",key.id()).param("p",key.partition()).query(Boolean.class).single());
-  }
-  static String withdrawals(JdbcClient db,LotIntake.Scope key){
-    return db.sql("""
-        select count(*)||' '||coalesce(md5(string_agg(jsonb_build_array(type_code,object_id,seq,handoff_id)::text,'' order by type_code,object_id)),'')
-        from ouf_udp.lot_tombstone where partition_id=:p
-        """).param("p",key.partition()).query(String.class).single();
+  private Built built(String inputs,LotLifecycle lifecycle){
+    // Files have no source deletion events.
+    return new Built(visible,inputs,fence,lifecycle,elements.csv && LotLifecycle.forbidden(db,key));
   }
 
   // --- Reading ---
@@ -522,7 +509,7 @@ final class LotBuild {
    */
   private List<Map<String,Object>> texts(Part part){
     return db.sql("""
-        select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id,r.record,r.record_hash
+        select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id,d.source_clock,r.record,r.record_hash
         from unnest(cast(:h as text[])) k(id)
           cross join lateral (select * from ouf_udp.lot_delivery where candidate_id=:id and handoff_id=k.id offset 0) d
           cross join lateral (select * from ouf_udp.lot_row where candidate_id=d.candidate_id and ordinal=d.row_ordinal offset 0) r

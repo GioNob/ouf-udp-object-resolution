@@ -399,10 +399,36 @@ final class LotServing {
   Optional<Map<String,Object>> current(UUID id,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return Optional.empty();
     // One look for each partition, in its generation in place, however many loads came before.
-    return rows("""
+    var active=rows("""
          and urban_object_id=:id and visible_hash=any(array(select s.visible_hash from ouf_udp.lot_partition s
            where exists(select from ouf_udp.lot_object o where o.visible_hash=s.visible_hash and o.urban_object_id=:id offset 0)))
         """,auth,q->q.param("id",id)).stream().findFirst();
+    if(active.isPresent())return active;
+    // Only direct resolution may see the empty retirement record. Search and traversal use active objects.
+    return db.sql("""
+        with latest as (
+          select e.*,c.partition_id,c.bundle_ref,g.seq,d.payload->>'operation' as operation
+          from ouf_udp.lot_source_event e join ouf_udp.lot_candidate c on c.id=e.candidate_id
+          join ouf_udp.lot_generation g on g.candidate_id=c.id
+          join ouf_udp.lot_delivery d on d.candidate_id=e.candidate_id and d.handoff_id=e.handoff_id
+          where e.urban_id=:id and c.state='PROMOTED' and e.outcome not in ('CONFLICT','SUPERSEDED')
+          order by g.seq desc,(d.payload#>>'{sourceIdentity,sourceRevision}')::bigint desc limit 1)
+        select e.urban_id urban_object_id,prior.canonical_type,e.revision_id current_revision_id,e.seq revision,
+          'RETIRED' status,live.source_id _policy_source,now.lot->>'ingestionRunId' _policy_job,
+          jsonb_build_object('properties','{}'::jsonb,'labels',e.labels)::text lot_body,
+          live.visible_hash,e.recorded_at,now.bundle_ref,false _csv_owner
+        from latest e join ouf_udp.lot_current live on live.partition_id=e.partition_id
+        join ouf_udp.lot_candidate now on now.id=live.candidate_id
+        cross join lateral (select o.canonical_type from ouf_udp.lot_object o
+          join ouf_udp.lot_generation g using(visible_hash) join ouf_udp.lot_candidate c on c.id=g.candidate_id
+          where o.urban_object_id=e.urban_id and g.partition_id=e.partition_id and c.state='PROMOTED'
+          order by g.seq desc limit 1) prior
+        where live.tenant_id=:t and e.operation='TOMBSTONE' and now.bundle_ref=e.bundle_ref
+          and not exists(select from ouf_udp.lot_source_event denied where denied.urban_id=:id
+            and denied.reason in ('REVOKED','TERMINAL_DISCARD'))
+          and not exists(select from ouf_udp.urban_object_record o where o.tenant_id=:t and o.urban_object_id=:id and o.status='ACTIVE')
+          and not exists(select from ouf_udp.lot_visible_object o where o.tenant_id=:t and o.urban_object_id=:id)
+        """).param("id",id).param("t",auth.tenantId()).query().listOfRows().stream().findFirst();
   }
 
   /** The first objects of a type, with the generations in place that hold them.
@@ -559,7 +585,7 @@ final class LotServing {
     out.put("urbanObjectId",id);
     out.put("canonicalType",row.get("canonical_type"));
     out.put("revision",row.get("revision"));
-    out.put("status","ACTIVE");
+    out.put("status",row.getOrDefault("status","ACTIVE"));
     if(!capability.equals("urban.object.search"))out.put("revisionId",revision);
     out.put("properties",properties);
     out.put("propertyDatatypes",datatypes);
@@ -605,30 +631,49 @@ final class LotServing {
     if(body.has("columnAccess") && (!live(current,auth) || !anyReadable(current,body,auth,"urban.object.history.read")))
       throw invisible();
     var rows=db.sql("""
-        select o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,o.revision,
-          live.visible_hash,o.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
-        from ouf_udp.lot_current live join ouf_udp.lot_generation g on g.partition_id=live.partition_id
-        join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
-        -- The object is looked for in each generation of this partition, never in all those of the service.
-        cross join lateral (select * from ouf_udp.codelist_object_history x
-          where x.visible_hash=g.visible_hash and x.urban_object_id=:id offset 0) o
-        where live.visible_hash=:h and p.enabled and not p.revoked and p.tenant_id=:t and c.bundle_ref=:bundle
-          and o.revision<:before
-          and (cast(:asOf as timestamptz) is null or o.recorded_at<=:asOf)
-        order by o.revision desc limit :limit
+        with versions as (
+          select o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,o.revision,g.seq,'ACTIVE' as status,
+            live.visible_hash,o.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
+          from ouf_udp.lot_current live join ouf_udp.lot_generation g on g.partition_id=live.partition_id
+          join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
+          cross join lateral (select * from ouf_udp.codelist_object_history x
+            where x.visible_hash=g.visible_hash and x.urban_object_id=:id offset 0) o
+          where live.visible_hash=:h and p.enabled and not p.revoked and p.tenant_id=:t and c.bundle_ref=:bundle
+          union all
+          select e.urban_id,:type,e.revision_id,g.seq,g.seq,'RETIRED',live.visible_hash,e.recorded_at,
+            jsonb_build_object('properties','{}'::jsonb,'labels',e.labels)::text,live.source_id,c.lot->>'ingestionRunId'
+          from ouf_udp.lot_source_event e join ouf_udp.lot_generation g using(candidate_id)
+          join ouf_udp.lot_candidate c on c.id=e.candidate_id
+          join ouf_udp.lot_current live on live.partition_id=g.partition_id
+          where live.visible_hash=:h and live.tenant_id=:t and c.bundle_ref=:bundle and c.state='PROMOTED'
+            and e.urban_id=:id and e.outcome='RETIRED'),
+        numbered as (
+          select urban_object_id,canonical_type,current_revision_id,status,visible_hash,recorded_at,lot_body,_policy_source,_policy_job,
+            -- Without withdrawals the numbers are those of the object, always.
+            case when bool_or(status='RETIRED') over() then
+              seq+row_number() over(order by seq,status desc,revision,recorded_at,current_revision_id)
+                -dense_rank() over(order by seq) else revision end as revision
+          from versions)
+        select * from numbered where revision<:before
+          and (cast(:asOf as timestamptz) is null or recorded_at<=:asOf)
+        order by revision desc limit :limit
         """).param("h",current.get("visible_hash")).param("t",auth.tenantId()).param("bundle",current.get("bundle_ref"))
-        .param("id",current.get("urban_object_id")).param("before",before).param("asOf",asOf,Types.TIMESTAMP_WITH_TIMEZONE)
+        .param("id",current.get("urban_object_id")).param("type",current.get("canonical_type"))
+        .param("before",before).param("asOf",asOf,Types.TIMESTAMP_WITH_TIMEZONE)
         .param("limit",size+1).query().listOfRows();
     var items=new ArrayList<Map<String,Object>>();
     for(var row:rows.subList(0,Math.min(size,rows.size()))){
+      if(!body.has("columnAccess") && !allowed(row,body.path("labels"),auth,"urban.object.history.read","object",
+          row.get("urban_object_id"),Map.of("canonicalType",row.get("canonical_type").toString())))continue;
       var view=project(row,"urban.object.history.read",auth);
       if(view==null)continue;
       items.add(Map.of("revision_id",row.get("current_revision_id"),"revision_no",row.get("revision"),
-          "recorded_at",row.get("recorded_at"),"properties",view.get("properties"),"propertyDatatypes",view.get("propertyDatatypes")));
+          "status",row.get("status"),"recorded_at",row.get("recorded_at"),"properties",view.get("properties"),
+          "propertyDatatypes",view.get("propertyDatatypes")));
     }
     boolean partial=items.size()!=Math.min(rows.size(),size);
     String next=!partial && rows.size()>size?cursor(items.getLast().get("revision_no")):null;
-    if((ownerRow(current) || body.has("columnAccess")) && !live(current,auth))throw invisible();
+    if(!live(current,auth))throw invisible();
     return new GovernedServingService.Page<>(items,next,partial);
   }
 
@@ -695,7 +740,7 @@ final class LotServing {
       var other=edge.get(inbound?"source_object_id":"target_object_id");
       var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
           "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
-      var target=current((UUID)other,auth);
+      var target=current((UUID)other,auth).filter(row->!"RETIRED".equals(row.get("status")));
       if(columns){
         if(target.isEmpty())continue;
         var opposite=target.get();

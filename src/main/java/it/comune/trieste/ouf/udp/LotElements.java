@@ -84,7 +84,7 @@ final class LotElements {
       LotOccurrence.rowPin(pins,at.group().equals(groups.path((int)at.ordinal()).textValue()));
     }
     LotOccurrence.rowPin(pins,proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
-        && proof.root().equals(row.get("root_id")));
+        && proof.root().equals(row.get("root_id")) && Objects.equals(proof.clock(),row.get("source_clock")));
     return new LotGraph.Contribution((UUID)row.get("urban_id"),p,proof.properties());
   }
 
