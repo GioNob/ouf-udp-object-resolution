@@ -8,10 +8,15 @@ import java.util.*;
 
 /** One pinned read. No authority comes from the requested rule or from values in a row. */
 record OpenDataTable(String classIri,Map<Key,Field> fields) {
+  /** The reserved local keys have no property. One closed field for all of them, so that their
+   * signals are counted and can be accepted like those of any other reserved column. */
+  static final Key LOCAL_KEY=new Key("record","urn:ouf:csv:local-key:v1");
   OpenDataTable {
     require(iri(classIri));
     for(var key:fields.keySet())require(iri(key.iri()));
-    fields=Map.copyOf(fields);
+    var all=new HashMap<>(fields);
+    all.put(LOCAL_KEY,new Field("string",false,null));
+    fields=Map.copyOf(all);
   }
 
   /** Missing entry = unknown. An unavailable index must throw, never simulate an unknown. */

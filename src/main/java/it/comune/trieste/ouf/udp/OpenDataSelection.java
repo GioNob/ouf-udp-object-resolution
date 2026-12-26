@@ -45,6 +45,7 @@ final class OpenDataSelection {
       throw new IllegalArgumentException("COLUMNS_CHANGED");
     var values=new HashMap<Key,List<Value>>();
     var unread=new HashSet<Key>();
+    var incomplete=new HashSet<Key>();
     var signals=new HashSet<Acceptance>();
     var raw=new TreeMap<String,Map<String,List<List<String>>>>();
     var inspect=new HashMap<Key,List<String>>();
@@ -55,8 +56,9 @@ final class OpenDataSelection {
       var originals=new ArrayList<List<String>>();
       for(var cell:item.getValue()){
         var value=recognized(field,cell);
-        if(value!=null)recognized.add(value);
-        else if(!ValueWhitespace.isEmpty(cell.source()))unread.add(key);
+        if(value==null)incomplete.add(key);
+        else if(!recognized.contains(value))recognized.add(value);
+        if(value==null && !ValueWhitespace.isEmpty(cell.source()))unread.add(key);
         originals.add(List.of(cell.source(),value==null?"":value.identity()));
         if(value==null || !field.controlled()){
           var texts=inspect.computeIfAbsent(key,k->new ArrayList<>());
@@ -78,15 +80,16 @@ final class OpenDataSelection {
         values.keySet().retainAll(chosen);
         return new Result(Part.OUT,hash,Set.of(),Map.copyOf(values),Set.of());
       }
-      if(entries.isEmpty() || entries.size()!=row.values().get(key).size()
+      if(entries.isEmpty() || incomplete.contains(key)
           || entries.stream().anyMatch(v->!criterion.known().contains(v.uri())))
         signals.add(new Acceptance(key,Signal.NEW_VALUE));
     }
+    inspect.put(LOCAL_KEY,List.copyOf(row.localKeys().values()));
     inspect.forEach((key,texts)->{
-      for(var text:texts)for(var signal:detector.detect(text))signals.add(new Acceptance(key,signal));
+      for(var text:texts)for(var signal:detector.detect(text))
+        if(signal!=Signal.FORMULA || chosen.contains(key))signals.add(new Acceptance(key,signal));
     });
     boolean held=signals.stream().anyMatch(a->a.signal()==Signal.NEW_VALUE || !rule.accepted().contains(a));
-    for(var text:row.localKeys().values())if(!detector.detect(text).isEmpty())held=true;
     var choice=rule.rows().get(row.id());
     Part part=choice!=null && hash.equals(choice.valueHash())?(choice.publish()?Part.FILE:Part.OUT)
         :held?Part.HELD:Part.FILE;

@@ -62,6 +62,21 @@ class OpenDataRuleTest extends OpenDataFixture {
       assertThat(signals.detect(v)).doesNotContain(NAME_SHAPE);
   }
 
+  @Test void pastedAndGroupedText(){
+    var signals=new OpenDataSignals(CONFIG.national());
+    String nb="\u00a0";
+    for(String v:List.of("IT60 X054 2811 1010 0000 0123 456".replace(" ",nb),"IT60"+"\u200b"+"X0542811101000000123456"))
+      assertThat(signals.detect(v)).contains(IBAN);
+    for(String v:List.of("RSS MRA 80A01 H501U","RSS"+nb+"MRA"+nb+"80A01"+nb+"H501U",
+        "\uff32\uff33\uff33\uff2d\uff32\uff21\uff18\uff10\uff21\uff10\uff11\uff28\uff15\uff10\uff11\uff35"))
+      assertThat(signals.detect(v)).contains(TAX_CODE);
+    for(String v:List.of("333"+nb+"1234567","(040) 6751234","040 - 6751234","+39 (0)40 6751234","(+39) 040 6751234"))
+      assertThat(signals.detect(v)).as(v).contains(PHONE);
+    assertThat(signals.detect("Mario"+nb+"Rossi")).contains(NAME_SHAPE);
+    for(String v:List.of("Sala 12 (345) posti","protocollo 2026/123456","01/02/2026","2026-01-02","RSS MRA 80A01 H501A"))
+      assertThat(signals.detect(v)).as(v).isEmpty();
+  }
+
   @Test void locationAndExpandedHeaders(){
     var p=draft(POSITION);
     var schema=table(Map.of(POSITION,new Field("geometry",true,null)));

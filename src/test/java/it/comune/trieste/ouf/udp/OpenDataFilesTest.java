@@ -153,6 +153,53 @@ class OpenDataFilesTest extends OpenDataFixture {
     }
   }
 
+  /** A numeric local key looks like a phone number: the reason is visible and one acceptance is enough. */
+  @Test void localKeySignalsAreCountedAndAcceptable() throws Exception {
+    var schema=table(Map.of(TEXT,STRING));
+    var d=draft(TEXT);
+    var rows=List.of(new Row(id(1),Map.of(TEXT,one("uno")),Map.of("k","00012345")),
+        new Row(id(2),Map.of(TEXT,one("due")),Map.of("k",TAX)));
+    var before=write(d,schema,rows);
+    assertThat(before.report.toDecide()).isEqualTo(2);
+    assertThat(before.report.signals()).allMatch(s->!s.open() && s.iri().equals(LOCAL_KEY.iri()))
+        .extracting(SignalCount::signal).containsExactly(OpenDataSignals.Signal.TAX_CODE,OpenDataSignals.Signal.PHONE);
+    assertThat(before.toString()).doesNotContain("00012345",TAX);
+    accept(d,LOCAL_KEY,"PHONE");
+    var after=write(d,schema,rows);
+    assertThat(after.report.rows()).isOne();
+    assertThat(after.report.toDecide()).isOne();
+    assertThat(after.csv+after.ttl+after.json).doesNotContain(LOCAL_KEY.iri(),"00012345",TAX,"due");
+    assertThatIllegalArgumentException().isThrownBy(()->new OpenDataFiles(CONFIG,
+        rule(draft().set("columns",JSON.createArrayNode().add(JSON.createObjectNode().put("node",LOCAL_KEY.node())
+            .put("iri",LOCAL_KEY.iri()).put("header","k")))),schema)).withMessage("COLUMN_NOT_OPEN");
+  }
+
+  @Test void formulasWaitForAPersonOnlyWhereTheyWouldBePublished() throws Exception {
+    var schema=table(Map.of(TEXT,STRING,EXTRA,STRING,NUMBER,new Field("decimal",true,null)));
+    var number=List.of(Cell.scalar("DECIMAL_COMMA_V1","-1,50"));
+    var rows=new ArrayList<Row>();
+    int n=0;
+    for(String v:List.of("=1+1","\t=1+1","+cmd|' x'!A0","-2+3+cmd|' x'!A0","@SUM(1)"))rows.add(new Row(id(++n),Map.of(TEXT,one(v))));
+    for(String v:List.of("-","- nessuna","+39","a=b","-5"))rows.add(new Row(id(++n),Map.of(TEXT,one(v),EXTRA,one("=1"),NUMBER,number)));
+    var d=draft(TEXT,NUMBER);
+    var report=write(d,schema,rows).report;
+    assertThat(report.rows()).isEqualTo(5);
+    assertThat(report.signals()).singleElement().satisfies(s->{
+      assertThat(s.signal()).isEqualTo(OpenDataSignals.Signal.FORMULA);
+      assertThat(s.rows()).isEqualTo(5);
+    });
+    accept(d,TEXT,"FORMULA");
+    assertThat(write(d,schema,rows).csv).contains(",=1+1,");
+  }
+
+  /** An RDF graph is a set: equal values of different linked objects appear once in every format. */
+  @Test void equalLinkedValuesAppearOnce() throws Exception {
+    var out=write(draft(LINK,CODE),table(Map.of(LINK,STRING,CODE,CONTROLLED)),List.of(new Row(id(1),
+        Map.of(LINK,List.of(text("a"),text("a"),text("b")),CODE,List.of(text(NS+"b"),text(NS+"b"))))));
+    assertThat(out.csv).endsWith(",a|b,Cessata,"+NS+"b,2025-01-01\r\n");
+    assertThat(graph(out.ttl,Lang.TURTLE).size()).isEqualTo(4);
+  }
+
   @Test void onePassBoundedBuffersAndCrossBlockDuplicates() throws Exception {
     int count=100_000;
     var rows=IntStream.range(0,count).mapToObj(i->new Row(id(i),Map.of(TEXT,one("v"+(i%90000)))));

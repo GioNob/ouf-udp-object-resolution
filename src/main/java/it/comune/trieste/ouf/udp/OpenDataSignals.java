@@ -1,14 +1,18 @@
 package it.comune.trieste.ouf.udp;
 
+import java.text.Normalizer;
 import java.util.*;
 import java.util.regex.Pattern;
 
 final class OpenDataSignals {
-  enum Signal { TAX_CODE, IBAN, EMAIL, PHONE, PLATE, NAME_SHAPE, NEW_VALUE, LOCATION }
+  enum Signal { TAX_CODE, IBAN, EMAIL, PHONE, PLATE, NAME_SHAPE, NEW_VALUE, LOCATION, FORMULA }
 
   // Onboarding RowCsvAccess.NAME and warning(): strip, 128 UTF-16 units, whole value.
   private static final Pattern NAME=Pattern.compile("\\p{Lu}[\\p{L}’'-]+(?: +\\p{Lu}[\\p{L}’'-]+){1,4}");
   private static final Pattern EMAIL=Pattern.compile("@[^\\s@;,\\.]+\\.[^\\s@;,\\.]+");
+  private static final Pattern BLANK=Pattern.compile("[\\s\\p{Z}\u0085]"),INVISIBLE=Pattern.compile("\\p{Cf}");
+  // A spreadsheet runs these cells when it opens the CSV. Changing the text would make the formats differ.
+  private static final Pattern FORMULA=Pattern.compile("(?s)\\s*(?:=|[+@-].*[(|!]).*");
   private static final Pattern START=Pattern.compile("(?i)(?<![a-z0-9])[a-z]{2}\\d{2}");
   private static final int[] ODD={1,0,5,7,9,13,15,17,19,21,1,0,5,7,9,13,15,17,19,21,2,4,18,20,11,3,6,8,12,14,16,10,22,25,24,23};
   private final Pattern tax,phone,plate;
@@ -24,9 +28,16 @@ final class OpenDataSignals {
     });
   }
 
+  /** Pasted text often carries no-break spaces, invisible marks or full-width letters. */
+  private static String plain(String value){
+    if(value.chars().allMatch(c->c>=32 && c<127))return value.strip();
+    return INVISIBLE.matcher(BLANK.matcher(Normalizer.normalize(value,Normalizer.Form.NFKC)).replaceAll(" "))
+        .replaceAll("").strip();
+  }
+
   EnumSet<Signal> detect(String value){
     var found=EnumSet.noneOf(Signal.class);
-    String s=value.strip();
+    String s=plain(value);
     if(s.isEmpty())return found;
     var codes=tax.matcher(s);
     while(codes.find())if(validTax(codes.group())){found.add(Signal.TAX_CODE);break;}
@@ -39,11 +50,12 @@ final class OpenDataSignals {
     if(phone.matcher(s).find())found.add(Signal.PHONE);
     if(plate.matcher(s).matches())found.add(Signal.PLATE);
     if(s.length()<=128 && NAME.matcher(s).matches())found.add(Signal.NAME_SHAPE);
+    if(FORMULA.matcher(value).matches())found.add(Signal.FORMULA);
     return found;
   }
 
   private static boolean validTax(String text){
-    String code=text.toUpperCase(Locale.ROOT);
+    String code=text.replace(" ","").toUpperCase(Locale.ROOT);
     if(code.length()!=16)return false;
     int total=0;
     for(int i=0;i<15;i++){
