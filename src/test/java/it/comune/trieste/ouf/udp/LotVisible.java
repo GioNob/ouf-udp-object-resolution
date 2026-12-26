@@ -36,6 +36,11 @@ final class LotVisible {
           // An occurrence is named after its lot, which names the version it replaces.
           if(rs.getString(3).startsWith("sha256:"))names.put(rs.getString(3),"occurrence:"+rs.getString(1));
         });
+    // A row of an interface keeps the identity its object already had.
+    db.sql("""
+        select f.handoff_id,f.urban_object_id::text from ouf_udp.lot_result f join ouf_udp.lot_delivery d using(candidate_id,handoff_id)
+        where f.candidate_id=:c and f.urban_object_id is not null and d.source_clock is not null order by f.handoff_id
+        """).param("c",candidate).query(rs->{names.putIfAbsent(rs.getString(2),"object:"+rs.getString(1));});
     db.sql("select revision_id::text,urban_object_id::text from ouf_udp.lot_object where visible_hash=:v").param("v",visible)
         .query(rs->{names.put(rs.getString(1),"revision of "+names.getOrDefault(rs.getString(2),rs.getString(2)));});
   }

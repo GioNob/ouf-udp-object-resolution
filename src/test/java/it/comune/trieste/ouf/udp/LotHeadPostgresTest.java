@@ -396,7 +396,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
   }
 
   @Test void blockedWithoutBaseLeavesTheOriginToTheNextLot() throws Exception {
-    var blocked=LotContractTest.vector("esempi/esito-bloccato");
+    var blocked=LotContractTest.outcome("esito-bloccato");
     blocked.set("lot",outcome(1,null).get("lot"));
     blocked.put("outcomeHash",unsigned(blocked,"outcomeHash"));
     assertThat(fixture.intake.accept(blocked,false,null)).isNotNull();

@@ -81,10 +81,13 @@ final class LotServing {
   List<Map<String,Object>> rows(String filter,ServingAuthorizationContext auth,boolean conceptNode,
                                 UnaryOperator<JdbcClient.StatementSpec> values){
     String select=SELECT.formatted(!conceptNode?"":"""
-        ,case when jsonb_exists(v.body,'conceptStatus') then
+        ,case when jsonb_exists(v.body,'conceptStatus') then coalesce(
           (select d.payload#>>'{lotOccurrence,node}' from ouf_udp.lot_delivery d
            where d.candidate_id=(select g.candidate_id from ouf_udp.lot_generation g where g.visible_hash=v.visible_hash)
-             and d.handoff_id=v.body->>'handoffId') end as concept_node
+             and d.handoff_id=v.body->>'handoffId'),
+          -- An object kept from an earlier lot of an interface.
+          (select d.payload#>>'{lotOccurrence,node}' from ouf_udp.lot_delivery d
+           where d.handoff_id=v.body->>'handoffId' and d.handoff_id like 'api:%')) end as concept_node
         """);
     var rows=values.apply(db.sql(select+filter).param("tenant",auth.tenantId())).query().listOfRows();
     if(rows.stream().noneMatch(LotServing::ownerRow) || csvRule(auth.tenantId()))return rows;

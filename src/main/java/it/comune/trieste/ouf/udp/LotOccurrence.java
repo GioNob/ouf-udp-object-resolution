@@ -88,7 +88,9 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     return false;
   }
 
+  /** Ingestion says how many rows of an interface are held. A file says it with the reasons of its rows. */
   static int heldRows(JsonNode event){
+    if(event.has(HELD_ROWS))return Math.toIntExact(event.get(HELD_ROWS).path("rows").asLong());
     int held=0;
     for(var entry:event.path("excluded"))if(HELD.contains(str(entry,"reason")))held+=entry.get("count").intValue();
     return held;

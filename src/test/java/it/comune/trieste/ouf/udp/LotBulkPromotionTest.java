@@ -29,7 +29,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
   @Autowired TransactionTemplate tx;
   @Autowired LakeCatalogRepository lake;
   @Autowired AcquisitionEvidenceService evidence;
-  private LotRuntimeTest runtime;
+  LotRuntimeTest runtime;
   private LotGroupApi api;
   private LotClosure closure;
 
@@ -51,12 +51,12 @@ class LotBulkPromotionTest extends LotPostgresContext {
     runtime.gate.installNext();
   }
 
-  private String state(String id){
+  String state(String id){
     return db.sql("select state||coalesce(' '||reason,'') from ouf_udp.lot_candidate where id=:id").param("id",id).query(String.class).single();
   }
 
   // The steps of the worker one by one: a refusal is reported here with its cause.
-  private void promoted(String id){
+  void promoted(String id){
     closure.run();
     var claim=Objects.requireNonNull(runtime.worker.claim());
     var prepared=runtime.worker.prepare(claim);
@@ -87,18 +87,18 @@ class LotBulkPromotionTest extends LotPostgresContext {
   }
 
   /** A worker of its own, as after a restart or in a second process, that tells each statement before it runs. */
-  private LotPromotion worker(Consumer<String> before,int parallel){
+  LotPromotion worker(Consumer<String> before,int parallel){
     var other=new LotPromotion(BulkLot.tapped(db,before),tx,runtime.contract,runtime.owner,runtime.nativeIntake,runtime.materializer);
     other.head=runtime.worker.head;
     other.workers=parallel;
     other.partSize=5;
     return other;
   }
-  private void due(){
+  void due(){
     db.sql("update ouf_udp.lot_candidate set due=clock_timestamp()-interval '1 second' where state='READY'").update();
   }
-  private int count(String table){return db.sql("select count(*) from ouf_udp."+table).query(Integer.class).single();}
-  private String current(){
+  int count(String table){return db.sql("select count(*) from ouf_udp."+table).query(Integer.class).single();}
+  String current(){
     return db.sql("select visible_hash from ouf_udp.lot_current").query(String.class).optional().orElse(null);
   }
   private void publish(LotPromotion worker,LotPromotion.Claim claim,LotPromotion.Prepared prepared){
@@ -120,7 +120,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(state(lot.id())).isEqualTo("READY");
     return lot;
   }
-  private BulkLot api(ObjectNode outcome,List<ObjectNode> deliveries){
+  BulkLot api(ObjectNode outcome,List<ObjectNode> deliveries){
     var lot=BulkLot.api(runtime,outcome,deliveries,List.of(deliveries.stream()
         .map(d->d.at("/payload/lotOccurrence/ordinal").longValue()).distinct().sorted().toList()));
     receive(lot,3);
@@ -255,7 +255,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     }
   }
 
-  private void stopsEverywhere(String id,int parallel){
+  void stopsEverywhere(String id,int parallel){
     String before=current();
     Runnable unchanged=()->{
       assertThat(current()).isEqualTo(before);
@@ -749,19 +749,21 @@ class LotBulkPromotionTest extends LotPostgresContext {
     return visible(LotIntake.Scope.of(next.get("lot")).id(),null);
   }
 
-  private void load(ObjectNode outcome,List<ObjectNode> deliveries,boolean grouped) throws Exception {
+  void load(ObjectNode outcome,List<ObjectNode> deliveries,boolean grouped) throws Exception {
+    receive(outcome,deliveries,grouped);
+    promoted(LotIntake.Scope.of(outcome.get("lot")).id());
+  }
+  void receive(ObjectNode outcome,List<ObjectNode> deliveries,boolean grouped) throws Exception {
     var items=new ArrayList<JsonNode>();
     deliveries.forEach(d->items.add(d.get("item")));
     items.sort(Comparator.comparing(i->str(i,"handoffId")));
     outcome.put("handoffCount",items.size()).put("handoffsHash",hash(items));
     outcome.put("outcomeHash",unsigned(outcome,"outcomeHash"));
-    String id=LotIntake.Scope.of(outcome.get("lot")).id();
     if(grouped)api(outcome,deliveries);
     else{
       for(var d:deliveries)assertThat(runtime.intake.accept(d,true,str(d.get("item"),"handoffId"),null).ref()).isNotNull();
       assertThat(runtime.intake.outcome(outcome,List.of(str(outcome,"outcomeHash"))).ref()).isNotNull();
     }
-    promoted(id);
   }
 
   @Test void aRetiredRecordAndARepeatedOneHaveTheSameResultsWhateverTheRoute() throws Exception {
@@ -773,7 +775,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     }
   }
 
-  private ObjectNode sequence(int seq){
+  ObjectNode sequence(int seq){
     var event=runtime.event.deepCopy();
     var lot=(ObjectNode)event.get("lot");
     lot.put("lotId",UUID.randomUUID().toString()).put("ingestionRunId",UUID.randomUUID().toString())
@@ -781,11 +783,11 @@ class LotBulkPromotionTest extends LotPostgresContext {
     return event;
   }
 
-  private void revision(ObjectNode delivery,int revision){
+  void revision(ObjectNode delivery,int revision){
     revision(delivery,revision,original->{});
   }
 
-  private void revision(ObjectNode delivery,int revision,Consumer<ObjectNode> change){
+  void revision(ObjectNode delivery,int revision,Consumer<ObjectNode> change){
     var payload=(ObjectNode)delivery.get("payload");
     var identity=(ObjectNode)payload.get("sourceIdentity");
     var raw=runtime.nativeIntake.sourceRaw(LotIntake.map(payload),LotIntake.map(identity));
@@ -802,7 +804,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     ((ObjectNode)delivery.get("item")).put("handoffId",handoff).put("payloadHash",hash(payload));
   }
 
-  private UUID active(String code){
+  UUID active(String code){
     return db.sql("""
         select f.urban_object_id from ouf_udp.lot_current g join ouf_udp.lot_result f using(candidate_id)
         join ouf_udp.lot_object o on o.visible_hash=g.visible_hash and o.urban_object_id=f.urban_object_id
@@ -963,18 +965,18 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat((String)current.get("lot_body")).contains("ANONYMOUS","OPEN");
   }
 
-  private List<ObjectNode> without(ObjectNode event,JsonNode ordinal){
+  List<ObjectNode> without(ObjectNode event,JsonNode ordinal){
     var rows=runtime.deliveries(event);
     rows.removeIf(d->ordinal.equals(d.at("/payload/lotOccurrence/ordinal")));
     return rows;
   }
-  private ObjectNode removal(ObjectNode event,int revision){
+  ObjectNode removal(ObjectNode event,int revision){
     var gone=runtime.tombstone(event);
     revision(gone,revision);
     return gone;
   }
   /** The same row sent twice in the lot: with its contents and as a deletion. */
-  private List<ObjectNode> both(ObjectNode event,int upsert,int deletion){
+  List<ObjectNode> both(ObjectNode event,int upsert,int deletion){
     event.put("rows",3).put("represented",3);
     var gone=runtime.tombstone(event);
     var ordinal=gone.at("/payload/lotOccurrence/ordinal").deepCopy();
@@ -989,7 +991,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
     return rows;
   }
   /** What Ingestion asks of every outcome before it closes a lot. */
-  private void understood(ObjectNode event){
+  void understood(ObjectNode event){
     // The state of the shared context does not depend on the tests that ran before.
     org.springframework.test.util.ReflectionTestUtils.setField(runtime.nativeIntake,"deferred",true);
     var items=(List<?>)runtime.nativeIntake.outcomes(TENANT,SOURCE,event.at("/lot/ingestionRunId").asText(),0,100).get("items");
@@ -1242,7 +1244,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
       assertThat(db.sql("select count(*) from ouf_udp.lot_delivery where candidate_id=:id")
           .param("id",scope.id()).query(Integer.class).single()).isEqualTo(100_000);
       long start=System.nanoTime();
-      var plan=LotLifecycle.plan(BulkLot.tapped(db,queries::add),scope,false);
+      var plan=LotLifecycle.plan(BulkLot.tapped(db,queries::add),scope,next,false);
       plan.publish(db,scope,LotBuild.visible(next));
       long ms=(System.nanoTime()-start)/1_000_000;
       assertThat(db.sql("""
@@ -1253,7 +1255,8 @@ class LotBulkPromotionTest extends LotPostgresContext {
           where e.candidate_id=:id and e.outcome='REACTIVATED' and e.urban_id=coalesce(prior.urban_id,old.urban_id)
           """).param("id",scope.id()).param("p",scope.partition()).query(Integer.class).single()).isEqualTo(1_000);
       System.out.println("Source decisions 100000/1000 ms="+ms);
-      for(String sql:queries)db.sql("explain (analyze,buffers) "+sql).param("p",scope.partition()).param("id",scope.id())
+      for(String sql:queries)if(sql.contains("affected as materialized"))db.sql("explain (analyze,buffers) "+sql)
+          .param("p",scope.partition()).param("id",scope.id()).param("repeated",new String[0])
           .query(String.class).list().forEach(System.out::println);
     });
   }

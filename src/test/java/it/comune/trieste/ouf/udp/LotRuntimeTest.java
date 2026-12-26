@@ -61,7 +61,7 @@ class LotRuntimeTest {
   final ObjectNode event=outcome("esito");
 
   private static ObjectNode outcome(String name){
-    var event=vector("esempi/"+name);
+    var event=LotContractTest.outcome(name);
     var lot=(ObjectNode)event.get("lot");
     lot.set("scope",BUNDLE.get("scope").deepCopy());
     lot.set("bundleHash",BUNDLE.get("bundleHash"));
@@ -1773,7 +1773,9 @@ class LotRuntimeTest {
     stage();
     var lossy=new TransactionTemplate(Objects.requireNonNull(tx.getTransactionManager())){
       @Override public <T> T execute(org.springframework.transaction.support.TransactionCallback<T> action){
-        super.execute(action);
+        var result=super.execute(action);
+        // The answer that is lost is that of the publication.
+        if(current()==0)return result;
         throw new org.springframework.dao.DataAccessResourceFailureException("commit",new java.sql.SQLException("fixture","08006"));
       }
     };

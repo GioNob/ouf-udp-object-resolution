@@ -305,12 +305,14 @@ final class LotPromotion {
     manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
     check(hash(manifest).equals(str(event,"handoffsHash")));
     items.sort(Comparator.comparing(LotGraph.Contribution::handoff));
-    var lifecycle=LotLifecycle.plan(db,claim.scope(),elements.csv);
+    var lifecycle=tx.execute(status->LotLifecycle.plan(db,claim.scope(),event,elements.csv));
     items.replaceAll(lifecycle::apply);
     var external=new ArrayList<Map.Entry<String,LotGraph.External>>();
     boolean grouped=grouped(claim.scope());
     var base=grouped?known(claim,items,columns,external):db.sql("""
-        select jsonb_build_object('stableKeys',g.document->'stableKeys')::text from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        select jsonb_build_object('stableKeys',coalesce((
+          select jsonb_object_agg(k.key_digest,jsonb_build_object('urban',k.urban_object_id)) from ouf_udp.lot_known_key k
+          where k.visible_hash=g.visible_hash),'{}'))::text from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
         where g.partition_id=:p and g.visible_hash=:h and c.bundle_ref=:ref
         """).param("p",claim.scope().partition()).param("h",event.at("/lot/baseVisibleHash").textValue(),java.sql.Types.VARCHAR)
         .param("ref",claim.scope().ref()).query(String.class).optional().map(LotContract::read).orElseGet(JSON::createObjectNode);
@@ -318,9 +320,9 @@ final class LotPromotion {
     if(grouped)external.forEach(x->graph.available(x.getKey(),x.getValue().urban(),x.getValue().visible()));
     else{
       var others=db.sql("""
-          select k.key,k.value->>'urban' as urban,g.visible_hash from ouf_udp.lot_current g
+          select k.key_digest as key,k.urban_object_id::text as urban,g.visible_hash from ouf_udp.lot_current g
             join ouf_udp.lot_candidate c on c.id=g.candidate_id
-            cross join lateral jsonb_each(g.document->'stableKeys') k
+            cross join lateral (select * from ouf_udp.lot_known_key x where x.visible_hash=g.visible_hash offset 0) k
           where c.bundle_ref=:r and g.partition_id<>:p limit 10001
           """).param("r",claim.scope().ref()).param("p",claim.scope().partition()).query().listOfRows();
       check(others.size()<=10000);
@@ -647,7 +649,7 @@ final class LotPromotion {
         insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document,held_rows)
         values(:h,:id,:p,:seq,cast(:doc as jsonb),:held)
         """).param("h",visible).param("id",key.id()).param("p",key.partition())
-        .param("held","CSV".equals(claim.bundle().at("/source/mode").asText())?LotOccurrence.heldRows(claim.event()):0)
+        .param("held",LotOccurrence.heldRows(claim.event()))
         .param("seq",claim.event().at("/lot/sequenceNo").longValue()).param("doc",serialized).update();
     var objects=new HashMap<String,JsonNode>();
     prepared.document().get("objects").properties().forEach(e->objects.put(e.getKey(),e.getValue()));

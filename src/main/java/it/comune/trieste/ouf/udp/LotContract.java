@@ -18,7 +18,8 @@ final class LotContract {
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
   private final FrozenContractValidator validator;
   private final JsonNode bundle, localBundle, localModel;
-  private final SchemaRules outcome, handoff, item, codedHandoff;
+  private final SchemaRules outcome, handoff, item, codedHandoff, held;
+  static final String HELD_ROWS="heldRows";
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistIndexCache codes;
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
@@ -53,6 +54,7 @@ final class LotContract {
     localModel=enabled?schema("row-model.v2.csv-key-128.schema.json"):null;
     var doc=schema("lot-outcome.v1.schema.json");
     outcome=validator.local(expand(doc,doc));
+    held=validator.document(schema("held-rows.v1.schema.json"));
     var delivery=expand(doc,doc.at("/$defs/lotHandoff"));
     handoff=validator.local(delivery);
     item=validator.local(delivery.at("/properties/item"));
@@ -256,6 +258,16 @@ final class LotContract {
     this.item.validate(item);
   }
 
+  // What an interface says of its held rows has a contract of its own: the frozen one never knew it.
+  private JsonNode withoutHeld(JsonNode body){
+    if(!body.has(HELD_ROWS))return body;
+    held.validate(body.get(HELD_ROWS));
+    ObjectNode frozen=JSON.createObjectNode();
+    frozen.setAll((ObjectNode)body);
+    frozen.remove(HELD_ROWS);
+    return frozen;
+  }
+
   private JsonNode outcomeShape(JsonNode body){
     if(codes==null)return body;
     if(!codes.supportsV3()){
@@ -304,9 +316,10 @@ final class LotContract {
 
   void envelope(JsonNode body,boolean delivery){
     if(!delivery){
+      var frozen=withoutHeld(body);
       if(body.has("pendingSummary"))
-        validator.validateDocument(CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1"),outcomeShape(body));
-      else outcome.validate(body);
+        validator.validateDocument(CodelistValueVerifier.schema("lot-outcome.v1.codelist-v1"),outcomeShape(frozen));
+      else outcome.validate(frozen);
       check(unsigned(body,"outcomeHash").equals(str(body,"outcomeHash")));
       return;
     }
@@ -574,9 +587,39 @@ final class LotContract {
     else check(labels.containsAll(expected) && Set.of("OPEN","ANONYMOUS").containsAll(labels));
   }
 
+  // Rows whose object is in the lot with another row: nothing is missing.
+  private static final Set<String> REPLACED=Set.of("QUARANTINE_DUPLICATE_OBJECT","QUARANTINE_OLDER_OBJECT");
+  private static final int HELD_IDS=10_000;
+
+  /** The held rows must be those counted among the excluded ones, and the lists must leave no doubt on an object. */
+  private static void held(JsonNode x){
+    var held=x.path(HELD_ROWS);
+    long rows=held.path("rows").asLong(-1),without=held.path("withoutId").asLong(-1),excluded=0;
+    for(var e:x.get("excluded"))if(str(e,"reason").startsWith("QUARANTINE_") && !REPLACED.contains(str(e,"reason")))
+      excluded+=e.get("count").longValue();
+    check(rows==excluded && without>=0 && without<=rows && held.path("complete").isBoolean());
+    var ids=ordered(held.path("ids"));
+    var gone=ordered(held.path("excludedIds"));
+    check(ids.size()<=rows-without && ids.size()+gone.size()<=HELD_IDS && Collections.disjoint(ids,gone)
+        && (gone.isEmpty() || without>0 || !held.get("complete").booleanValue()));
+  }
+  private static Set<String> ordered(JsonNode ids){
+    check(ids.isArray());
+    var found=new HashSet<String>();
+    String last="";
+    for(var id:ids){
+      check(id.isTextual() && last.compareTo(id.textValue())<0);
+      last=id.textValue();
+      found.add(last);
+    }
+    return found;
+  }
+
   static void report(JsonNode b,JsonNode x){
     boolean complete="COMPLETE".equals(str(x,"status"));
     boolean csv="CSV".equals(b.at("/source/mode").asText());
+    check(csv!=x.has(HELD_ROWS));
+    if(!csv)held(x);
     check(x.has("pendingSummary")==CodelistValueVerifier.present(b));
     if(csv && complete){
       // Only approved EXCLUDE groups and fixed row codes can account for absent roots.
