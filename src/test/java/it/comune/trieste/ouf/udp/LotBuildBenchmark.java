@@ -185,6 +185,8 @@ class LotBuildBenchmark extends LotHeadPostgresTest {
     runtime.gate.csvMaxRows=1_000_000;
     runtime.control.csvMaxRows=1_000_000;
     when(runtime.authorization.require(any(),anyString(),anyString(),nullable(String.class))).thenReturn(TENANT);
+    // Equal rows have no code that tells them apart: UDP numbers them.
+    if(coded && distinct<rows)runtime.gate.rowNumbers=true;
     var csv=coded?CsvLotFixture.manyCoded(runtime,head.partitionKey,rows,3,distinct):CsvLotFixture.manyLinked(runtime,head.partitionKey,rows,3);
     var codes=new HashMap<Integer,String>();
     for(int i=0;i<held;i++)codes.put(i*rows/held,"!KEY_MISSING");

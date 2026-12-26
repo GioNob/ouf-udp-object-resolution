@@ -209,7 +209,10 @@ final class CsvLotFixture {
       ((ObjectNode)model.at("/plan/roots")).put("dataset","http://www.w3.org/ns/dcat#Dataset");
       mapping.set("roots",model.at("/plan/roots"));
       // Equal rows are different objects only where no field tells them apart.
-      if(distinct<count)for(var plan:List.of(mapping,model.get("plan")))((ObjectNode)plan.at("/groups/0")).putArray("key");
+      if(distinct<count){
+        for(var plan:List.of(mapping,model.get("plan")))((ObjectNode)plan.at("/groups/0")).putArray("key");
+        for(var target:List.of(mapping.at("/include/0/target"),model.at("/plan/leaves/0/target")))((ObjectNode)target).put("role","PROPERTY");
+      }
     }else{
       rows=LotGiro25Test.exchange("lot-control").get("csvInclude");
       model=LotGiro25Test.verifiedExample("esempi/liste.json").deepCopy();
@@ -261,11 +264,11 @@ final class CsvLotFixture {
       }
       if(example!=null){
         example.configure(mapping,(ObjectNode)model.get("plan"),rows);
-        // Without a key there is no property to look the rows up with.
-        if(mapping.at("/groups/0/key").isEmpty())
-          ((ObjectNode)candidate.at("/publication/extractionProfile/runtime/udp/resolution")).remove(List.of("canonicalKeyProperty","matchProperty"));
         ((ObjectNode)model.at("/result/binding")).put("planHash",hash(model.get("plan")));
       }
+      // Without a key there is no property to look the rows up with.
+      if(mapping.at("/groups/0/key").isEmpty())
+        ((ObjectNode)candidate.at("/publication/extractionProfile/runtime/udp/resolution")).remove(List.of("canonicalKeyProperty","matchProperty"));
       ((ObjectNode)source.get("observed")).put("rowCount",count).put("fileHash",hash(rows));
     }
     source.put("sourceId",SOURCE);
