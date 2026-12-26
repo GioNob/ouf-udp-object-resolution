@@ -149,7 +149,7 @@ class CsvColumnAccessTest {
     when(auth.principalType()).thenReturn("HUMAN");
     when(auth.tenantId()).thenReturn("tenant");
     when(auth.permits(anyString(),eq("object"),eq(a.get("urban_object_id")),eq("RESTRICTED"),anyMap())).thenReturn(true);
-    var serving=new LotServing(database());
+    var serving=new LotServing(planned());
     assertThat(serving.project(a,"urban.object.read",auth).get("properties")).isEqualTo(Map.of(iri,"first"));
     assertThat(serving.project(b,"urban.object.read",auth)).isNull();
     assertThatThrownBy(()->serving.lineage(b,null,auth)).hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
@@ -467,7 +467,12 @@ class CsvColumnAccessTest {
       when(owner.decide(eq(cap),any())).thenAnswer(call->AuthorizationPolicy.evaluate(bundle,principal,call.getArgument(1),cap,"QUERY",now));
       var auth=new ServingAuthorizationContext("HUMAN","reader","tenant",Set.of(cap),Set.of(),"d","r",owner);
       var result=serving.project(row,cap,auth);
-      if(mode.equals("valid"))assertThat(result).isNotNull();
+      if(mode.equals("valid"))assertThat(result.get("properties")).isEqualTo(Map.of(CODE,"M01"));
+      else if(mode.equals("no label")){
+        // The other column of the row may be read, and is empty: the row is there, and says nothing of this one.
+        assertThat(result.get("properties")).isEqualTo(Map.of());
+        assertThat(result.toString()).doesNotContain("M01",CODE);
+      }
       else assertThat(result).as(mode).isNull();
     }
   }
