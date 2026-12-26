@@ -229,6 +229,34 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
         "select current_setting('enable_nestloop')||' '||current_setting('plan_cache_mode')",String.class));
   }
 
+  /** Rows that come back were last seen each in its own version: only their links are read, not those whole versions. */
+  @Test void returningRowsDoNotReadTheirWholeVersions(){
+    var p=prepare(null,1000,0,false,false);
+    publish(p);
+    var first=p.pub.generation();
+    p=prepare(p,10,0,false,false);
+    publish(p);
+    tx.executeWithoutResult(status->{
+      db.execute("create temp table past on commit drop as select object_id,gen_random_uuid() generation from ouf_udp.csv_last_root where generation='"+first+"'");
+      assertEquals(990,db.queryForObject("select count(*) from past",Integer.class));
+      db.update("""
+          insert into ouf_udp.csv_support select v.generation,s.root_id,s.object_id,s.parent_id,s.role_id
+          from past v join ouf_udp.csv_support s on s.root_id=v.object_id and s.generation=?
+          """,first);
+      // The other rows of those versions.
+      db.update("""
+          insert into ouf_udp.csv_support select generation,gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid()
+          from past,generate_series(1,300)
+          """);
+      db.update("update ouf_udp.csv_last_root l set generation=v.generation from past v where v.object_id=l.object_id");
+    });
+    p=prepare(p,1000,0,false,false);
+    assertEquals(990,db.queryForObject("""
+        select count(*) from ouf_udp.csv_effect where ref=? and action='RETURNED' and jsonb_array_length(previous->'linkedIds')=1
+        """,Integer.class,p.ref));
+    publish(p);
+  }
+
   @ParameterizedTest @CsvSource({"1000,false","1000,true","10000,false","10000,true","100000,false","100000,true"})
   @EnabledIfSystemProperty(named="csv.scale",matches="true")
   void oneHundredThousand(int count,boolean fresh){

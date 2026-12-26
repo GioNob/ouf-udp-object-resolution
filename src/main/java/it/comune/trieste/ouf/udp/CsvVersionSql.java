@@ -120,10 +120,6 @@ final class CsvVersionSql {
         from incoming v full join prior p on p.digest=v.digest
         left join held b on b.digest=p.digest
         where v.pos is not null or p.active
-      ), links as (
-        select root_id,generation,array_agg(distinct object_id order by object_id) ids from ouf_udp.csv_support
-        where generation=any(array(select distinct generation from changes where generation is not null))
-        group by root_id,generation
       )
       insert into ouf_udp.csv_effect(ref,idx,digest,action,pos,uncertain,previous,old_id)
       select ?,row_number() over(order by digest collate "C")-1,digest,
@@ -131,8 +127,13 @@ final class CsvVersionSql {
           when object_id is null then 'NEW' when active then 'RECOGNIZED' else 'RETURNED' end,
         pos,doubtful,
         case when object_id is not null then jsonb_build_object('id',object_id,'ordinal',origin_pos,
-          'sequenceNo',origin_seq,'active',active,'linkedIds',coalesce(ids,'{}')) end,object_id
-      from changes left join links on root_id=object_id and links.generation=changes.generation
+          'sequenceNo',origin_seq,'active',active,'linkedIds',coalesce(
+            -- Only the links of this root in the version that had it last. This order belongs to the primary key alone:
+            -- no other index, which would read the whole version for each root, can look as good.
+            (select array_agg(distinct l.object_id order by l.object_id) from (
+              select s.object_id from ouf_udp.csv_support s where s.generation=c.generation and s.root_id=c.object_id
+              order by s.parent_id,s.role_id,s.object_id offset 0) l),'{}')) end,object_id
+      from changes c
       """;
 
   void effects(UUID ref,long source,UUID head,boolean confirmed){joinSets(()->compare(ref,source,head,confirmed));}

@@ -528,6 +528,10 @@ final class LotPromotion {
       hold(db,key.id(),"STALE_BASE");
       return;
     }
+    if("CSV".equals(claim.bundle().at("/source/mode").asText()) && CsvRowNumber.again(db,key)){
+      hold(db,key.id(),CsvRowNumber.REPLACEMENT);
+      return;
+    }
     boolean forbidden=(claim.bulk()?prepared.built().retired():csv && LotLifecycle.forbidden(db,key))
         || db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq>:seq) or "
             +(claim.bulk()?DISCARDED_GROUPED:DISCARDED.formatted(":id"))).param("p",key.partition()).param("seq",seq)

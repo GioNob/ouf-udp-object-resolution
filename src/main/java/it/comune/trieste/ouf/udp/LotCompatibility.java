@@ -404,6 +404,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     String source=str(scope,"sourceId"),ref=str(scope,"bundleRef");
     String tenant=auth.require(request,CHECK,source,null);
     if(!tenant.equals(str(scope,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    boolean numbered=CsvRowNumber.admit(candidate,rowNumbers);
     contract.checkChoice(b);
     boolean v2=CodelistV2.bundle(b);
     boolean controlled=CodelistValueVerifier.present(b) && contract.codes!=null && contract.codes.active(b);
@@ -415,7 +416,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       CodelistExchange.CHECK_U.request(candidate);
     }else verifyCandidate(candidate,contract);
     boolean csv="CSV".equals(b.at("/source/mode").asText());
-    boolean numbered=CsvRowNumber.admit(b,candidate.get("publication"),rowNumbers);
+    if(numbered)CsvRowNumber.profile(candidate);
     if(csv){
       check(request.getHeader("Idempotency-Key")==null);
       var model=candidate.at("/evidence/model");
@@ -800,6 +801,11 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   @ExceptionHandler(PublishedRuntimeConfiguration.MissingBitemporal.class)
   ResponseEntity<?> missingBitemporal(PublishedRuntimeConfiguration.MissingBitemporal failure){
     return ResponseEntity.unprocessableEntity().body(Map.of("code",failure.getMessage()));
+  }
+
+  @ExceptionHandler(CsvRowNumber.Refused.class)
+  ResponseEntity<?> refusedRowNumbers(CsvRowNumber.Refused refused){
+    return ResponseEntity.unprocessableEntity().body(Map.of("code",refused.getMessage()));
   }
 
   @ExceptionHandler({IllegalArgumentException.class,FrozenContractValidator.ContractViolation.class})

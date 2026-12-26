@@ -1612,7 +1612,7 @@ class LotRuntimeTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings={"CONFLICT","BLOCKED",
-      "CAPACITY","DRAINING","STALE_BASE","RETIRED_OR_REVOKED","REVOKED","MULTIPLE_MATCHES","UDP_LOT_INVALID","UDP_LOT_DATA_REJECTED"})
+      "CAPACITY","DRAINING","STALE_BASE","RETIRED_OR_REVOKED","REVOKED","MULTIPLE_MATCHES","CSV_ROW_NUMBER_REPLACEMENT","UDP_LOT_INVALID","UDP_LOT_DATA_REJECTED"})
   void definitiveReasonsStayClosed(String reason){
     stage();
     LotIntake.hold(db,LotIntake.Scope.of(event.get("lot")).id(),reason);
