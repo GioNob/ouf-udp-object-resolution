@@ -103,21 +103,25 @@ final class CsvLocalKey {
     require(property,"CSV_RECORD_PROPERTY_REQUIRED");
   }
 
+  /** The identity comes from the acquisition: no property of the row is looked up. */
+  static boolean sourceResolution(JsonNode b,JsonNode resolution){
+    var root=index(b.get("projections"),"typeCode").get(str(b.get("scope"),"typeCode"));
+    return root!=null && "record".equals(root.path("node").textValue()) && root.path("step").asInt(-1)==0
+        && "SOURCE".equals(root.path("resolutionStrategy").textValue()) && resolution.size()==4
+        && "SOURCE".equals(resolution.path("strategyId").textValue())
+        && "1".equals(resolution.path("strategyVersion").textValue())
+        && b.path("authorityPolicyRef").equals(resolution.get("policyRef"))
+        && b.at("/roots/record").equals(resolution.get("canonicalType"))
+        && b.at("/roots/record").equals(root.get("classIri"));
+  }
+
   static void publication(JsonNode b,JsonNode pub){
     var extraction=pub.path("extractionProfile");
     var udp=extraction.at("/runtime/udp");
     var properties=udp.at("/materialization/properties");
     var labels=CsvColumnAccess.classification(b).path("labels");
     if(present(b)){
-      var root=index(b.get("projections"),"typeCode").get(str(b.get("scope"),"typeCode"));
-      var resolution=udp.path("resolution");
-      require(root!=null && "record".equals(root.path("node").textValue()) && root.path("step").asInt(-1)==0
-          && "SOURCE".equals(root.path("resolutionStrategy").textValue()) && resolution.size()==4
-          && "SOURCE".equals(resolution.path("strategyId").textValue())
-          && "1".equals(resolution.path("strategyVersion").textValue())
-          && b.path("authorityPolicyRef").equals(resolution.get("policyRef"))
-          && b.at("/roots/record").equals(resolution.get("canonicalType"))
-          && b.at("/roots/record").equals(root.get("classIri")),RESOLUTION);
+      require(sourceResolution(b,udp.path("resolution")),RESOLUTION);
       require("INTERNAL_MANAGED_CSV".equals(extraction.at("/runtime/execution/acquisitionMode").textValue())
           && "INTERNAL_MANAGED".equals(pub.at("/source/sourceKind").textValue())
           && "MANAGED".equals(pub.at("/source/acquisitionMode").textValue())

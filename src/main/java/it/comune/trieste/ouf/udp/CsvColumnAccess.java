@@ -128,15 +128,16 @@ final class CsvColumnAccess {
   }
 
   // The columns that tell the rows apart may stay reserved, and are never shown: a public description of the row is enough.
+  // Without such columns in any group UDP itself tells the rows apart.
   private static boolean publicRows(Collection<JsonNode> groups,Map<String,JsonNode> fields){
-    boolean included=false;
+    boolean keyed=false,keyless=false;
     for(var group:groups){
       if(!"INCLUDE".equals(group.path("action").textValue()))continue;
-      included=true;
-      if(group.path("key").isEmpty())return false;
+      if(group.path("key").isEmpty())keyless=true;
+      else keyed=true;
       for(var key:group.path("key"))if(!fields.containsKey(key.textValue()))return false;
     }
-    return included && fields.values().stream().anyMatch(leaf->
+    return keyed!=keyless && fields.values().stream().anyMatch(leaf->
         !CsvLocalKey.technical(leaf) && "record".equals(leaf.at("/target/node").textValue())
         && "OPEN".equals(str(leaf,"dataAccessLabel")));
   }

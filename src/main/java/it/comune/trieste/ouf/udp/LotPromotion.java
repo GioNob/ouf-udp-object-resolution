@@ -601,6 +601,7 @@ final class LotPromotion {
     String visible=LotBuild.visible(event);
     if(claim.bulk())publishBuild(claim,prepared.built());
     else write(claim,prepared,visible,serialized);
+    if(csv)CsvRowNumber.assign(db,key,event);
     prepared.lifecycle().publish(db,key,visible);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);

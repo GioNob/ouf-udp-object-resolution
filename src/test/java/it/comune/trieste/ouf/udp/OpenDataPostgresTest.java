@@ -450,6 +450,29 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(turtle.size()).isEqualTo(9*5);
   }
 
+  @Test void theNumberOfARowIsInNoFile() throws Exception {
+    db.sql("truncate ouf_udp.csv_source cascade").update();
+    LotCsvRowNumberTest.taken(db,tx);
+    base.runtime.gate.rowNumbers=true;
+    csv=base.next(2,LotCsvRowNumberTest::keyless);
+    assertThat(db.sql("select count(*) from ouf_udp.csv_row_number").query(Integer.class).single()).isEqualTo(9);
+    draft();
+    var shown=preview(OpenDataSelection.Part.FILE);
+    assertThat(shown).hasSize(9);
+    assertThat(shown.toString()).doesNotContain(LotCsvRowNumberTest.TRACE);
+    assertThat(send(event("APPROVE")).at("/state/status").asText()).isEqualTo("ACTIVE");
+    assertThat(current().toString()).doesNotContain(LotCsvRowNumberTest.TRACE);
+    assertThat(files).isNotEmpty();
+    for(var bytes:files.values())assertThat(new String(bytes,java.nio.charset.StandardCharsets.UTF_8)).doesNotContain(LotCsvRowNumberTest.TRACE);
+    // Equal rows are all there, each with its own identifier.
+    var ids=new HashSet<String>();
+    try(var lines=org.apache.commons.csv.CSVFormat.RFC4180.builder().setHeader().setSkipHeaderRecord(true).get()
+        .parse(new StringReader(readFile().getContentAsString()))){
+      for(var line:lines)ids.add(UUID.fromString(line.get("id")).toString());
+    }
+    assertThat(ids).hasSize(9);
+  }
+
   /** The first row refers to the second, all the others to the first: what they read there goes through that row. */
   private static void references(ObjectNode mapping,ObjectNode plan,JsonNode data){
     LotCsvHeldRowsTest.further(mapping,plan,data);

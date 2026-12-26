@@ -132,6 +132,8 @@ ouf.udp.links-choice: ${OUF_UDP_LINKS_CHOICE:false}
 ouf.udp.deferred-visibility.enabled: ${OUF_UDP_DEFERRED_VISIBILITY_ENABLED:false}
 # Changes to who may see the columns of a published file. Turning them off keeps the changes already made.
 ouf.udp.visibility.enabled: ${OUF_UDP_VISIBILITY_ENABLED:false}
+# Files whose rows have no code: ouf numbers them. Turning it off refuses new ones, never those already accepted.
+ouf.udp.csv-row-number.enabled: ${OUF_UDP_CSV_ROW_NUMBER_ENABLED:false}
 ouf.udp.permits-not-before: ${OUF_UDP_PERMITS_NOT_BEFORE:}
 ouf.udp.lot-bulk:
   # Routes of contracts/ouf.lot-bulk.v1. Turning them off never abandons a lot already announced.

@@ -386,6 +386,22 @@ class CsvLocalKeyTest {
     assertThatThrownBy(()->runtime.lotCandidate(b,pub)).hasMessage("UDP_CSV_BITEMPORAL_PROPERTIES_REQUIRED");
   }
 
+  @Test void theRuntimeAcceptsAPublicationWithoutAKeyOnlyForRowsWithoutACode() throws Exception {
+    var r=vector(3).get("revision1");
+    var pub=(ObjectNode)r.get("configuration");
+    var b=(ObjectNode)r.get("mapping");
+    var resolution=(ObjectNode)pub.at("/extractionProfile/runtime/udp/resolution");
+    resolution.remove(List.of("canonicalKeyProperty","matchProperty"));
+    pub.put("checksum",unsigned(pub,"checksum"));
+    ((ObjectNode)b.get("scope")).put("bundleRef",str(pub,"bundleId")+":1:"+str(pub,"checksum"));
+    var runtime=resolver(pub,str(b.get("scope"),"tenant"));
+    assertThatThrownBy(()->runtime.lotCandidate(b,pub)).hasMessage("UDP_RESOLUTION_PROFILE_UNSUPPORTED");
+    for(var group:b.get("groups"))((ObjectNode)group).putArray("key");
+    LotCompatibility.nativePins(b,runtime.lotCandidate(b,pub));
+    ((ObjectNode)b.get("source")).put("mode","SCHEMA");
+    assertThatThrownBy(()->runtime.lotCandidate(b,pub)).hasMessage("UDP_RESOLUTION_PROFILE_UNSUPPORTED");
+  }
+
   static ObjectNode outcome(JsonNode v,JsonNode r){
     var rows=v.get("rawRows");
     var event=JSON.createObjectNode().put("contract","ouf.lot-outcome.v1").put("status","COMPLETE")

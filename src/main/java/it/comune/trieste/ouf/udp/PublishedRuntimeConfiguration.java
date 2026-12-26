@@ -143,7 +143,9 @@ public class PublishedRuntimeConfiguration {
       types.verifyLotMaps(mappingBundle,exchangeEnabled(mappingBundle));
     }
     var materialization=materialization(json,rawMaterialization,compositions,types,exchangeEnabled(mappingBundle)?mappingBundle:null);
-    if(!local&&!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
+    boolean keyless=mappingBundle!=null && CsvRowNumber.numbered(mappingBundle)
+        && CsvLocalKey.sourceResolution(mappingBundle,json.valueToTree(resolutionDefinition));
+    if(!local&&!keyless&&!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
         resolution.canonicalKeyProperty(),resolution.matchProperty()).anyMatch(v->v==null||v.isBlank()))
       throw new IllegalArgumentException("UDP_RESOLUTION_PROFILE_UNSUPPORTED");
     if(materialization.properties().isEmpty())throw invalid();

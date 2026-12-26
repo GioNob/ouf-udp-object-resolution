@@ -48,6 +48,8 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   int csvMaxRows=10000;
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-partition-key:part-0}")
   String csvPartitionKey="part-0";
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.csv-row-number.enabled:false}")
+  boolean rowNumbers;
 
   static void plan(JsonNode b){
     plan(b,false);
@@ -413,6 +415,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       CodelistExchange.CHECK_U.request(candidate);
     }else verifyCandidate(candidate,contract);
     boolean csv="CSV".equals(b.at("/source/mode").asText());
+    boolean numbered=CsvRowNumber.admit(b,candidate.get("publication"),rowNumbers);
     if(csv){
       check(request.getHeader("Idempotency-Key")==null);
       var model=candidate.at("/evidence/model");
@@ -461,6 +464,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         }
       }
     }
+    if(numbered)caps.put(CsvRowNumber.CAPABILITY,true);
     if(owner)caps.put("sourceBinding","OWNER");
     if(CsvColumnAccess.choice(b))caps.put("evidenceHash",evidenceHash);
     if(CsvLocalKey.present(b)){

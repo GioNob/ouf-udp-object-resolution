@@ -261,6 +261,9 @@ final class CsvLotFixture {
       }
       if(example!=null){
         example.configure(mapping,(ObjectNode)model.get("plan"),rows);
+        // Without a key there is no property to look the rows up with.
+        if(mapping.at("/groups/0/key").isEmpty())
+          ((ObjectNode)candidate.at("/publication/extractionProfile/runtime/udp/resolution")).remove(List.of("canonicalKeyProperty","matchProperty"));
         ((ObjectNode)model.at("/result/binding")).put("planHash",hash(model.get("plan")));
       }
       ((ObjectNode)source.get("observed")).put("rowCount",count).put("fileHash",hash(rows));

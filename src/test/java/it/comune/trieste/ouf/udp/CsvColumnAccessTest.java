@@ -609,6 +609,31 @@ class CsvColumnAccessTest {
     }
   }
 
+  /** The same cases hold in Onboarding and Ingestion: three different answers would stop the installation. */
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+      "true,true,none,OPEN","true,false,none,RESTRICTED","false,true,none,RESTRICTED",
+      "true,true,open,OPEN","true,true,restricted,RESTRICTED"})
+  void rowsWithoutACodeCanHaveOpenLinks(boolean row,boolean child,String linkKey,String expected) throws Exception {
+    var b=CsvLotFixture.linked(runtime,"partition",true).mapping;
+    var group=(ObjectNode)b.at("/groups/0");
+    group.putArray("key");
+    CsvLotFixture.classify((ObjectNode)b.at("/include/0"),row);
+    CsvLotFixture.classify((ObjectNode)b.at("/include/1"),child);
+    if(!linkKey.equals("none")){
+      var leaf=((ObjectNode)b.at("/include/1")).deepCopy().put("field","code");
+      ((ObjectNode)leaf.get("target")).put("propertyIri","urn:code");
+      CsvLotFixture.classify(leaf,linkKey.equals("open"));
+      b.withArray("include").add(leaf);
+      ((ObjectNode)b.at("/nodes/0/path/0")).putArray("key").add("code");
+    }
+    assertThat(CsvColumnAccess.classification(b).at("/relations/urn:related/label").asText()).isEqualTo(expected);
+    // With and without a code in the same file nothing is open.
+    var other=b.withArray("groups").addObject().put("id","other").put("action","INCLUDE");
+    other.putArray("key").add(str(b.at("/include/0"),"field"));
+    assertThat(CsvColumnAccess.classification(b).at("/relations/urn:related/label").asText()).isEqualTo("RESTRICTED");
+  }
+
   @Test void sharedIriInheritsEveryPathsRestrictions() throws Exception {
     var b=CsvLotFixture.linked(runtime,"partition",true).mapping;
     var other=((ObjectNode)b.at("/nodes/0")).deepCopy().put("id","second");
