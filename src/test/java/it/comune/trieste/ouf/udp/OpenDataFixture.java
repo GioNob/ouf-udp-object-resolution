@@ -43,6 +43,13 @@ class OpenDataFixture {
   static Key key(String name){return new Key("record",NS+name);}
   static UUID id(long n){return new UUID(0,n);}
   static Cell text(String v){return Cell.scalar("IDENTITY",v);}
+  static final String RELATION=NS+"relation", KIND=NS+"Kind";
+  static Cell text(String v,UUID object){return new Cell(v,text(v).read(),object);}
+  static Link link(UUID from,UUID to){return link(LotOverview.START,from,LINK.node(),false,to);}
+  static Link link(LotOverview.Position at,UUID from,String node,boolean inverse,UUID to){
+    return new Link(at,from,new LotOverview.Step(node,1,"KIND",RELATION,inverse,true),to,KIND,false);
+  }
+  static Row row(UUID id,Map<Key,List<Cell>> values,Link... links){return new Row(id,values,Map.of(),List.of(links));}
   static List<Cell> one(String v){return List.of(text(v));}
   static ObjectNode draft(Key... keys){
     var rule=JSON.createObjectNode().put("name","items").put("title","Titolo").put("description","Descrizione")

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.*;
+import it.comune.trieste.ouf.udp.LotOverview.*;
 
 /** One pinned read. No authority comes from the requested rule or from values in a row. */
 record OpenDataTable(String classIri,Map<Key,Field> fields) {
@@ -71,9 +72,11 @@ record OpenDataTable(String classIri,Map<Key,Field> fields) {
     return new OpenDataTable(root,fields);
   }
 
-  /** Source text is internal only. The second component is the approved reader's output, null on failure. */
-  record Cell(String source,JsonNode read) {
+  /** Source text is internal only. The second component is the approved reader's output, null on failure.
+   * The third is the linked object the value belongs to: null on the row itself, or when nothing was reached. */
+  record Cell(String source,JsonNode read,UUID object) {
     Cell {source=source==null?"":source;}
+    Cell(String source,JsonNode read){this(source,read,null);}
     static Cell scalar(String reader,String raw){
       var value=LotValues.lotScalar(reader,LotContract.JSON.valueToTree(raw));
       return new Cell(raw,value==null?null:LotValues.nativeValue(value));
@@ -81,8 +84,18 @@ record OpenDataTable(String classIri,Map<Key,Field> fields) {
     @Override public String toString(){return "Cell";}
   }
 
-  /** Include reserved and unselected fields. Local keys have no public IRI. */
-  record Row(UUID id,Map<Key,List<Cell>> values,Map<String,String> localKeys) {
+  record End(Position position,UUID object) {}
+  /** One approved step between two objects. The class is that of the object it reaches.
+   * @param row whether that object is itself a row of the table */
+  record Link(Position at,UUID from,Step step,UUID to,String classIri,boolean row) {
+    End start(){return new End(at,from);}
+    End end(){return new End(step.end(),to);}
+  }
+
+  /** Include reserved and unselected fields. Local keys have no public IRI. The links go from the
+   * row outwards. What no link reaches may hold the row back, but never leaves with it. */
+  record Row(UUID id,Map<Key,List<Cell>> values,Map<String,String> localKeys,List<Link> links) {
+    Row(UUID id,Map<Key,List<Cell>> values,Map<String,String> localKeys){this(id,values,localKeys,List.of());}
     Row(UUID id,Map<Key,List<Cell>> values){this(id,values,Map.of());}
     @Override public String toString(){return "Row";}
   }

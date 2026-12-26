@@ -58,13 +58,14 @@ class VisibilityPostgresTest extends LotPostgresContext {
 
   /** Two columns, both open: one on the row and one on the object linked to it. */
   private CsvLotFixture installed() throws Exception {
-    return installed(null);
+    return installed(null,Map.of());
   }
-  private CsvLotFixture installed(CsvLotFixture.Example example) throws Exception {
+  private CsvLotFixture installed(CsvLotFixture.Example example,Map<Integer,String> held) throws Exception {
     var csv=example==null?CsvLotFixture.manyLinked(runtime,base.head.partitionKey,9,1):
         new CsvLotFixture(runtime,base.head.partitionKey,9,true,example);
     csv.commonRaw=runtime.lake.store("{\"many\":true}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
         OffsetDateTime.now().plusDays(365),"many");
+    if(!held.isEmpty())csv.codes(held);
     base.installOwner(csv,base.configureOwner());
     groups=new LotGroupApi(runtime.authorization,new LotGroupIntake(db,tx,runtime.intake,runtime.contract,runtime.nativeIntake,
         lakes,BulkLot.originals(runtime),runtime.validator),8);
@@ -110,7 +111,11 @@ class VisibilityPostgresTest extends LotPostgresContext {
     return csv;
   }
   CsvLotFixture next(int sequence,CsvLotFixture.Example example) throws Exception {
-    var csv=installed(example);
+    return next(sequence,example,Map.of());
+  }
+  /** @param held the rows that Ingestion set aside, with the reason */
+  CsvLotFixture next(int sequence,CsvLotFixture.Example example,Map<Integer,String> held) throws Exception {
+    var csv=installed(example,held);
     promoted(received(csv,sequence,visible()));
     return csv;
   }

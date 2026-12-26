@@ -98,7 +98,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     var items=out.putArray("items");
     int bytes=LotServing.jsonBytes(out)+103;
     UUID last=null;
-    for(var row:rows.rows(source,rule,after,auth)){
+    for(var row:rows.rows(source,selection,after,auth)){
       var result=selection.select(row);
       if(result.part()!=part)continue;
       var item=JSON.createObjectNode().put("id",row.id().toString()).put("valueHash",result.valueHash());

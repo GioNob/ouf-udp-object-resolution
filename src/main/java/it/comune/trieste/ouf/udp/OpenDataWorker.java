@@ -188,7 +188,7 @@ final class OpenDataWorker {
     var rule=state.rule(e.rule());
     var files=new OpenDataFiles(state.config,rule,rows.table(source));
     try{
-      var report=files.write(rows.rows(source,rule,null,null),source.generation().represented(),
+      var report=files.write(rows.rows(source,files.selection,null,null),source.generation().represented(),
           source.generation().heldRows(),spool.outputs);
       return new Computed(source,JSON.valueToTree(report),meaning);
     }catch(IOException failure){throw new UncheckedIOException(failure);}

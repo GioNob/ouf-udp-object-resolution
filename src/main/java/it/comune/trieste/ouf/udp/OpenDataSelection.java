@@ -7,11 +7,13 @@ import java.util.*;
 
 final class OpenDataSelection {
   enum Part { FILE, HELD, OUT }
-  record Result(Part part,String valueHash,Set<Acceptance> signals,Map<Key,List<Value>> values,Set<Key> unread) {}
-  private final OpenDataRule rule;
+  record Linked(Key key,UUID object,Value value) {}
+  /** @param values the cells of the row @param linked those of its linked objects again, each with its object */
+  record Result(Part part,String valueHash,Set<Acceptance> signals,Map<Key,List<Value>> values,Set<Linked> linked,Set<Key> unread) {}
+  final OpenDataRule rule;
   private final OpenDataTable table;
   private final OpenDataSignals detector;
-  private final Set<Key> chosen=new HashSet<>();
+  final Set<Key> chosen=new HashSet<>();
   final List<String> headers;
 
   OpenDataSelection(OpenDataRule rule,OpenDataTable table,OpenDataConfig config){
@@ -43,7 +45,11 @@ final class OpenDataSelection {
   Result select(Row row){
     if(!table.fields().keySet().containsAll(row.values().keySet()))
       throw new IllegalArgumentException("COLUMNS_CHANGED");
+    var ends=new HashSet<End>();
+    row.links().forEach(link->ends.add(link.end()));
     var values=new HashMap<Key,List<Value>>();
+    var shown=new HashMap<Key,List<Value>>();
+    var linked=new LinkedHashSet<Linked>();
     var unread=new HashSet<Key>();
     var incomplete=new HashSet<Key>();
     var signals=new HashSet<Acceptance>();
@@ -52,13 +58,20 @@ final class OpenDataSelection {
     for(var item:row.values().entrySet()){
       var key=item.getKey();
       var field=table.fields().get(key);
+      boolean own="record".equals(key.node());
       var recognized=new ArrayList<Value>();
+      var leaving=new TreeMap<String,Value>();
       var originals=new ArrayList<List<String>>();
       for(var cell:item.getValue()){
         var value=recognized(field,cell);
         if(value==null)incomplete.add(key);
         else if(!recognized.contains(value))recognized.add(value);
-        if(value==null && !ValueWhitespace.isEmpty(cell.source()))unread.add(key);
+        if(chosen.contains(key) && (own || ends.contains(new End(new LotOverview.Position(key.node(),0),cell.object())))){
+          if(value!=null){
+            leaving.put(value.identity(),value);
+            if(!own)linked.add(new Linked(key,cell.object(),value));
+          }else if(!ValueWhitespace.isEmpty(cell.source()))unread.add(key);
+        }
         originals.add(List.of(cell.source(),value==null?"":value.identity()));
         if(value==null || !field.controlled()){
           var texts=inspect.computeIfAbsent(key,k->new ArrayList<>());
@@ -66,8 +79,8 @@ final class OpenDataSelection {
           if(value!=null && !cell.source().equals(value.text()))texts.add(value.text());
         }
       }
-      recognized.sort(Comparator.comparing(Value::identity));
-      values.put(key,List.copyOf(recognized));
+      values.put(key,recognized);
+      if(chosen.contains(key))shown.put(key,List.copyOf(leaving.values()));
       originals.sort(Comparator.<List<String>,String>comparing(v->v.getFirst()).thenComparing(v->v.getLast()));
       raw.computeIfAbsent(key.node(),k->new TreeMap<>()).put(key.iri(),originals);
     }
@@ -77,8 +90,7 @@ final class OpenDataSelection {
       var entries=values.getOrDefault(key,List.of());
       if(entries.stream().anyMatch(v->criterion.out().contains(v.uri()))){
         // OUT is also a HUMAN preview page. Keep only the selected, open values there.
-        values.keySet().retainAll(chosen);
-        return new Result(Part.OUT,hash,Set.of(),Map.copyOf(values),Set.of());
+        return new Result(Part.OUT,hash,Set.of(),Map.copyOf(shown),Set.of(),Set.of());
       }
       if(entries.isEmpty() || incomplete.contains(key)
           || entries.stream().anyMatch(v->!criterion.known().contains(v.uri())))
@@ -93,8 +105,6 @@ final class OpenDataSelection {
     var choice=rule.rows().get(row.id());
     Part part=choice!=null && hash.equals(choice.valueHash())?(choice.publish()?Part.FILE:Part.OUT)
         :held?Part.HELD:Part.FILE;
-    values.keySet().retainAll(chosen);
-    unread.retainAll(chosen);
-    return new Result(part,hash,Set.copyOf(signals),Map.copyOf(values),Set.copyOf(unread));
+    return new Result(part,hash,Set.copyOf(signals),Map.copyOf(shown),linked,Set.copyOf(unread));
   }
 }

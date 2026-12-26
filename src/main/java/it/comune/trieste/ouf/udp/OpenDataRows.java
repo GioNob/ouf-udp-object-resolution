@@ -65,17 +65,19 @@ final class OpenDataRows {
   }
   private record Visit(UUID root,LotOverview.Position position,UUID object){}
 
-  Iterable<Row> rows(OpenDataSource source,OpenDataRule rule,UUID start,ServingAuthorizationContext viewer){
+  Iterable<Row> rows(OpenDataSource source,OpenDataSelection selection,UUID start,ServingAuthorizationContext viewer){
     return ()->new Iterator<>(){
       UUID after=start;
       Iterator<Row> current=Collections.emptyIterator();
       boolean end;
+      final Map<UUID,Boolean> published=new HashMap<>();
       @Override public boolean hasNext(){
         if(!end && !current.hasNext()){
-          var page=page(source,rule,after,viewer);
+          var page=page(source,selection,after,viewer);
+          published(source,selection,page,published);
           end=page.size()<state.lots.roots;
           if(!page.isEmpty())after=page.getLast().id();
-          current=page.iterator();
+          current=page.stream().map(row->reachable(row,published)).iterator();
         }
         return current.hasNext();
       }
@@ -103,16 +105,47 @@ final class OpenDataRows {
     return result;
   }
 
-  private List<Row> page(OpenDataSource source,OpenDataRule rule,UUID after,ServingAuthorizationContext viewer){
-    var db=state.db;
+  private List<Row> page(OpenDataSource source,OpenDataSelection selection,UUID after,ServingAuthorizationContext viewer){
     var h=source.generation().visibleHash();
-    var ids=db.sql("""
+    var ids=state.db.sql("""
         select urban_object_id from ouf_udp.open_data_root where visible_hash=:h and type_code=:type
         and (cast(:after as uuid) is null or urban_object_id>:after)
         order by urban_object_id limit :limit
         """).param("h",h).param("type",str(source.selector(),"canonicalType")).param("after",after,java.sql.Types.OTHER)
         .param("limit",state.lots.roots).query(UUID.class).list();
-    if(ids.isEmpty())return List.of();
+    return ids.isEmpty()?List.of():load(source,selection,ids,viewer);
+  }
+
+  private static final int KNOWN=50_000;
+  /** A link may lead to another row of the table: it leaves only if that row leaves too. The decision on
+   * a row looks at all its cells and never at those of others, so one more reading is enough. */
+  private void published(OpenDataSource source,OpenDataSelection selection,List<Row> page,Map<UUID,Boolean> known){
+    var others=new LinkedHashSet<UUID>();
+    for(var row:page)for(var link:row.links())if(link.row())others.add(link.to());
+    if(known.size()>KNOWN)known.clear();
+    for(var row:page)if(others.contains(row.id()))known.computeIfAbsent(row.id(),id->file(selection,row));
+    others.removeAll(known.keySet());
+    var ids=List.copyOf(others);
+    for(int i=0;i<ids.size();i+=state.lots.roots)
+      for(var row:load(source,selection,ids.subList(i,Math.min(i+state.lots.roots,ids.size())),null))
+        known.put(row.id(),file(selection,row));
+  }
+  private static boolean file(OpenDataSelection selection,Row row){
+    return selection.select(row).part()==OpenDataSelection.Part.FILE;
+  }
+  private static Row reachable(Row row,Map<UUID,Boolean> published){
+    var ends=new HashSet<>(Set.of(new End(LotOverview.START,row.id())));
+    var links=new ArrayList<Link>();
+    for(var link:row.links())if(ends.contains(link.start()) && (!link.row() || published.get(link.to()))){
+      ends.add(link.end());
+      links.add(link);
+    }
+    return new Row(row.id(),row.values(),row.localKeys(),links);
+  }
+
+  private List<Row> load(OpenDataSource source,OpenDataSelection selection,List<UUID> ids,ServingAuthorizationContext viewer){
+    var db=state.db;
+    var h=source.generation().visibleHash();
     var roots=vertices(h,ids);
     var handoffs=roots.values().stream().map(v->str(v.body(),"handoffId")).toArray(String[]::new);
     var originals=new HashMap<String,JsonNode>();
@@ -127,9 +160,9 @@ final class OpenDataRows {
           LotRow.read((String)r.get("record"),(String)r.get("record_hash"));
       originals.put((String)r.get("handoff_id"),raw);
     }
-    var selected=new HashSet<OpenDataRule.Key>();
-    rule.columns().forEach(c->selected.add(c.key()));
-    var groups=linked(source,roots,viewer,selected);
+    var selected=selection.chosen;
+    var links=new HashMap<UUID,Set<Link>>();
+    var groups=linked(source,roots,viewer,selected,links);
     var result=new ArrayList<Row>();
     for(var root:roots.values()){
       if(viewer!=null && !LotServing.anyReadable(root.row(),root.body(),viewer,"urban.object.search"))throw LotServing.invisible();
@@ -150,23 +183,25 @@ final class OpenDataRows {
                linked && !LotServing.readable(object.row(),object.body(),viewer,"urban.object.read",key.iri())))
             throw LotServing.invisible();
           var value=object.body().path("properties").get(key.iri());
-          if(value!=null && value.isArray())for(var item:value)cells.add(new Cell(original,item));
-          else cells.add(new Cell(original,value));
+          var owner=linked?object.id():null;
+          if(value!=null && value.isArray())for(var item:value)cells.add(new Cell(original,item,owner));
+          else cells.add(new Cell(original,value,owner));
         }
         if(cells.isEmpty())cells.add(new Cell(original,null));
         values.put(key,cells);
       }
-      result.add(new Row(root.id(),values,local));
+      result.add(new Row(root.id(),values,local,List.copyOf(links.getOrDefault(root.id(),Set.of()))));
     }
     return result;
   }
 
   /** Follow the same installed paths as v2, including inverse links. Never substitute a different generation. */
   private Map<UUID,Map<String,List<Vertex>>> linked(OpenDataSource source,Map<UUID,Vertex> roots,
-      ServingAuthorizationContext viewer,Set<OpenDataRule.Key> selected){
+      ServingAuthorizationContext viewer,Set<OpenDataRule.Key> selected,Map<UUID,Set<Link>> links){
     var h=source.generation().visibleHash();
     var mapping=source.data().mapping();
     var plan=CsvLinks.plan(mapping,source.selector());
+    var type=str(source.selector(),"canonicalType");
     var result=new HashMap<UUID,Map<String,List<Vertex>>>();
     if(plan.isEmpty())return result;
     var needed=new HashSet<String>();
@@ -200,6 +235,8 @@ final class OpenDataRows {
           if(!step.type().equals(to.body().path("typeCode").asText()))continue;
           if(viewer!=null && needed.contains(step.node()) && !state.lots.authorizedStep(
               from.row(),from.body(),to.row(),to.body(),step.inverse(),edge,viewer))throw LotServing.invisible();
+          if(needed.contains(step.node()))links.computeIfAbsent(visit.root(),k->new LinkedHashSet<>())
+              .add(new Link(visit.position(),from.id(),step,to.id(),(String)to.row().get("canonical_type"),step.type().equals(type)));
           if(!next.add(new Visit(visit.root(),step.end(),to.id())))continue;
           if(step.terminal())result.computeIfAbsent(visit.root(),k->new HashMap<>())
               .computeIfAbsent(step.node(),k->new ArrayList<>()).add(to);

@@ -18,9 +18,10 @@ final class OpenDataFiles {
 
   private final OpenDataTable table;
   private final OpenDataRule rule;
-  private final OpenDataSelection selection;
+  final OpenDataSelection selection;
   private final String base;
   private final String stem;
+  private final Map<String,Integer> places=new HashMap<>();
 
   OpenDataFiles(OpenDataConfig config,OpenDataRule rule,OpenDataTable table){
     this.table=table;
@@ -28,6 +29,7 @@ final class OpenDataFiles {
     this.selection=new OpenDataSelection(rule,table,config);
     this.base=config.publicBaseUrl()+"/"+rule.name()+"#";
     this.stem=config.fileStem();
+    for(var column:rule.columns())places.putIfAbsent(column.key().iri(),places.size()+1);
   }
 
   private static final class Sink extends OutputStream {
@@ -84,7 +86,7 @@ final class OpenDataFiles {
     long read=0,published=0,held=0;
     String last="";
     long[] single;
-    try(var unique=new OpenDataUnique(rule.columns().size())){
+    try(var unique=new OpenDataUnique(rule.columns().size());var objects=new OpenDataObjects()){
       for(var row:ordered){
         String id=row.id().toString();
         if(id.compareTo(last)<=0 || ++read>represented)throw new IllegalArgumentException("INVALID_ROW_ORDER");
@@ -101,21 +103,21 @@ final class OpenDataFiles {
         int index=0;
         for(var column:rule.columns()){
           var key=column.key();
-          var field=table.fields().get(key);
           var values=result.values().getOrDefault(key,List.of());
-          for(var v:values){
-            if(field.controlled()){
-              graph.link(subject,key.iri(),v.uri());
-            }else graph.literal(subject,key.iri(),v.text(),field.datatype());
+          if("record".equals(key.node()))for(var v:values){
+            if(v.uri().isEmpty())graph.literal(subject,key.iri(),v.text(),table.fields().get(key).datatype());
+            else graph.link(subject,key.iri(),v.uri());
           }
           unique.add(index++,values.stream().map(Value::identity).toList());
         }
+        linked(row,result,graph,objects);
         csv(csv,line);
         graph.write(ttl,json,published>0);
         published++;
       }
       if(read!=represented)throw new IllegalStateException("UDP_INCOMPLETE_READ");
       single=unique.finish();
+      objects.write(base,ttl,json,published>0);
     }
     json.write("]\n");
     var files=new ArrayList<FileInfo>();
@@ -137,6 +139,35 @@ final class OpenDataFiles {
     }
     return new Report(published,read-published+quarantined,held,List.copyOf(files),List.copyOf(counts),
         List.copyOf(uniqueCounts.values()),List.copyOf(missingCounts.values()),LotContract.hash(hashes));
+  }
+
+  /** Every value on its own object, and the approved links that lead from the row to it. */
+  private void linked(Row row,OpenDataSelection.Result result,OpenDataRdf graph,OpenDataObjects objects) throws IOException {
+    if(result.linked().isEmpty())return;
+    var rows=new HashSet<UUID>();
+    for(var link:row.links())if(link.row())rows.add(link.to());
+    var needed=new HashSet<End>();
+    for(var item:result.linked()){
+      var key=item.key();
+      needed.add(new End(new LotOverview.Position(key.node(),0),item.object()));
+      // Another row of the file says this by itself.
+      if(rows.contains(item.object()) && selection.chosen.contains(new Key("record",key.iri())))continue;
+      boolean text=item.value().uri().isEmpty();
+      objects.add(item.object(),places.get(key.iri()),key.iri(),text?item.value().text():item.value().uri(),
+          text?table.fields().get(key).datatype():null);
+    }
+    // The reading gives no order to the links.
+    var own=new TreeSet<List<String>>(Comparator.comparing(triple->String.join(" ",triple)));
+    for(var link:row.links().reversed()){
+      if(!needed.contains(link.end()))continue;
+      needed.add(link.start());
+      if(!link.row())objects.add(link.to(),0,OpenDataRdf.TYPE,link.classIri(),null);
+      var from=link.step().inverse()?link.to():link.from();
+      var to=link.step().inverse()?link.from():link.to();
+      if(row.id().equals(link.from()))own.add(List.of(base+from,link.step().iri(),base+to));
+      else objects.add(from,places.size()+1,link.step().iri(),base+to,null);
+    }
+    own.forEach(triple->graph.link(triple.get(0),triple.get(1),triple.get(2)));
   }
 
   static List<String> line(String id,OpenDataSelection.Result result,OpenDataRule rule,OpenDataTable table){

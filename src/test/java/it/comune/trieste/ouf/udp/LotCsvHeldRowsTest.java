@@ -231,7 +231,7 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
   }
 
   /** Below the record met by its key there is one more object, described by the row that refers to it. */
-  private static void further(ObjectNode mapping,ObjectNode plan,JsonNode rows){
+  static void further(ObjectNode mapping,ObjectNode plan,JsonNode rows){
     var node=(ObjectNode)mapping.at("/nodes/0").deepCopy();
     node.put("id","below").put("parent",str(mapping.at("/nodes/0"),"id"));
     reference(mapping,plan,rows);

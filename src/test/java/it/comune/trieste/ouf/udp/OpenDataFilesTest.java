@@ -136,14 +136,15 @@ class OpenDataFilesTest extends OpenDataFixture {
           .putObject("target").put("node",k.node()).put("propertyIri",k.iri());
       var open=new Visibility.Open(new TreeSet<>(Set.of(key.iri(),LINK.iri())),new TreeSet<>(Set.of(NS+"relation")));
       var schema=OpenDataTable.from(mapping,open,Map.of());
-      var a=new Row(id(1),Map.of(key,one("x"),LINK,List.of(text("z"),text("a"))));
-      var b=new Row(id(1),Map.of(LINK,List.of(text("a"),text("z")),key,one("x")));
+      var a=row(id(1),Map.of(key,one("x"),LINK,List.of(text("z",id(8)),text("a",id(9)))),link(id(1),id(8)),link(id(1),id(9)));
+      var b=row(id(1),Map.of(LINK,List.of(text("a",id(9)),text("z",id(8))),key,one("x")),link(id(1),id(9)),link(id(1),id(8)));
       var output=write(d,schema,List.of(a));
       assertThat(write(d,schema,List.of(b))).isEqualTo(output);
       assertThat(output.csv).contains(",x,a|z\r\n");
       var graph=graph(output.ttl,Lang.TURTLE);
       assertThat(graph.isIsomorphicWith(graph(output.json,Lang.JSONLD))).isTrue();
-      assertThat(graph.listObjectsOfProperty(graph.createProperty(LINK.iri())).toList()).hasSize(2);
+      assertThat(graph.listSubjectsWithProperty(graph.createProperty(LINK.iri())).mapWith(Resource::getURI).toList())
+          .containsExactlyInAnyOrder(BASE+"/"+sector+"#"+id(8),BASE+"/"+sector+"#"+id(9));
       open.links().clear();
       var closed=OpenDataTable.from(mapping,open,Map.of());
       assertThatIllegalArgumentException().isThrownBy(()->new OpenDataFiles(CONFIG,rule(d),closed))
@@ -192,12 +193,13 @@ class OpenDataFilesTest extends OpenDataFixture {
     assertThat(write(d,schema,rows).csv).contains(",=1+1,");
   }
 
-  /** An RDF graph is a set: equal values of different linked objects appear once in every format. */
-  @Test void equalLinkedValuesAppearOnce() throws Exception {
-    var out=write(draft(LINK,CODE),table(Map.of(LINK,STRING,CODE,CONTROLLED)),List.of(new Row(id(1),
-        Map.of(LINK,List.of(text("a"),text("a"),text("b")),CODE,List.of(text(NS+"b"),text(NS+"b"))))));
+  /** Equal values appear once in a cell. In RDF each object keeps its own. */
+  @Test void equalLinkedValuesAppearOnceInACell() throws Exception {
+    var out=write(draft(LINK,CODE),table(Map.of(LINK,STRING,CODE,CONTROLLED)),List.of(row(id(1),
+        Map.of(LINK,List.of(text("a",id(7)),text("a",id(8)),text("b",id(9))),CODE,List.of(text(NS+"b"),text(NS+"b"))),
+        link(id(1),id(7)),link(id(1),id(8)),link(id(1),id(9)))));
     assertThat(out.csv).endsWith(",a|b,Cessata,"+NS+"b,2025-01-01\r\n");
-    assertThat(graph(out.ttl,Lang.TURTLE).size()).isEqualTo(4);
+    assertThat(graph(out.ttl,Lang.TURTLE).size()).isEqualTo(2+3*3);
   }
 
   @Test void onePassBoundedBuffersAndCrossBlockDuplicates() throws Exception {

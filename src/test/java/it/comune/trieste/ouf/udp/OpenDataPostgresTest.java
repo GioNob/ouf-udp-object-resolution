@@ -12,6 +12,8 @@ import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import org.apache.jena.rdf.model.Model;
+import org.apache.jena.riot.Lang;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -401,6 +403,102 @@ class OpenDataPostgresTest extends LotPostgresContext {
     cleanup();
     assertThat(files).hasSize(3);
     assertThat(Collections.disjoint(old,files.keySet())).isTrue();
+  }
+
+  private Model graph(OpenDataFiles.Format format) throws Exception {
+    return OpenDataFilesTest.graph(get("items",state.config.fileStem()+"."+format).getContentAsString(),
+        format==OpenDataFiles.Format.ttl?Lang.TURTLE:Lang.JSONLD);
+  }
+  private JsonNode preview(OpenDataSelection.Part part){
+    var auth=new ServingAuthorizationContext("HUMAN","reader",TENANT,
+        Set.of("urban.object.search","urban.object.read","urban.relationship.read"),Set.of("OPEN"),"d","r");
+    var selector=JSON.createObjectNode().put("sourceId",SOURCE).put("canonicalType",csv.type).put("publicationRef",csv.ref)
+        .put("practiceRef",csv.practice).put("part",part.name()).put("contract",OpenDataState.CONTRACT)
+        .put("draftHash",current().at("/draft/draftHash").asText());
+    return rows.snapshot.execute(status->new OpenDataPreview(rows).page(selector,JSON.nullNode(),part,auth)).get("items");
+  }
+
+  /** The names are read from the linked objects, never from the row: there they would be false. */
+  @Test void everyFormatGivesAValueToTheObjectItComesFrom() throws Exception {
+    approve();
+    var turtle=graph(OpenDataFiles.Format.ttl);
+    assertThat(turtle.isIsomorphicWith(graph(OpenDataFiles.Format.jsonld))).isTrue();
+    var type=turtle.createProperty(OpenDataRdf.TYPE);
+    var title=turtle.createProperty(str(csv.mapping.at("/include/1/target"),"propertyIri"));
+    var link=turtle.createProperty(str(csv.mapping.at("/nodes/0/path/0"),"propertyIri"));
+    int seen=0;
+    try(var lines=org.apache.commons.csv.CSVFormat.RFC4180.builder().setHeader().setSkipHeaderRecord(true).get()
+        .parse(new StringReader(readFile().getContentAsString()))){
+      for(var line:lines){
+        var row=turtle.getResource(OpenDataFixture.BASE+"/items#"+line.get("id"));
+        assertThat(row.hasProperty(type,turtle.getResource(str(csv.mapping.at("/projections/0"),"classIri")))).isTrue();
+        assertThat(row.hasProperty(title)).isFalse();
+        // The approved link goes from the object to the row.
+        var object=turtle.listSubjectsWithProperty(link,row).toList();
+        assertThat(object).hasSize(1);
+        assertThat(object.getFirst().getURI()).startsWith(OpenDataFixture.BASE+"/items#").isNotEqualTo(row.getURI());
+        assertThat(object.getFirst().getProperty(title).getString()).isEqualTo(line.get("second"));
+        assertThat(object.getFirst().getProperty(type).getResource().getURI()).isEqualTo("urn:linked");
+        seen++;
+      }
+    }
+    assertThat(seen).isEqualTo(9);
+    // Class and value for the row. Class, value and link for the object.
+    assertThat(turtle.size()).isEqualTo(9*5);
+  }
+
+  /** The first row refers to the second, all the others to the first: what they read there goes through that row. */
+  private static void references(ObjectNode mapping,ObjectNode plan,JsonNode data){
+    LotCsvHeldRowsTest.further(mapping,plan,data);
+    String key=str(mapping.at("/include/0"),"field"),ref=str(mapping.at("/include/1"),"field");
+    for(int i=0;i<data.size();i++)((ObjectNode)data.get(i)).put(key,"M0"+(i+1)).put(ref,i==0?"M02":"M01");
+  }
+
+  @Test void aLinkToARowThatStaysOutIsNowhere() throws Exception {
+    csv=base.next(2,OpenDataPostgresTest::references);
+    draft();
+    var all=preview(OpenDataSelection.Part.FILE);
+    assertThat(all).hasSize(9);
+    JsonNode first=null;
+    for(var item:all){
+      if("M01".equals(item.at("/values/0").asText()))first=item;
+      assertThat(item.at("/values/1").asText()).isEqualTo("M01".equals(item.at("/values/0").asText())?"M02":"M01");
+    }
+    assertThat(send(event("APPROVE")).at("/state/status").asText()).isEqualTo("ACTIVE");
+    String id=str(first,"id"),iri=OpenDataFixture.BASE+"/items#"+id;
+    var before=graph(OpenDataFiles.Format.ttl);
+    assertThat(before.isIsomorphicWith(graph(OpenDataFiles.Format.jsonld))).isTrue();
+    var link=before.createProperty(str(csv.mapping.at("/nodes/0/path/0"),"propertyIri"));
+    assertThat(before.listSubjectsWithProperty(link,before.getResource(iri)).toList()).isNotEmpty();
+    // A person leaves that row out.
+    var request=event("PREPARE");
+    ((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",id).put("valueHash",str(first,"valueHash")).put("publish",false);
+    send(request);
+    run();
+    assertThat(preview(OpenDataSelection.Part.OUT)).hasSize(1);
+    var others=preview(OpenDataSelection.Part.FILE);
+    assertThat(others).hasSize(8);
+    for(var item:others)assertThat(item.at("/values/1").asText()).isEmpty();
+    assertThat(others.toString()).doesNotContain(id,"M01");
+    assertThat(send(event("APPROVE")).get("applied").asBoolean()).isTrue();
+    nowhere(8,id,"M01");
+    assertThat(graph(OpenDataFiles.Format.ttl).size()).isEqualTo(2*8);
+  }
+
+  @Test void aLinkToAQuarantinedRowIsNowhere() throws Exception {
+    csv=base.next(2,OpenDataPostgresTest::references,Map.of(0,"!COLUMN_COUNT"));
+    approve();
+    nowhere(8,"M01");
+    assertThat(graph(OpenDataFiles.Format.ttl).size()).isEqualTo(2*8);
+  }
+
+  private void nowhere(int count,String... secrets) throws Exception {
+    assertThat(current().at("/published/rows").asInt()).isEqualTo(count);
+    for(var format:OpenDataFiles.Format.values())
+      assertThat(get("items",state.config.fileStem()+"."+format).getContentAsString()).doesNotContain(secrets);
+    assertThat(graph(OpenDataFiles.Format.ttl).isIsomorphicWith(graph(OpenDataFiles.Format.jsonld))).isTrue();
+    for(String page:Arrays.asList("items",null))
+      assertThat(get(page,null).getContentAsString()).contains("second").doesNotContain("non riconosciut").doesNotContain(secrets);
   }
 
   @Test void privateDraftAnonymousPreviewAndDisabledRoutes() throws Exception {
