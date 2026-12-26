@@ -19,6 +19,21 @@ final class CsvVersionSql {
     this.db.setFetchSize(512);
   }
 
+  /** These statements read every row of a comparison, written moments ago: the statistics still describe empty tables
+   * and make the planner repeat an index scan for each row. A set join costs the same with any statistics.
+   * It reads whole tables unless told where to look, so each statement names its source or its generations. */
+  private void joinSets(Runnable work){
+    String loops=set("enable_nestloop","off"),jit=set("jit","off"); // the price of a forbidden loop alone would start it
+    work.run();
+    set("enable_nestloop",loops); // after a failure the transaction ends, and the settings with it
+    set("jit",jit);
+  }
+  private String set(String name,String value){
+    String before=db.queryForObject("select current_setting(?)",String.class,name);
+    db.queryForObject("select set_config(?,?,true)",String.class,name,value);
+    return before;
+  }
+
   void receive(UUID ref,JsonNode group,CsvIdentities.Intake data){
     int batch=group.get("groupNo").asInt(), first=group.get("firstRow").asInt(), last=group.get("lastRow").asInt();
     require(!db.queryForObject("""
@@ -85,9 +100,8 @@ final class CsvVersionSql {
       incoming as (select digest,pos from input where kind='VALID'),
       held as (select distinct digest from input where kind='HELD'),
       prior as (
-        select i.digest,i.object_id,l.generation,m.origin_seq,m.origin_pos,h.object_id is not null active
-        from ouf_udp.csv_last_root l join ouf_udp.csv_identity i using(object_id)
-        join ouf_udp.csv_member m on m.generation=l.generation and m.object_id=l.object_id
+        select i.digest,i.object_id,l.generation,l.origin_seq,l.origin_pos,h.object_id is not null active
+        from ouf_udp.csv_last_root l join ouf_udp.csv_identity i on i.source=l.source and i.object_id=l.object_id
         left join ouf_udp.csv_member h on h.generation=? and h.object_id=l.object_id and h.is_root
         where l.source=?
       ), changes as (
@@ -110,7 +124,8 @@ final class CsvVersionSql {
       from changes c
       """;
 
-  void effects(UUID ref,long source,UUID head,boolean confirmed){
+  void effects(UUID ref,long source,UUID head,boolean confirmed){joinSets(()->compare(ref,source,head,confirmed));}
+  private void compare(UUID ref,long source,UUID head,boolean confirmed){
     require(!db.queryForObject("""
         with keys as (
           select digest,canonical,kind='VALID' valid from ouf_udp.csv_input where ref=? and digest is not null
@@ -176,7 +191,8 @@ final class CsvVersionSql {
     return result;
   }
 
-  void reserve(UUID ref,long source){
+  void reserve(UUID ref,long source){joinSets(()->choose(ref,source));}
+  private void choose(UUID ref,long source){
     int max=db.queryForObject("select coalesce(max(depth),0) from ouf_udp.csv_slot where ref=?",Integer.class,ref);
     for(int depth=0;depth<=max;depth++){
       // All occurrences of a keyed role have the same depth. Select once even for shared objects.
@@ -202,21 +218,25 @@ final class CsvVersionSql {
   }
 
   void publish(UUID ref,long source,UUID head,CsvComparison.Publication pub,long seq){
+    joinSets(()->register(ref,source,head,pub,seq));
+  }
+  private void register(UUID ref,long source,UUID head,CsvComparison.Publication pub,long seq){
     db.update("""
         insert into ouf_udp.csv_identity(source,object_id,role_id,parent_id,digest,canonical)
         select distinct on (s.object_id) ?,s.object_id,s.role_id,
           case when s.kind='CHILD' then s.parent_id end,s.digest,s.canonical
-        from ouf_udp.csv_slot s left join ouf_udp.csv_identity i on i.object_id=s.object_id
+        from ouf_udp.csv_slot s left join ouf_udp.csv_identity i on i.source=? and i.object_id=s.object_id
         where s.ref=? and s.object_id is not null and s.kind<>'REFERENCE' and i.object_id is null
         order by s.object_id,s.pos
-        """,source,ref);
-    // A UUID collision must never silently turn a new slot into an unrelated object.
+        """,source,source,ref);
+    // A UUID collision must never silently turn a new slot into an unrelated object. With another source, the primary key
+    // has already stopped it.
     require(!db.queryForObject("""
-        select exists(select from ouf_udp.csv_slot s left join ouf_udp.csv_identity i on i.object_id=s.object_id
+        select exists(select from ouf_udp.csv_slot s left join ouf_udp.csv_identity i on i.source=? and i.object_id=s.object_id
           where s.ref=? and s.object_id is not null and s.kind<>'REFERENCE'
-            and (i.source is distinct from ? or i.role_id<>s.role_id or i.canonical is distinct from s.canonical
+            and (i.object_id is null or i.role_id<>s.role_id or i.canonical is distinct from s.canonical
               or (s.kind='CHILD' and i.parent_id is distinct from s.parent_id)))
-        """,Boolean.class,ref,source),"CSV_COMPARISON");
+        """,Boolean.class,source,ref),"CSV_COMPARISON");
     var generation=pub.generation();
     db.update("""
         with kept as (select old_id from ouf_udp.csv_effect where ref=? and action='KEPT'),
@@ -248,14 +268,26 @@ final class CsvVersionSql {
         join ouf_udp.csv_member p on p.generation=m.generation and p.object_id=s.parent_id
         where s.generation=?
         """,generation,ref,generation,ref,generation,head);
+    // Two statements under the source lock: "on conflict" would try each line on its own.
+    db.update("""
+        update ouf_udp.csv_last_root l set generation=m.generation,origin_seq=m.origin_seq,origin_pos=m.origin_pos
+        from ouf_udp.csv_member m where m.generation=? and m.is_root and l.source=? and l.object_id=m.object_id
+        """,generation,source);
     db.update("""
         insert into ouf_udp.csv_last_root
-        select source,object_id,generation from ouf_udp.csv_member where generation=? and is_root
-        on conflict(object_id) do update set generation=excluded.generation
-        """,generation);
+        select source,object_id,generation,origin_seq,origin_pos from ouf_udp.csv_member m
+        where m.generation=? and m.is_root
+          and not exists(select from ouf_udp.csv_last_root l where l.source=? and l.object_id=m.object_id)
+        """,generation,source);
     require(db.queryForObject("""
         select (select count(*) from ouf_udp.csv_member where generation=? and is_root)
              = (select count(*) from ouf_udp.csv_effect where ref=? and action<>'CEASED')
-        """,Boolean.class,generation,ref),"CSV_COMPARISON");
+          -- The links of the new generation, all together: none points outside. The identities were checked above.
+          and not exists(select from ouf_udp.csv_support s
+            left join ouf_udp.csv_member r on r.generation=s.generation and r.object_id=s.root_id and r.is_root
+            left join ouf_udp.csv_member o on o.generation=s.generation and o.object_id=s.object_id
+            left join ouf_udp.csv_member p on p.generation=s.generation and p.object_id=s.parent_id
+            where s.generation=? and (r.object_id is null or o.object_id is null or p.object_id is null))
+        """,Boolean.class,generation,ref,generation),"CSV_COMPARISON");
   }
 }

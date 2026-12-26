@@ -27,9 +27,17 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
 
   @BeforeEach void setup() throws Exception {
     try(var in=getClass().getResourceAsStream("/csv-version.json")){examples=JSON.readTree(in);}
-    db.execute("truncate ouf_udp.csv_source cascade");
+    db.execute(LotCsvVersionTest.CLEAR);
     left=new CsvComparison(db,tx,validator,Instant::now,UUID::randomUUID,146800);
     right=new CsvComparison(db,tx,validator,Instant::now,UUID::randomUUID,146800);
+  }
+
+  /** Seconds in practice. A plan that repeats a scan for each row takes minutes, and stops here. */
+  <T> T bounded(java.util.function.Supplier<T> work){
+    return tx.execute(status->{
+      db.execute("set local statement_timeout='60s'");
+      return work.get();
+    });
   }
 
   record Prepared(UUID ref,JsonNode start,JsonNode bound,String hash,CsvComparison.Publication pub){}
@@ -72,7 +80,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     start.put("rowHashesHash",hash(hashes)).put("rowGroupsHash",hash(labels));
     UUID ref=UUID.fromString(str(left.call("start",start,access),"comparisonRef"));
     var pairs=JSON.createArrayNode();
-    int width=benchmark?1000:Math.max(1,count/2);
+    int width=benchmark?1000:Math.clamp(count/2,1,1000);
     int batches=(count+width-1)/width;
     var finish=JSON.createObjectNode().put("comparisonRef",ref.toString()).put("groupCount",batches);
     for(int n=batches;n>0;n--){
@@ -97,7 +105,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     long afterIntake=System.nanoTime();
     if(benchmark)plan(ref,prior);
     long beforeFinish=System.nanoTime();
-    var ready=right.call("finish",finish,access);
+    var ready=bounded(()->right.call("finish",finish,access));
     assertEquals("READY",ready.path("state").asText());
     var counts=ready.get("counts");
     assertEquals(count-held,counts.get("represented").asInt());
@@ -121,7 +129,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     var confirmed=(ObjectNode)v.get("confirmedCounts");
     for(String k:List.of("new","recognized","returned","kept","heldRows","ceased"))confirmed.set(k,counts.get(k));
     String hash=hash(candidate);
-    var bound=left.bind(candidate,asset,hash,access);
+    var bound=bounded(()->left.bind(candidate,asset,hash,access));
     assertEquals("BOUND",bound.path("state").asText());
     if(benchmark)System.out.printf("rows=%d intake=%d finish=%d bind=%d ms%n",count,
         (afterIntake-began)/1000000,(beforeBind-beforeFinish)/1000000,(System.nanoTime()-beforeBind)/1000000);
@@ -130,6 +138,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
 
   void plan(UUID ref,Prepared prior){
     tx.executeWithoutResult(status->{
+      db.execute("set local enable_nestloop=off; set local jit=off"); // as CsvVersionSql does
       var source=db.queryForObject("select source from ouf_udp.csv_comparison where ref=?",Long.class,ref);
       var json=db.queryForObject("explain (analyze,buffers,format json) "+CsvVersionSql.EFFECTS,
           String.class,ref,prior==null?null:prior.pub.generation(),source,ref,false);
@@ -147,7 +156,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
 
   void publish(Prepared p){
     long began=System.nanoTime();
-    assertEquals("APPLIED",right.promote(p.ref,p.hash,p.pub,access,()->{}).path("state").asText());
+    assertEquals("APPLIED",bounded(()->right.promote(p.ref,p.hash,p.pub,access,()->{})).path("state").asText());
     if(p.start.get("rows").asInt()==100000)System.out.printf("promotion=%d ms%n",(System.nanoTime()-began)/1000000);
   }
 
@@ -180,6 +189,18 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     }
     assertEquals(1,moves.get());
     assertEquals(22,db.queryForObject("select count(*) from ouf_udp.csv_identity",Integer.class));
+  }
+
+  /** The rows of a comparison are read back before the database has measured them. */
+  @Test void plansDoNotDependOnStatistics(){
+    db.execute("analyze ouf_udp.csv_input, ouf_udp.csv_slot, ouf_udp.csv_identity, ouf_udp.csv_effect, ouf_udp.csv_member, ouf_udp.csv_support");
+    var p=prepare(null,10000,0,false,false);
+    publish(p);
+    p=prepare(p,10000,100,false,false);
+    publish(p);
+    assertEquals(20000,db.queryForObject("select count(*) from ouf_udp.csv_member where generation=?",
+        Integer.class,p.pub.generation()));
+    assertEquals("on",db.queryForObject("select current_setting('enable_nestloop')",String.class));
   }
 
   @Test @EnabledIfSystemProperty(named="csv.scale",matches="true")
