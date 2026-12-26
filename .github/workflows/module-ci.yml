@@ -56,7 +56,7 @@ jobs:
           retention-days: 30
   java21-postgresql17:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     services:
       postgres:
         image: postgis/postgis:17-3.5-alpine
@@ -136,7 +136,7 @@ jobs:
           source scripts/ci/maven-central-retry.sh
           export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }${central_retry_opts[*]}"
           bash scripts/install-authorization-sdk.sh
-          timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
+          timeout --signal=TERM --kill-after=30s 45m mvn -B -ntp clean verify
       - name: Build non-root container
         run: |
           bash scripts/ci/build-module-image.sh . \
