@@ -1,0 +1,168 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.CsvComparison.require;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.text.Normalizer;
+import java.time.*;
+import java.util.*;
+import java.util.function.Supplier;
+
+/** Only canonical wire values enter the private index. No display values or physical row keys. */
+final class CsvIdentities {
+  private final JsonNode start;
+  private final Map<String,JsonNode> groups=new HashMap<>(), roles=new HashMap<>();
+  private final Map<String,Integer> depths=new HashMap<>();
+  private final String root;
+
+  CsvIdentities(JsonNode start){
+    this.start=start;
+    var plan=start.get("identityPlan");
+    require(hash(plan).equals(str(start,"identityPlanHash")),"CSV_HASH");
+    root=plan.at("/groups/0/roleRef").asText();
+    depths.put(root,0);
+    for(var g:plan.get("groups")){
+      require(root.equals(str(g,"roleRef")) && groups.put(str(g,"group"),g)==null,"CSV_ROLE");
+      components(g);
+    }
+    var steps=new HashSet<List<String>>();
+    var paths=new HashSet<List<String>>();
+    for(var n:plan.get("nodes")){
+      String role=str(n,"roleRef");
+      require(!root.equals(role) && roles.put(role,n)==null
+          && steps.add(List.of(str(n,"node"),n.get("step").asText()))
+          && paths.add(List.of(str(n,"parentRoleRef"),str(n,"direction"),str(n,"propertyIri"))),"CSV_ROLE");
+      components(n);
+      if(n.has("recordGroup"))require(groups.containsKey(str(n,"recordGroup")),"CSV_ROLE");
+    }
+    for(var role:roles.keySet()){
+      var path=new ArrayDeque<String>();
+      String p=role;
+      while(!depths.containsKey(p)){
+        require(roles.containsKey(p) && path.size()<roles.size(),"CSV_ROLE");
+        path.push(p);
+        p=str(roles.get(p),"parentRoleRef");
+      }
+      int d=depths.get(p);
+      while(!path.isEmpty())depths.put(path.pop(),++d);
+    }
+  }
+
+  private static void components(JsonNode owner){
+    var fields=new HashSet<String>();
+    var refs=new HashSet<String>();
+    for(var k:owner.path("key"))require(fields.add(str(k,"field")) && refs.add(str(k,"componentRef")),"CSV_ROLE");
+  }
+
+  void continuity(JsonNode previous){
+    var current=start.get("identityPlan");
+    var changes=current.get("correspondences");
+    var rename=new HashMap<String,String>();
+    var targets=new HashSet<String>();
+    for(var c:changes){
+      require("RENAME".equals(str(c,"kind")),"CSV_KEY_CHANGE");
+      String from=str(c,"from"), to=str(c,"to");
+      require(!from.equals(to) && rename.put(from,to)==null && targets.add(to),"CSV_RENAME");
+    }
+    if(previous==null){require(changes.isEmpty(),"CSV_RENAME");return;}
+    ObjectNode old=previous.get("identityPlan").deepCopy();
+    old.set("correspondences",changes);
+    for(String list:List.of("groups","nodes"))
+      for(var entry:old.path(list))for(var k:entry.path("key")){
+        var to=rename.get(str(k,"field"));
+        if(to!=null)((ObjectNode)k).put("field",to);
+      }
+    require(old.equals(current),"CSV_KEY_CHANGE");
+  }
+
+  private static boolean matches(JsonNode key,JsonNode parts){
+    if(key.size()!=parts.size())return false;
+    for(int i=0;i<key.size();i++)if(!key.get(i).get("reader").equals(parts.get(i).get("reader")))return false;
+    return true;
+  }
+
+  private static void canonicalValue(JsonNode part){
+    String reader=str(part,"reader");
+    var v=part.get("value");
+    if(reader.equals("BOOLEAN_IT_V1")){require(v.isBoolean(),"CSV_COMPARISON");return;}
+    String s=v.asText();
+    require(v.isTextual() && !s.isEmpty() && ValueWhitespace.trim(s).equals(s),"CSV_COMPARISON");
+    try{
+      boolean ok=switch(reader){
+        case "TEXT_NFC_TRIM_V1" -> Normalizer.isNormalized(s,Normalizer.Form.NFC);
+        case "INTEGER_V1","INTEGER_GROUP_DOT_V1" -> s.matches("0|-?[1-9][0-9]*");
+        case "DECIMAL_DOT_V1","DECIMAL_COMMA_V1","DECIMAL_GROUP_DOT_COMMA_V1","DECIMAL_GROUP_COMMA_DOT_V1" ->
+            !s.equals("-0") && s.matches("-?(0|[1-9][0-9]*)(\\.[0-9]*[1-9])?");
+        case "DATE_ISO_V1","DATE_DMY_V1","DATE_DMY_DASH_V1" -> LocalDate.parse(s).toString().equals(s);
+        case "DATETIME_ISO_OFFSET_V1","DATETIME_LOCAL_ROME_V1" -> Instant.parse(s).toString().equals(s);
+        default -> true;
+      };
+      require(ok,"CSV_COMPARISON");
+    }catch(DateTimeException bad){throw new CsvComparison.Refusal("CSV_COMPARISON");}
+  }
+
+  private void key(ObjectNode out,JsonNode identity,String role,String scope,JsonNode owner){
+    require(identity!=null && identity.isObject() && role.equals(str(identity,"roleRef"))
+        && scope.equals(str(identity,"scope")),"CSV_ROLE");
+    var parts=identity.get("parts");
+    require(owner!=null?matches(owner.get("key"),parts):groups.values().stream().anyMatch(g->matches(g.get("key"),parts)),"CSV_ROLE");
+    parts.forEach(CsvIdentities::canonicalValue);
+    var full=JSON.createArrayNode().add(start.get("contract")).add(start.get("tenant")).add(start.get("sourceId"))
+        .add(role).add(scope).add(parts);
+    out.put("digest",hash(full)).put("canonical",canonicalText(full));
+  }
+
+  record Intake(ArrayNode rows,ArrayNode slots){}
+  Intake inspect(JsonNode group,Supplier<UUID> random){
+    var rows=JSON.createArrayNode();
+    var slots=JSON.createArrayNode();
+    int pos=group.get("firstRow").asInt();
+    require(hash(group.get("items")).equals(str(group,"itemsHash")),"CSV_HASH");
+    for(var item:group.get("items")){
+      require(pos==item.get("ordinal").asInt() && pos<start.path("rows").asInt(),"CSV_GROUP_CONFLICT");
+      String label=str(item,"group");
+      var owner=groups.get(label);
+      String kind=switch(label){
+        case "!NOT_A_RECORD" -> "OTHER";
+        case "!IDENTICAL_COPY" -> "COPY";
+        default -> label.startsWith("!")?"HELD":owner==null?"EXCLUDED":"VALID";
+      };
+      var row=rows.addObject().put("pos",pos++).put("label",label).put("row_hash",str(item,"rowHash")).put("kind",kind);
+      if(!item.get("identity").isNull())key(row,item.get("identity"),root,"LOT",owner);
+      if(owner==null){
+        require(item.get("nodes").isEmpty(),"CSV_ROLE");
+        continue;
+      }
+      require(row.has("digest"),"CSV_COMPARISON");
+      slots.addObject().put("pos",pos-1).put("role_id",root).put("depth",0).put("kind","ROOT")
+          .put("seed",random.get().toString()).put("canonical",str(row,"canonical")).put("digest",str(row,"digest"));
+      var live=new HashSet<String>();
+      live.add(root);
+      for(var node:item.get("nodes")){
+        String role=str(node,"roleRef");
+        var def=roles.get(role);
+        require(def!=null && def.get("node").equals(node.get("node")) && def.get("step").equals(node.get("step"))
+            && live.add(role),"CSV_ROLE");
+        var slot=slots.addObject().put("pos",pos-1).put("role_id",role).put("depth",depths.get(role).intValue())
+            .put("parent_role",str(def,"parentRoleRef")).put("seed",random.get().toString());
+        var id=node.get("identity");
+        if(def.has("singlePerParent")){
+          // A genuine ambiguity arrives as a held row. Never rewrite a signed row classification.
+          require(id.isNull() && def.get("singlePerParent").asBoolean(),"CSV_ROLE");
+          slot.put("kind","CHILD");
+        }else if(def.has("recordGroup")){
+          key(slot,id,root,"LOT",groups.get(str(def,"recordGroup")));
+          slot.put("kind","REFERENCE");
+        }else{
+          key(slot,id,role,str(def,"identityScope"),def);
+          slot.put("kind","KEY");
+        }
+      }
+      for(String role:live)if(!root.equals(role))require(live.contains(str(roles.get(role),"parentRoleRef")),"CSV_ROLE");
+    }
+    require(pos-1==group.get("lastRow").asInt(),"CSV_GROUP_CONFLICT");
+    return new Intake(rows,slots);
+  }
+}
