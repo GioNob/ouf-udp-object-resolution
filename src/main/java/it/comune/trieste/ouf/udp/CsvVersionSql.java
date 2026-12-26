@@ -23,10 +23,19 @@ final class CsvVersionSql {
    * and make the planner repeat an index scan for each row. A set join costs the same with any statistics.
    * It reads whole tables unless told where to look, so each statement names its source or its generations. */
   private void joinSets(Runnable work){
-    String loops=set("enable_nestloop","off"),jit=set("jit","off"); // the price of a forbidden loop alone would start it
+    planNow(()->{
+      String loops=set("enable_nestloop","off"),jit=set("jit","off"); // the price of a forbidden loop alone would start it
+      work.run();
+      set("enable_nestloop",loops); // after a failure the transaction ends, and the settings with it
+      set("jit",jit);
+    });
+  }
+  /** A pooled connection keeps the plan of a repeated statement, even one chosen when the tables were empty:
+   * it would then read a whole table for each row or page. Planning again looks at their real size. */
+  private void planNow(Runnable work){
+    String plans=set("plan_cache_mode","force_custom_plan");
     work.run();
-    set("enable_nestloop",loops); // after a failure the transaction ends, and the settings with it
-    set("jit",jit);
+    set("plan_cache_mode",plans);
   }
   private String set(String name,String value){
     String before=db.queryForObject("select current_setting(?)",String.class,name);
@@ -36,9 +45,9 @@ final class CsvVersionSql {
 
   void receive(UUID ref,JsonNode group,CsvIdentities.Intake data){
     int batch=group.get("groupNo").asInt(), first=group.get("firstRow").asInt(), last=group.get("lastRow").asInt();
-    require(!db.queryForObject("""
+    planNow(()->require(!db.queryForObject("""
         select exists(select from ouf_udp.csv_input where ref=? and pos between ? and ?)
-        """,Boolean.class,ref,first,last),"CSV_GROUP_CONFLICT");
+        """,Boolean.class,ref,first,last),"CSV_GROUP_CONFLICT"));
     db.update("insert into ouf_udp.csv_batch values(?,?,?,?,?,?)",
         ref,batch,first,last,str(group,"itemsHash"),canonicalText(group));
     db.update("""
@@ -111,6 +120,10 @@ final class CsvVersionSql {
         from incoming v full join prior p on p.digest=v.digest
         left join held b on b.digest=p.digest
         where v.pos is not null or p.active
+      ), links as (
+        select root_id,generation,array_agg(distinct object_id order by object_id) ids from ouf_udp.csv_support
+        where generation=any(array(select distinct generation from changes where generation is not null))
+        group by root_id,generation
       )
       insert into ouf_udp.csv_effect(ref,idx,digest,action,pos,uncertain,previous,old_id)
       select ?,row_number() over(order by digest collate "C")-1,digest,
@@ -118,10 +131,8 @@ final class CsvVersionSql {
           when object_id is null then 'NEW' when active then 'RECOGNIZED' else 'RETURNED' end,
         pos,doubtful,
         case when object_id is not null then jsonb_build_object('id',object_id,'ordinal',origin_pos,
-          'sequenceNo',origin_seq,'active',active,'linkedIds',array(
-            select distinct s.object_id from ouf_udp.csv_support s
-            where s.generation=c.generation and s.root_id=c.object_id order by s.object_id)) end,object_id
-      from changes c
+          'sequenceNo',origin_seq,'active',active,'linkedIds',coalesce(ids,'{}')) end,object_id
+      from changes left join links on root_id=object_id and links.generation=changes.generation
       """;
 
   void effects(UUID ref,long source,UUID head,boolean confirmed){joinSets(()->compare(ref,source,head,confirmed));}
@@ -141,7 +152,8 @@ final class CsvVersionSql {
 
   private static final String ITEM="jsonb_build_object('ordinal',pos,'action',action,'previous',previous,'uncertain',uncertain)";
 
-  void differences(UUID ref,long offset,int count,ObjectNode out){
+  void differences(UUID ref,long offset,int count,ObjectNode out){planNow(()->page(ref,offset,count,out));}
+  private void page(UUID ref,long offset,int count,ObjectNode out){
     var items=out.put("offset",offset).putNull("nextOffset").putArray("items");
     db.query(connection->{
       var ps=connection.prepareStatement("select "+ITEM+" from ouf_udp.csv_effect where ref=? and idx>=? order by idx limit ?");
