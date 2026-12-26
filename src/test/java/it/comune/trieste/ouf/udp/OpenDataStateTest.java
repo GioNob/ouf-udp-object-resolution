@@ -26,10 +26,20 @@ class OpenDataStateTest {
 
   @Test void twentyPercentIsAllowedButTwentyOneHoldsThePreviousEdition(){
     var report=JSON.createObjectNode().put("rows",80).put("notIncluded",20).put("toDecide",20);
-    assertThat(OpenDataState.hold(OpenDataFixture.CONFIG,report)).isNull();
+    assertThat(OpenDataState.hold(OpenDataFixture.CONFIG,report,0)).isNull();
+    assertThat(OpenDataState.hold(OpenDataFixture.CONFIG,report,1)).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
     report.put("rows",79).put("notIncluded",21).put("toDecide",21);
-    assertThat(OpenDataState.hold(OpenDataFixture.CONFIG,report)).isEqualTo("TOO_MANY_HELD");
-    assertThat(OpenDataState.hold(OpenDataFixture.CONFIG,JSON.createObjectNode())).isEqualTo("EMPTY");
+    assertThat(OpenDataState.hold(OpenDataFixture.CONFIG,report,0)).isEqualTo("TOO_MANY_HELD");
+    assertThat(OpenDataState.hold(OpenDataFixture.CONFIG,JSON.createObjectNode(),1)).isEqualTo("EMPTY");
+  }
+
+  @Test void everyFailureHasItsOwnCause(){
+    for(String code:List.of("COLUMN_NOT_OPEN","LOCATION_NOT_ACCEPTED","COLUMNS_CHANGED","INVALID_OPEN_DATA_RULE"))
+      assertThat(OpenDataWorker.cause(new IllegalArgumentException(code))).isEqualTo(code);
+    assertThat(OpenDataWorker.cause(new IllegalArgumentException("UNKNOWN_VOCABULARY_ENTRY"))).isEqualTo("INVALID_OPEN_DATA_RULE");
+    for(var other:List.of(new IllegalArgumentException("UDP_LAKE_CHECKSUM_MISMATCH"),new IllegalArgumentException("INVALID_ROW_ORDER"),
+        new IllegalArgumentException(),new NullPointerException("COLUMNS_CHANGED")))
+      assertThat(OpenDataWorker.cause(other)).isEqualTo("EDITION_FAILED");
   }
 
   @Test void singleRangesAndReplacement(){

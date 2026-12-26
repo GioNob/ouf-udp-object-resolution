@@ -19,6 +19,8 @@ final class OpenDataFiles {
   private final OpenDataTable table;
   private final OpenDataRule rule;
   final OpenDataSelection selection;
+  /** Told of every row that is read, in order. */
+  java.util.function.BiConsumer<UUID,OpenDataSelection.Result> seen=(id,result)->{};
   private final String base;
   private final String stem;
   private final Map<String,Integer> places=new HashMap<>();
@@ -92,6 +94,7 @@ final class OpenDataFiles {
         if(id.compareTo(last)<=0 || ++read>represented)throw new IllegalArgumentException("INVALID_ROW_ORDER");
         last=id;
         var result=selection.select(row);
+        seen.accept(row.id(),result);
         for(var a:result.signals())signals.merge(a,1L,Long::sum);
         if(result.part()==OpenDataSelection.Part.HELD)held++;
         if(result.part()!=OpenDataSelection.Part.FILE)continue;

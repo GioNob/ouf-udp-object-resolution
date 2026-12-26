@@ -56,24 +56,37 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).body(code==null?null:Map.of("code",code));
   }
 
-  private record Draft(Edition edition,OpenDataSource source){}
-  private Draft current(JsonNode selector,ServingAuthorizationContext auth){
+  record Draft(Edition edition,OpenDataSource source){}
+  Draft current(JsonNode selector,ServingAuthorizationContext auth){
+    auth.require("urban.object.search");
+    if(!state.lots.linksChoice || !"HUMAN".equals(auth.principalType()))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    try{
+      var draft=draft(selector,auth);
+      if(draft!=null)return draft;
+    }catch(ResponseStatusException error){if(error.getStatusCode().value()!=404)throw error;}
+    // Not this draft: is it the draft that changed, or the table that this person cannot see?
     try{new CsvLinks(state.lots,selector,auth,false);}
     catch(ResponseStatusException error){
       if(error.getStatusCode().value()==404 && state.lots.replaced(selector,auth))throw LotServing.changed();
       throw error;
     }
+    throw LotServing.changed();
+  }
+
+  /** Null without a draft for exactly this request. Reading the source is the same check on the generation as for its other pages. */
+  private Draft draft(JsonNode selector,ServingAuthorizationContext auth){
     var partition=state.db.sql("""
         select e.partition_id from ouf_udp.open_data_edition e join ouf_udp.open_data d using(partition_id)
         where e.draft and e.state='READY' and e.expires_at>clock_timestamp() and e.draft_hash=:hash and d.tenant_id=:tenant
         """).param("hash",str(selector,"draftHash")).param("tenant",auth.tenantId()).query(String.class).optional()
-        .orElseThrow(LotServing::changed);
+        .orElse(null);
+    if(partition==null)return null;
     var source=OpenDataSource.current(state.lots,partition,auth.tenantId());
-    if(!source.data().ref().equals(str(selector,"publicationRef")))throw LotServing.changed();
-    var e=editions(state.db,partition).stream()
+    for(String field:List.of("publicationRef","sourceId","canonicalType","practiceRef"))
+      if(!source.selector().get(field).equals(selector.get(field)))return null;
+    return editions(state.db,partition).stream()
         .filter(x->x.draft() && x.ready() && str(selector,"draftHash").equals(x.digest()) && x.matches(source))
-        .findFirst().orElseThrow(LotServing::changed);
-    return new Draft(e,source);
+        .findFirst().map(e->new Draft(e,source)).orElse(null);
   }
 
   private static String token(String binding,UUID id){
@@ -98,15 +111,36 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     var items=out.putArray("items");
     int bytes=LotServing.jsonBytes(out)+103;
     UUID last=null;
-    for(var row:rows.rows(source,selection,after,auth)){
+    var edition=draft.edition().id();
+    // First the rows left out by a person that are not there any more, then those of today.
+    var lost=part==OpenDataSelection.Part.OUT?OpenDataParts.lost(state.db,edition):new LinkedHashMap<UUID,JsonNode>();
+    if(after!=null && !lost.containsKey(after))lost.clear();
+    else if(after!=null){
+      for(var ids=lost.keySet().iterator();!after.equals(ids.next());)ids.remove();
+      lost.remove(after);
+      after=null;
+    }
+    var shown=new ArrayList<ObjectNode>();
+    lost.forEach((id,cells)->{
+      if(shown.size()>50)return;
+      var item=JSON.createObjectNode().put("id",id.toString()).putNull("valueHash");
+      item.set("values",JSON.valueToTree(OpenDataParts.line(cells,rule,table)));
+      item.putArray("signals");
+      shown.add(item);
+    });
+    var ids=OpenDataParts.page(state.db,edition,part,after,51-shown.size());
+    for(var row:rows.rows(source,selection,ids,auth)){
       var result=selection.select(row);
-      if(result.part()!=part)continue;
+      if(result.part()!=part)throw LotServing.changed();
       var item=JSON.createObjectNode().put("id",row.id().toString()).put("valueHash",result.valueHash());
       var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
       item.set("values",JSON.valueToTree(line.subList(1,line.size())));
       var signals=item.putArray("signals");
       for(var a:result.signals())signals.addObject().put("node",a.key().node()).put("iri",a.key().iri())
           .put("signal",a.signal().name());
+      shown.add(item);
+    }
+    for(var item:shown){
       bytes+=LotServing.jsonBytes(item)+1;
       if(items.size()==50 || bytes>LotServing.PAGE_BYTES){
         if(last==null)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
@@ -114,7 +148,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
         break;
       }
       items.add(item);
-      last=row.id();
+      last=UUID.fromString(str(item,"id"));
     }
     if(LotServing.jsonBytes(out)>LotServing.PAGE_BYTES)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
     return out;

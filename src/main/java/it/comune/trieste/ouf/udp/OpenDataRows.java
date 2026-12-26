@@ -65,15 +65,16 @@ final class OpenDataRows {
   }
   private record Visit(UUID root,LotOverview.Position position,UUID object){}
 
-  Iterable<Row> rows(OpenDataSource source,OpenDataSelection selection,UUID start,ServingAuthorizationContext viewer){
+  /** All of them. */
+  Iterable<Row> rows(OpenDataSource source,OpenDataSelection selection){
     return ()->new Iterator<>(){
-      UUID after=start;
+      UUID after;
       Iterator<Row> current=Collections.emptyIterator();
       boolean end;
       final Map<UUID,Boolean> published=new HashMap<>();
       @Override public boolean hasNext(){
         if(!end && !current.hasNext()){
-          var page=page(source,selection,after,viewer);
+          var page=page(source,selection,after);
           published(source,selection,page,published);
           end=page.size()<state.lots.roots;
           if(!page.isEmpty())after=page.getLast().id();
@@ -105,7 +106,7 @@ final class OpenDataRows {
     return result;
   }
 
-  private List<Row> page(OpenDataSource source,OpenDataSelection selection,UUID after,ServingAuthorizationContext viewer){
+  private List<Row> page(OpenDataSource source,OpenDataSelection selection,UUID after){
     var h=source.generation().visibleHash();
     var ids=state.db.sql("""
         select urban_object_id from ouf_udp.open_data_root where visible_hash=:h and type_code=:type
@@ -113,7 +114,16 @@ final class OpenDataRows {
         order by urban_object_id limit :limit
         """).param("h",h).param("type",str(source.selector(),"canonicalType")).param("after",after,java.sql.Types.OTHER)
         .param("limit",state.lots.roots).query(UUID.class).list();
-    return ids.isEmpty()?List.of():load(source,selection,ids,viewer);
+    return ids.isEmpty()?List.of():load(source,selection,ids,null);
+  }
+
+  /** Only these rows, which must all be there. */
+  List<Row> rows(OpenDataSource source,OpenDataSelection selection,List<UUID> ids,ServingAuthorizationContext viewer){
+    if(ids.isEmpty())return List.of();
+    var page=load(source,selection,ids,viewer);
+    var published=new HashMap<UUID,Boolean>();
+    published(source,selection,page,published);
+    return page.stream().map(row->reachable(row,published)).toList();
   }
 
   private static final int KNOWN=50_000;

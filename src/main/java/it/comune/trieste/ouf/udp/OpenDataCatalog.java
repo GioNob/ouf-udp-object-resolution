@@ -170,7 +170,7 @@ final class OpenDataCatalog {
     html.append("<section>");
     if(index)html.append("<h2><a href=\"").append(escape(page)).append("\">").append(escape(r.title())).append("</a></h2>");
     html.append("<p>").append(escape(r.description())).append("</p><p>")
-        .append(table.removed()?"Ritirata il ":"Aggiornata il ").append(table.modified).append("</p>");
+        .append(table.removed()?"Non più pubblica dal ":"Aggiornata il ").append(table.modified).append("</p>");
     if(!table.removed()){
       var report=table.report;
       html.append("<p>").append(report.rows()).append(" righe, ").append(report.notIncluded())

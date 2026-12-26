@@ -103,8 +103,9 @@ final class OpenDataSelection {
     });
     boolean held=signals.stream().anyMatch(a->a.signal()==Signal.NEW_VALUE || !rule.accepted().contains(a));
     var choice=rule.rows().get(row.id());
-    Part part=choice!=null && hash.equals(choice.valueHash())?(choice.publish()?Part.FILE:Part.OUT)
-        :held?Part.HELD:Part.FILE;
+    // A yes is for the values that the person saw. A no is for the row, until a person takes it back.
+    Part part=choice!=null && !choice.publish()?Part.OUT
+        :held && (choice==null || !hash.equals(choice.valueHash()))?Part.HELD:Part.FILE;
     return new Result(part,hash,Set.copyOf(signals),Map.copyOf(shown),linked,Set.copyOf(unread));
   }
 }

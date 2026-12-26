@@ -60,6 +60,24 @@ class OpenDataFilesTest extends OpenDataFixture {
         .withMessage("COLUMN_NOT_OPEN");
   }
 
+  /** Yes was said to those values. No was said to the row. */
+  @Test void aRowLeftOutByAPersonStaysOutWhateverItSays() throws Exception {
+    var schema=table(Map.of(TEXT,STRING,EXTRA,STRING));
+    var before=new Row(id(2),Map.of(TEXT,one("due"),EXTRA,one("prima")));
+    var hash=new OpenDataSelection(rule(draft(TEXT)),schema,CONFIG).select(before).valueHash();
+    for(boolean publish:List.of(false,true))for(String text:List.of("due","tre",TAX)){
+      var d=draft(TEXT);
+      d.withArray("rows").addObject().put("id",id(2).toString()).put("valueHash",hash).put("publish",publish);
+      var after=new Row(id(2),Map.of(TEXT,one(text),EXTRA,one("dopo")));
+      assertThat(new OpenDataSelection(rule(d),schema,CONFIG).select(after).part())
+          .isEqualTo(!publish?OUT:text.equals(TAX)?HELD:OpenDataSelection.Part.FILE);
+      if(publish)continue;
+      var output=write(d,schema,List.of(new Row(id(1),Map.of(TEXT,one("uno"))),after));
+      assertThat(output.report.rows()).isOne();
+      assertThat(output.csv+output.ttl+output.json).contains("uno").doesNotContain(text,id(2).toString());
+    }
+  }
+
   @Test void criterionWinsAndUnknownNeedsDecision(){
     var d=draft(TEXT);
     var person=(ObjectNode)d.get("person");

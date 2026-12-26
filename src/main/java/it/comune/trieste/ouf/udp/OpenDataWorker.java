@@ -42,7 +42,7 @@ final class OpenDataWorker {
   }
   record Job(String partition,UUID id,long fence,int attempts){}
   private record File(UUID edition,String locator,Format format,long bytes,String digest){}
-  private record Computed(OpenDataSource source,JsonNode report,String meaning){}
+  private record Computed(OpenDataSource source,JsonNode report,String meaning,OpenDataParts parts){}
   private static final class Lost extends RuntimeException {}
 
   @Scheduled(fixedDelay=2000)
@@ -186,11 +186,14 @@ final class OpenDataWorker {
     var meaning=OpenDataSource.meaning(source.data().mapping());
     if(!e.draft() && !meaning.equals(head(db,job.partition()).meaning()))throw new IllegalArgumentException("COLUMNS_CHANGED");
     var rule=state.rule(e.rule());
-    var files=new OpenDataFiles(state.config,rule,rows.table(source));
+    var table=rows.table(source);
+    var files=new OpenDataFiles(state.config,rule,table);
+    var parts=new OpenDataParts(rule,table,e.draft());
+    files.seen=parts::add;
     try{
-      var report=files.write(rows.rows(source,files.selection,null,null),source.generation().represented(),
+      var report=files.write(rows.rows(source,files.selection),source.generation().represented(),
           source.generation().heldRows(),spool.outputs);
-      return new Computed(source,JSON.valueToTree(report),meaning);
+      return new Computed(source,JSON.valueToTree(report),meaning,parts);
     }catch(IOException failure){throw new UncheckedIOException(failure);}
   }
 
@@ -231,9 +234,10 @@ final class OpenDataWorker {
           permit=:permit,meaning=:meaning where id=:id
         """).param("report",report.toString()).param("read",source.readNumber()).param("v",source.visibility().number())
         .param("permit",source.permit()).param("meaning",computed.meaning()).param("id",e.id()).update();
+    computed.parts().save(db,e.partition(),e.id());
     if(!e.draft()){
       var measured=edition(job);
-      if(hold(state.config,report)!=null || state.unchanged(measured)){
+      if(state.hold(measured)!=null || state.unchanged(measured)){
         var current=OpenDataSource.current(state.lots,job.partition(),state.config.tenant());
         if(measured.matches(current))state.publish(measured);
         else discard(db,e.id());
@@ -336,20 +340,33 @@ final class OpenDataWorker {
     finish(db,e.id());
   }
 
+  /** Only what a person can put right in the rule has a code of its own. */
+  static String cause(RuntimeException failure){
+    String message=String.valueOf(failure.getMessage());
+    if(!(failure instanceof IllegalArgumentException))return "EDITION_FAILED";
+    return switch(message){
+      case "COLUMN_NOT_OPEN","LOCATION_NOT_ACCEPTED","COLUMNS_CHANGED","INVALID_OPEN_DATA_RULE" -> message;
+      case "TAX_CODE_NOT_ACCEPTABLE","UNKNOWN_VOCABULARY_ENTRY" -> "INVALID_OPEN_DATA_RULE";
+      default -> "EDITION_FAILED";
+    };
+  }
+
   private void failed(Job job,RuntimeException failure){
     var e=locked(job);
     var verdict=LotRetry.of(failure);
     if(!verdict.temporary()){
-      if(e.draft()){
-        String message=String.valueOf(failure.getMessage());
-        refused(e,Set.of("COLUMN_NOT_OPEN","LOCATION_NOT_ACCEPTED","COLUMNS_CHANGED").contains(message)
-            ?message:"INVALID_OPEN_DATA_RULE");
-      }else{
+      String code=cause(failure);
+      // The person reads the code. Whoever looks after the service also needs the reason, never a value.
+      org.slf4j.LoggerFactory.getLogger(OpenDataWorker.class).warn("UDP_OPEN_DATA_EDITION_REFUSED edition={} code={} reason={}",
+          e.id(),code,verdict.reason());
+      if(e.draft())refused(e,code);
+      else{
+        // Not again by itself on the same rows. A new draft can be asked for at any time.
         discard(db,e.id());
         db.sql("""
-            update ouf_udp.open_data set status='HELD',urgent=false,waiting='{"code":"COLUMNS_CHANGED","rows":0}',
+            update ouf_udp.open_data set status='HELD',urgent=false,waiting=cast(:waiting as jsonb),
               observed=(select read_number from ouf_udp.lot_partition where id=:p) where partition_id=:p
-            """).param("p",e.partition()).update();
+            """).param("p",e.partition()).param("waiting",waiting(code,0).toString()).update();
       }
       return;
     }
