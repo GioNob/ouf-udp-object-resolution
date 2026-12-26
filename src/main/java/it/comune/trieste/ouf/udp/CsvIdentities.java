@@ -8,7 +8,7 @@ import com.fasterxml.jackson.databind.node.*;
 import java.text.Normalizer;
 import java.time.*;
 import java.util.*;
-import java.util.function.Supplier;
+import java.util.function.*;
 
 /** Only canonical wire values enter the private index. No display values or physical row keys. */
 final class CsvIdentities {
@@ -37,6 +37,18 @@ final class CsvIdentities {
       components(n);
       if(n.has("recordGroup"))require(groups.containsKey(str(n,"recordGroup")),"CSV_ROLE");
     }
+    var retired=plan.get("retired");
+    var labels=new HashSet<>(groups.keySet());
+    for(var g:retired.get("groups")){
+      require(labels.add(str(g,"group")),"CSV_ROLE");
+      components(g);
+    }
+    var known=new HashSet<>(roles.keySet());
+    known.add(root);
+    for(var n:retired.get("nodes")){
+      require(known.add(str(n,"roleRef")) && paths.add(path(n)),"CSV_ROLE");
+      components(n);
+    }
     for(var role:roles.keySet()){
       var path=new ArrayDeque<String>();
       String p=role;
@@ -56,9 +68,35 @@ final class CsvIdentities {
     for(var k:owner.path("key"))require(fields.add(str(k,"field")) && refs.add(str(k,"componentRef")),"CSV_ROLE");
   }
 
+  private static List<String> parts(JsonNode entry,String name){
+    var out=new ArrayList<String>();
+    for(var k:entry.path("key"))out.add(str(k,name));
+    return out;
+  }
+  private static boolean alike(JsonNode a,JsonNode b){
+    return parts(a,"type").equals(parts(b,"type")) && parts(a,"field").equals(parts(b,"field"));
+  }
+  private static List<String> path(JsonNode n){
+    return List.of(str(n,"parentRoleRef"),str(n,"direction"),str(n,"propertyIri"));
+  }
+  /** A role without the labels of the model and without its cardinality, which each version proves again. */
+  private static ObjectNode role(JsonNode n){
+    ObjectNode out=n.deepCopy();
+    out.remove(List.of("node","step","singlePerParent"));
+    if(out.has("recordGroup"))out.put("recordGroup","");
+    return out;
+  }
+  /** The constructor of each plan excludes two entries in the same place, live or retired. */
+  private static JsonNode find(JsonNode live,JsonNode left,Predicate<JsonNode> place){
+    for(var entries:List.of(live,left))for(var entry:entries)if(place.test(entry))return entry;
+    return null;
+  }
+
+  /** What two versions share keeps its references. The model may grow or shrink, and nothing known is forgotten. */
   void continuity(JsonNode previous){
     var current=start.get("identityPlan");
     var changes=current.get("correspondences");
+    var gone=current.get("retired");
     var rename=new HashMap<String,String>();
     var targets=new HashSet<String>();
     for(var c:changes){
@@ -66,40 +104,71 @@ final class CsvIdentities {
       String from=str(c,"from"), to=str(c,"to");
       require(!from.equals(to) && rename.put(from,to)==null && targets.add(to),"CSV_RENAME");
     }
-    if(previous==null){require(changes.isEmpty(),"CSV_RENAME");return;}
+    if(previous==null){
+      require(changes.isEmpty(),"CSV_RENAME");
+      require(gone.get("groups").isEmpty() && gone.get("nodes").isEmpty(),"CSV_KEY_CHANGE");
+      return;
+    }
     ObjectNode old=previous.get("identityPlan").deepCopy();
-    old.set("correspondences",changes);
-    for(String list:List.of("groups","nodes"))
-      for(var entry:old.path(list))for(var k:entry.path("key")){
-        var to=rename.get(str(k,"field"));
-        if(to!=null)((ObjectNode)k).put("field",to);
-      }
-    require(old.equals(current),"CSV_KEY_CHANGE");
+    for(var k:old.findParents("componentRef")){
+      var to=rename.get(str(k,"field"));
+      // Two known columns under one name would become one.
+      require(to!=null || !targets.contains(str(k,"field")),"CSV_KEY_CHANGE");
+      if(to!=null)((ObjectNode)k).put("field",to);
+    }
+    require(root.equals(old.at("/groups/0/roleRef").asText()),"CSV_KEY_CHANGE");
+    groups(current,old);
+    var live=old.get("nodes");
+    var left=old.at("/retired/nodes");
+    for(var n:current.get("nodes")){
+      var known=find(live,left,x->path(x).equals(path(n)));
+      if(known!=null)require(role(known).equals(role(n)),"CSV_KEY_CHANGE");
+      else for(var entries:List.of(live,left))
+        for(var x:entries)require(!x.get("roleRef").equals(n.get("roleRef")),"CSV_KEY_CHANGE");
+    }
+    var expected=JSON.createArrayNode();
+    for(var entries:List.of(left,live))for(var x:entries)if(!roles.containsKey(str(x,"roleRef")))expected.add(x);
+    require(expected.equals(gone.get("nodes")),"CSV_KEY_CHANGE");
   }
 
-  private static boolean matches(JsonNode key,JsonNode parts){
-    if(key.size()!=parts.size())return false;
-    for(int i=0;i<key.size();i++)if(!key.get(i).get("reader").equals(parts.get(i).get("reader")))return false;
-    return true;
+  private void groups(JsonNode current,JsonNode old){
+    var live=old.get("groups");
+    var left=old.at("/retired/groups");
+    boolean continues=false;
+    for(var g:current.get("groups")){
+      // Keys with the same types share their values: from other columns two objects could become one.
+      boolean clash=false,same=false;
+      for(var entries:List.of(live,left))for(var x:entries){
+        for(var k:g.get("key"))for(var o:x.get("key"))
+          require(!k.get("field").equals(o.get("field")) || k.get("type").equals(o.get("type")),"CSV_KEY_CHANGE");
+        if(parts(x,"type").equals(parts(g,"type"))){
+          clash=true;
+          same|=alike(x,g);
+        }
+      }
+      var known=find(live,left,x->x.get("group").equals(g.get("group")));
+      require(known!=null?known.equals(g):same || !clash,"CSV_KEY_CHANGE");
+      for(var x:live)continues|=alike(x,g);
+    }
+    require(continues,"CSV_KEY_CHANGE");
+    var expected=JSON.createArrayNode();
+    for(var entries:List.of(left,live))for(var x:entries)if(!groups.containsKey(str(x,"group")))expected.add(x);
+    require(expected.equals(current.at("/retired/groups")),"CSV_KEY_CHANGE");
   }
 
   private static void canonicalValue(JsonNode part){
-    String reader=str(part,"reader");
     var v=part.get("value");
-    if(reader.equals("BOOLEAN_IT_V1")){require(v.isBoolean(),"CSV_COMPARISON");return;}
+    if(str(part,"type").equals("BOOLEAN")){require(v.isBoolean(),"CSV_COMPARISON");return;}
     String s=v.asText();
     require(v.isTextual() && !s.isEmpty() && ValueWhitespace.trim(s).equals(s),"CSV_COMPARISON");
     try{
-      boolean ok=switch(reader){
-        case "TEXT_NFC_TRIM_V1" -> Normalizer.isNormalized(s,Normalizer.Form.NFC);
-        case "INTEGER_V1","INTEGER_GROUP_DOT_V1" -> s.matches("0|-?[1-9][0-9]*");
-        case "DECIMAL_DOT_V1","DECIMAL_COMMA_V1","DECIMAL_GROUP_DOT_COMMA_V1","DECIMAL_GROUP_COMMA_DOT_V1" ->
-            !s.equals("-0") && s.matches("-?(0|[1-9][0-9]*)(\\.[0-9]*[1-9])?");
-        case "DATE_ISO_V1","DATE_DMY_V1","DATE_DMY_DASH_V1" -> LocalDate.parse(s).toString().equals(s);
-        case "DATETIME_ISO_OFFSET_V1","DATETIME_LOCAL_ROME_V1" -> Instant.parse(s).toString().equals(s);
-        default -> true;
-      };
-      require(ok,"CSV_COMPARISON");
+      require(switch(str(part,"type")){
+        case "TEXT" -> Normalizer.isNormalized(s,Normalizer.Form.NFC);
+        case "NUMBER" -> !s.equals("-0") && s.matches("-?(0|[1-9][0-9]*)(\\.[0-9]*[1-9])?");
+        case "DATE" -> LocalDate.parse(s).toString().equals(s);
+        case "INSTANT" -> Instant.parse(s).toString().equals(s);
+        default -> false;
+      },"CSV_COMPARISON");
     }catch(DateTimeException bad){throw new CsvComparison.Refusal("CSV_COMPARISON");}
   }
 
@@ -107,7 +176,10 @@ final class CsvIdentities {
     require(identity!=null && identity.isObject() && role.equals(str(identity,"roleRef"))
         && scope.equals(str(identity,"scope")),"CSV_ROLE");
     var parts=identity.get("parts");
-    require(owner!=null?matches(owner.get("key"),parts):groups.values().stream().anyMatch(g->matches(g.get("key"),parts)),"CSV_ROLE");
+    var types=new ArrayList<String>();
+    for(var part:parts)types.add(str(part,"type"));
+    require(owner!=null?types.equals(parts(owner,"type"))
+        :groups.values().stream().anyMatch(g->types.equals(parts(g,"type"))),"CSV_ROLE");
     parts.forEach(CsvIdentities::canonicalValue);
     var full=JSON.createArrayNode().add(start.get("contract")).add(start.get("tenant")).add(start.get("sourceId"))
         .add(role).add(scope).add(parts);

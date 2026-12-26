@@ -244,6 +244,20 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
     ((ObjectNode)rows.get(2)).put(str(mapping.at("/include/1"),"field"),rows.get(0).get(str(mapping.at("/include/0"),"field")).asText());
   }
 
+  /** The key is read as it is, the reference in normal form: one type, one value. */
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aReferenceReadInAnotherFormatFindsItsRow(boolean grouped) throws Exception {
+    var csv=new CsvLotFixture(runtime,owner.head.partitionKey,3,true,(mapping,plan,rows)->{
+      further(mapping,plan,rows);
+      for(var leaf:List.of(mapping.at("/include/1"),plan.at("/leaves/1")))((ObjectNode)leaf).put("reader","TEXT_NFC_TRIM_V1");
+    });
+    owner.installOwner(csv,owner.configureOwner());
+    receive(csv,grouped);
+    publish();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_open_link").query(Integer.class).single()).isZero();
+    assertThat(lots.relatedCount(csv.search,LotVisible.READER).get("count").asInt()).isEqualTo(6);
+  }
+
   @ParameterizedTest @CsvSource({"false,false","false,true","true,false","true,true"})
   void whatIsBelowAMissingRecordDoesNotStopTheFile(boolean grouped,boolean held) throws Exception {
     var csv=new CsvLotFixture(runtime,owner.head.partitionKey,3,true,LotCsvHeldRowsTest::further);

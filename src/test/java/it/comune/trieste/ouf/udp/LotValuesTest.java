@@ -63,6 +63,21 @@ class LotValuesTest {
     assertThatThrownBy(()->promotion.validateProperty(true,rule,nonCanonical)).hasMessage("UDP_DATA_VALUE_NONCANONICAL");
   }
 
+  @ParameterizedTest @CsvSource({
+      "INTEGER_V1,007,DECIMAL_COMMA_V1,'7,0',true","INTEGER_GROUP_DOT_V1,1.234,DECIMAL_GROUP_COMMA_DOT_V1,'1,234.00',true",
+      "DECIMAL_DOT_V1,-0.0,INTEGER_V1,0,true","DATE_ISO_V1,2026-02-01,DATE_DMY_V1,01/02/2026,true",
+      "DATETIME_LOCAL_ROME_V1,2026-01-01 10:00,DATETIME_ISO_OFFSET_V1,2026-01-01T09:00Z,true",
+      "IDENTITY,e\u0301,TEXT_NFC_TRIM_V1,\u00e9,true","VALUE_MAP_V2,A,IDENTITY,A,true",
+      "IDENTITY,007,IDENTITY,7,false","IDENTITY,7,INTEGER_V1,7,false",
+      "DATE_ISO_V1,2026-02-01,DATETIME_LOCAL_ROME_V1,2026-02-01 00:00,false"})
+  void aKeyComparesTheTypeAndTheValue(String reader,String cell,String other,String spelling,boolean same){
+    var a=LotValues.keyPart(reader,JSON.valueToTree(cell));
+    var b=LotValues.keyPart(other,JSON.valueToTree(spelling));
+    assertThat(a).isNotNull();
+    assertThat(b).isNotNull();
+    assertThat(a.equals(b)).isEqualTo(same);
+  }
+
   @Test void onlyTheFrozenListExampleMayUseTheFixtureTerm(){
     var bundle=LotContractTest.vector("esempi/bundle-liste");
     LotCompatibility.plan(bundle);

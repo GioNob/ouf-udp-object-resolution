@@ -233,9 +233,9 @@ final class LotGraph {
       var v=raw(row,field.asText(),indices);
       if(LotValues.missing(v))continue;
       String reader=str(fields.get(field.asText()),"reader");
-      JsonNode typed=reader.startsWith("VALUE_MAP_")?v:LotValues.lotScalar(reader,v);
+      JsonNode typed=csv?LotValues.keyPart(reader,v):reader.startsWith("VALUE_MAP_")?v:LotValues.lotScalar(reader,v);
       check(typed!=null);
-      values.add(JSON.valueToTree(List.of(reader,typed)));
+      values.add(csv?typed:JSON.valueToTree(List.of(reader,typed)));
     }
     check(values.size()==names.size() || optional && values.isEmpty());
     return List.copyOf(values);

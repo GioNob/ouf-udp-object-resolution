@@ -80,7 +80,9 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         for(int i=0;i<g.get("key").size();i++){
           var source=fields.get(hop.get("key").get(i).asText());
           var target=fields.get(g.get("key").get(i).asText());
-          check(source.get("reader").equals(target.get("reader")) && "IDENTITY".equals(target.at("/target/role").asText()));
+          String left=str(source,"reader"),right=str(target,"reader");
+          check((csv?LotValues.keyType(left)!=null && LotValues.keyType(left).equals(LotValues.keyType(right)):left.equals(right))
+              && "IDENTITY".equals(target.at("/target/role").asText()));
         }
       }
     }

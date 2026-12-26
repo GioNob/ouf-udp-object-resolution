@@ -60,6 +60,8 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
         """,Long.class);
   }
 
+  boolean linked=true; // the model of this version has the linked role
+
   record Prepared(UUID ref,JsonNode start,JsonNode bound,String hash,CsvComparison.Publication pub){}
 
   ObjectNode row(int i,int held,boolean missing){
@@ -71,6 +73,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       row.putArray("nodes");
       if(missing)row.putNull("identity");
     }
+    if(!linked)row.putArray("nodes");
     return row;
   }
 
@@ -80,13 +83,19 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     ObjectNode start=x.get("start").deepCopy();
     String practice=UUID.randomUUID().toString();
     start.put("practiceRef",practice).put("rows",count);
+    var plan=(ObjectNode)start.get("identityPlan");
+    if(!linked){
+      ((ObjectNode)plan.get("retired")).set("nodes",plan.get("nodes"));
+      plan.putArray("nodes");
+      start.put("identityPlanHash",hash(plan));
+    }
     if(prior!=null){
       var c=(ObjectNode)start.get("continuity");
       var d=(ObjectNode)start.get("destination");
       String base=str(prior.start,"practiceRef");
       d.put("basePracticeRef",base).put("basePublicationRef",base);
       c.put("basePracticeRef",base).put("basePublicationRef",base).put("baseOutcomeHash",prior.pub.outcomeHash())
-          .put("decisionId",base);
+          .put("decisionId",base).put("identityPlanHash",str(prior.start,"identityPlanHash"));
       start.put("baseSequenceNo",prior.start.path("baseSequenceNo").asInt()+1)
           .put("baseOutcomeHash",prior.pub.outcomeHash()).put("baseGenerationRef",prior.pub.generation().toString());
     }
@@ -142,6 +151,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     asset.put("rows",count).put("groupCount",batches).put("groupsHash",hash(pairs));
     for(String k:List.of("rowHashesHash","rowGroupsHash"))asset.set(k,start.get(k));
     var v=(ObjectNode)asset.get("version");
+    for(String k:List.of("identityPlan","identityPlanHash"))v.set(k,start.get(k));
     v.put("comparisonRef",ref.toString()).put("comparisonHash",str(ready,"comparisonHash"));
     if(prior!=null){
       v.setAll((ObjectNode)start.get("destination"));
@@ -210,6 +220,25 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     }
     assertEquals(1,moves.get());
     assertEquals(22,db.queryForObject("select count(*) from ouf_udp.csv_identity",Integer.class));
+  }
+
+  /** Certain with the rows that entered, kept with the held ones, and the same object when the role comes back. */
+  @Test void aRoleThatLeavesTheModelFollowsItsRoots(){
+    var p=prepare(null,10,0,false,false);
+    publish(p);
+    linked=false;
+    p=prepare(p,10,2,false,false);
+    publish(p);
+    String members="select count(*) from ouf_udp.csv_member where not is_root and generation=?";
+    assertEquals(2,db.queryForObject(members,Integer.class,p.pub.generation()));
+    p=prepare(p,10,0,false,false);
+    publish(p);
+    assertEquals(0,db.queryForObject(members,Integer.class,p.pub.generation()));
+    linked=true;
+    p=prepare(p,10,0,false,false);
+    publish(p);
+    assertEquals(10,db.queryForObject(members,Integer.class,p.pub.generation()));
+    assertEquals(20,db.queryForObject("select count(*) from ouf_udp.csv_identity",Integer.class));
   }
 
   /** The rows of a comparison are read back before the database has measured them. */
