@@ -142,6 +142,28 @@ final class LotValues {
     return value;
   }
 
+  /** What a key of a CSV compares. A value written in another format is the same value. Null for a geometry. */
+  static String keyType(String reader){
+    return switch(reader){
+      case "IDENTITY","TEXT_NFC_TRIM_V1","VALUE_MAP_V1","VALUE_MAP_V2" -> "TEXT";
+      case "INTEGER_V1","INTEGER_GROUP_DOT_V1",
+          "DECIMAL_DOT_V1","DECIMAL_COMMA_V1","DECIMAL_GROUP_DOT_COMMA_V1","DECIMAL_GROUP_COMMA_DOT_V1" -> "NUMBER";
+      case "BOOLEAN_IT_V1" -> "BOOLEAN";
+      case "DATE_ISO_V1","DATE_DMY_V1","DATE_DMY_DASH_V1" -> "DATE";
+      case "DATETIME_ISO_OFFSET_V1","DATETIME_LOCAL_ROME_V1" -> "INSTANT";
+      default -> null;
+    };
+  }
+
+  /** One part of a key as in the identities of ouf.csv-version.v1, null when the cell cannot be read. */
+  static JsonNode keyPart(String reader,JsonNode input){
+    String type=keyType(reader);
+    check(type!=null);
+    var value=type.equals("TEXT")?scalar("TEXT_NFC_TRIM_V1",input):lotScalar(reader,input);
+    if(value==null)return null;
+    return JSON.createObjectNode().put("type",type).set("value",value.has("decimal")?value.get("decimal"):value);
+  }
+
   static JsonNode construct(JsonNode spec,Function<String,JsonNode> raw){
     return evaluate(spec,raw).value();
   }

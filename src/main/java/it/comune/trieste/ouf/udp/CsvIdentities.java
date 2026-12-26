@@ -38,11 +38,15 @@ final class CsvIdentities {
       if(n.has("recordGroup"))require(groups.containsKey(str(n,"recordGroup")),"CSV_ROLE");
     }
     var retired=plan.get("retired");
-    retired.get("groups").forEach(CsvIdentities::components);
+    var labels=new HashSet<>(groups.keySet());
+    for(var g:retired.get("groups")){
+      require(labels.add(str(g,"group")),"CSV_ROLE");
+      components(g);
+    }
     var known=new HashSet<>(roles.keySet());
     known.add(root);
     for(var n:retired.get("nodes")){
-      require(known.add(str(n,"roleRef")),"CSV_ROLE");
+      require(known.add(str(n,"roleRef")) && paths.add(path(n)),"CSV_ROLE");
       components(n);
     }
     for(var role:roles.keySet()){
@@ -75,22 +79,16 @@ final class CsvIdentities {
   private static List<String> path(JsonNode n){
     return List.of(str(n,"parentRoleRef"),str(n,"direction"),str(n,"propertyIri"));
   }
-  /** A role without the labels of the model. */
+  /** A role without the labels of the model and without its cardinality, which each version proves again. */
   private static ObjectNode role(JsonNode n){
     ObjectNode out=n.deepCopy();
-    out.remove(List.of("node","step"));
+    out.remove(List.of("node","step","singlePerParent"));
     if(out.has("recordGroup"))out.put("recordGroup","");
     return out;
   }
-  /** All that decides which objects a role recognizes, before its references. */
-  private static ObjectNode definition(JsonNode n){
-    var out=role(n);
-    out.remove(List.of("roleRef","singlePerParent"));
-    for(var k:out.path("key"))((ObjectNode)k).remove("componentRef");
-    return out;
-  }
-  private static JsonNode find(JsonNode entries,Predicate<JsonNode> wanted){
-    for(var entry:entries)if(wanted.test(entry))return entry;
+  /** The constructor of each plan excludes two entries in the same place, live or retired. */
+  private static JsonNode find(JsonNode live,JsonNode left,Predicate<JsonNode> place){
+    for(var entries:List.of(live,left))for(var entry:entries)if(place.test(entry))return entry;
     return null;
   }
 
@@ -114,6 +112,8 @@ final class CsvIdentities {
     ObjectNode old=previous.get("identityPlan").deepCopy();
     for(var k:old.findParents("componentRef")){
       var to=rename.get(str(k,"field"));
+      // Two known columns under one name would become one.
+      require(to!=null || !targets.contains(str(k,"field")),"CSV_KEY_CHANGE");
       if(to!=null)((ObjectNode)k).put("field",to);
     }
     require(root.equals(old.at("/groups/0/roleRef").asText()),"CSV_KEY_CHANGE");
@@ -121,11 +121,10 @@ final class CsvIdentities {
     var live=old.get("nodes");
     var left=old.at("/retired/nodes");
     for(var n:current.get("nodes")){
-      var known=find(live,x->path(x).equals(path(n)));
-      if(known==null)known=find(left,x->definition(x).equals(definition(n)));
+      var known=find(live,left,x->path(x).equals(path(n)));
       if(known!=null)require(role(known).equals(role(n)),"CSV_KEY_CHANGE");
       else for(var entries:List.of(live,left))
-        require(find(entries,x->x.get("roleRef").equals(n.get("roleRef")))==null,"CSV_KEY_CHANGE");
+        for(var x:entries)require(!x.get("roleRef").equals(n.get("roleRef")),"CSV_KEY_CHANGE");
     }
     var expected=JSON.createArrayNode();
     for(var entries:List.of(left,live))for(var x:entries)if(!roles.containsKey(str(x,"roleRef")))expected.add(x);
@@ -137,24 +136,23 @@ final class CsvIdentities {
     var left=old.at("/retired/groups");
     boolean continues=false;
     for(var g:current.get("groups")){
-      var known=find(live,x->x.get("group").equals(g.get("group")));
-      if(known!=null)require(known.equals(g),"CSV_KEY_CHANGE");
-      else{
-        // Keys with the same types share their values: from other columns two objects could become one.
-        boolean clash=false,same=false;
-        for(var entries:List.of(live,left))for(var x:entries)if(parts(x,"type").equals(parts(g,"type"))){
+      // Keys with the same types share their values: from other columns two objects could become one.
+      boolean clash=false,same=false;
+      for(var entries:List.of(live,left))for(var x:entries){
+        for(var k:g.get("key"))for(var o:x.get("key"))
+          require(!k.get("field").equals(o.get("field")) || k.get("type").equals(o.get("type")),"CSV_KEY_CHANGE");
+        if(parts(x,"type").equals(parts(g,"type"))){
           clash=true;
           same|=alike(x,g);
         }
-        require(same || !clash,"CSV_KEY_CHANGE");
       }
-      continues|=find(live,x->alike(x,g))!=null;
+      var known=find(live,left,x->x.get("group").equals(g.get("group")));
+      require(known!=null?known.equals(g):same || !clash,"CSV_KEY_CHANGE");
+      for(var x:live)continues|=alike(x,g);
     }
     require(continues,"CSV_KEY_CHANGE");
-    var now=current.get("groups");
     var expected=JSON.createArrayNode();
-    for(var x:left)if(find(now,x::equals)==null)expected.add(x);
-    for(var x:live)if(find(now,g->g.get("group").equals(x.get("group")))==null)expected.add(x);
+    for(var entries:List.of(left,live))for(var x:entries)if(!groups.containsKey(str(x,"group")))expected.add(x);
     require(expected.equals(current.at("/retired/groups")),"CSV_KEY_CHANGE");
   }
 

@@ -154,16 +154,18 @@ class LotCsvVersionTest extends LotPostgresContext {
     else assertEquals(code,assertThrows(CsvComparison.Refusal.class,()->new CsvIdentities(start).continuity(old)).getMessage());
   }
 
+  private String entry(String section){return examples.at("/0/start/identityPlan/"+section+"/0").toString();}
+  private static String part(int n,String field){
+    return "{'componentRef':'30000000-0000-4000-8000-00000000000"+n+"',"+field+"}";
+  }
+  private String group(String key){
+    return "{'group':'added','roleRef':'"+str(examples.at("/0/start/identityPlan/groups/0"),"roleRef")+"','scope':'LOT','key':["+key+"]}";
+  }
+
   /** The same cases as the verifier of the contract. */
   @Test void theModelGrowsAndKnownRolesAreNeverForgotten(){
-    String root=str(examples.at("/0/start/identityPlan/groups/0"),"roleRef");
-    String all=examples.at("/0/start/identityPlan/groups/0").toString(),detail=examples.at("/0/start/identityPlan/nodes/0").toString();
-    java.util.function.BiFunction<Integer,String,String> part=(n,field)->
-        "{'componentRef':'30000000-0000-4000-8000-00000000000"+n+"',"+field+"}";
-    java.util.function.Function<String,String> group=key->
-        "{'group':'added','roleRef':'"+root+"','scope':'LOT','key':["+key+"]}";
-    String code="'field':'code','type':'TEXT'";
-    String added=group.apply(part.apply(1,code));
+    String root=str(examples.at("/0/start/identityPlan/groups/0"),"roleRef"),all=entry("groups"),detail=entry("nodes");
+    String code="'field':'code','type':'TEXT'",added=group(part(1,code));
     String other=detail.replace("urn:test:detail","urn:test:other").replace("\"node\":\"detail\"","\"node\":\"added\"")
         .replace(str(examples.at("/0/start/identityPlan/nodes/0"),"roleRef"),"30000000-0000-4000-8000-000000000002");
     var base=plan("{}");
@@ -183,16 +185,54 @@ class LotCsvVersionTest extends LotPostgresContext {
     var forgotten=less.deepCopy();
     ((ObjectNode)forgotten.get("retired")).putArray("nodes");
     continues("CSV_KEY_CHANGE",forgotten,grown);
-    String composite=group.apply(part.apply(1,code)+","+part.apply(3,"'field':'title','type':'TEXT'"));
+    String composite=group(part(1,code)+","+part(3,"'field':'title','type':'TEXT'"));
     continues(null,plan("{'groups':["+all+","+composite+"]}"),base);
     for(String bad:List.of(
         "{'retired':{'groups':["+added+"],'nodes':[]}}",
-        "{'groups':["+all+","+group.apply(part.apply(1,"'field':'title','type':'TEXT'"))+"]}",
-        "{'groups':["+group.apply(part.apply(1,"'field':'code','type':'NUMBER'"))+"],'retired':{'groups':["+all+"],'nodes':[]}}",
+        "{'groups':["+all+","+group(part(1,"'field':'title','type':'TEXT'"))+"]}",
+        "{'groups':["+group(part(1,"'field':'code','type':'NUMBER'"))+"],'retired':{'groups':["+all+"],'nodes':[]}}",
         "{'groups':["+composite+"],'retired':{'groups':["+all+"],'nodes':[]}}",
-        "{'nodes':["+other.replace("urn:test:other","urn:test:detail")+"],'retired':{'groups':[],'nodes':["+detail+"]}}"))
+        "{'nodes':["+other.replace("urn:test:other","urn:test:detail")+"]}"))
       continues("CSV_KEY_CHANGE",plan(bad),base);
     continues("CSV_ROLE",plan("{'retired':{'groups':[],'nodes':["+detail+"]}}"),base);
+    continues("CSV_ROLE",plan("{'nodes':["+other.replace("urn:test:other","urn:test:detail")
+        +"],'retired':{'groups':[],'nodes':["+detail+"]}}"),base);
+  }
+
+  @Test void theNumberOfLinkedObjectsIsProvedForEachVersion(){
+    continues(null,plan("{'nodes':["+entry("nodes").replace("\"singlePerParent\":true","\"singlePerParent\":false")+"]}"),plan("{}"));
+  }
+
+  @Test void anAbsentVersionDoesNotHideAnotherKey(){
+    String root=str(examples.at("/0/start/identityPlan/groups/0"),"roleRef"),all=entry("groups"),detail=entry("nodes");
+    String code="'field':'code','type':'TEXT'",added=group(part(1,code));
+    String other=detail.replace("urn:test:detail","urn:test:other").replace("\"node\":\"detail\"","\"node\":\"added\"")
+        .replace(str(examples.at("/0/start/identityPlan/nodes/0"),"roleRef"),"30000000-0000-4000-8000-000000000002");
+    var base=plan("{}");
+    String numeric=added.replace("added","numeric").replace("'code'","'number'").replace("TEXT","NUMBER");
+    var wide=plan("{'groups':["+all+","+numeric+"]}");
+    var parted=plan("{'retired':{'groups':["+numeric+"],'nodes':[]}}");
+    continues(null,wide,base);
+    continues(null,parted,wide);
+    continues(null,wide,parted);
+    String textual=group(part(1,"'field':'number','type':'TEXT'")+","+part(3,code));
+    continues("CSV_KEY_CHANGE",plan("{'groups':["+all+","+textual.replace("added","numeric")+"]}"),parted);
+    continues("CSV_KEY_CHANGE",plan("{'groups':["+all+","+textual+"],'retired':{'groups':["+numeric+"],'nodes':[]}}"),parted);
+    java.util.function.BiFunction<String,String,String> keyed=(field,type)->other.replace("OCCURRENCE","CANONICAL_KEY")
+        .replace("\"singlePerParent\":true","'identityScope':'LOT','optionalKey':false,'key':["
+            +part(8,"'field':'"+field+"','type':'"+type+"'")+"]");
+    String link=keyed.apply("note","TEXT");
+    var linked=plan("{'nodes':["+detail+","+link+"]}");
+    var unlinked=plan("{'retired':{'groups':[],'nodes':["+link+"]}}");
+    continues(null,linked,base);
+    continues(null,unlinked,linked);
+    continues(null,linked,unlinked);
+    for(String changed:List.of(keyed.apply("note","NUMBER"),keyed.apply("title","TEXT"),other))
+      continues("CSV_KEY_CHANGE",plan("{'nodes':["+detail+","+changed+"]}"),unlinked);
+    // The name of a retired key does not pass to another column.
+    var taken=unlinked.deepCopy();
+    taken.withArray("correspondences").addObject().put("kind","RENAME").put("from","title").put("to","note").put("decisionRef",root);
+    continues("CSV_KEY_CHANGE",taken,unlinked);
   }
 
   @Test void sharedKeyAndNestedOccurrence(){
