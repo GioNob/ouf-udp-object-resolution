@@ -1,0 +1,261 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.CsvComparison.require;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.charset.StandardCharsets;
+import java.security.*;
+import java.util.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowCallbackHandler;
+
+/** All queries run under the comparison lock. Publication also holds the source lock. */
+final class CsvVersionSql {
+  private final JdbcTemplate db;
+  CsvVersionSql(JdbcTemplate db){
+    this.db=new JdbcTemplate(Objects.requireNonNull(db.getDataSource()));
+    this.db.setFetchSize(512);
+  }
+
+  void receive(UUID ref,JsonNode group,CsvIdentities.Intake data){
+    int batch=group.get("groupNo").asInt(), first=group.get("firstRow").asInt(), last=group.get("lastRow").asInt();
+    require(!db.queryForObject("""
+        select exists(select from ouf_udp.csv_input where ref=? and pos between ? and ?)
+        """,Boolean.class,ref,first,last),"CSV_GROUP_CONFLICT");
+    db.update("insert into ouf_udp.csv_batch values(?,?,?,?,?,?)",
+        ref,batch,first,last,str(group,"itemsHash"),canonicalText(group));
+    db.update("""
+        insert into ouf_udp.csv_input
+        select ?,?,* from jsonb_to_recordset(?::jsonb)
+          x(pos int,label text,row_hash text,kind text,digest text,canonical text)
+        """,ref,batch,data.rows().toString());
+    db.update("""
+        insert into ouf_udp.csv_slot(ref,pos,role_id,parent_role,depth,kind,digest,canonical,seed)
+        select ?,* from jsonb_to_recordset(?::jsonb)
+          x(pos int,role_id uuid,parent_role uuid,depth int,kind text,digest text,canonical text,seed uuid)
+        """,ref,data.slots().toString());
+  }
+
+  /** H of an ordered array without ever retaining the full array. */
+  private static final class Digest {
+    private final MessageDigest md;
+    private int size;
+    Digest(){
+      try{md=MessageDigest.getInstance("SHA-256");}
+      catch(NoSuchAlgorithmException impossible){throw new IllegalStateException(impossible);}
+      md.update((byte)'[');
+    }
+    void add(JsonNode item){
+      if(size++>0)md.update((byte)',');
+      md.update(canonicalText(item).getBytes(StandardCharsets.UTF_8));
+    }
+    String finish(){
+      md.update((byte)']');
+      return "sha256:"+HexFormat.of().formatHex(md.digest());
+    }
+  }
+
+  void verify(UUID ref,JsonNode start,JsonNode finish){
+    var groups=new Digest();
+    int[] next={0};
+    db.query("select * from ouf_udp.csv_batch where ref=? order by num",(RowCallbackHandler)r->{
+      require(r.getInt("num")==groups.size+1 && r.getInt("first_row")==next[0],"CSV_INCOMPLETE");
+      next[0]=r.getInt("last_row")+1;
+      var body=read(r.getString("body"));
+      require(hash(body.get("items")).equals(r.getString("items_hash")),"CSV_DRIFT");
+      groups.add(JSON.createObjectNode().put("groupNo",r.getInt("num")).put("itemsHash",r.getString("items_hash")));
+    },ref);
+    require(groups.size==finish.path("groupCount").asInt() && next[0]==start.get("rows").asInt(),"CSV_INCOMPLETE");
+    require(groups.finish().equals(str(finish,"groupsHash")),"CSV_HASH");
+    var hashes=new Digest();
+    var labels=new Digest();
+    db.query("select pos,row_hash,label from ouf_udp.csv_input where ref=? order by pos",(RowCallbackHandler)r->{
+      require(r.getInt(1)==hashes.size,"CSV_INCOMPLETE");
+      hashes.add(JSON.getNodeFactory().textNode(r.getString(2)));
+      labels.add(JSON.getNodeFactory().textNode(r.getString(3)));
+    },ref);
+    require(hashes.size==next[0],"CSV_INCOMPLETE");
+    require(hashes.finish().equals(str(start,"rowHashesHash")) && labels.finish().equals(str(start,"rowGroupsHash")),"CSV_HASH");
+  }
+
+  static final String EFFECTS="""
+      with input as materialized (select * from ouf_udp.csv_input where ref=?),
+      incoming as (select digest,pos from input where kind='VALID'),
+      held as (select distinct digest from input where kind='HELD'),
+      prior as (
+        select i.digest,i.object_id,l.generation,m.origin_seq,m.origin_pos,h.object_id is not null active
+        from ouf_udp.csv_last_root l join ouf_udp.csv_identity i using(object_id)
+        join ouf_udp.csv_member m on m.generation=l.generation and m.object_id=l.object_id
+        left join ouf_udp.csv_member h on h.generation=? and h.object_id=l.object_id and h.is_root
+        where l.source=?
+      ), changes as (
+        select coalesce(v.digest,p.digest) digest,v.pos,p.object_id,p.generation,p.origin_seq,p.origin_pos,p.active,
+          b.digest is not null held,
+          v.pos is null and b.digest is null and exists(select from held where digest is null) doubtful
+        from incoming v full join prior p on p.digest=v.digest
+        left join held b on b.digest=p.digest
+        where v.pos is not null or p.active
+      )
+      insert into ouf_udp.csv_effect(ref,idx,digest,action,pos,uncertain,previous,old_id)
+      select ?,row_number() over(order by digest collate "C")-1,digest,
+        case when pos is null then case when held or (doubtful and not ?) then 'KEPT' else 'CEASED' end
+          when object_id is null then 'NEW' when active then 'RECOGNIZED' else 'RETURNED' end,
+        pos,doubtful,
+        case when object_id is not null then jsonb_build_object('id',object_id,'ordinal',origin_pos,
+          'sequenceNo',origin_seq,'active',active,'linkedIds',array(
+            select distinct s.object_id from ouf_udp.csv_support s
+            where s.generation=c.generation and s.root_id=c.object_id order by s.object_id)) end,object_id
+      from changes c
+      """;
+
+  void effects(UUID ref,long source,UUID head,boolean confirmed){
+    require(!db.queryForObject("""
+        with keys as (
+          select digest,canonical,kind='VALID' valid from ouf_udp.csv_input where ref=? and digest is not null
+          union all select digest,canonical,false from ouf_udp.csv_slot where ref=? and digest is not null
+        ), grouped as (
+          select digest,min(canonical) lo,max(canonical) hi,count(*) filter(where valid) n from keys group by digest
+        )
+        select exists(select from grouped g left join ouf_udp.csv_identity i on i.source=? and i.digest=g.digest
+          where n>1 or lo<>hi or i.canonical<>lo)
+        """,Boolean.class,ref,ref,source),"CSV_COMPARISON");
+    db.update(EFFECTS,ref,head,source,ref,confirmed);
+  }
+
+  private static final String ITEM="jsonb_build_object('ordinal',pos,'action',action,'previous',previous,'uncertain',uncertain)";
+
+  void differences(UUID ref,long offset,int count,ObjectNode out){
+    var items=out.put("offset",offset).putNull("nextOffset").putArray("items");
+    db.query(connection->{
+      var ps=connection.prepareStatement("select "+ITEM+" from ouf_udp.csv_effect where ref=? and idx>=? order by idx limit ?");
+      ps.setObject(1,ref);
+      ps.setLong(2,offset);
+      ps.setInt(3,count+1);
+      ps.setFetchSize(8);
+      return ps;
+    },rs->{
+      require(rs.next(),"CSV_REF");
+      int used=CsvComparison.bytes(out)-4;
+      while(items.size()<count){
+        var row=read(rs.getString(1));
+        int size=CsvComparison.bytes(row)+(items.isEmpty()?0:1);
+        boolean more=rs.next();
+        int cursor=more?Long.toString(offset+items.size()+1).length():4;
+        if(used+size+cursor>CsvComparison.MIB)break;
+        items.add(row);
+        used+=size;
+        if(!more)return out;
+      }
+      require(!items.isEmpty(),"UDP_LOT_TOO_LARGE");
+      return out.put("nextOffset",offset+items.size());
+    });
+  }
+  ObjectNode summary(UUID ref){
+    var counts=db.queryForObject("""
+        select jsonb_build_object('rows',count(*),'heldRows',count(*) filter(where kind='HELD'),
+          'excluded',count(*) filter(where kind='EXCLUDED'),'identicalCopies',count(*) filter(where kind='COPY'),
+          'notRecords',count(*) filter(where kind='OTHER'),'represented',count(*) filter(where kind='VALID')) ||
+          (select jsonb_build_object('new',count(*) filter(where action='NEW'),
+            'recognized',count(*) filter(where action in ('RECOGNIZED','RETURNED')),
+            'returned',count(*) filter(where action='RETURNED'),'ceased',count(*) filter(where action='CEASED'),
+            'kept',count(*) filter(where action='KEPT'),'uncertain',count(*) filter(where uncertain))
+            from ouf_udp.csv_effect where ref=?)
+        from ouf_udp.csv_input where ref=?
+        """,String.class,ref,ref);
+    var digest=new Digest();
+    db.query("select digest,"+ITEM+" from ouf_udp.csv_effect where ref=? order by idx",(RowCallbackHandler)r->{
+      var effect=(ObjectNode)read(r.getString(2));
+      digest.add(effect.put("keyHash",r.getString(1)));
+    },ref);
+    var totals=(ObjectNode)read(counts);
+    var result=JSON.createObjectNode().put("effectsHash",digest.finish());
+    result.set("uncertain",totals.remove("uncertain"));
+    result.set("counts",totals);
+    return result;
+  }
+
+  void reserve(UUID ref,long source){
+    int max=db.queryForObject("select coalesce(max(depth),0) from ouf_udp.csv_slot where ref=?",Integer.class,ref);
+    for(int depth=0;depth<=max;depth++){
+      // All occurrences of a keyed role have the same depth. Select once even for shared objects.
+      db.update("""
+          with choices as (
+            select a.pos,a.role_id,p.object_id parent,
+              case when a.kind='REFERENCE' then coalesce(t.object_id,k.old_id)
+                else coalesce(i.object_id,b.object_id,first_value(a.seed) over(
+                  partition by a.digest,case when a.kind='CHILD' then p.object_id end,a.role_id order by a.pos)) end chosen
+            from ouf_udp.csv_slot a
+            left join ouf_udp.csv_slot p on p.ref=a.ref and p.pos=a.pos and p.role_id=a.parent_role
+            left join ouf_udp.csv_identity i on i.source=? and i.digest=a.digest and i.canonical=a.canonical
+            left join ouf_udp.csv_identity b on b.source=? and b.parent_id=p.object_id and b.role_id=a.role_id and a.kind='CHILD'
+            left join ouf_udp.csv_slot t on a.kind='REFERENCE' and t.ref=a.ref and t.depth=0
+              and t.digest=a.digest and t.canonical=a.canonical
+            left join ouf_udp.csv_effect k on a.kind='REFERENCE' and k.ref=a.ref and k.digest=a.digest and k.action='KEPT'
+            where a.ref=? and a.depth=? and (a.depth=0 or p.object_id is not null)
+          )
+          update ouf_udp.csv_slot s set parent_id=c.parent,object_id=c.chosen
+          from choices c where s.ref=? and s.pos=c.pos and s.role_id=c.role_id
+          """,source,source,ref,depth,ref);
+    }
+  }
+
+  void publish(UUID ref,long source,UUID head,CsvComparison.Publication pub,long seq){
+    db.update("""
+        insert into ouf_udp.csv_identity(source,object_id,role_id,parent_id,digest,canonical)
+        select distinct on (s.object_id) ?,s.object_id,s.role_id,
+          case when s.kind='CHILD' then s.parent_id end,s.digest,s.canonical
+        from ouf_udp.csv_slot s left join ouf_udp.csv_identity i on i.object_id=s.object_id
+        where s.ref=? and s.object_id is not null and s.kind<>'REFERENCE' and i.object_id is null
+        order by s.object_id,s.pos
+        """,source,ref);
+    // A UUID collision must never silently turn a new slot into an unrelated object.
+    require(!db.queryForObject("""
+        select exists(select from ouf_udp.csv_slot s left join ouf_udp.csv_identity i on i.object_id=s.object_id
+          where s.ref=? and s.object_id is not null and s.kind<>'REFERENCE'
+            and (i.source is distinct from ? or i.role_id<>s.role_id or i.canonical is distinct from s.canonical
+              or (s.kind='CHILD' and i.parent_id is distinct from s.parent_id)))
+        """,Boolean.class,ref,source),"CSV_COMPARISON");
+    var generation=pub.generation();
+    db.update("""
+        with kept as (select old_id from ouf_udp.csv_effect where ref=? and action='KEPT'),
+        carry as (
+          select old_id object_id,true is_root from kept
+          union select s.object_id,false from ouf_udp.csv_support s join kept on old_id=s.root_id
+            where s.generation=? and not exists(select from ouf_udp.csv_member r
+              where r.generation=s.generation and r.object_id=s.object_id and r.is_root)
+        ), members as (
+          select object_id,depth=0 is_root,?::uuid lot,?::bigint seq,pos,true fresh
+          from ouf_udp.csv_slot where ref=? and kind<>'REFERENCE' and object_id is not null
+          union all
+          select m.object_id,c.is_root,m.origin_lot,m.origin_seq,m.origin_pos,false
+          from carry c join ouf_udp.csv_member m using(object_id) where m.generation=?
+        )
+        insert into ouf_udp.csv_member
+        select distinct on(object_id) ?,?,object_id,is_root,lot,seq,pos
+        from members order by object_id,fresh desc,pos
+        """,ref,head,pub.lot(),seq,ref,head,source,generation);
+    db.update("""
+        insert into ouf_udp.csv_support
+        select ?,r.object_id,s.object_id,s.parent_id,s.role_id
+        from ouf_udp.csv_slot s join ouf_udp.csv_slot r on r.ref=s.ref and r.pos=s.pos and r.depth=0
+        where s.ref=? and s.depth>0 and s.object_id is not null
+        union
+        select ?,s.root_id,s.object_id,s.parent_id,s.role_id
+        from ouf_udp.csv_support s join ouf_udp.csv_effect e on e.old_id=s.root_id and e.ref=? and e.action='KEPT'
+        join ouf_udp.csv_member m on m.generation=? and m.object_id=s.object_id
+        join ouf_udp.csv_member p on p.generation=m.generation and p.object_id=s.parent_id
+        where s.generation=?
+        """,generation,ref,generation,ref,generation,head);
+    db.update("""
+        insert into ouf_udp.csv_last_root
+        select source,object_id,generation from ouf_udp.csv_member where generation=? and is_root
+        on conflict(object_id) do update set generation=excluded.generation
+        """,generation);
+    require(db.queryForObject("""
+        select (select count(*) from ouf_udp.csv_member where generation=? and is_root)
+             = (select count(*) from ouf_udp.csv_effect where ref=? and action<>'CEASED')
+        """,Boolean.class,generation,ref),"CSV_COMPARISON");
+  }
+}
