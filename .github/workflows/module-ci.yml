@@ -54,9 +54,13 @@ jobs:
           path: target/predecessor-return/
           if-no-files-found: error
           retention-days: 30
-  java21-postgresql17:
+  surefire:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     services:
       postgres:
         image: postgis/postgis:17-3.5-alpine
@@ -76,6 +80,59 @@ jobs:
       AWS_REGION: us-east-1
     steps:
       - uses: actions/checkout@v4
+        with: {ref: '${{ github.sha }}'}
+      - name: Check test partition
+        run: python3 -B -m unittest discover -s tests -p test_surefire_shards.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            scripts/ci/maven-central-settings.xml
+      - name: Start pinned MinIO acceptance service
+        run: |
+          minio_binary="$RUNNER_TEMP/minio"
+          curl --fail --location --retry 3 --max-time 240 \
+            --output "$minio_binary" \
+            https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z
+          printf '%s  %s\n' \
+            7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f \
+            "$minio_binary" | sha256sum --check --status
+          chmod 700 "$minio_binary"
+          "$minio_binary" --version
+          mkdir -p "$RUNNER_TEMP/udp-minio-data"
+          MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            "$minio_binary" server "$RUNNER_TEMP/udp-minio-data" \
+            > "$RUNNER_TEMP/udp-minio.log" 2>&1 &
+          for attempt in $(seq 1 30); do
+            curl --fail --silent http://127.0.0.1:9000/minio/health/live && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/udp-minio.log"
+          exit 1
+      - name: Run Surefire shard
+        run: |
+          source scripts/ci/maven-central-retry.sh
+          export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }${central_retry_opts[*]}"
+          bash scripts/install-authorization-sdk.sh
+          classes="$(python3 -B scripts/ci/surefire_shards.py ${{ matrix.part }})"
+          timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean test "-Dtest=$classes" -Dsurefire.failIfNoSpecifiedTests=true
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: 'udp-evidence-${{ matrix.part }}-${{ github.run_id }}', path: 'target/surefire-reports/', if-no-files-found: error, retention-days: 30}
+  java21-postgresql17:
+    needs: surefire
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Require all Surefire shards to pass
+        run: test '${{ needs.surefire.result }}' = success
+      - uses: actions/checkout@v4
+        with: {ref: '${{ github.sha }}'}
       - uses: actions/setup-node@v4
         with: {node-version: '22'}
       - name: Verify Onboarding codelist exchange before running its code
@@ -110,33 +167,12 @@ jobs:
           cache-dependency-path: |
             **/pom.xml
             scripts/ci/maven-central-settings.xml
-      - name: Start pinned MinIO acceptance service
-        run: |
-          minio_binary="$RUNNER_TEMP/minio"
-          curl --fail --location --retry 3 --max-time 240 \
-            --output "$minio_binary" \
-            https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z
-          printf '%s  %s\n' \
-            7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f \
-            "$minio_binary" | sha256sum --check --status
-          chmod 700 "$minio_binary"
-          "$minio_binary" --version
-          mkdir -p "$RUNNER_TEMP/udp-minio-data"
-          MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
-            "$minio_binary" server "$RUNNER_TEMP/udp-minio-data" \
-            > "$RUNNER_TEMP/udp-minio.log" 2>&1 &
-          for attempt in $(seq 1 30); do
-            curl --fail --silent http://127.0.0.1:9000/minio/health/live && exit 0
-            sleep 1
-          done
-          cat "$RUNNER_TEMP/udp-minio.log"
-          exit 1
       - name: Verify and package
         run: |
           source scripts/ci/maven-central-retry.sh
           export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }${central_retry_opts[*]}"
           bash scripts/install-authorization-sdk.sh
-          timeout --signal=TERM --kill-after=30s 45m mvn -B -ntp clean verify
+          timeout --signal=TERM --kill-after=30s 8m mvn -B -ntp clean verify -DskipTests
       - name: Build non-root container
         run: |
           bash scripts/ci/build-module-image.sh . \
@@ -192,10 +228,6 @@ jobs:
           jar tf target/udp-object-resolution-*.jar > target/sdk-packaging.txt
           grep -q 'BOOT-INF/lib/authorization-sdk-1.2.0.jar' target/sdk-packaging.txt
           if grep -q 'authorization-sdk-1.2.0-tests.jar' target/sdk-packaging.txt; then exit 1; fi
-      - name: Upload evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with: {name: 'udp-evidence-${{ github.run_id }}', path: 'target/surefire-reports/', retention-days: 30}
   disaster-recovery-drill:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
