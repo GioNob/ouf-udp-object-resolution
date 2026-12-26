@@ -12,7 +12,18 @@ import java.util.*;
  * one more graph adds up the parts and proves the outcome of the whole.
  */
 final class LotGraph {
-  record Contribution(UUID urban,JsonNode payload,JsonNode record){
+  record Contribution(UUID urban,JsonNode payload,JsonNode record,LotLifecycle.Decision decision){
+    Contribution(UUID urban,JsonNode payload,JsonNode record){this(urban,payload,record,null);}
+    boolean excluded(){return decision!=null && !decision.show();}
+    JsonNode labels(){
+      var own=payload.get("dataAccessLabels");
+      if(decision==null || position().step()!=0 || decision.labels().equals(own))return own;
+      var required=new LinkedHashSet<JsonNode>();
+      decision.labels().forEach(required::add);
+      own.forEach(required::add);
+      return JSON.valueToTree(required);
+    }
+    Contribution resolved(UUID id){return new Contribution(id,payload,record,decision);}
     String type(){return str(payload.get("sourceIdentity"),"typeCode");}
     String sourceObject(){return str(payload.get("sourceIdentity"),"sourceObjectId");}
     String handoff(){return str(payload,"handoffId");}
@@ -269,7 +280,7 @@ final class LotGraph {
   void prepareIdentities(List<Contribution> items){
     String root=terminal("record");
     for(var c:items){
-      if(c.deleted() || !root.equals(c.type()))continue;
+      if(c.deleted() || c.excluded() || !root.equals(c.type()))continue;
       var g=group(c.record());
       if(g.get("key").isEmpty())continue;
       if(local!=null && technicalGroup(g))continue;
@@ -291,7 +302,7 @@ final class LotGraph {
     for(int i=0;i<items.size();i++){
       var c=items.get(i);
       var p=projections.get(c.type());
-      if(!c.deleted() && p!=null && "CANONICAL_KEY".equals(str(p,"resolutionStrategy")))
+      if(!c.deleted() && !c.excluded() && p!=null && "CANONICAL_KEY".equals(str(p,"resolutionStrategy")))
         check(ordered.put(c.binding(),i)==null);
     }
     for(int i:ordered.values())items.set(i,reconcile(items.get(i)));
@@ -307,14 +318,14 @@ final class LotGraph {
         openAliases.add(c.handoff());
         return c;
       }
-      return new Contribution(resolve(recordTargets,k),c.payload(),c.record());
+      return c.resolved(resolve(recordTargets,k));
     }
     if(k==null)return c;
     var prior=canonical.get(k);
     if(prior!=null){
       aliases.add(c.binding());
       sharedObjects.add(prior.urban());
-      return new Contribution(prior.urban(),c.payload(),c.record());
+      return c.resolved(prior.urban());
     }
     if(!step.has("identityScope")){
       canonical.put(k,c);
@@ -329,7 +340,7 @@ final class LotGraph {
     }
     if(stableKeys.put(digest,Map.of("binding",c.binding(),"urban",urban.toString()))!=null)
       throw new Unresolved("MULTIPLE_MATCHES");
-    var resolved=new Contribution(urban,c.payload(),c.record());
+    var resolved=c.resolved(urban);
     canonical.put(k,resolved);
     return resolved;
   }
@@ -519,7 +530,7 @@ final class LotGraph {
   private void properties(Contribution c,String id){
     var bindingKind=lot==null?null:lot.kind(c.binding());
     if(bindingKind==LotIndex.Kind.OPEN)openAliases.add(c.handoff());
-    boolean open=openAlias(c);
+    boolean open=openAlias(c) || c.excluded();
     var actual=c.payload().path("canonicalPayload");
     check(actual.isObject());
     var accepted=JSON.createObjectNode();
@@ -659,7 +670,7 @@ final class LotGraph {
     if(open)return;
     var classIri=lot==null?null:classIri(c);
     if(lot!=null){
-      var labels=c.payload().get("dataAccessLabels");
+      var labels=c.labels();
       if(bindingKind==LotIndex.Kind.GROUP){
         lot.reference(c.urban(),classIri,labels,accepted);
         return;
@@ -678,7 +689,7 @@ final class LotGraph {
     if(existing!=null){
       if(existing.path("typeCode").asText().equals(c.type()) && aliases.contains(c.binding())){
         if(!existing.get("properties").equals(accepted)
-            || !existing.get("labels").equals(c.payload().get("dataAccessLabels"))
+            || !existing.get("labels").equals(c.labels())
             || !Objects.equals(existing.get("conceptStatus"),states.isEmpty()?null:states))
           throw new Unresolved("MULTIPLE_MATCHES");
         return;
@@ -687,7 +698,7 @@ final class LotGraph {
       var projection=projections.get(c.type());
       var hop=nodes.get(str(projection,"node")).get("path").get(c.position().step()-1);
       check(hop.has("recordGroup") && existing.get("classIri").equals(hop.get("classIri"))
-          && existing.get("labels").equals(c.payload().get("dataAccessLabels")));
+          && existing.get("labels").equals(c.labels()));
       accepted.fields().forEachRemaining(e->check(e.getValue().equals(existing.get("properties").get(e.getKey()))));
       return;
     }
@@ -695,7 +706,7 @@ final class LotGraph {
     if(classIri==null)classIri=classIri(c);
     check(objects.put(id,JSON.valueToTree(Map.of("typeCode",c.type(),"classIri",classIri,
         "properties",accepted,"decimalLexemes",decimalLexemes,"handoffId",c.handoff(),"lineageId",c.payload().get("lineageId"),
-        "labels",c.payload().get("dataAccessLabels"))))==null);
+        "labels",c.labels())))==null);
     if(!states.isEmpty())((ObjectNode)objects.get(id)).set("conceptStatus",states);
     types.computeIfAbsent(c.type(),ignored->new ArrayList<>()).add(id);
     counts.merge(c.type(),1L,Long::sum);
@@ -888,7 +899,9 @@ final class LotGraph {
     ordered.sort(Comparator.comparingInt(c->c.type().equals(root)?0:aliases.contains(c.binding())?2:1));
     for(var c:ordered){
       String lineage=str(c.payload(),"lineageId");
-      check(seen.add(c.binding()) && lineages.add(lineage) && (lot==null || csv || lot.element(c.binding(),lineage)));
+      // Only a winning contribution owns the binding. Still verify the position and projection of every input.
+      String binding=c.excluded()?hash(List.of(c.binding(),c.handoff())):c.binding();
+      check(seen.add(binding) && lineages.add(lineage) && (lot==null || csv || lot.element(binding,lineage)));
       var p=projections.get(c.type());
       var at=c.position();
       check(p!=null && at.node().equals(str(p,"node")) && at.step()==p.get("step").intValue()
@@ -905,7 +918,8 @@ final class LotGraph {
           }
         }
       }
-      if(c.deleted()){
+      if(c.deleted() || c.excluded()){
+        if(!c.deleted())properties(c,c.urban().toString());
         deleted++;
         if(c.type().equals(root))deletedRoots++;
         continue;
@@ -1100,7 +1114,7 @@ final class LotGraph {
 
   /** First pass: what one element says about the identity of others. */
   void identify(Contribution c){
-    if(c.deleted())return;
+    if(c.deleted() || c.excluded())return;
     var p=projections.get(c.type());
     check(p!=null);
     if(c.type().equals(terminal("record"))){

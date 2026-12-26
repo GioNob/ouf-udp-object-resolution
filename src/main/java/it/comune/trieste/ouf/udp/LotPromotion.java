@@ -50,7 +50,7 @@ final class LotPromotion {
   }
 
   record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event,boolean owner,boolean bulk){}
-  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof,LotRecheck renewal,LotBuild.Built built){}
+  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof,LotRecheck renewal,LotBuild.Built built,LotLifecycle lifecycle){}
 
   // Not the thread of the scheduler: a large lot lasts minutes, and the other periodic work must go on.
   private final java.util.concurrent.ExecutorService thread=java.util.concurrent.Executors.newSingleThreadExecutor(
@@ -272,13 +272,13 @@ final class LotPromotion {
         keep(claim);
         if(granted!=null && runs.client.state(granted)==CsvOwnerClient.State.DENIED)throw LotHead.denied();
       },null).run();
-      return prepared(claim,profiles,permission,null,null,built);
+      return prepared(claim,profiles,permission,null,null,built,built.lifecycle());
     }
     var columns=basis.columns();
     var items=new ArrayList<LotGraph.Contribution>();
     var manifest=new ArrayList<JsonNode>();
     var rows=db.sql("""
-        select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id
+        select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id,d.source_clock
         from ouf_udp.lot_delivery d where d.candidate_id=:id
         """).param("id",claim.scope().id()).query().listOfRows();
     String approved=basis.fileHash();
@@ -305,6 +305,8 @@ final class LotPromotion {
     manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
     check(hash(manifest).equals(str(event,"handoffsHash")));
     items.sort(Comparator.comparing(LotGraph.Contribution::handoff));
+    var lifecycle=LotLifecycle.plan(db,claim.scope(),elements.csv);
+    items.replaceAll(lifecycle::apply);
     var external=new ArrayList<Map.Entry<String,LotGraph.External>>();
     boolean grouped=grouped(claim.scope());
     var base=grouped?known(claim,items,columns,external):db.sql("""
@@ -328,7 +330,7 @@ final class LotPromotion {
     var document=graph.build(items,elements.readers);
     document.setAll(elements.shared());
     document.get("objects").forEach(elements::properties);
-    return prepared(claim,profiles,permission,document,items,null);
+    return prepared(claim,profiles,permission,document,items,null,lifecycle);
   }
 
   private void outcome(Claim claim){
@@ -387,7 +389,7 @@ final class LotPromotion {
   }
 
   private Prepared prepared(Claim claim,PublishedRuntimeConfiguration.Profiles profiles,CsvOwnerClient.Proof permission,
-                            JsonNode document,List<LotGraph.Contribution> items,LotBuild.Built built){
+                            JsonNode document,List<LotGraph.Contribution> items,LotBuild.Built built,LotLifecycle lifecycle){
     var b=claim.bundle();
     keep(claim);
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
@@ -400,7 +402,7 @@ final class LotPromotion {
     if(claim.bulk() && permission!=null)runs.client.forget(permission);
     var proof=claim.owner()?runs.promotion(claim.event().get("lot"),permission):null;
     keep(claim);
-    return new Prepared(document,items,document==null?null:HistoricalContractCatalog.hash(document.toString()),proof,renewal,built);
+    return new Prepared(document,items,document==null?null:HistoricalContractCatalog.hash(document.toString()),proof,renewal,built,lifecycle);
   }
 
   private CsvOwnerClient.Proof current(JsonNode event,CsvOwnerClient.Proof permission){
@@ -526,29 +528,20 @@ final class LotPromotion {
       hold(db,key.id(),"STALE_BASE");
       return;
     }
-    // LotBuild has already compared the elements with the withdrawals it saw. Here only whether they are still those.
-    if(claim.bulk() && !prepared.built().withdrawals().equals(LotBuild.withdrawals(db,key)))
-      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_WITHDRAWALS_CHANGED");
-    String retired=claim.bulk()?"""
-        select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq>:seq)
-        or\s""":"""
-        select exists(select from ouf_udp.lot_tombstone t where t.partition_id=:p and
-          (t.seq>:seq or exists(select from ouf_udp.lot_delivery d where d.candidate_id=:id
-            and d.item->>'typeCode'=t.type_code and d.item->>'sourceObjectId'=t.object_id
-            and d.payload->>'operation'='UPSERT')))
-        or exists(select from ouf_udp.lot_delivery d join ouf_udp.lake_object l on l.lake_object_id=d.raw_id
-            where d.candidate_id=:id and l.state not in ('VERIFIED','COMPACTED'))
-        or\s""";
-    boolean forbidden=claim.bulk() && prepared.built().retired()
-        || db.sql(retired+(claim.bulk()?DISCARDED_GROUPED:DISCARDED.formatted(":id"))).param("p",key.partition()).param("seq",seq)
+    boolean forbidden=(claim.bulk()?prepared.built().retired():csv && LotLifecycle.forbidden(db,key))
+        || db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq>:seq) or "
+            +(claim.bulk()?DISCARDED_GROUPED:DISCARDED.formatted(":id"))).param("p",key.partition()).param("seq",seq)
             .param("id",key.id()).query(Boolean.class).single();
     if(forbidden){hold(db,key.id(),"RETIRED_OR_REVOKED");return;}
+    // Recheck the decisions after taking the source lock, also when reusing an already complete build.
+    if(!prepared.lifecycle().fence.equals(LotLifecycle.fence(db,key)))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_WITHDRAWALS_CHANGED");
     check(!db.sql("select exists(select from ouf_udp.api_source_block where tenant_id=:t and source_id=:s)")
         .param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
     if(state.get("visible_hash")!=null && !db.sql("""
         select exists(select from ouf_udp.lot_current where partition_id=:p and visible_hash=:h)
         """).param("p",key.partition()).param("h",state.get("visible_hash")).query(Boolean.class).single()){
-      // A deny caused by this very lot may be lifted only after rebuilding without the retired bindings.
+      // Only a withdrawal at this position allows a rebuild on a temporarily hidden base.
       // Otherwise the base is not readable now, for example while its authority is being renewed.
       if(!db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
           .param("p",key.partition()).param("n",seq).query(Boolean.class).single())throw LotHead.denied();
@@ -608,6 +601,7 @@ final class LotPromotion {
     String visible=LotBuild.visible(event);
     if(claim.bulk())publishBuild(claim,prepared.built());
     else write(claim,prepared,visible,serialized);
+    prepared.lifecycle().publish(db,key,visible);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
     if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
@@ -632,7 +626,7 @@ final class LotPromotion {
   /** The rows are already there. What depends on the other lots of the source is decided now, under its lock. */
   private void publishBuild(Claim claim,LotBuild.Built built){
     var key=claim.scope();
-    LotResults.settle(db,key,built.visible());
+    LotResults.settle(db,key,built.visible(),built.lifecycle());
     // Before the questions: the values of this lot count from here. The results take their positions together: all above
     // those already given to this source, whose lock is held. Another source may use a number in between, and no reader
     // compares the positions of two sources.
@@ -712,8 +706,9 @@ final class LotPromotion {
       classes.write(db,visible,LotClasses.ANY);
     }
     LotClasses.waiting(db,visible);
-    if(pending!=null)pending.promote(claim.bundle(),key.partition(),visible,prepared.items());
-    for(var item:prepared.items())if(item.payload().has("apiObservation"))finish(key,item);
+    if(pending!=null)pending.promote(claim.bundle(),key.partition(),visible,
+        prepared.items().stream().filter(c->!c.excluded()).toList());
+    LotResults.finish(db,key,prepared.items().stream().filter(c->c.payload().has("apiObservation")).toList());
   }
 
   // Every part of the acquisition, held until the commit. The foreign key of a row names its part.
@@ -728,29 +723,6 @@ final class LotPromotion {
         .param("type",LakeOriginals.TYPE).query(UUID.class).list();
     return !readable.isEmpty() && db.sql("select count(distinct lake_object_id) from ouf_udp.lot_original where candidate_id=:id")
         .param("id",key.id()).query(Integer.class).single()==readable.size();
-  }
-
-  private void finish(Scope key,LotGraph.Contribution item){
-    var observation=ApiObservation.parse(map(item.payload()));
-    String epoch=ApiQuarantineService.currentEpoch(db,key.tenant(),key.source());
-    check(epoch==null || epoch.equals(observation.epoch()));
-    check(!db.sql("select "+ApiConflictOccurrences.BLOCKED_BY_OCCURRENCE.formatted(":t",":s",":h"))
-        .param("t",key.tenant()).param("s",key.source()).param("h",item.handoff()).query(Boolean.class).single());
-    var prior=db.sql("""
-        select d.payload::text,f.urban_object_id from ouf_udp.lot_result f
-          join ouf_udp.lot_delivery d using(candidate_id,handoff_id)
-        where f.tenant_id=:t and f.source_id=:s and f.source_object_id=:o and d.item->>'typeCode'=:type
-        order by position desc limit 1
-        """).param("t",key.tenant()).param("s",key.source()).param("o",item.sourceObject()).param("type",item.type())
-        .query().listOfRows().stream().findFirst();
-    var result=LotResults.decide(observation,prior.map(row->ApiObservation.parse(map(read((String)row.get("payload"))))).orElse(null),
-        prior.map(row->(UUID)row.get("urban_object_id")).orElse(null));
-    db.sql("""
-        insert into ouf_udp.lot_final(candidate_id,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,urban_object_id)
-        values(:id,:h,:t,:s,:run,:o,:r,:outcome,cast(:urban as uuid))
-        """).param("id",key.id()).param("h",item.handoff()).param("t",key.tenant()).param("s",key.source())
-        .param("run",str(item.payload(),"ingestionRunId")).param("o",item.sourceObject()).param("r",observation.revision())
-        .param("outcome",result.name()).param("urban",item.deleted()?null:item.urban().toString(),java.sql.Types.VARCHAR).update();
   }
 
   // Past 24 hours or the old attempt limit the lot keeps retrying, with a durable open issue.

@@ -200,10 +200,11 @@ public class HandoffIntakeService {
           select d.handoff_id,d.source_id,d.payload->>'ingestionRunId' as ingestion_run_id,
             d.payload->>'ingestionId' as ingestion_id,d.item->>'typeCode' as type_code,
             d.item->>'sourceObjectId' as source_object_id,d.payload->>'contentHash' as content_hash,
-            d.receipt::text as receipt_ref,case when d.state='HELD' then 'QUARANTINED'
+            d.receipt::text as receipt_ref,case when d.state='HELD' or f.outcome='CONFLICT' then 'QUARANTINED'
               when f.outcome is not null then 'PROCESSED' else 'DURABLE' end as state,
-            d.reason as failure_code,f.outcome
+            coalesce(e.reason,d.reason) as failure_code,f.outcome
           from ouf_udp.lot_readable_delivery d left join ouf_udp.lot_result f using(candidate_id,handoff_id)
+          left join ouf_udp.lot_source_event e using(candidate_id,handoff_id)
           where d.candidate_id=(select candidate_id from ouf_udp.lot_observation where handoff_id=:h) and d.handoff_id=:h and d.tenant_id=:t and jsonb_exists(d.payload,'apiObservation')
           """).param("h",id).param("t",tenantId).query().listOfRows();
       if(!lot.isEmpty()){

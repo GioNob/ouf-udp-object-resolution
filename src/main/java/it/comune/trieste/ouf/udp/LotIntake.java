@@ -290,12 +290,15 @@ final class LotIntake {
         check(raw.id().equals(verifiedRaw.id()));
         nativeIntake.retainEvidenceRaw(verifiedRaw,segment);
         db.sql("""
-            insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,occurrence_key,root_id)
-            values(:h,:id,:r,cast(:item as jsonb),cast(:payload as jsonb),:raw,:original,:k,:row,:occ,:root)
+            insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,occurrence_key,root_id,source_clock)
+            values(:h,:id,:r,cast(:item as jsonb),cast(:payload as jsonb),:raw,:original,:k,:row,:occ,:root,:clock)
             """).param("h",handoff).param("id",key.id()).param("r",receipt).param("item",body.get("item").toString())
             .param("payload",p.toString()).param("raw",raw.id()).param("original",idempotencyKey).param("k",token).param("row",proof.row())
-            .param("occ",proof.key()).param("root",proof.root()).update();
-        if(!"UPSERT".equals(str(p,"operation")))retire(key,lot,body.get("item"),p);
+            .param("occ",proof.key()).param("root",proof.root()).param("clock",proof.clock(),java.sql.Types.VARCHAR).update();
+        if(!"UPSERT".equals(str(p,"operation"))){
+          verifyWithdrawal(p,ApiQuarantineService.currentEpoch(db,key.tenant(),key.source()));
+          withdraw(key,lot,List.of(handoff));
+        }
       }
       var state=db.sql("""
           update ouf_udp.lot_candidate set accepted=accepted+:n,bytes=bytes+:bytes,
@@ -509,43 +512,36 @@ final class LotIntake {
         """).param("id",id).param("reason",reason).update();
   }
 
-  private void retire(Scope key,JsonNode lot,JsonNode item,JsonNode payload){
-    if(retirable(key,lot,item,payload))withdraw(key,lot,item);
+  static void verifyWithdrawal(JsonNode payload,String epoch){
+    var obs=ApiObservation.parse(map(payload));
+    check("TOMBSTONE".equals(obs.operation()) && !"ABSENCE".equals(obs.kind())
+        && (epoch==null || epoch.equals(obs.epoch())));
   }
 
-  /** False when a later lot is already visible. An observation that cannot retire the object is invalid. */
-  boolean retirable(Scope key,JsonNode lot,JsonNode item,JsonNode payload){
+  // Register each binding once per group. Final ordering requires all groups, including the positive ones.
+  void withdraw(Scope key,JsonNode lot,List<String> handoffs){
     long sequence=lot.get("sequenceNo").longValue();
-    var partition=db.sql("select seq,visible_hash from ouf_udp.lot_partition where id=:p for update")
-        .param("p",key.partition()).query().singleRow();
-    if(sequence<=(Long)partition.get("seq"))return false;
-    if(payload.has("apiObservation")){
-      var obs=ApiObservation.parse(map(payload));
-      String epoch=ApiQuarantineService.currentEpoch(db,key.tenant(),key.source());
-      check(epoch==null || epoch.equals(obs.epoch()));
-      if("ABSENCE".equals(obs.kind()))throw invalid(); // no deletion inferred from an incomplete snapshot
-      var last=db.sql("""
-          select max((d.payload#>>'{sourceIdentity,sourceRevision}')::bigint) from ouf_udp.lot_delivery d
-          join ouf_udp.lot_generation g on g.candidate_id=d.candidate_id
-          where g.partition_id=:p and d.item->>'typeCode'=:t and d.item->>'sourceObjectId'=:o
-            and not exists(select from ouf_udp.lot_build b where b.visible_hash=g.visible_hash and b.state<>'PUBLISHED')
-            and d.payload->'apiObservation' is not null
-          """).param("p",key.partition()).param("t",str(item,"typeCode")).param("o",str(item,"sourceObjectId"))
-          .query(Long.class).optional();
-      if(last.isPresent() && last.get()>=obs.revision())throw invalid();
-    }
-    return true;
-  }
-
-  // Only after the delivery it refers to.
-  void withdraw(Scope key,JsonNode lot,JsonNode item){
-    db.sql("""
-        insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,candidate_id,handoff_id)
-        values(:p,:t,:o,:seq,:id,:h) on conflict(partition_id,type_code,object_id)
-        do update set seq=excluded.seq,candidate_id=excluded.candidate_id,handoff_id=excluded.handoff_id
-        where excluded.seq>ouf_udp.lot_tombstone.seq
-        """).param("p",key.partition()).param("t",str(item,"typeCode")).param("o",str(item,"sourceObjectId"))
-        .param("seq",lot.get("sequenceNo").longValue()).param("id",key.id()).param("h",str(item,"handoffId")).update();
-    db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",key.partition()).update();
+    if(sequence<=db.sql("select seq from ouf_udp.lot_partition where id=:p for update")
+        .param("p",key.partition()).query(Long.class).single())return;
+    int changed=db.sql("""
+        with incoming as materialized (
+          select item->>'typeCode' as type,root_id,handoff_id,source_clock,payload#>>'{apiObservation,epoch}' as epoch,
+            (payload#>>'{sourceIdentity,sourceRevision}')::bigint as revision
+          from ouf_udp.lot_delivery where candidate_id=:id and handoff_id=any(:h)
+            and source_clock is not null and payload->>'operation'='TOMBSTONE')
+        insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,candidate_id,handoff_id,origin)
+        select :p,i.type,i.root_id,:seq,:id,min(i.handoff_id),'SOURCE' from incoming i
+        where not exists(
+          select from ouf_udp.lot_delivery d join ouf_udp.lot_candidate c on c.id=d.candidate_id
+          where d.source_clock is not null and d.root_id=i.root_id and d.item->>'typeCode'=i.type
+            and c.partition_id=:p and c.state='PROMOTED'
+            and (d.source_clock<>i.source_clock or d.payload#>>'{apiObservation,epoch}' is distinct from i.epoch
+              or (d.payload#>>'{sourceIdentity,sourceRevision}')::bigint>=i.revision))
+        group by i.type,i.root_id
+        on conflict(partition_id,type_code,object_id) do update
+          set seq=excluded.seq,candidate_id=excluded.candidate_id,handoff_id=excluded.handoff_id
+        where ouf_udp.lot_tombstone.origin='SOURCE' and excluded.seq>ouf_udp.lot_tombstone.seq
+        """).param("p",key.partition()).param("seq",sequence).param("id",key.id()).param("h",handoffs.toArray(String[]::new)).update();
+    if(changed>0)db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",key.partition()).update();
   }
 }

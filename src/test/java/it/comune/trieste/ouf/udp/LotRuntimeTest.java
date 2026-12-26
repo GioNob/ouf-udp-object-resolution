@@ -630,7 +630,7 @@ class LotRuntimeTest {
     ((ObjectNode)doc.at("/suspendedEdges/0")).putArray("requires").addArray().add(from).add(iri);
     tx.executeWithoutResult(status->{
       status.setRollbackOnly();
-      worker.publish(claim,new LotPromotion.Prepared(doc,plan.items(),HistoricalContractCatalog.hash(doc.toString()),plan.proof(),plan.renewal(),null));
+      worker.publish(claim,new LotPromotion.Prepared(doc,plan.items(),HistoricalContractCatalog.hash(doc.toString()),plan.proof(),plan.renewal(),null,plan.lifecycle()));
       // Synthetic installed rule, scoped to this rolled-back fixture.
       var bundle=BUNDLE.deepCopy().put("generation",request.at("/target/generation").asText());
       var leaf=bundle.withArray("include").addObject().put("field",str(request,"field")).put("dataAccessLabel","OPEN");
@@ -1666,6 +1666,27 @@ class LotRuntimeTest {
     authority("ONBOARDING",2,false);
     worker.tick();
     assertPromotedOnce();
+  }
+
+  @Test void aDifferentHandoffCannotReopenADiscardedSourceRow(){
+    stage();
+    LotIntake.hold(db,LotIntake.Scope.of(event.get("lot")).id(),"EXHAUSTED");
+    var root=messages.stream().filter(d->d.at("/payload/lotOccurrence/step").asInt()==0).findFirst().orElseThrow().get("payload");
+    var discard=occurrence(root,"TERMINAL_DISCARD","api-page:"+str(root,"ingestionRunId")+"/1/0");
+    org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",true);
+    try{
+      report(discard);
+      approve(discard);
+    }finally{org.springframework.test.util.ReflectionTestUtils.setField(nativeIntake,"deferred",false);}
+    var next=event.deepCopy();
+    ((ObjectNode)next.get("lot")).put("lotId",UUID.randomUUID().toString()).put("ingestionRunId",UUID.randomUUID().toString());
+    var rows=deliveries(next);
+    for(var row:rows)accept(row,true);
+    accept(next,false);
+    worker.tick();
+    assertThat(current()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_visible_object").query(Integer.class).single()).isEqualTo(2);
+    assertThat(db.sql("select reason from ouf_udp.lot_source_event").query(String.class).single()).isEqualTo("TERMINAL_DISCARD");
   }
 
   @Test void humanDiscardIsNeverResumedOrPublished(){

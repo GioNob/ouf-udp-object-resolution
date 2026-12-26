@@ -299,7 +299,7 @@ final class LotGroupIntake {
     static Accepted of(Element element,LotOccurrence.Proof proof,LotIntake.Scope scope,boolean exclusive){
       return new Accepted(element.handoff(),element.row().ordinal(),element.itemText(),element.payloadText(),
           str(element.payload(),"rawObjectRef").substring(7),element.key(),hash(List.of(scope.tenant(),scope.source(),element.key())),
-          new LotOccurrence.Proof(proof.row(),proof.key(),proof.root(),null),
+          new LotOccurrence.Proof(proof.row(),proof.key(),proof.root(),null,proof.clock()),
           exclusive?element.item():null,exclusive?element.payload():null);
     }
     Rejected rejected(String code){return new Rejected(handoff,ordinal,itemText,code);}
@@ -477,17 +477,21 @@ final class LotGroupIntake {
 
     var accepted=new ArrayList<Accepted>();
     var rejected=new ArrayList<>(refused);
-    var withdrawn=new ArrayList<JsonNode>();
+    var withdrawn=new ArrayList<String>();
+    String epoch=declared.exclusive()?ApiQuarantineService.currentEpoch(db,key.tenant(),key.source()):null;
     for(var a:verified){
       try{
-        if(declared.exclusive() && single.retirable(key,lot.lot(),a.item(),a.payload()))withdrawn.add(a.item());
+        if(declared.exclusive()){
+          LotIntake.verifyWithdrawal(a.payload(),epoch);
+          withdrawn.add(a.handoff());
+        }
         accepted.add(a);
       }catch(IllegalArgumentException invalid){rejected.add(a.rejected(code(invalid)));}
     }
     rows(status,key,g);
     deliveries(status,key,accepted);
     if(!rejected.isEmpty())rejections(key,rejected);
-    withdrawn.forEach(item->single.withdraw(key,lot.lot(),item));
+    if(!withdrawn.isEmpty())single.withdraw(key,lot.lot(),withdrawn);
     var receipt=UUID.randomUUID();
     var response=JSON.createObjectNode().put("receiptRef",receipt.toString()).put("itemsHash",g.itemsHash())
         .put("received",accepted.size()).put("duplicate",false);
@@ -553,17 +557,18 @@ final class LotGroupIntake {
         """).param("h",handoffs).param("id",key.id()).query(Boolean.class).single())throw conflict();
     int written=insert(status,"""
         insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,
-          occurrence_key,root_id,row_ordinal)
-        select x.h,:id,gen_random_uuid(),cast(x.item as jsonb),cast(x.payload as jsonb),x.raw,x.k,x.digest,x.row,x.occ,x.root,x.n
+          occurrence_key,root_id,row_ordinal,source_clock)
+        select x.h,:id,gen_random_uuid(),cast(x.item as jsonb),cast(x.payload as jsonb),x.raw,x.k,x.digest,x.row,x.occ,x.root,x.n,x.clock
         from unnest(cast(:h as text[]),cast(:item as text[]),cast(:payload as text[]),cast(cast(:raw as text[]) as uuid[]),cast(:k as text[]),
-          cast(:digest as text[]),cast(:row as text[]),cast(:occ as text[]),cast(:root as text[]),cast(:n as bigint[]))
-          as x(h,item,payload,raw,k,digest,row,occ,root,n)
+          cast(:digest as text[]),cast(:row as text[]),cast(:occ as text[]),cast(:root as text[]),cast(:n as bigint[]),cast(:clock as text[]))
+          as x(h,item,payload,raw,k,digest,row,occ,root,n,clock)
         order by x.h collate "C"
         """,sql->sql.param("h",handoffs).param("id",key.id()).param("item",items)
         .param("payload",accepted.stream().map(Accepted::payloadText).toArray(String[]::new))
         .param("raw",accepted.stream().map(Accepted::raw).toArray(String[]::new))
         .param("k",keys).param("digest",accepted.stream().map(Accepted::digest).toArray(String[]::new))
         .param("row",accepted.stream().map(a->a.proof().row()).toArray(String[]::new)).param("occ",occurrences)
+        .param("clock",accepted.stream().map(a->a.proof().clock()).toArray(String[]::new))
         .param("root",accepted.stream().map(a->a.proof().root()).toArray(String[]::new)).param("n",ordinals));
     // The item carries the payload hash, hence the whole content.
     if(written<accepted.size() && db.sql("""
