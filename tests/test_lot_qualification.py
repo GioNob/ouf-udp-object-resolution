@@ -14,9 +14,9 @@ from test_deferred_vectors import CSV_130, ROOT, csv_pins, digest, read
 CORPUS = ROOT / "src/test/resources/giro25"
 EXCHANGE = Path(os.environ.get("OUF_LOT_VECTORS", ROOT / "src/test/resources/exchange"))
 PINS = {
-    "withdrawals": "1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6",
+    "withdrawals": "2d1b3d08e8be7723e24301f7aedde01ac3909989ce89cac43eef3be0cad9c38b",
     "lot-control": "edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
-    "row-model-exchange": "f440f6ce332e1e01ef1e725a4210518ddba0c3c17d5b1df54456fe500666267d",
+    "row-model-exchange": "48460bbf05efaa2f89b14a0f5e748b798601f51b0a5288d2c09c9e5dc99ffc65",
     "ths-api": "7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6"
 }
 

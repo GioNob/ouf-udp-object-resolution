@@ -86,8 +86,10 @@ record OpenDataTable(String classIri,Map<Key,Field> fields) {
 
   record End(Position position,UUID object) {}
   /** One approved step between two objects. The class is that of the object it reaches.
-   * @param row whether that object is itself a row of the table */
-  record Link(Position at,UUID from,Step step,UUID to,String classIri,boolean row) {
+   * @param row whether that object is itself a row of the table
+   * @param teller the other row that must leave for this link to leave, null when this one says it all */
+  record Link(Position at,UUID from,Step step,UUID to,String classIri,boolean row,UUID teller) {
+    Link(Position at,UUID from,Step step,UUID to,String classIri,boolean row){this(at,from,step,to,classIri,row,row?to:null);}
     End start(){return new End(at,from);}
     End end(){return new End(step.end(),to);}
   }

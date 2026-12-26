@@ -166,10 +166,11 @@ class VisibilityPostgresTest extends LotPostgresContext {
     columns.remove(TITLE);
     return event(csv,from,"CLOSE",lists(columns,List.of()),lists(List.of(),List.of()));
   }
-  ObjectNode opening(CsvLotFixture csv,JsonNode from,boolean link){
+  ObjectNode opening(CsvLotFixture csv,JsonNode from,boolean link){return opening(csv,from,TITLE,link);}
+  ObjectNode opening(CsvLotFixture csv,JsonNode from,String column,boolean link){
     var columns=new TreeSet<>(texts(from.at("/open/columns")));
-    columns.add(TITLE);
-    return event(csv,from,"OPEN",lists(columns,link?List.of(LINK):List.of()),lists(List.of(TITLE),link?List.of(LINK):List.of()));
+    columns.add(column);
+    return event(csv,from,"OPEN",lists(columns,link?List.of(LINK):List.of()),lists(List.of(column),link?List.of(LINK):List.of()));
   }
   JsonNode applied(JsonNode body){
     var answer=send(body);

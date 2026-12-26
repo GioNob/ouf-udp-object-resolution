@@ -205,18 +205,23 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
   static void csvIdentity(JsonNode payload,String key,boolean content){
     // Appendix A uses name-based UUID v3 on canonical [K,kind], never a domain identifier.
     for(String kind:List.of("handoff","lineage","ingestion")){
-      var name=new StringBuilder();
-      ApiObservation.appendString(key,name.append('['));
-      ApiObservation.appendString(kind,name.append(','));
-      name.append(']');
-      var id=UUID.nameUUIDFromBytes(name.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-      check(id.toString().equals(str(payload,kind+"Id")));
+      check(id(key,kind).equals(str(payload,kind+"Id")));
     }
     check(payload.path("publicationRef").equals(payload.path("contractRefs").path("bundleRef")));
     var values=payload.path("canonicalPayload");
     check(values.isObject() && (content || contentHash(payload).equals(str(payload,"contentHash"))
         && payload.get("contentHash").equals(payload.path("changeRepresentation").path("canonicalContentHash"))));
   }
+
+  private static String id(String key,String kind){
+    var name=new StringBuilder();
+    ApiObservation.appendString(key,name.append('['));
+    ApiObservation.appendString(kind,name.append(','));
+    name.append(']');
+    return UUID.nameUUIDFromBytes(name.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+  }
+  /** The element that a row of a file sends for this place, whether it has sent it or not. */
+  static String handoff(String row,String node,int step){return id(hash(List.of(row,node,step,List.of())),"handoff");}
 
   static String arrayPath(String pointer){
     int end=0;

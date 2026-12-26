@@ -514,11 +514,15 @@ final class CsvLotFixture {
       var row=rows.get(ordinal);
       String node=str(projection,"node"),type=str(projection,"typeCode");
       int step=projection.get("step").intValue();
+      // Ingestion sends nothing for an object whose cells are all empty.
+      if(step>0 && index(mapping.get("include"),"field").values().stream().filter(l->node.equals(l.at("/target/node").textValue()))
+          .map(l->row.get(str(l,"field"))).reduce((a,b)->a.isNull()?b:a).filter(JsonNode::isNull).isPresent())continue;
       var values=JSON.createObjectNode();
       for(var leaf:mapping.get("include")){
         if(CsvLocalKey.technical(leaf) || !node.equals(leaf.at("/target/node").textValue()))continue;
         String iri=str(leaf.get("target"),"propertyIri");
         var value=expected.has(iri)?expected.get(iri):row.get(str(leaf,"field"));
+        if(value.isNull())continue;
         if(str(leaf,"reader").startsWith("DECIMAL_"))values.putObject(iri).set("decimal",value);
         else values.set(iri,value);
       }
@@ -573,11 +577,13 @@ final class CsvLotFixture {
     for(var leaf:mapping.get("include")){
       String field=str(leaf,"field");
       var counts=new TreeMap<String,Integer>();
-      included.forEach(row->counts.merge(hash(ValueWhitespace.trim(row.get(field).textValue())),1,Integer::sum));
-      var metric=measures.addObject().put("field",field).put("observations",included.size()).put("missing",0).put("distinct",counts.size());
+      included.stream().filter(row->!row.get(field).isNull())
+          .forEach(row->counts.merge(hash(ValueWhitespace.trim(row.get(field).textValue())),1,Integer::sum));
+      int full=counts.values().stream().mapToInt(n->n).sum();
+      var metric=measures.addObject().put("field",field).put("observations",full).put("missing",included.size()-full).put("distinct",counts.size());
       var buckets=metric.putArray("distribution");
       if(!counted)counts.forEach((key,count)->buckets.addObject().put("bucketHash",key).put("count",count.intValue()));
-      metric.putObject("coverage").put("matched",counts.size()).put("matchedRows",included.size()).put("unmatched",0)
+      metric.putObject("coverage").put("matched",counts.size()).put("matchedRows",full).put("unmatched",0)
           .put("unmatchedRows",0).put("ambiguous",0).put("ambiguousRows",0);
       if(vocabulary!=null && field.equals(CODED))summary(metric,counts);
     }

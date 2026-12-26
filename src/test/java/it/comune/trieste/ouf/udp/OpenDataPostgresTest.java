@@ -15,6 +15,8 @@ import java.util.concurrent.atomic.*;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.riot.Lang;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.*;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.AutowireCapableBeanFactory;
@@ -490,6 +492,250 @@ class OpenDataPostgresTest extends LotPostgresContext {
     approve();
     nowhere(8,"M01");
     assertThat(graph(OpenDataFiles.Format.ttl).size()).isEqualTo(2*8);
+  }
+
+  /** The last row says the same key as the others, with a space that tells its own object apart. */
+  private static final String SAID="  M01";
+  private static void several(ObjectNode mapping,ObjectNode plan,JsonNode data){
+    references(mapping,plan,data);
+    ((ObjectNode)data.get(8)).put(str(mapping.at("/include/1"),"field"),SAID);
+  }
+  /** The same without other rows: one object with a key for all, and below it one for each row. */
+  private static void shared(ObjectNode mapping,ObjectNode plan,JsonNode data){
+    several(mapping,plan,data);
+    ((ObjectNode)data.get(0)).put(str(mapping.at("/include/1"),"field"),"M01");
+    for(var hop:List.of(mapping.at("/nodes/0/path/0"),plan.at("/nodes/0/path/0")))
+      ((ObjectNode)hop).put("classIri","urn:linked").remove("recordGroup");
+    ((ObjectNode)mapping.at("/projections/1")).put("classIri","urn:linked");
+  }
+
+  /** Rows meet at one object and each attaches its own to it. The last row stays out: what it alone says stays out too. */
+  @ParameterizedTest @CsvSource({"false,OUT","false,HELD","true,OUT","true,HELD"})
+  void whatOnlyAnExcludedRowSaysIsNowhere(boolean direct,OpenDataSelection.Part part) throws Exception {
+    csv=base.next(2,(mapping,plan,data)->{
+      if(direct)shared(mapping,plan,data);
+      else several(mapping,plan,data);
+      if(part==OpenDataSelection.Part.HELD)((ObjectNode)data.get(8)).put(str(mapping.at("/include/0"),"field"),"M09 persona@ente.example");
+    });
+    String below=db.sql("""
+        select o.urban_object_id::text from ouf_udp.lot_object o join ouf_udp.lot_partition s using(visible_hash)
+        where o.body->>'typeCode'='BELOW' and o.body->>'properties' like '%"  M01"%'
+        """).query(String.class).single();
+    if(part==OpenDataSelection.Part.OUT){
+      approve();
+      for(var format:OpenDataFiles.Format.values())
+        assertThat(get("items",state.config.fileStem()+"."+format).getContentAsString()).contains(SAID);
+      assertThat(graph(OpenDataFiles.Format.ttl).toString()).contains(below);
+      draft();
+      JsonNode last=null;
+      for(var item:preview(OpenDataSelection.Part.FILE)){
+        // Every row shows its own cell, not those of the rows it meets.
+        boolean own=item.at("/values/0").asText().equals("M09");
+        assertThat(item.at("/values/1").asText()).isEqualTo(own?SAID:!direct && item.at("/values/0").asText().equals("M01")?"M02":"M01");
+        if(own)last=item;
+      }
+      var request=event("PREPARE");
+      ((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",str(last,"id"))
+          .put("valueHash",str(last,"valueHash")).put("publish",false);
+      send(request);
+      run();
+    }else draft();
+    assertThat(preview(part)).hasSize(1);
+    var others=preview(OpenDataSelection.Part.FILE);
+    assertThat(others).hasSize(8);
+    assertThat(others.toString()).doesNotContain(SAID,below);
+    var draft=current().get("draft");
+    assertThat(draft.get("rows").asInt()).isEqualTo(8);
+    assertThat(draft.get("unread")).isEmpty();
+    // The one that says M02, when there is one, is still alone.
+    assertThat(draft.at("/unique/1/rows").asInt()).isEqualTo(direct?0:1);
+    assertThat(send(event("APPROVE")).get("applied").asBoolean()).isTrue();
+    nowhere(8,SAID,below,"persona@");
+    var graph=graph(OpenDataFiles.Format.ttl);
+    // Each of the others keeps its own object, reached through the common one.
+    assertThat(graph.listSubjectsWithProperty(graph.createProperty(str(csv.mapping.at("/include/1/target"),"propertyIri"))).toList()).hasSize(8);
+  }
+
+  private static final String NAME="urn:fixture:prisma:collaudo";
+  /** Every row gives the code of the same object. Only the first one says its name. */
+  private static void named(ObjectNode mapping,ObjectNode plan,JsonNode data){
+    String ref=str(mapping.at("/include/1"),"field"),name="collaudo";
+    var third=(ObjectNode)mapping.at("/include/1").deepCopy();
+    third.put("field",name);
+    ((ObjectNode)third.get("target")).put("propertyIri",NAME);
+    mapping.withArray("include").add(third);
+    plan.withArray("leaves").set(2,third.deepCopy());
+    for(var target:List.of(mapping.at("/include/1/target"),plan.at("/leaves/1/target")))((ObjectNode)target).put("node","record");
+    for(var hop:List.of(mapping.at("/nodes/0/path/0"),plan.at("/nodes/0/path/0")))((ObjectNode)hop).putArray("key").add(ref);
+    ((ObjectNode)mapping.at("/projections/1")).put("resolutionStrategy","CANONICAL_KEY").put("onNoMatch","QUARANTINE_RELATION");
+    for(int i=0;i<data.size();i++)((ObjectNode)data.get(i)).put(str(mapping.at("/include/0"),"field"),"M0"+(i+1)).put(ref,"C1")
+        .put(name,i==0?"Costa nord":null);
+  }
+
+  @Test void aNameThatOnlyAnExcludedRowGivesIsNowhere() throws Exception {
+    csv=base.next(2,OpenDataPostgresTest::named);
+    // A column that was not there before is closed until a person opens it.
+    base.applied(base.opening(csv,base.state(csv),NAME,true));
+    int column=0;
+    for(var leaf:csv.mapping.get("include"))if("record".equals(str(leaf.get("target"),"node")))column++;
+    assertThat(column).isEqualTo(2);
+    var request=event("PREPARE");
+    ((ObjectNode)request.at("/rule/columns/1")).put("header","code");
+    send(request);
+    run();
+    JsonNode first=null;
+    for(var item:preview(OpenDataSelection.Part.FILE)){
+      assertThat(item.at("/values/2").asText()).isEqualTo("Costa nord");
+      if("M01".equals(item.at("/values/0").asText()))first=item;
+    }
+    request=event("PREPARE");
+    ((ObjectNode)request.at("/rule/columns/1")).put("header","code");
+    ((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",str(first,"id")).put("valueHash",str(first,"valueHash")).put("publish",false);
+    send(request);
+    run();
+    assertThat(preview(OpenDataSelection.Part.FILE)).hasSize(8);
+    assertThat(preview(OpenDataSelection.Part.FILE).toString()).contains("C1").doesNotContain("Costa nord");
+    assertThat(send(event("APPROVE")).get("applied").asBoolean()).isTrue();
+    nowhere(8,"Costa nord","M01");
+  }
+
+  private OpenDataWorker tapped(java.util.function.Consumer<String> before){
+    var lots=LotHeadPostgresTest.serving(BulkLot.tapped(db,before));
+    lots.linksChoice=true;
+    lots.csvMaxRows=1_000_000;
+    return new OpenDataWorker(new OpenDataRows(tx,new OpenDataState(lots,state.config),base.runtime.contract,catalog,
+        base.runtime.nativeIntake),tx,store);
+  }
+  /** The next automatic edition of the same rows has everything to write again. */
+  private void changed(){
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("update ouf_udp.open_data_edition set report=jsonb_set(report,'{contentHash}','\"before\"') where state='PUBLISHED'").update();
+      db.sql("update ouf_udp.lot_partition set read_number=read_number+1 where visible_hash is not null").update();
+    });
+  }
+  private void stopped() throws Exception {stopped(410);}
+  private void stopped(int answer) throws Exception {
+    assertThat(current().get("status").asText()).isEqualTo("STOPPED");
+    assertThat(readFile().getStatus()).isEqualTo(answer);
+    assertThat(get("catalogo.ttl",null).getContentAsString()).doesNotContain(file);
+    assertThat(db.sql("select count(*) from ouf_udp.open_data_edition where state in ('PUBLISHED','READY','COMPUTING')")
+        .query(Integer.class).single()).isZero();
+    assertThat(restart().claim()).isNull();
+    db.sql("update ouf_udp.open_data_file set renew_at=clock_timestamp()").update();
+    cleanup();
+    assertThat(files).isEmpty();
+  }
+
+  /** From another connection, before every statement of the worker in turn. */
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void theStopWinsAtEveryMoment(boolean draft) throws Exception {
+    int stops=0;
+    for(int at=1;;at++){
+      if(draft)send(event("PREPARE"));
+      else{
+        approve();
+        changed();
+      }
+      var stop=event("STOP");
+      var count=new java.util.concurrent.atomic.AtomicInteger();
+      var sent=new AtomicReference<Thread>();
+      int moment=at;
+      var other=tapped(sql->{
+        if(count.incrementAndGet()!=moment)return;
+        var thread=Thread.ofVirtual().start(()->send(stop));
+        sent.set(thread);
+        // Inside a transaction that holds the partition it waits for the end of that one.
+        try{thread.join(150);}catch(InterruptedException e){throw new AssertionError(e);}
+      });
+      var job=other.claim();
+      if(job!=null)other.execute(job);
+      if(sent.get()==null){
+        assertThat(job).isNotNull();
+        break;
+      }
+      sent.get().join();
+      stops++;
+      // A draft that nobody has approved has never been there.
+      stopped(draft?404:410);
+    }
+    System.out.printf("Open data stop draft=%s moments=%d%n",draft,stops);
+    assertThat(stops).isGreaterThan(20);
+  }
+
+  @Test void theStopWinsOverAnApprovalOfTheSameMoment() throws Exception {
+    boolean shown=false;
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      for(int i=0;i<10;i++){
+        draft();
+        var approval=event("APPROVE");
+        var stop=event("STOP");
+        var one=pool.submit(()->send(approval));
+        var two=pool.submit(()->send(stop));
+        shown|=one.get(30,TimeUnit.SECONDS).get("applied").asBoolean();
+        assertThat(two.get(30,TimeUnit.SECONDS).get("applied").asBoolean()).isTrue();
+        stopped(shown?410:404);
+      }
+    }
+  }
+
+  /** The database goes back to before the order, the files do not. The owner sends the same order again. */
+  @Test void theSameStopClosesARestoredDatabase() throws Exception {
+    approve();
+    var tables=List.of("open_data","open_data_revision","open_data_receipt","open_data_edition","open_data_job","open_data_file");
+    for(var t:tables)db.sql("create table ouf_udp.saved_"+t+" as table ouf_udp."+t).update();
+    try{
+      var stop=event("STOP");
+      send(stop);
+      assertThat(readFile().getStatus()).isEqualTo(410);
+      tx.executeWithoutResult(status->{
+        db.sql("set local session_replication_role=replica").update();
+        for(var t:tables){
+          db.sql("delete from ouf_udp."+t).update();
+          db.sql("insert into ouf_udp."+t+" table ouf_udp.saved_"+t).update();
+        }
+      });
+      assertThat(readFile().getStatus()).isEqualTo(200);
+      assertThat(send(stop).get("applied").asBoolean()).isTrue();
+      stopped();
+    }finally{for(var t:tables)db.sql("drop table ouf_udp.saved_"+t).update();}
+  }
+
+  /** What the person approves, what is stored and what anyone downloads are the same bytes. */
+  @Test void theApprovedBytesAreThePublicOnes() throws Exception {
+    draft();
+    var before=new TreeMap<String,byte[]>(files);
+    var said=current().at("/draft/files");
+    clearInvocations(lake);
+    assertThat(send(event("APPROVE")).at("/state/status").asText()).isEqualTo("ACTIVE");
+    verify(lake,never()).putOriginal(anyString(),any(),anyLong(),anyString(),anyString());
+    var digests=new TreeSet<String>();
+    for(var bytes:before.values())digests.add(RuntimeLakeApi.hash(bytes));
+    var read=new TreeSet<String>();
+    for(var format:OpenDataFiles.Format.values()){
+      var bytes=get("items",state.config.fileStem()+"."+format).getContentAsByteArray();
+      read.add(RuntimeLakeApi.hash(bytes));
+      boolean found=false;
+      for(var info:said)found|=info.get("format").asText().equals(format.name()) && info.get("bytes").asLong()==bytes.length;
+      assertThat(found).as(format.name()).isTrue();
+    }
+    assertThat(read).isEqualTo(digests);
+  }
+
+  /** Where a table was, only its name, its description and the day remain: no column, no number, no address of a file. */
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aRemovedTableSaysOnlyThatItWasThere(boolean withdrawn) throws Exception {
+    approve();
+    if(withdrawn)base.withdraw(csv);
+    else send(event("STOP"));
+    var page=get("items",null);
+    assertThat(page.getStatus()).isEqualTo(410);
+    assertThat(page.getContentAsString()).isEqualTo("<!doctype html><html lang=\"it\"><head><meta charset=\"utf-8\"><title>Titolo</title></head>"
+        +"<body><h1>Titolo</h1><section><p>Descrizione</p><p>Ritirata il "+LocalDate.now(ZoneOffset.UTC)+"</p></section></body></html>");
+    assertThat(page.getHeader("Cache-Control")).isEqualTo("no-store");
+    assertThat(page.getHeader("ETag")).isNull();
+    for(String path:Arrays.asList(null,"catalogo.ttl","catalogo.jsonld","catalogo.rdf"))
+      assertThat(get(path,null).getContentAsString()).contains("Descrizione").doesNotContain("first","second","righe","byteSize","Luce",state.config.fileStem()+".csv");
   }
 
   private void nowhere(int count,String... secrets) throws Exception {

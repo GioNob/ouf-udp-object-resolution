@@ -231,6 +231,8 @@ final class LotGraph {
     return new Key(str(projection,"typeCode"),str(projection,"classIri"),
         hop.path("identityScope").asText(str(projection,"node")),values);
   }
+  /** Two rows of a file name the same object where these are equal. Empty when the row names none. */
+  List<JsonNode> names(JsonNode key,JsonNode row){return parts(row,key,true,List.of());}
   private Key groupKey(JsonNode g,List<JsonNode> values){
     return new Key(terminal("record"),str(g,"classIri"),hash(List.of(g.get("id"),g.get("scope"))),values);
   }

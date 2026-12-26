@@ -117,11 +117,12 @@ final class OpenDataRows {
   }
 
   private static final int KNOWN=50_000;
-  /** A link may lead to another row of the table: it leaves only if that row leaves too. The decision on
-   * a row looks at all its cells and never at those of others, so one more reading is enough. */
+  /** A link may lead to another row of the table, or to an object that only another row describes: it leaves
+   * only if that row leaves too. The decision on a row looks at all its cells and never at those of others,
+   * so one more reading is enough. */
   private void published(OpenDataSource source,OpenDataSelection selection,List<Row> page,Map<UUID,Boolean> known){
     var others=new LinkedHashSet<UUID>();
-    for(var row:page)for(var link:row.links())if(link.row())others.add(link.to());
+    for(var row:page)for(var link:row.links())if(link.teller()!=null)others.add(link.teller());
     if(known.size()>KNOWN)known.clear();
     for(var row:page)if(others.contains(row.id()))known.computeIfAbsent(row.id(),id->file(selection,row));
     others.removeAll(known.keySet());
@@ -136,7 +137,7 @@ final class OpenDataRows {
   private static Row reachable(Row row,Map<UUID,Boolean> published){
     var ends=new HashSet<>(Set.of(new End(LotOverview.START,row.id())));
     var links=new ArrayList<Link>();
-    for(var link:row.links())if(ends.contains(link.start()) && (!link.row() || published.get(link.to()))){
+    for(var link:row.links())if(ends.contains(link.start()) && (link.teller()==null || published.get(link.teller()))){
       ends.add(link.end());
       links.add(link);
     }
@@ -148,26 +149,15 @@ final class OpenDataRows {
     var h=source.generation().visibleHash();
     var roots=vertices(h,ids);
     var handoffs=roots.values().stream().map(v->str(v.body(),"handoffId")).toArray(String[]::new);
-    var originals=new HashMap<String,JsonNode>();
-    var records=db.sql("""
-        select d.handoff_id,d.raw_id,d.row_ordinal,r.record,r.record_hash
-        from ouf_udp.lot_delivery d join ouf_udp.lot_generation g on g.candidate_id=d.candidate_id
-        left join ouf_udp.lot_row r on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
-        where g.visible_hash=:h and d.handoff_id=any(:ids)
-        """).param("h",h).param("ids",handoffs).query().listOfRows();
-    for(var r:records){
-      var raw=r.get("row_ordinal")==null?intake.lotRaw(catalog.get((UUID)r.get("raw_id"))):
-          LotRow.read((String)r.get("record"),(String)r.get("record_hash"));
-      originals.put((String)r.get("handoff_id"),raw);
-    }
+    var origins=origins(h,handoffs);
+    if(origins.size()!=roots.size())throw new IllegalStateException("UDP_INCOMPLETE_READ");
     var selected=selection.chosen;
-    var links=new HashMap<UUID,Set<Link>>();
-    var groups=linked(source,roots,viewer,selected,links);
+    var links=new HashMap<UUID,List<Link>>();
+    var groups=linked(source,roots,origins,viewer,selected,links);
     var result=new ArrayList<Row>();
     for(var root:roots.values()){
       if(viewer!=null && !LotServing.anyReadable(root.row(),root.body(),viewer,"urban.object.search"))throw LotServing.invisible();
-      var raw=originals.get(str(root.body(),"handoffId"));
-      if(raw==null)throw new IllegalStateException("UDP_INCOMPLETE_READ");
+      var raw=origins.get(str(root.body(),"handoffId")).record();
       var values=new HashMap<OpenDataRule.Key,List<Cell>>();
       var local=new TreeMap<String,String>();
       for(var leaf:source.data().mapping().path("include")){
@@ -190,14 +180,52 @@ final class OpenDataRows {
         if(cells.isEmpty())cells.add(new Cell(original,null));
         values.put(key,cells);
       }
-      result.add(new Row(root.id(),values,local,List.copyOf(links.getOrDefault(root.id(),Set.of()))));
+      result.add(new Row(root.id(),values,local,links.getOrDefault(root.id(),List.of())));
     }
     return result;
   }
 
-  /** Follow the same installed paths as v2, including inverse links. Never substitute a different generation. */
-  private Map<UUID,Map<String,List<Vertex>>> linked(OpenDataSource source,Map<UUID,Vertex> roots,
-      ServingAuthorizationContext viewer,Set<OpenDataRule.Key> selected,Map<UUID,Set<Link>> links){
+  /** The row that an element comes from. */
+  private record Origin(String row,JsonNode record){@Override public String toString(){return "Origin";}}
+  private Map<String,Origin> origins(String h,String... handoffs){
+    var result=new HashMap<String,Origin>();
+    if(handoffs.length==0)return result;
+    var records=state.db.sql("""
+        select d.handoff_id,d.raw_id,d.row_ref,d.row_ordinal,r.record,r.record_hash
+        from ouf_udp.lot_delivery d join ouf_udp.lot_generation g on g.candidate_id=d.candidate_id
+        left join ouf_udp.lot_row r on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
+        where g.visible_hash=:h and d.handoff_id=any(:ids)
+        """).param("h",h).param("ids",handoffs).query().listOfRows();
+    for(var r:records){
+      var raw=r.get("row_ordinal")==null?intake.lotRaw(catalog.get((UUID)r.get("raw_id"))):
+          LotRow.read((String)r.get("record"),(String)r.get("record_hash"));
+      result.put((String)r.get("handoff_id"),new Origin((String)r.get("row_ref"),raw));
+    }
+    return result;
+  }
+  /** The object that each of these elements was given on arrival. That of a row never changes. */
+  private Map<String,UUID> delivered(String h,Collection<String> handoffs){
+    var result=new HashMap<String,UUID>();
+    if(!handoffs.isEmpty())state.db.sql("""
+        select d.handoff_id,d.urban_id from ouf_udp.lot_delivery d join ouf_udp.lot_generation g on g.candidate_id=d.candidate_id
+        where g.visible_hash=:h and d.handoff_id=any(:ids)
+        """).param("h",h).param("ids",handoffs.toArray(String[]::new)).query(r->{result.put(r.getString(1),r.getObject(2,UUID.class));});
+    return result;
+  }
+
+  /** One place to look at from an object already reached. @param sent the element that the row sends for this
+   * place, if it sends one */
+  private record Place(Visit visit,LotOverview.Step step,JsonNode hop,String sent){boolean keyed(){return !hop.get("key").isEmpty();}}
+  private record Met(Place place,Vertex to,Map<String,Object> edge){
+    String teller(){return str(to.body(),"handoffId");}
+    boolean own(){return place.sent().equals(teller());}
+  }
+
+  /** Follow the installed paths of v2, including inverse links, but only the steps that the row itself says: several
+   * rows can attach objects to the same one, and what another row says leaves with that row. Nothing is lost, because
+   * each row that leaves brings its own. Never substitute a different generation. */
+  private Map<UUID,Map<String,List<Vertex>>> linked(OpenDataSource source,Map<UUID,Vertex> roots,Map<String,Origin> origins,
+      ServingAuthorizationContext viewer,Set<OpenDataRule.Key> selected,Map<UUID,List<Link>> links){
     var h=source.generation().visibleHash();
     var mapping=source.data().mapping();
     var plan=CsvLinks.plan(mapping,source.selector());
@@ -206,41 +234,89 @@ final class OpenDataRows {
     if(plan.isEmpty())return result;
     var needed=new HashSet<String>();
     var nodes=index(mapping.get("nodes"),"id");
+    var groups=index(mapping.get("groups"),"id");
+    var graph=new LotGraph(mapping,JSON.createObjectNode());
     for(var key:selected)for(String id=key.node();!"record".equals(id) && needed.add(id);id=str(nodes.get(id),"parent")){}
     var objects=new HashMap<>(roots);
+    var known=new HashMap<>(origins);
     var frontier=new LinkedHashSet<Visit>();
     for(var id:roots.keySet())frontier.add(new Visit(id,LotOverview.START,id));
     while(!frontier.isEmpty()){
-      var ids=frontier.stream().map(Visit::object).distinct().toArray(UUID[]::new);
+      var places=new ArrayList<Place>();
+      for(var visit:frontier){
+        String row=origins.get(str(roots.get(visit.root()).body(),"handoffId")).row();
+        for(var step:plan.get(visit.position()))places.add(new Place(visit,step,nodes.get(step.node()).get("path").get(step.step()-1),
+            LotOccurrence.handoff(row,step.node(),step.step())));
+      }
+      var delivered=delivered(h,places.stream().map(Place::sent).toList());
+      // Very many rows can meet at one object. What has no key is looked for from its own side, where it is alone.
+      var out=new HashSet<UUID>();
+      var in=new HashSet<UUID>();
+      for(var place:places){
+        var from=place.keyed()?place.visit().object():delivered.get(place.sent());
+        if(from!=null)(place.keyed()==place.step().inverse()?in:out).add(from);
+      }
       var edges=state.db.sql("""
           select relationship_id,source_object_id,relation_iri,target_object_id from (
             select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_edge where visible_hash=:h
             union all select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.codelist_visible_edge where visible_hash=:h
             union all select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_link where visible_hash=:h
-          ) e where source_object_id=any(:ids) or target_object_id=any(:ids)
-          """).param("h",h).param("ids",ids).query().listOfRows();
+          ) e where source_object_id=any(:out) or target_object_id=any(:in)
+          """).param("h",h).param("out",out.toArray(UUID[]::new)).param("in",in.toArray(UUID[]::new)).query().listOfRows();
       var adjacency=new HashMap<UUID,List<Map<String,Object>>>();
       for(var edge:edges)for(String side:List.of("source_object_id","target_object_id"))
         adjacency.computeIfAbsent((UUID)edge.get(side),k->new ArrayList<>()).add(edge);
-      var missing=new HashSet<>(adjacency.keySet());
-      missing.removeAll(objects.keySet());
+      record Way(Place place,UUID to,Map<String,Object> edge){}
+      var ways=new ArrayList<Way>();
+      for(var place:places)for(var edge:adjacency.getOrDefault(
+          place.keyed()?place.visit().object():delivered.get(place.sent()),List.of())){
+        var step=place.step();
+        var to=(UUID)edge.get(step.inverse()?"source_object_id":"target_object_id");
+        if(step.iri().equals(edge.get("relation_iri")) && place.visit().object().equals(edge.get(step.inverse()?"target_object_id":"source_object_id"))
+            && (place.keyed() || to.equals(delivered.get(place.sent()))))ways.add(new Way(place,to,edge));
+      }
+      var missing=new HashSet<UUID>();
+      for(var way:ways)if(!objects.containsKey(way.to()))missing.add(way.to());
       if(!missing.isEmpty())objects.putAll(vertices(h,missing));
+      var met=ways.stream().map(w->new Met(w.place(),objects.get(w.to()),w.edge()))
+          .filter(m->m.place().step().type().equals(m.to().body().path("typeCode").asText())).toList();
+      // An object with a key is written once for all the rows that name it: compare what they call it.
+      var others=met.stream().filter(m->!m.own()).toList();
+      known.putAll(origins(h,others.stream().map(Met::teller).filter(t->!known.containsKey(t)).distinct().toArray(String[]::new)));
+      var said=Collections.<Met>newSetFromMap(new IdentityHashMap<>());
+      var tellers=new HashSet<String>();
+      for(var m:others){
+        var hop=m.place().hop();
+        var teller=known.get(m.teller());
+        var group=hop.has("recordGroup")?groups.get(str(hop,"recordGroup")):null;
+        if(group!=null && !group.get("id").equals(LotGraph.group(mapping,teller.record()).get("id")))continue;
+        var called=graph.names(hop.get("key"),origins.get(str(roots.get(m.place().visit().root()).body(),"handoffId")).record());
+        if(called.isEmpty() || !called.equals(graph.names((group==null?hop:group).get("key"),teller.record())))continue;
+        said.add(m);
+        if(group==null && !delivered.containsKey(m.place().sent()))tellers.add(LotOccurrence.handoff(teller.row(),"record",0));
+      }
+      delivered.putAll(delivered(h,tellers));
       var next=new LinkedHashSet<Visit>();
-      for(var visit:frontier)for(var edge:adjacency.getOrDefault(visit.object(),List.of())){
-        for(var step:plan.get(visit.position())){
-          if(!step.iri().equals(edge.get("relation_iri")) ||
-              !visit.object().equals(edge.get(step.inverse()?"target_object_id":"source_object_id")))continue;
-          var from=objects.get(visit.object());
-          var to=objects.get(edge.get(step.inverse()?"source_object_id":"target_object_id"));
-          if(!step.type().equals(to.body().path("typeCode").asText()))continue;
-          if(viewer!=null && needed.contains(step.node()) && !state.lots.authorizedStep(
-              from.row(),from.body(),to.row(),to.body(),step.inverse(),edge,viewer))throw LotServing.invisible();
-          if(needed.contains(step.node()))links.computeIfAbsent(visit.root(),k->new LinkedHashSet<>())
-              .add(new Link(visit.position(),from.id(),step,to.id(),(String)to.row().get("canonical_type"),step.type().equals(type)));
-          if(!next.add(new Visit(visit.root(),step.end(),to.id())))continue;
-          if(step.terminal())result.computeIfAbsent(visit.root(),k->new HashMap<>())
-              .computeIfAbsent(step.node(),k->new ArrayList<>()).add(to);
+      for(var m:met){
+        if(!m.own() && !said.contains(m))continue;
+        var visit=m.place().visit();
+        var step=m.place().step();
+        var from=objects.get(visit.object());
+        var to=m.to();
+        boolean row=step.type().equals(type);
+        if(viewer!=null && needed.contains(step.node()) && !state.lots.authorizedStep(
+            from.row(),from.body(),to.row(),to.body(),step.inverse(),m.edge(),viewer))throw LotServing.invisible();
+        if(!next.add(new Visit(visit.root(),step.end(),to.id())))continue;
+        UUID teller=row?to.id():null;
+        if(!row && !m.own() && !delivered.containsKey(m.place().sent())){
+          // This row names the object and says nothing about it: what is known of it comes from another one.
+          teller=delivered.get(LotOccurrence.handoff(known.get(m.teller()).row(),"record",0));
+          if(teller==null)throw new IllegalStateException("UDP_INCOMPLETE_READ");
         }
+        if(needed.contains(step.node()))links.computeIfAbsent(visit.root(),k->new ArrayList<>())
+            .add(new Link(visit.position(),from.id(),step,to.id(),(String)to.row().get("canonical_type"),row,teller));
+        if(step.terminal())result.computeIfAbsent(visit.root(),k->new HashMap<>())
+            .computeIfAbsent(step.node(),k->new ArrayList<>()).add(to);
       }
       next.removeIf(v->!plan.containsKey(v.position()));
       frontier=next;
