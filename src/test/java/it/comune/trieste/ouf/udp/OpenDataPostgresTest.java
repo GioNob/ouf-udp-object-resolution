@@ -411,13 +411,14 @@ class OpenDataPostgresTest extends LotPostgresContext {
     return OpenDataFilesTest.graph(get("items",state.config.fileStem()+"."+format).getContentAsString(),
         format==OpenDataFiles.Format.ttl?Lang.TURTLE:Lang.JSONLD);
   }
-  private JsonNode preview(OpenDataSelection.Part part){
+  private JsonNode preview(OpenDataSelection.Part part){return page(part,JSON.nullNode()).get("items");}
+  private JsonNode page(OpenDataSelection.Part part,JsonNode cursor){
     var auth=new ServingAuthorizationContext("HUMAN","reader",TENANT,
         Set.of("urban.object.search","urban.object.read","urban.relationship.read"),Set.of("OPEN"),"d","r");
     var selector=JSON.createObjectNode().put("sourceId",SOURCE).put("canonicalType",csv.type).put("publicationRef",csv.ref)
         .put("practiceRef",csv.practice).put("part",part.name()).put("contract",OpenDataState.CONTRACT)
         .put("draftHash",current().at("/draft/draftHash").asText());
-    return rows.snapshot.execute(status->new OpenDataPreview(rows).page(selector,JSON.nullNode(),part,auth)).get("items");
+    return rows.snapshot.execute(status->new OpenDataPreview(rows).page(selector,cursor,part,auth));
   }
 
   /** The names are read from the linked objects, never from the row: there they would be false. */
@@ -599,6 +600,269 @@ class OpenDataPostgresTest extends LotPostgresContext {
     nowhere(8,"Costa nord","M01");
   }
 
+  private void leaveOut(ObjectNode request,JsonNode... items){
+    for(var item:items)((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",str(item,"id"))
+        .put("valueHash",item.get("valueHash").asText().startsWith("sha256:")?str(item,"valueHash"):hash("before")).put("publish",false);
+  }
+  private void prepared(JsonNode... out){
+    var request=event("PREPARE");
+    leaveOut(request,out);
+    send(request);
+    run();
+    assertThat(current().at("/draft/status").asText()).as(current().toString()).isEqualTo("READY");
+  }
+  private void confirmed(){
+    var state=send(event("APPROVE")).get("state");
+    assertThat(state.get("status").asText()).as(state.toString()).isEqualTo("ACTIVE");
+    assertThat(state.get("waiting").isNull()).isTrue();
+  }
+
+  /** The objects of another file have other names. No row that a person left out comes back without that person. */
+  @Test void theRowsLeftOutThatCannotBeFoundGoBackToThePerson() throws Exception {
+    draft();
+    var first=preview(OpenDataSelection.Part.FILE).get(0);
+    prepared(first);
+    assertThat(preview(OpenDataSelection.Part.OUT)).singleElement().isEqualTo(first);
+    confirmed();
+    nowhere(8,str(first,"id"));
+    var published=current().get("published");
+    var bytes=readFile().getContentAsByteArray();
+
+    csv=base.next(2);
+    run();
+    assertThat(current().get("status").asText()).isEqualTo("HELD");
+    assertThat(current().get("waiting")).isEqualTo(JSON.createObjectNode().put("code","EXCLUDED_ROWS_UNKNOWN").put("rows",1));
+    assertThat(current().get("published")).isEqualTo(published);
+    assertThat(readFile().getContentAsByteArray()).isEqualTo(bytes);
+    assertThat(worker.claim()).isNull();
+
+    // What was left out, as it was then, before the rows of today.
+    prepared(first);
+    var lost=preview(OpenDataSelection.Part.OUT);
+    assertThat(lost).hasSize(1);
+    assertThat(lost.get(0).get("id")).isEqualTo(first.get("id"));
+    assertThat(lost.get(0).get("valueHash").isNull()).isTrue();
+    assertThat(lost.get(0).get("values")).isEqualTo(first.get("values"));
+    assertThat(preview(OpenDataSelection.Part.FILE)).hasSize(9);
+    JsonNode second=null;
+    for(var item:preview(OpenDataSelection.Part.FILE))if(item.get("values").equals(first.get("values")))second=item;
+    assertThat(second).isNotNull();
+    prepared(first,second);
+    lost=preview(OpenDataSelection.Part.OUT);
+    assertThat(lost).hasSize(2);
+    assertThat(lost.get(0).get("id")).isEqualTo(first.get("id"));
+    assertThat(lost.get(1)).isEqualTo(second);
+    confirmed();
+    nowhere(8,str(second,"id"));
+
+    // The person has already seen that the first one is not there.
+    csv=base.next(3);
+    run();
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
+    assertThat(current().at("/waiting/rows").asInt()).isOne();
+    prepared(first,second);
+    assertThat(preview(OpenDataSelection.Part.OUT)).hasSize(2);
+    confirmed();
+    assertThat(current().at("/published/rows").asInt()).isEqualTo(9);
+    db.sql("update ouf_udp.lot_partition set read_number=read_number+1 where visible_hash is not null").update();
+    run();
+    assertThat(current().get("status").asText()).isEqualTo("ACTIVE");
+    assertThat(current().get("waiting").isNull()).isTrue();
+  }
+
+  /** What is kept to show them again follows the closures and ends with the publication. A stop alone is not the end. */
+  @Test void whatTheRowsLeftOutSaidIsClosedAndWithdrawnWithTheRest() throws Exception {
+    draft();
+    var first=preview(OpenDataSelection.Part.FILE).get(0);
+    prepared(first);
+    confirmed();
+    assertThat(db.sql("select count(*) from ouf_udp.open_data_part").query(Integer.class).single()).isZero();
+    send(event("STOP"));
+    csv=base.next(2);
+    prepared(first);
+    assertThat(preview(OpenDataSelection.Part.OUT).get(0).get("values")).isEqualTo(first.get("values"));
+    send(event("STOP"));
+    closeColumn();
+    var kept=db.sql("select cells::text from ouf_udp.open_data_excluded").query(String.class).list();
+    assertThat(kept).singleElement().asString().contains(str(csv.mapping.at("/include/0/target"),"propertyIri"))
+        .doesNotContain(str(csv.mapping.at("/include/1/target"),"propertyIri"));
+    var request=event("PREPARE");
+    ((com.fasterxml.jackson.databind.node.ArrayNode)request.at("/rule/columns")).remove(1);
+    leaveOut(request,first);
+    send(request);
+    run();
+    var lost=preview(OpenDataSelection.Part.OUT).get(0);
+    assertThat(lost.get("values")).hasSize(1);
+    assertThat(lost.at("/values/0")).isEqualTo(first.at("/values/0"));
+    base.withdraw(csv);
+    assertThat(db.sql("select count(*) from ouf_udp.open_data_excluded").query(Integer.class).single()).isZero();
+  }
+
+  /** A changed draft is asked for again. A table that is not there, or another one, is not. */
+  @Test void aPageSaysWhetherTheDraftOrTheTableIsMissing() throws Exception {
+    draft();
+    var auth=new ServingAuthorizationContext("HUMAN","reader",TENANT,
+        Set.of("urban.object.search","urban.object.read","urban.relationship.read"),Set.of("OPEN"),"d","r");
+    var good=JSON.createObjectNode().put("sourceId",SOURCE).put("canonicalType",csv.type).put("publicationRef",csv.ref)
+        .put("practiceRef",csv.practice).put("draftHash",current().at("/draft/draftHash").asText());
+    var preview=new OpenDataPreview(rows);
+    assertThat(preview.current(good,auth).edition().digest()).isEqualTo(str(good,"draftHash"));
+    java.util.function.BiConsumer<JsonNode,Integer> refused=(selector,status)->assertThatThrownBy(()->preview.current(selector,auth))
+        .isInstanceOfSatisfying(org.springframework.web.server.ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(status));
+    refused.accept(good.deepCopy().put("draftHash",hash("another")),409);
+    for(String field:List.of("sourceId","canonicalType","publicationRef","practiceRef"))
+      refused.accept(good.deepCopy().put(field,"another"),404);
+    var service=new ServingAuthorizationContext("SERVICE","reader",TENANT,Set.of("urban.object.search"),Set.of("OPEN"),"d","r");
+    assertThatThrownBy(()->preview.current(good,service)).hasMessageContaining("403");
+    csv=base.next(2);
+    refused.accept(good,409);
+    base.withdraw(csv);
+    refused.accept(good,404);
+  }
+
+  /** Two pages, and in each part first what is not there any more. */
+  @Test void theLostRowsComeBeforeTheOthersOverSeveralPages() throws Exception {
+    var ids=new ArrayList<UUID>();
+    var request=event("PREPARE");
+    for(int i=0;i<70;i++){
+      var id=UUID.randomUUID();
+      ids.add(id);
+      ((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",id.toString()).put("valueHash",hash("x")).put("publish",false);
+    }
+    var today=db.sql("""
+        select o.urban_object_id from ouf_udp.open_data_root o join ouf_udp.lot_partition using(visible_hash) where type_code=:t order by 1 limit 2
+        """).param("t",csv.type).query(UUID.class).list();
+    for(var id:today)((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",id.toString()).put("valueHash",hash("x")).put("publish",false);
+    send(request);
+    run();
+    ids.sort(Comparator.comparing(UUID::toString));
+    ids.addAll(today);
+    var seen=new ArrayList<UUID>();
+    JsonNode cursor=JSON.nullNode();
+    int pages=0;
+    do{
+      var page=page(OpenDataSelection.Part.OUT,cursor);
+      for(var item:page.get("items")){
+        seen.add(UUID.fromString(str(item,"id")));
+        assertThat(item.get("valueHash").isNull()).isEqualTo(!today.contains(seen.getLast()));
+      }
+      cursor=page.get("nextCursor");
+      pages++;
+    }while(!cursor.isNull());
+    assertThat(pages).isEqualTo(2);
+    assertThat(seen).isEqualTo(ids);
+    assertThat(preview(OpenDataSelection.Part.FILE)).hasSize(7);
+  }
+
+  /** The rows of another file again in the place of these, with the identifiers they had. */
+  private void back(String visible){
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("update ouf_udp.lot_partition set visible_hash=:h,read_number=read_number+1 where visible_hash is not null")
+          .param("h",visible).update();
+    });
+  }
+  private String visible(){
+    return db.sql("select visible_hash from ouf_udp.lot_partition where visible_hash is not null").query(String.class).single();
+  }
+
+  /** Gone, back, gone again, and a new process every time: only the person can take the no back. */
+  @Test void aRowLeftOutThatGoesAndComesBackIsStillOutUntilThePersonSaysOtherwise() throws Exception {
+    draft();
+    var first=preview(OpenDataSelection.Part.FILE).get(0);
+    prepared(first);
+    confirmed();
+    var original=csv;
+    String one=visible();
+    csv=base.next(2);
+    var second=csv;
+    String two=visible();
+    worker=restart();
+    run();
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
+    nowhere(8,str(first,"id"));
+
+    // Back before the person has looked.
+    back(one);
+    csv=original;
+    worker=restart();
+    run();
+    assertThat(current().get("status").asText()).isEqualTo("ACTIVE");
+    assertThat(current().get("waiting").isNull()).isTrue();
+    nowhere(8,str(first,"id"));
+
+    // Back after the person has approved the file without it.
+    back(two);
+    csv=second;
+    run();
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
+    prepared(first);
+    confirmed();
+    assertThat(current().at("/published/rows").asInt()).isEqualTo(9);
+    back(one);
+    csv=original;
+    var job=worker.claim();
+    worker.prepare(job);
+    worker=restart();
+    worker.execute(job);
+    assertThat(current().get("status").asText()).isEqualTo("ACTIVE");
+    nowhere(8,str(first,"id"));
+    // Found again: the next time it is missing is news.
+    back(two);
+    csv=second;
+    worker=restart();
+    run();
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
+    back(one);
+    csv=original;
+    run();
+    nowhere(8,str(first,"id"));
+
+    // Asking for a draft with it changes nothing outside. Approving that draft does.
+    prepared();
+    db.sql("update ouf_udp.lot_partition set read_number=read_number+1 where visible_hash is not null").update();
+    run();
+    nowhere(8,str(first,"id"));
+    prepared();
+    assertThat(preview(OpenDataSelection.Part.OUT)).isEmpty();
+    confirmed();
+    assertThat(current().at("/published/rows").asInt()).isEqualTo(9);
+    assertThat(readFile().getContentAsString()).contains(str(first,"id"));
+    assertThat(db.sql("select count(*) from ouf_udp.open_data_excluded").query(Integer.class).single()).isZero();
+  }
+
+  @Test void aRowLeftOutWithOtherValuesStaysOut() throws Exception {
+    draft();
+    var first=preview(OpenDataSelection.Part.FILE).get(0);
+    prepared(((ObjectNode)first.deepCopy()).put("valueHash",hash("other values")));
+    assertThat(preview(OpenDataSelection.Part.OUT)).singleElement().isEqualTo(first);
+    confirmed();
+    nowhere(8,str(first,"id"));
+  }
+
+  /** The stored bytes are not those that were sent: nothing to do with the columns, and a new attempt is enough. */
+  @Test void aFailedEditionSaysWhyAndThePersonCanTryAgain() throws Exception {
+    approve();
+    var published=current().get("published");
+    var kept=Set.copyOf(files.keySet());
+    csv=base.next(2,(mapping,plan,data)->((ObjectNode)data.get(0)).put("titolo","Stella"));
+    duringPut.set(()->files.replaceAll((key,bytes)->kept.contains(key)?bytes:new byte[]{1}));
+    run();
+    assertThat(current().get("status").asText()).isEqualTo("HELD");
+    assertThat(current().get("waiting")).isEqualTo(JSON.createObjectNode().put("code","EDITION_FAILED").put("rows",0));
+    assertThat(current().get("published")).isEqualTo(published);
+    assertThat(readFile().getContentAsString()).doesNotContain("Stella");
+    assertThat(worker.claim()).isNull();
+    // The same version of the data.
+    draft();
+    confirmed();
+    assertThat(readFile().getContentAsString()).contains("Stella");
+    // An upload that did not end well is deleted some minutes later.
+    db.sql("update ouf_udp.open_data_file set renew_at=clock_timestamp() where obsolete").update();
+    cleanup();
+    assertThat(files.keySet()).hasSize(3);
+  }
+
   private OpenDataWorker tapped(java.util.function.Consumer<String> before){
     var lots=LotHeadPostgresTest.serving(BulkLot.tapped(db,before));
     lots.linksChoice=true;
@@ -731,7 +995,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
     var page=get("items",null);
     assertThat(page.getStatus()).isEqualTo(410);
     assertThat(page.getContentAsString()).isEqualTo("<!doctype html><html lang=\"it\"><head><meta charset=\"utf-8\"><title>Titolo</title></head>"
-        +"<body><h1>Titolo</h1><section><p>Descrizione</p><p>Ritirata il "+LocalDate.now(ZoneOffset.UTC)+"</p></section></body></html>");
+        +"<body><h1>Titolo</h1><section><p>Descrizione</p><p>Non pi\u00f9 pubblica dal "+LocalDate.now(ZoneOffset.UTC)+"</p></section></body></html>");
     assertThat(page.getHeader("Cache-Control")).isEqualTo("no-store");
     assertThat(page.getHeader("ETag")).isNull();
     for(String path:Arrays.asList(null,"catalogo.ttl","catalogo.jsonld","catalogo.rdf"))

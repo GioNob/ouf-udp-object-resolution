@@ -116,7 +116,7 @@ class OpenDataCatalogTest extends OpenDataFixture {
     var tables=List.of(territory,removed);
     var docs=cat.render(tables,DATE1);
     assertThat(docs.turtle()).contains(DATASET).doesNotContain(DCAT+"distribution",BASE+"/area");
-    assertThat(cat.page(removed)).contains("Ritirata").doesNotContain(CONFIG.fileStem()+".csv");
+    assertThat(cat.page(removed)).contains("Non più pubblica dal ").doesNotContain("Ritirata").doesNotContain(CONFIG.fileStem()+".csv");
     assertThat(cat.index(tables)).contains(BASE+"/area");
     assertThat(cat.page(active)).contains("&lt;script&gt;","&amp;","&quot;","2 righe non incluse",
         "1 cella non riconosciuta",CONFIG.license().uri(),CONFIG.fileStem()+".csv").doesNotContain("<script>");

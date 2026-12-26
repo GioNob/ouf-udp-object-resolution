@@ -227,6 +227,7 @@ final class OpenDataState {
         """).param("id",id).update();
     db.sql("update ouf_udp.open_data_file set obsolete=true where edition_id=:id and not obsolete")
         .param("id",id).update();
+    OpenDataParts.discard(db,id);
     finish(db,id);
   }
   static void cancel(JdbcClient db,String p,boolean draft){
@@ -243,13 +244,18 @@ final class OpenDataState {
     cancel(db,p,true);
     cancel(db,p,false);
     remove(db,p);
+    // After a stop the same rows can be put forward again, and what the person left out must still be known.
+    if(event==null)OpenDataParts.withdraw(db,p);
     db.sql("update ouf_udp.open_data set status='STOPPED',number=:n,waiting=null,urgent=false where partition_id=:p")
         .param("p",p).param("n",number).update();
   }
 
-  static String hold(OpenDataConfig config,JsonNode report){
+  String hold(Edition e){return hold(config,e.report(),OpenDataParts.unknown(db,e.partition(),e.id()));}
+  /** @param unknown the rows that a person left out and that nobody can tell from the others any more */
+  static String hold(OpenDataConfig config,JsonNode report,long unknown){
     long total=report.path("rows").asLong()+report.path("notIncluded").asLong();
     if(total==0)return "EMPTY";
+    if(unknown>0)return "EXCLUDED_ROWS_UNKNOWN";
     var decided=java.math.BigDecimal.valueOf(report.path("toDecide").asLong());
     return decided.compareTo(config.holdShare().multiply(java.math.BigDecimal.valueOf(total)))>0?"TOO_MANY_HELD":null;
   }
@@ -266,14 +272,17 @@ final class OpenDataState {
     String p=e.partition();
     long count=e.report().path("toDecide").asLong();
     // The automatic threshold protects an existing edition. APPROVE releases the exact reviewed selection.
-    var hold=e.draft()?null:hold(config,e.report());
+    long unknown=e.draft()?0:OpenDataParts.unknown(db,p,e.id());
+    var hold=e.draft()?null:hold(config,e.report(),unknown);
     boolean replace=hold==null && !unchanged(e);
+    if(hold==null)OpenDataParts.adopt(db,p,e.id());
     if(replace){
       remove(db,p);
       check(db.sql("""
           update ouf_udp.open_data_edition set state='PUBLISHED',published_at=clock_timestamp()
           where id=:id and state='READY' and (not draft or expires_at>clock_timestamp())
           """).param("id",e.id()).update()==1);
+      db.sql("delete from ouf_udp.open_data_part where edition_id=:id").param("id",e.id()).update();
       finish(db,e.id());
     }else discard(db,e.id());
     String code=hold!=null?hold:count>0?"ROWS_TO_DECIDE":null;
@@ -283,7 +292,19 @@ final class OpenDataState {
           last_publication=case when :replace then clock_timestamp() else last_publication end where partition_id=:p
         """).param("p",p).param("n",e.number()).param("read",e.read()).param("meaning",e.meaning())
         .param("rule",e.rule().toString()).param("status",hold==null?"ACTIVE":"HELD")
-        .param("waiting",code==null?null:waiting(code,count).toString(),Types.VARCHAR).param("replace",replace).update();
+        .param("waiting",code==null?null:waiting(code,"EXCLUDED_ROWS_UNKNOWN".equals(code)?unknown:count).toString(),Types.VARCHAR).param("replace",replace).update();
+  }
+
+  private static boolean visible(JsonNode column,Map<String,JsonNode> nodes,Visibility.Open open){
+    boolean visible=open.columns().contains(str(column,"iri"));
+    var visited=new HashSet<String>();
+    for(String id=str(column,"node");visible && !"record".equals(id);){
+      var node=nodes.get(id);
+      if(node==null || !visited.add(id))return false;
+      for(var hop:node.path("path"))visible&=open.links().contains(str(hop,"propertyIri"));
+      id=str(node,"parent");
+    }
+    return visible;
   }
 
   /** Called by 512 even on a replica with HTTP switched off. Reopening does not expand the effective selection. */
@@ -294,25 +315,16 @@ final class OpenDataState {
     if(withdrawn){stop(db,p,now,now.number()+1,null);return;}
     cancel(db,p,true);
     cancel(db,p,false);
-    if(!Set.of("ACTIVE","HELD").contains(now.status()))return;
     var mapping=read(db.sql("""
         select b.bundle::text from ouf_udp.lot_partition s join ouf_udp.lot_generation g on s.visible_hash=g.visible_hash
         join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile b using(bundle_ref) where s.id=:p
         """).param("p",p).query(String.class).single());
     var nodes=index(mapping.get("nodes"),"id");
+    OpenDataParts.close(db,p,column->visible(column,nodes,open));
+    if(!Set.of("ACTIVE","HELD").contains(now.status()))return;
     ObjectNode effective=now.effective().deepCopy();
     var kept=effective.putArray("columns");
-    for(var column:now.effective().get("columns")){
-      boolean visible=open.columns().contains(str(column,"iri"));
-      var visited=new HashSet<String>();
-      for(String id=str(column,"node");visible && !"record".equals(id);){
-        var node=nodes.get(id);
-        if(node==null || !visited.add(id)){visible=false;break;}
-        for(var hop:node.path("path"))visible&=open.links().contains(str(hop,"propertyIri"));
-        id=str(node,"parent");
-      }
-      if(visible)kept.add(column);
-    }
+    for(var column:now.effective().get("columns"))if(visible(column,nodes,open))kept.add(column);
     boolean reduced=!effective.equals(now.effective());
     if(reduced)remove(db,p);
     boolean changed=kept.isEmpty() || "VERSION".equals(origin) && !OpenDataSource.meaning(mapping).equals(now.meaning());

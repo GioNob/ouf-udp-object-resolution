@@ -36,7 +36,16 @@ class OpenDataBenchmark extends LotPostgresContext {
   /** The rows refer to another row, and below it there is one object for each. */
   @Test void aRowForFiftyRows() throws Exception {measure(1,-50);}
 
-  private void measure(int linked,int together) throws Exception {
+  private record Published(CsvLotFixture csv,LotRuntimeTest runtime){
+    ObjectNode rule(){
+      var rule=OpenDataFixture.draft();
+      for(var leaf:csv.mapping.get("include"))rule.withArray("columns").addObject().put("node",str(leaf.get("target"),"node"))
+          .put("iri",str(leaf.get("target"),"propertyIri")).put("header","record".equals(str(leaf.get("target"),"node"))?"first":"second");
+      return rule;
+    }
+  }
+  /** @param doubtful one row every so many says something that a person has to look at, 0 for none */
+  private Published published(int linked,int together,int doubtful) throws Exception {
     var base=new LotHeadPostgresTest();
     beans.autowireBean(base);
     base.setup();
@@ -53,7 +62,7 @@ class OpenDataBenchmark extends LotPostgresContext {
           LotCsvHeldRowsTest.further(mapping,plan,data);
           String key=str(mapping.at("/include/0"),"field"),ref=str(mapping.at("/include/1"),"field");
           int size=Math.abs(together);
-          for(int i=0;i<data.size();i++)((ObjectNode)data.get(i)).put(key,"M"+i).put(ref,"M"+(i%size==0?i==0?1:0:i/size*size));
+          for(int i=0;i<data.size();i++)((ObjectNode)data.get(i)).put(key,"M"+i+(doubtful>0 && i%doubtful==7?" persona@ente.example":"")).put(ref,"M"+(i%size==0?i==0?1:0:i/size*size));
           if(together>0){
             for(var hop:List.of(mapping.at("/nodes/0/path/0"),plan.at("/nodes/0/path/0")))
               ((ObjectNode)hop).put("classIri","urn:linked").remove("recordGroup");
@@ -85,7 +94,12 @@ class OpenDataBenchmark extends LotPostgresContext {
     tx.executeWithoutResult(status->runtime.worker.publish(claim,prepared));
     assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("PROMOTED");
     for(String table:List.of("lot_object","lot_edge"))db.sql("analyze ouf_udp."+table).update();
+    return new Published(csv,runtime);
+  }
 
+  private void measure(int linked,int together) throws Exception {
+    var published=published(linked,together,0);
+    var runtime=published.runtime();
     var statements=new TreeMap<String,long[]>();
     var last=new AtomicReference<String>();
     var since=new AtomicLong();
@@ -97,9 +111,7 @@ class OpenDataBenchmark extends LotPostgresContext {
     lots.csvMaxRows=1_000_000;
     var state=new OpenDataState(lots,OpenDataFixture.config(Map.of("tenant",TENANT)));
     var rows=new OpenDataRows(tx,state,runtime.contract,lakes,runtime.nativeIntake);
-    var rule=OpenDataFixture.draft();
-    for(var leaf:csv.mapping.get("include"))rule.withArray("columns").addObject().put("node",str(leaf.get("target"),"node"))
-        .put("iri",str(leaf.get("target"),"propertyIri")).put("header","record".equals(str(leaf.get("target"),"node"))?"first":"second");
+    var rule=published.rule();
     String partition=db.sql("select partition_id from ouf_udp.lot_candidate").query(String.class).single();
     var memory=java.lang.management.ManagementFactory.getMemoryMXBean();
     var peak=new AtomicLong();
@@ -110,7 +122,7 @@ class OpenDataBenchmark extends LotPostgresContext {
     var report=rows.snapshot.execute(status->{
       var source=OpenDataSource.current(lots,partition,TENANT);
       var files=new OpenDataFiles(state.config,state.rule(rule),rows.table(source));
-      var read=rows.rows(source,files.selection,null,null).iterator();
+      var read=rows.rows(source,files.selection).iterator();
       var n=new AtomicInteger();
       Iterable<OpenDataTable.Row> counted=()->new Iterator<>(){
         @Override public boolean hasNext(){return read.hasNext();}
@@ -133,6 +145,65 @@ class OpenDataBenchmark extends LotPostgresContext {
     System.out.printf("OPENDATA rows=%d linked=%d together=%d ms=%d live MB=%d files=%s%n",ROWS,linked,together,ms,peak.get()>>20,report.files());
     statements.entrySet().stream().sorted(Comparator.comparingLong(e->-e.getValue()[1])).limit(5).forEach(e->
         System.out.printf("OPENDATA   times=%d ms=%d %s%n",e.getValue()[0],e.getValue()[1]/1_000_000,e.getKey().substring(0,Math.min(140,e.getKey().length()))));
+  }
+  /** The pages that a person opens on a draft: the rows of the file, the few to decide and the few left out. */
+  @Test void thePagesOfADraft() throws Exception {
+    int every=ROWS/20;
+    var published=published(1,-50,every);
+    var lots=LotHeadPostgresTest.serving(db);
+    lots.linksChoice=true;
+    lots.csvMaxRows=1_000_000;
+    var state=new OpenDataState(lots,OpenDataFixture.config(Map.of("tenant",TENANT,"min-interval","0s")));
+    var rows=new OpenDataRows(tx,state,published.runtime().contract,lakes,published.runtime().nativeIntake);
+    var stored=new java.util.concurrent.ConcurrentHashMap<String,byte[]>();
+    var lake=org.mockito.Mockito.mock(LakeObjectStoragePort.class);
+    org.mockito.Mockito.doAnswer(call->stored.put(call.getArgument(0),call.<java.io.InputStream>getArgument(1).readAllBytes()))
+        .when(lake).putOriginal(anyString(),any(),anyLong(),anyString(),anyString());
+    when(lake.open(anyString(),nullable(LakeObjectStoragePort.Range.class)))
+        .thenAnswer(call->new java.io.ByteArrayInputStream(stored.get(call.<String>getArgument(0))));
+    @SuppressWarnings("unchecked") org.springframework.beans.factory.ObjectProvider<LakeObjectStoragePort> store=
+        org.mockito.Mockito.mock(org.springframework.beans.factory.ObjectProvider.class);
+    when(store.getObject()).thenReturn(lake);
+    var worker=new OpenDataWorker(rows,tx,store);
+    String partition=db.sql("select partition_id from ouf_udp.lot_candidate").query(String.class).single();
+    db.sql("insert into ouf_udp.open_data(partition_id,tenant_id) values(:p,:t)").param("p",partition).param("t",TENANT).update();
+    db.sql("insert into ouf_udp.open_data_name(tenant_id,name,partition_id) values(:t,'items',:p)").param("p",partition).param("t",TENANT).update();
+    var rule=published.rule();
+    // Some rows left out one by one, taken anywhere.
+    for(var id:db.sql("""
+        select urban_object_id from ouf_udp.open_data_root where type_code=:type order by md5(urban_object_id::text) limit 20
+        """).param("type",published.csv().type).query(UUID.class).list())
+      rule.withArray("rows").addObject().put("id",id.toString()).put("valueHash","sha256:"+"0".repeat(64)).put("publish",false);
+    var auth=new ServingAuthorizationContext("HUMAN","reader",TENANT,
+        Set.of("urban.object.search","urban.object.read","urban.relationship.read"),Set.of("OPEN"),"d","r");
+    for(int round=0;round<2;round++){
+      tx.executeWithoutResult(status->OpenDataState.cancel(db,partition,true));
+      state.enqueue(partition,1,rule,"sha256:"+"0".repeat(64));
+      long start=System.nanoTime();
+      worker.execute(worker.claim());
+      System.out.printf("PREVIEW draft ms=%d%n",(System.nanoTime()-start)/1_000_000);
+      String hash=db.sql("select draft_hash from ouf_udp.open_data_edition where state='READY'").query(String.class).single();
+      for(var part:OpenDataSelection.Part.values()){
+        var selector=JSON.createObjectNode().put("sourceId",SOURCE).put("canonicalType",published.csv().type)
+            .put("publicationRef",published.csv().ref).put("practiceRef",published.csv().practice).put("part",part.name())
+            .put("contract",OpenDataState.CONTRACT).put("draftHash",hash);
+        com.fasterxml.jackson.databind.JsonNode cursor=JSON.nullNode();
+        for(int n=1;n<4;n++){
+          var from=cursor;
+          start=System.nanoTime();
+          var preview=new OpenDataPreview(rows);
+          var page=rows.snapshot.execute(status->preview.page(selector,from,part,auth));
+          // As in the answer to the person, the draft is checked again at the end.
+          long check=System.nanoTime();
+          preview.current(selector,auth);
+          long end=System.nanoTime();
+          System.out.printf("PREVIEW rows=%d part=%s page=%d items=%d ms=%d last check ms=%d%n",ROWS,part,n,
+              page.get("items").size(),(end-start)/1_000_000,(end-check)/1_000_000);
+          cursor=page.get("nextCursor");
+          if(cursor.isNull())break;
+        }
+      }
+    }
   }
   // Each statement up to the following one, with the work done on its answer.
   private static void ended(Map<String,long[]> statements,AtomicReference<String> last,AtomicLong since){

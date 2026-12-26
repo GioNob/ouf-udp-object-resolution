@@ -6,7 +6,7 @@ Il custode dell'installazione fornisce i valori effettivi nel profilo privato. L
 
 | Parametro | Valore iniziale e uso |
 |---|---|
-| `enabled` | `false`. Attivare solo dopo la seconda parte del 514 con identificativi stabili tra caricamenti, V79, 512 e integrazione Gateway/MCP. Occorre la visibilità differita. L'anteprima richiede anche `published-data.enabled` e `links-choice` di UDP. |
+| `enabled` | `false`. Attivare solo dopo la seconda parte del 514 con identificativi stabili tra caricamenti, V79, V81, 512 e integrazione Gateway/MCP. Occorre la visibilità differita. L'anteprima richiede anche `published-data.enabled` e `links-choice` di UDP. |
 | `tenant` | Obbligatorio, vuoto di serie. Un solo ente per indirizzo pubblico. Il client anonimo non può selezionarlo. |
 | `min-interval` | Durata non negativa, di serie `1h`. Intervallo minimo fra edizioni automatiche. Chiusure e bozze hanno precedenza immediata. |
 | `draft-hours` | Ore positive dalla preparazione alla scadenza, di serie 8. |
@@ -25,6 +25,8 @@ Il custode dell'installazione fornisce i valori effettivi nel profilo privato. L
 | `national.iban-lengths` | Lunghezza per sigla nazionale, IT 27. Per le altre sigle si applica il limite internazionale di 15–34 caratteri. Sempre verifica modulo 97. |
 
 La consegna e il lookup richiedono `ouf.udp.onboarding.open-data.write`. La lettura anonima usa solo il prefisso `/api/public/v1/open-data/`. Ogni file richiede una nuova verifica della generazione, compreso il limite `ouf.udp.permits-not-before` dopo un ripristino. Il gestore riserva spazio temporaneo privato per i tre formati e per il conteggio dei valori unici. Il registro `open_data_file` conserva le chiavi opache EXPORT fino alla conferma della cancellazione. Le vecchie edizioni non hanno URL dedicati.
+
+Una riga esclusa da una persona resta fuori per identificativo, qualunque valore prenda. `open_data_excluded` conserva le celle delle sole colonne scelte, come erano l'ultima volta che la riga è stata trovata, per mostrarle in anteprima a chi decide. Se una riga esclusa non si trova più, nessuna edizione automatica esce finché una persona non approva una nuova bozza. Una colonna chiusa sparisce anche da quelle celle e il ritiro le cancella. `open_data_part` elenca le righe di ogni bozza per parte e si svuota con la bozza. Un'edizione rifiutata in modo definitivo scrive nel registro `UDP_OPEN_DATA_EDITION_REFUSED` con edizione, codice e motivo, mai un valore.
 
 Il ciclo controlla la coda ogni due secondi. Una prenotazione dura cinque minuti e si rinnova durante il lavoro. `LotRetry` governa le attese del singolo lavoro e di ogni cancellazione. Dopo 128 tentativi o 24 ore `open_data_issue` registra il problema e i tentativi continuano. Un arresto non rinnova il budget. Il passaggio a Pubblicata e la rimozione della precedente sono atomici. Una chiusura del 512 continua a togliere i file anche sulle repliche con pubblicazione spenta.
 
