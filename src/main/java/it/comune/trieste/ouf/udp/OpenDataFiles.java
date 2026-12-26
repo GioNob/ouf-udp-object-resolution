@@ -4,7 +4,8 @@ import static it.comune.trieste.ouf.udp.OpenDataRule.*;
 import static it.comune.trieste.ouf.udp.OpenDataTable.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.security.*;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 
 final class OpenDataFiles {

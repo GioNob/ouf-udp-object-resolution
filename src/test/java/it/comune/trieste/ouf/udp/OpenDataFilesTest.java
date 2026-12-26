@@ -78,7 +78,7 @@ class OpenDataFilesTest extends OpenDataFixture {
       assertThat(result.part()).isEqualTo(HELD);
       assertThat(result.signals()).contains(new OpenDataRule.Acceptance(CODE,OpenDataSignals.Signal.NEW_VALUE));
     }
-    assertThat(selection.select(new Row(id(3),Map.of(CODE,one(NS+"a")))).part()).isEqualTo(FILE);
+    assertThat(selection.select(new Row(id(3),Map.of(CODE,one(NS+"a")))).part()).isEqualTo(OpenDataSelection.Part.FILE);
     d.withArray("rows").addObject().put("id",id(1).toString()).put("valueHash",out.valueHash()).put("publish",true);
     assertThat(new OpenDataSelection(rule(d),schema,CONFIG).select(excluded).part()).isEqualTo(OUT);
     c.withArray("known").add(NS+"absent");
