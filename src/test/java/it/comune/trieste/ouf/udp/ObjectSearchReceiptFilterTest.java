@@ -138,14 +138,14 @@ class ObjectSearchReceiptFilterTest {
         })).andReturn().getResponse();
     assertThat(response.getStatus()).isEqualTo(200);
     assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store");
-    var expected=json.createObjectNode().put("lotId",lot).put("sequenceNo",2).put("count",1)
+    var expected=json.createObjectNode().put("lotId",lot).put("sequenceNo",2).put("count",1).put("heldRows",0)
         .put("state","VISIBLE").put("visibleHash",visible);
     expected.set("publicationRef",selector.get("publicationRef"));
     assertThat(json.readTree(response.getContentAsByteArray())).isEqualTo(expected);
     // Frozen wire format of the aggregate route with the THS controller absent.
     var original=json.createObjectNode();
     original.set("publicationRef",selector.get("publicationRef"));
-    original.put("lotId",lot).put("sequenceNo",2).put("visibleHash",visible).put("count",1).put("state","VISIBLE");
+    original.put("lotId",lot).put("sequenceNo",2).put("visibleHash",visible).put("count",1).put("heldRows",0).put("state","VISIBLE");
     assertThat(response.getContentAsByteArray()).isEqualTo(json.writeValueAsBytes(original));
     verify(mapped,times(2)).list();
     // A concurrent promotion between the two SELECTs invalidates the first receipt.
