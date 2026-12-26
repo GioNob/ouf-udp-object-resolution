@@ -102,6 +102,7 @@ public class RuntimeIntakeAuthorization {
   @Value("${ouf.udp.deferred-visibility.enabled:false}") boolean deferred;
 
   void admitCodelist(HttpServletRequest request,CodelistExchange route){
+    verifiablePolicy(request);
     if(route==CodelistExchange.CHECK_U)admitMapping(request);
     else admitIngestion(request,route.scope());
     var principal=OwnerAuthorization.bind(request).principal();
@@ -214,6 +215,12 @@ public class RuntimeIntakeAuthorization {
     return snapshot;
   }
 
+  /** The policy of now. When it cannot be verified the caller waits and repeats: this is never a denial. */
+  private static AuthorizationPolicy.PolicyBundle verifiablePolicy(HttpServletRequest request){
+    try{return activePolicy(engine(request)).bundle();}
+    catch(SecurityException unverifiable){throw PublicationAccessFailure.network();}
+  }
+
   private static void currentBearer(HttpServletRequest request){
     var authentication=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
     if(!(authentication instanceof UdpIamSecurityConfiguration.TrustedJwtToken bearer)
@@ -224,7 +231,7 @@ public class RuntimeIntakeAuthorization {
     currentBearer(request);
     // ServletAuthorization intentionally pins a request snapshot. Fail closed on policy drift,
     // allowing a refresh of the very same immutable version.
-    var active=activePolicy(engine(request)).bundle();
+    var active=verifiablePolicy(request);
     if(!owner.decisionRef().equals(active.bundleId()+":"+active.version()))throw denied();
   }
 

@@ -80,6 +80,64 @@ class LotAlignmentTest {
     }finally{org.springframework.security.core.context.SecurityContextHolder.clearContext();}
   }
 
+  @Test void codelistCallbacksWaitWhileThePolicyCannotBeVerified()throws Exception{
+    var security=org.springframework.security.core.context.SecurityContextHolder.getContext();
+    try{
+      for(boolean owner:List.of(false,true))for(var route:List.of(CodelistExchange.READ,CodelistExchange.PROBE_READ,CodelistExchange.CHECK_U)){
+        // The check of a mapping bound to its owner waits already in the ordinary admission.
+        boolean mapping=route==CodelistExchange.CHECK_U;
+        String caller=mapping?"onboarding":"ingestion";
+        var request=client(caller,route.scope());
+        var auth=new RuntimeIntakeAuthorization("tenant-a","ingestion");
+        auth.onboardingWorkload="onboarding";
+        var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+        var policy=engine.currentSnapshot().bundle();
+        if(owner){
+          var certificate=((X509Certificate[])request.getAttribute("jakarta.servlet.request.X509Certificate"))[0];
+          when(certificate.getEncoded()).thenReturn(new byte[]{1,2});
+          auth.deferred=true;
+          auth.issuer="fixture-issuer";
+          auth.audience="fixture-audience";
+          auth.gatewayCertificate=RuntimeIntakeAuthorization.fingerprint(certificate);
+          request.addHeader("X-OUF-Source-Binding","OWNER");
+          policy=new PolicyBundle("fixture",2,Instant.now(),
+              List.of(policy.capabilities().getFirst(),CsvOwnerBoundaryTest.configuration()),
+              List.of(policy.grants().getFirst(),CsvOwnerBoundaryTest.reader("tenant-a","ingestion","ingestion","")));
+          TestAuthorization.install(engine,policy);
+        }
+        var jwt=org.springframework.security.oauth2.jwt.Jwt.withTokenValue("fixture")
+            .header("alg","RS256").expiresAt(Instant.now().plusSeconds(120)).build();
+        security.setAuthentication(new UdpIamSecurityConfiguration.TrustedJwtToken(jwt,
+            (TrustedPrincipal)request.getUserPrincipal(),List.of()));
+        auth.admitCodelist(request,route);
+        var api=new CodelistReadApi(auth,mock(org.springframework.jdbc.core.simple.JdbcClient.class),
+            mock(org.springframework.transaction.support.TransactionTemplate.class));
+        for(boolean missing:List.of(false,true)){
+          // One failed refresh leaves an unexpired copy, which cannot prove the role of today.
+          if(missing)request.getServletContext().removeAttribute(ServletAuthorization.RUNTIME);
+          else engine.refreshFailure("POLICY_REFRESH_FAILURE");
+          assertThatThrownBy(()->auth.admitCodelist(request,route)).as(route+" owner "+owner)
+              .isInstanceOfSatisfying(PublicationAccessFailure.class,wait->{
+                var answer=new CsvOwnerFailures().failure(wait);
+                assertThat(answer.getStatusCode().value()).isEqualTo(503);
+                assertThat(answer.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+              });
+          if(!mapping){
+            var answer=route==CodelistExchange.READ?api.original(request):api.probe(request);
+            assertThat(answer.getStatusCode().value()).isEqualTo(503);
+            assertThat(answer.getHeaders().get("Retry-After")).containsExactly("5");
+            assertThat(answer.getHeaders().getCacheControl()).isEqualTo("no-store");
+          }
+          request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,engine);
+          TestAuthorization.install(engine,policy);
+          auth.admitCodelist(request,route);
+          // Admitted again: only the missing content type is left to refuse.
+          if(route==CodelistExchange.READ)assertThat(api.original(request).getStatusCode().value()).isEqualTo(415);
+        }
+      }
+    }finally{org.springframework.security.core.context.SecurityContextHolder.clearContext();}
+  }
+
   @Test void exactDecimalsPointAndTextComposition(){
     var amount=read("\"+0012,500\"");
     assertThat(LotValues.decimal("DECIMAL_COMMA_V1",amount)).isEqualTo(read("{\"decimal\":\"12.5\"}"));

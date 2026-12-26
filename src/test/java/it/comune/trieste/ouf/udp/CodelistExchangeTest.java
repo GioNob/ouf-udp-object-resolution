@@ -252,6 +252,13 @@ class CodelistExchangeTest {
       verify(auth,times(3)).require(any(),eq(route.scope()),anyString(),isNull());
       verify(query,times(name.equals("READ")?2:1)).listOfRows();
       verify(sql,never()).update();
+      // The policy can become unreadable also after the answer was read, before the commit.
+      when(query.listOfRows()).thenReturn(List.of(lookup),List.of(data));
+      doNothing().doNothing().doThrow(PublicationAccessFailure.network()).when(auth).admitCodelist(any(),eq(route));
+      result=mvc.perform(http.content(q.toString())).andReturn().getResponse();
+      assertEquals(503,result.getStatus());
+      assertEquals("5",result.getHeader("Retry-After"));
+      assertEquals(0,result.getContentAsByteArray().length);
     }
   }
 
