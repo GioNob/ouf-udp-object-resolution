@@ -10,6 +10,31 @@ import java.util.Objects;
 import org.junit.jupiter.api.Test;
 
 class LotHeadTest {
+  static JsonNode continuity() throws Exception {
+    try(var resource=LotHeadTest.class.getResourceAsStream("/row-periodic-continuity.json")){
+      byte[] bytes=Objects.requireNonNull(resource).readAllBytes();
+      assertThat(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)))
+          .isEqualTo("2c2e831701bcfc62e15ea92f491a58f3668de8eee85e78b86e0ded8b1d132ba4");
+      return decode(bytes);
+    }
+  }
+
+  @Test void continuityPinsAndCheckIdentity() throws Exception {
+    var vectors=continuity();
+    ObjectNode installed=vectors.get("installedQuery").deepCopy();
+    assertThat(installed.put("state","INSTALLED")).isEqualTo(vectors.get("installedReply"));
+    for(String day:List.of("second","third")){
+      var sample=vectors.get(day);
+      var udp=sample.at("/checks/1");
+      assertThat(hash(sample.get("checks"))).isEqualTo(str(vectors.get("pins"),day+".checks"));
+      assertThat(hash(sample.get("request"))).isEqualTo(str(vectors.get("pins"),day+".request"));
+      assertThat(udp.get("attestationRef")).isEqualTo(installed.get("attestationRef"));
+      assertThat(sample.at("/P/candidateHash")).isEqualTo(installed.get("candidateHash"));
+      assertThat(udp.get("expiresAt")).isEqualTo(sample.at("/P/attestationExpiresAt"));
+      assertThat(sample.at("/request/base/visibleHash")).isEqualTo(sample.at("/request/lot/baseVisibleHash"));
+    }
+  }
+
   @Test void frozenC8ProjectionPreservesWireProofsAndNativePartition() throws Exception {
     try(var resource=LotHeadTest.class.getResourceAsStream("/exchange/lot-head.json")){
       var c8=decode(Objects.requireNonNull(resource).readAllBytes());

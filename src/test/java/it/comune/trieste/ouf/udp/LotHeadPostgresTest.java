@@ -60,6 +60,125 @@ class LotHeadPostgresTest extends LotPostgresContext {
     query.set("scope",BUNDLE.get("scope"));
   }
 
+  // Advance just the technical clock. The independent owner decisions remain live.
+  private void advanceCheckDay(){
+    tx.executeWithoutResult(status->{
+      for(String table:List.of("lot_attestation","lot_installation","lot_install_request","lot_check_generation")){
+        db.sql("alter table ouf_udp."+table+" disable trigger "+table+"_immutable").update();
+        db.sql("update ouf_udp."+table+" set "+switch(table){
+          case "lot_installation" -> "installed_at=installed_at-interval '25 hours'";
+          case "lot_install_request" -> """
+              created_at=created_at-interval '25 hours',
+              attestations=jsonb_set(jsonb_set(attestations,'{0,expiresAt}',
+                to_jsonb((attestations#>>'{0,expiresAt}')::timestamptz-interval '25 hours')),
+                '{1,expiresAt}',to_jsonb((attestations#>>'{1,expiresAt}')::timestamptz-interval '25 hours'))
+              """;
+          default -> "expires_at=expires_at-interval '25 hours'";
+        }).update();
+        db.sql("alter table ouf_udp."+table+" enable trigger "+table+"_immutable").update();
+      }
+    });
+  }
+
+  private JsonNode renew() throws Exception {
+    return proof(fixture.gate.checkMapping(JSON.writeValueAsBytes(fixture.checkedCandidate),new MockHttpServletRequest()));
+  }
+
+  @Test void continuityBeforeGrantAcrossTwoExpiriesAndRestart() throws Exception {
+    var vectors=LotHeadTest.continuity();
+    var previous=promoteEmpty();
+    for(String day:List.of("second","third")){
+      var sample=vectors.get(day);
+      var base=sample.at("/request/base");
+      advanceCheckDay();
+      for(var waiting:List.of(readHead("INGESTION",query),installed("ONBOARDING",fixture.installedQuery))){
+        assertThat(status(waiting)).isEqualTo(503);
+        assertThat(waiting.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+      }
+      var check=renew();
+      assertThat(check.get("attestationRef")).isEqualTo(fixture.installedQuery.get("attestationRef"));
+      assertThat(check.get("consumer")).isEqualTo(sample.at("/checks/1/consumer"));
+      assertThat(check.get("compatible")).isEqualTo(sample.at("/checks/1/compatible"));
+      assertThat(db.sql("select count(*) from ouf_udp.lot_check_generation").query(Long.class).single())
+          .isEqualTo(base.get("sequenceNo").longValue());
+      var restarted=new LotHead(db,tx,auth);
+      restarted.enabled=true;
+      restarted.partitionKey=head.partitionKey;
+      api=new LotHeadApi(auth,restarted);
+      compatibility.head=restarted;
+      for(String reader:List.of("ONBOARDING","AUTHORIZATION","INGESTION")){
+        if(!reader.equals("INGESTION"))
+          assertThat(proof(installed(reader,fixture.installedQuery))).isEqualTo(fixture.installedQuery.deepCopy()
+              .put("state",str(vectors.get("installedReply"),"state")));
+        var result=proof(readHead(reader,query));
+        assertThat(result.get("sequenceNo").longValue()).isEqualTo(base.get("sequenceNo").longValue());
+        assertThat(result.get("lotId")).isEqualTo(previous.at("/lot/lotId"));
+        assertThat(result.get("ingestionRunId")).isEqualTo(previous.at("/lot/ingestionRunId"));
+        assertThat(str(result,"visibleHash")).isEqualTo(visible(previous));
+      }
+      assertThat(status(installed("ONBOARDING",fixture.installedQuery.deepCopy().put("candidateHash",hash("other"))))).isEqualTo(403);
+      // Use the vector's lot identities with the local compiled mapping and its actual visible hash.
+      var lot=sample.at("/request/lot");
+      var next=outcome(lot.get("sequenceNo").intValue(),visible(previous));
+      ((ObjectNode)next.get("lot")).put("lotId",str(lot,"lotId")).put("ingestionRunId",str(lot,"ingestionRunId"));
+      empty(next);
+      fixture.event.setAll(next);
+      fixture.recheck("APPROVED");
+      assertThat(fixture.intake.accept(next,false,null)).isNotNull();
+      fixture.worker.tick();
+      assertThat(str(proof(readHead("INGESTION",query)),"visibleHash")).isEqualTo(visible(next));
+      previous=next;
+    }
+  }
+
+  @Test void anotherCandidateCannotRenewTheInstalledOne() throws Exception {
+    advanceCheckDay();
+    var other=fixture.checkedCandidate.deepCopy();
+    ((ObjectNode)other.at("/publication/syncProfile")).put("pollInterval","PT2M");
+    var publication=other.get("publication");
+    var pins=fixture.owner.lotPublication(BUNDLE);
+    when(fixture.owner.lotCandidate(BUNDLE,publication)).thenReturn(new PublishedRuntimeConfiguration.Profiles(
+        LotIntake.map(publication),null,pins.materialization(),null));
+    assertThatThrownBy(()->fixture.gate.checkMapping(JSON.writeValueAsBytes(other),new MockHttpServletRequest()))
+        .isInstanceOf(ResponseStatusException.class).hasMessageContaining("409");
+    assertThat(db.sql("select count(*) from ouf_udp.lot_check_generation").query(Long.class).single()).isZero();
+    assertThat(status(installed("ONBOARDING",fixture.installedQuery.deepCopy().put("candidateHash",hash(other))))).isEqualTo(403);
+    assertThat(status(readHead("INGESTION",query))).isEqualTo(503);
+  }
+
+  @Test void concurrentChecksShareOneGenerationAndWithdrawalWins() throws Exception {
+    advanceCheckDay();
+    var start=new CyclicBarrier(2);
+    Callable<JsonNode> check=()->{start.await(10,TimeUnit.SECONDS);return renew();};
+    var pool=Executors.newFixedThreadPool(2);
+    try{
+      var first=pool.submit(check);
+      var second=pool.submit(check);
+      assertThat(first.get(15,TimeUnit.SECONDS)).isEqualTo(second.get(15,TimeUnit.SECONDS));
+    }finally{pool.shutdownNow();}
+    assertThat(db.sql("select count(*) from ouf_udp.lot_check_generation").query(Long.class).single()).isOne();
+    var withdrawal=fixture.installedQuery.deepCopy().retain("tenant","sourceId","bundleRef")
+        .put("eventId",UUID.randomUUID().toString()).put("sequence",1)
+        .put("version",UUID.randomUUID().toString()).put("effectiveAt",OffsetDateTime.now().toString());
+    assertThat(status(fixture.deliver("onboarding","withdrawals",withdrawal))).isEqualTo(200);
+    assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+    advanceCheckDay();
+    assertThatThrownBy(this::renew).isInstanceOf(ResponseStatusException.class);
+    assertThat(status(installed("AUTHORIZATION",fixture.installedQuery))).isEqualTo(403);
+    assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+  }
+
+  @Test void renewedInstallationAfterAbsentStillNeedsTheOwnerAndBothDecisions() throws Exception {
+    fixture.setupPending(head,true);
+    fixture.recheck("APPROVED");
+    fixture.gate.installNext();
+    assertThat(status(installed("ONBOARDING",fixture.installedQuery))).isEqualTo(200);
+    assertThat(status(readHead("INGESTION",query))).isEqualTo(200);
+    assertThat(status(fixture.deliver("authorization","decisions",fixture.grant("AUTHORIZATION",2,true,"UDP")))).isEqualTo(200);
+    assertThat(status(installed("ONBOARDING",fixture.installedQuery))).isEqualTo(403);
+    assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+  }
+
   @Test void originAndThreePromotionsWithEarlyCompleteAndUnchangedRevision() throws Exception {
     for(String reader:List.of("INGESTION","ONBOARDING","AUTHORIZATION")){
       var response=readHead(reader,query);
