@@ -8,6 +8,20 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class OpenDataRuleTest extends OpenDataFixture {
+  @Test void sharedOpenDataSignals() throws java.io.IOException {
+    var signals=new OpenDataSignals(CONFIG.national());
+    var rows=java.nio.file.Files.readAllLines(java.nio.file.Path.of("contracts/row-qualification/open-data-signals.tsv"));
+    assertThat(rows.get(0)).isEqualTo("signal\ttext");
+    for(int i=1;i<rows.size();i++){
+      var fields=rows.get(i).split("\t",2);
+      var actual=signals.detect(fields[1]);
+      actual.retainAll(EnumSet.of(TAX_CODE,IBAN,PHONE));
+      var expected=fields[0].equals("NONE") ? EnumSet.noneOf(OpenDataSignals.Signal.class)
+          : EnumSet.of(OpenDataSignals.Signal.valueOf(fields[0]));
+      assertThat(actual).as("TSV line %d",i+1).isEqualTo(expected);
+    }
+  }
+
   @Test void disabledAndDefaults(){
     assertThat(CONFIG.enabled()).isTrue();
     assertThat(CONFIG.holdShare()).isEqualByComparingTo("0.20");
