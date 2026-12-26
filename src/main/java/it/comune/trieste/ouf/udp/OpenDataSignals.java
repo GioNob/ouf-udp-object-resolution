@@ -47,11 +47,37 @@ final class OpenDataSignals {
       found.add(Signal.EMAIL);
       break;
     }
-    if(phone.matcher(s).find())found.add(Signal.PHONE);
+    if(isPhone(s,phone))found.add(Signal.PHONE);
     if(plate.matcher(s).matches())found.add(Signal.PLATE);
     if(s.length()<=128 && NAME.matcher(s).matches())found.add(Signal.NAME_SHAPE);
     if(FORMULA.matcher(value).matches())found.add(Signal.FORMULA);
     return found;
+  }
+
+  // Only a whole date can override the phone profile. Keep impossible dates visible.
+  private static boolean isPhone(String s,Pattern phone){
+    class CalendarText {
+      static final Pattern DATE=Pattern.compile(
+          "(\\d{4}-\\d{2}-\\d{2}|\\d{2}([./-])\\d{2}\\2\\d{4})"
+          +"(?:[T ](\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?) ?(Z|[+-]\\d{2}:?\\d{2})?)?");
+    }
+    if(s.length()>=10 && s.length()<=36 && Character.isDigit(s.charAt(0))){
+      var date=CalendarText.DATE.matcher(s);
+      if(date.matches()){
+        try{
+          boolean iso=s.charAt(4)=='-';
+          int year=Integer.parseInt(s,iso?0:6,iso?4:10,10);
+          int month=Integer.parseInt(s,iso?5:3,iso?7:5,10);
+          int day=Integer.parseInt(s,iso?8:0,iso?10:2,10);
+          if(year==0)return true;
+          java.time.LocalDate.of(year,month,day);
+          if(date.group(3)!=null)java.time.LocalTime.parse(date.group(3));
+          if(date.group(4)!=null)java.time.ZoneOffset.of(date.group(4));
+          return false;
+        }catch(java.time.DateTimeException invalid){return true;}
+      }
+    }
+    return phone.matcher(s).find();
   }
 
   private static boolean validTax(String text){
