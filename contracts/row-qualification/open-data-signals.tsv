@@ -1,0 +1,14 @@
+signal	text
+TAX_CODE	nota: ZZZXXX00A00Z000Q.
+TAX_CODE	prova zzz xxx 00 a 00 z 000 q fine
+TAX_CODE	ＺＺＺXXX00A00Z000Q
+NONE	ZZZXXX00A00Z000X
+NONE	xZZZXXX00A00Z000Q
+IBAN	conto IT86Z0000000000000000000000 fine
+IBAN	conto it86 Z0000000000000000000000
+NONE	IT87Z0000000000000000000000
+PHONE	chiamare +39 300 000 0000.
+PHONE	tel. 300 000​0000
+NONE	x3000000000y
+NONE	123456789
+TAX_CODE	questa nota sintetica serve a verificare anche la parte di una cella lunga che segue i primi centoventotto caratteri, oltre il vecchio limite: ZZZXXX00A00Z000Q
