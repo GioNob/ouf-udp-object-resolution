@@ -108,13 +108,19 @@ final class LotOverview {
     return projected || !Collections.disjoint(readable,kind.present())?Extent.SOME:Extent.NONE;
   }
 
-  /** The columns of the plan are asked for, not the values: an empty cell does not stop the way (LotServing.passes). */
-  private Extent passing(Kind kind,String capability){
+  /** Whether the reader may see one of the columns that the plan gives to these objects, full or empty. */
+  private boolean entitled(Kind kind,String capability){
     var own=lots.planned(visible).of(kind.type());
-    return readable(kind,capability).stream().map(names::get).anyMatch(own::contains)?Extent.ALL:extent(kind,capability);
+    return readable(kind,capability).stream().map(names::get).anyMatch(own::contains);
   }
   /** Those that are there for this reader (LotServing.visible). */
-  private Extent seen(Kind kind,String capability){return kind.type().equals(type)?passing(kind,capability):extent(kind,capability);}
+  private Extent seen(Kind kind,String capability){
+    return kind.type().equals(type) && entitled(kind,capability)?Extent.ALL:extent(kind,capability);
+  }
+  /** Those that a link goes through (LotServing.passes). */
+  private Extent passing(Kind kind,String capability,String relation){
+    return LotServing.open(kind.body(),relation) && entitled(kind,capability)?Extent.ALL:seen(kind,capability);
+  }
 
   /** Readable roots only. Held rows belong to the pinned generation, independent of the reader's grants. */
   long rows(String capability){
@@ -206,7 +212,7 @@ final class LotOverview {
   private Boolean allowed(Kind near,Kind far,Links link,boolean inverse,String capability){
     boolean single=false;
     for(var kind:List.of(near,far)){
-      var extents=EnumSet.of(passing(kind,capability),passing(kind,READ));
+      var extents=EnumSet.of(passing(kind,capability,link.iri()),passing(kind,READ,link.iri()));
       if(extents.contains(Extent.NONE)){
         // Only an element without values is passed through.
         if(!kind.always().isEmpty() || !LotServing.bridge(kind.row(),kind.body(),auth,link.iri()))return false;

@@ -330,6 +330,17 @@ class CsvColumnAccessTest {
     return db;
   }
 
+  /** The same, that knows the installed plan. */
+  private JdbcClient planned(){
+    var db=database();
+    var plan=JSON.createObjectNode().put("type",csv.type).put("mode","CSV");
+    for(String part:List.of("include","nodes","projections"))if(csv.mapping.has(part))plan.set(part,csv.mapping.get(part));
+    var known=mock(JdbcClient.MappedQuerySpec.class);
+    when(known.optional()).thenAnswer(call->Optional.of(plan.toString()));
+    when(db.sql("plan").query(String.class)).thenReturn(known);
+    return db;
+  }
+
   static Map<String,Object> row(ObjectNode body){
     return new HashMap<>(Map.of("visible_hash","h","_policy_source","s","_policy_job","j","lot_body",body.toString(),
         "canonical_type","module","urban_object_id",UUID.randomUUID(),"current_revision_id",UUID.randomUUID(),"revision",1));
@@ -386,7 +397,7 @@ class CsvColumnAccessTest {
     }
     var root=rows.getFirst();
     var child=rows.get(1);
-    var serving=new LotServing(database());
+    var serving=new LotServing(planned());
     var now=Instant.parse("2026-01-01T10:00:00Z");
     String cap="urban.object.read";
     var human=PrincipalContext.ActorType.HUMAN;
@@ -422,9 +433,9 @@ class CsvColumnAccessTest {
   }
 
   @Test void explicitGrantIsScopedToInputAndRevisionAndCannotOverrideDeny(){
-    var serving=new LotServing(database());
+    var serving=new LotServing(planned());
     String cap="urban.object.read";
-    var body=JSON.createObjectNode();
+    var body=JSON.createObjectNode().put("typeCode",csv.type);
     body.putObject("properties").put(CODE,"M01");
     body.putObject("datatypes").put(CODE,"string");
     ((ObjectNode)csv.mapping.at("/include/0")).withArray("dependsOn").add("titolo");
@@ -698,8 +709,8 @@ class CsvColumnAccessTest {
   }
 
   @Test void mixedProjectionDoesNotExposeHiddenMetadata(){
-    var serving=new LotServing(database());
-    var body=JSON.createObjectNode().put("lineageId","lineage").put("handoffId","handoff");
+    var serving=new LotServing(planned());
+    var body=JSON.createObjectNode().put("typeCode",csv.type).put("lineageId","lineage").put("handoffId","handoff");
     body.putObject("properties").put(CODE,"M01").put(TITLE,"Luce");
     body.putObject("datatypes").put(CODE,"string").put(TITLE,"string");
     var access=CsvColumnAccess.classification(csv.mapping);

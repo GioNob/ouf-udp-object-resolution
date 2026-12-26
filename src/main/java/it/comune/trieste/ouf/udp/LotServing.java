@@ -544,18 +544,7 @@ final class LotServing {
   /** @param rowType the type of the rows of the file @param own the properties that the plan gives to each type */
   record Planned(String rowType,Map<String,Set<String>> own){
     Set<String> of(String type){return own.getOrDefault(type,Set.of());}
-  }
-  private final Map<String,Planned> planned=new java.util.concurrent.ConcurrentHashMap<>();
-  /** The plan of a generation never changes. */
-  Planned planned(String visible){
-    if(planned.size()>1_000)planned.clear();
-    return planned.computeIfAbsent(visible,h->{
-      var plan=read(db.sql("""
-          select jsonb_build_object('type',p.bundle#>'{scope,typeCode}','mode',p.bundle#>'{source,mode}','include',p.bundle->'include',
-            'nodes',p.bundle->'nodes','projections',p.bundle->'projections')::text
-          from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
-          join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref where g.visible_hash=:h
-          """).param("h",h).query(String.class).optional().orElseThrow(LotServing::invisible));
+    static Planned of(JsonNode plan){
       if(!"CSV".equals(plan.path("mode").textValue()))return new Planned(null,Map.of());
       var byNode=new HashMap<String,Set<String>>();
       for(var leaf:plan.path("include"))if(!CsvLocalKey.technical(leaf))
@@ -571,7 +560,22 @@ final class LotServing {
         own.computeIfAbsent(str(projection,"typeCode"),k->new TreeSet<>()).addAll(byNode.getOrDefault(str(projection,"node"),Set.of()));
       }
       return new Planned(row,own);
-    });
+    }
+  }
+  private final Map<String,Planned> planned=new java.util.concurrent.ConcurrentHashMap<>();
+  /** The plan of a generation never changes. Two readers may look for it together: neither waits for the other. */
+  Planned planned(String visible){
+    var known=planned.get(visible);
+    if(known!=null)return known;
+    if(planned.size()>1_000)planned.clear();
+    var found=Planned.of(read(db.sql("""
+        select jsonb_build_object('type',p.bundle#>'{scope,typeCode}','mode',p.bundle#>'{source,mode}','include',p.bundle->'include',
+          'nodes',p.bundle->'nodes','projections',p.bundle->'projections')::text
+        from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref where g.visible_hash=:h
+        """).param("h",visible).query(String.class).optional().orElseThrow(LotServing::invisible)));
+    planned.put(visible,found);
+    return found;
   }
 
   /** Whether the reader may see one of the columns of this object, full or empty. */
@@ -811,21 +815,26 @@ final class LotServing {
     return new GovernedServingService.Page<>(visible,next,partial);
   }
 
+  static boolean open(JsonNode body,String relation){
+    return "OPEN".equals(body.path("columnAccess").path("relations").path(relation).path("label").textValue());
+  }
+
   /**
    * An element without any value has nothing to hide or to show, as an address known only by its city. An open link passes
    * through it: Onboarding opens a link only when every column on its path is open.
    */
   static boolean bridge(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String relation){
     return body.path("properties").isEmpty()
-        && "OPEN".equals(body.path("columnAccess").path("relations").path(relation).path("label").textValue())
+        && open(body,relation)
         && auth.permits("urban.object.read","object",row.get("urban_object_id"),"OPEN",
             Map.of("sourceRef",row.get("_policy_source").toString(),"jobRef",row.get("_policy_job").toString(),
                 "canonicalType",row.get("canonical_type").toString(),"revisionRef",row.get("current_revision_id").toString()));
   }
 
-  /** An empty public cell is no obstacle on the way to what lies below. */
+  /** Empty cells are no obstacle on the way to what lies below. An element without values still opens no reserved link. */
   boolean passes(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String capability,String relation){
-    return anyReadable(row,body,auth,capability) || entitled(row,body,auth,capability) || bridge(row,body,auth,relation);
+    return visible(row,body,auth,capability) || open(body,relation) && entitled(row,body,auth,capability)
+        || bridge(row,body,auth,relation);
   }
 
   /** A step on a path of the installed plan. Both ends are readable, or are only passed through. */
