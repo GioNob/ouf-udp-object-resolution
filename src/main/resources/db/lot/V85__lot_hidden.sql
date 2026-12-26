@@ -24,9 +24,10 @@ begin
 end $$;
 
 -- From a row to what it describes, and back. Only for the interfaces: a file has no withdrawals, and pays nothing.
-create index lot_interface_row on ouf_udp.lot_delivery(candidate_id,root_id) where handoff_id like 'api:%';
-create index lot_interface_result on ouf_udp.lot_build_result(visible_hash,urban_object_id) where handoff_id like 'api:%';
-create index lot_interface_final on ouf_udp.lot_final(candidate_id,urban_object_id) where handoff_id like 'api:%';
+-- Their condition is written as nobody else does: a search by handoff alone must never take one of these for its own index.
+create index lot_interface_row on ouf_udp.lot_delivery(candidate_id,root_id) where left(handoff_id,4)='api:';
+create index lot_interface_result on ouf_udp.lot_build_result(visible_hash,urban_object_id) where left(handoff_id,4)='api:';
+create index lot_interface_final on ouf_udp.lot_final(candidate_id,urban_object_id) where left(handoff_id,4)='api:';
 create index lot_kept_member on ouf_udp.lot_kept_object(visible_hash,urban_object_id);
 create index lot_tombstone_row on ouf_udp.lot_tombstone(partition_id,object_id);
 
@@ -55,7 +56,7 @@ begin
   -- The questions on the values of the withdrawn rows, and the answers already given.
   update ouf_udp.codelist_pending_occurrence o set status='DELETED',version=o.version+1
   from ouf_udp.lot_delivery d join ouf_udp.codelist_property_state s on s.visible_hash=shown.visible_hash and s.handoff_id=d.handoff_id
-  where d.candidate_id=shown.candidate_id and d.root_id=any(gone) and d.handoff_id like 'api:%'
+  where d.candidate_id=shown.candidate_id and d.root_id=any(gone) and left(d.handoff_id,4)='api:'
     and o.property_id=s.id and (o.status='OPEN' or o.status='RESOLVED' and o.decision_id is not null);
 
   insert into ouf_udp.lot_hidden(visible_hash,urban_object_id)
@@ -63,7 +64,7 @@ begin
     select f.urban_object_id as id from ouf_udp.lot_delivery d cross join lateral (
       select r.urban_object_id from ouf_udp.lot_build_result r where r.visible_hash=shown.visible_hash and r.handoff_id=d.handoff_id
       union all select r.urban_object_id from ouf_udp.lot_final r where r.handoff_id=d.handoff_id) f
-    where d.candidate_id=shown.candidate_id and d.root_id=any(gone) and d.handoff_id like 'api:%' and d.item->>'typeCode'<>all(referred)
+    where d.candidate_id=shown.candidate_id and d.root_id=any(gone) and left(d.handoff_id,4)='api:' and d.item->>'typeCode'<>all(referred)
     union
     select m.urban_object_id from ouf_udp.lot_kept k join ouf_udp.lot_kept_object m on m.visible_hash=k.visible_hash and m.root=k.urban_object_id
     where k.visible_hash=shown.visible_hash and k.root_id=any(gone) and not m.reference)
@@ -72,10 +73,10 @@ begin
     and not exists(
       select from (
         select r.handoff_id,r.outcome from ouf_udp.lot_build_result r
-        where r.visible_hash=shown.visible_hash and r.urban_object_id=x.id and r.handoff_id like 'api:%'
+        where r.visible_hash=shown.visible_hash and r.urban_object_id=x.id and left(r.handoff_id,4)='api:'
         union all
         select r.handoff_id,r.outcome from ouf_udp.lot_final r
-        where r.candidate_id=shown.candidate_id and r.urban_object_id=x.id and r.handoff_id like 'api:%') r
+        where r.candidate_id=shown.candidate_id and r.urban_object_id=x.id and left(r.handoff_id,4)='api:') r
       join ouf_udp.lot_delivery d on d.candidate_id=shown.candidate_id and d.handoff_id=r.handoff_id
       -- The others brought nothing to this version.
       where r.outcome not in ('CONFLICT','SUPERSEDED','RETIRED') and d.item->>'typeCode'<>all(referred)
