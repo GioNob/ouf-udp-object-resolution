@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import it.comune.trieste.ouf.authorization.*;
 import java.sql.Types;
 import java.util.*;
+import java.util.function.UnaryOperator;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
@@ -66,31 +67,31 @@ final class LotServing {
       from ouf_udp.codelist_visible_object v
       cross join lateral (select exists(select from ouf_udp.lot_attestation a where a.tenant_id=v.tenant_id
         and a.source_id=v.source_id and a.bundle_ref=v.bundle_ref and a.capabilities->>'sourceBinding'='OWNER') as owned) binding
-      where tenant_id=:tenant and (:csvRule or not binding.owned)
+      where tenant_id=:tenant
       """;
 
-  private JdbcClient.StatementSpec rows(String filter,ServingAuthorizationContext auth){
-    return rows(filter,auth,concepts!=null);
+  private List<Map<String,Object>> rows(String filter,ServingAuthorizationContext auth,UnaryOperator<JdbcClient.StatementSpec> values){
+    return rows(filter,auth,concepts!=null,values);
   }
 
-  JdbcClient.StatementSpec rows(String filter,ServingAuthorizationContext auth,boolean conceptNode){
+  /**
+   * The only way to the objects. The rule of the files is asked after the query, and only for their rows: a policy that
+   * cannot be read suspends a result that holds one of them, whole, and nothing else.
+   */
+  List<Map<String,Object>> rows(String filter,ServingAuthorizationContext auth,boolean conceptNode,
+                                UnaryOperator<JdbcClient.StatementSpec> values){
     String select=SELECT.formatted(!conceptNode?"":"""
         ,case when jsonb_exists(v.body,'conceptStatus') then
           (select d.payload#>>'{lotOccurrence,node}' from ouf_udp.lot_delivery d
            where d.candidate_id=(select g.candidate_id from ouf_udp.lot_generation g where g.visible_hash=v.visible_hash)
              and d.handoff_id=v.body->>'handoffId') end as concept_node
         """);
-    return db.sql(select+filter).param("tenant",auth.tenantId()).param("csvRule",csvRule(auth.tenantId()));
-  }
-
-  static boolean ownerRow(Map<String,Object> row){return Boolean.TRUE.equals(row.get("_csv_owner"));}
-
-  // Recheck after the query, only for results that depend on the CSV rule.
-  List<Map<String,Object>> visibleRows(JdbcClient.StatementSpec query,ServingAuthorizationContext auth){
-    var rows=query.query().listOfRows();
+    var rows=values.apply(db.sql(select+filter).param("tenant",auth.tenantId())).query().listOfRows();
     if(rows.stream().noneMatch(LotServing::ownerRow) || csvRule(auth.tenantId()))return rows;
     return rows.stream().filter(row->!ownerRow(row)).toList();
   }
+
+  static boolean ownerRow(Map<String,Object> row){return Boolean.TRUE.equals(row.get("_csv_owner"));}
 
   void requireReader(String tenant){
     if(!csvRule(tenant))throw invisible();
@@ -377,8 +378,8 @@ final class LotServing {
               order by urban_object_id limit :size
               """).param("hash",pinned.visibleHash()).param("type",str(selector,"canonicalType"))
               .param("after",after,Types.OTHER).param("size",size).query(UUID.class).list();
-          page=ids.isEmpty()?List.of():visibleRows(rows(" and visible_hash=:hash and urban_object_id=any(:ids) order by urban_object_id",auth,conceptNode)
-              .param("hash",pinned.visibleHash()).param("ids",ids.toArray(UUID[]::new)),auth);
+          page=ids.isEmpty()?List.of():rows(" and visible_hash=:hash and urban_object_id=any(:ids) order by urban_object_id",auth,conceptNode,
+              q->q.param("hash",pinned.visibleHash()).param("ids",ids.toArray(UUID[]::new)));
           next=0;
           read+=page.size();
           last=ids.size()<size;
@@ -398,10 +399,10 @@ final class LotServing {
   Optional<Map<String,Object>> current(UUID id,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return Optional.empty();
     // One look for each partition, in its generation in place, however many loads came before.
-    return visibleRows(rows("""
+    return rows("""
          and urban_object_id=:id and visible_hash=any(array(select s.visible_hash from ouf_udp.lot_partition s
            where exists(select from ouf_udp.lot_object o where o.visible_hash=s.visible_hash and o.urban_object_id=:id offset 0)))
-        """,auth).param("id",id),auth).stream().findFirst();
+        """,auth,q->q.param("id",id)).stream().findFirst();
   }
 
   /** The first objects of a type, with the generations in place that hold them.
@@ -438,12 +439,12 @@ final class LotServing {
     for(int size=limit;;size=Math.min(roots,size*2)){
       var ids=places(type,after,size,publication);
       if(!ids.isEmpty()){
-        found.addAll(visibleRows(rows("""
+        found.addAll(rows("""
              and canonical_type=:type and (cast(:publication as text) is null or bundle_ref=:publication)
              and urban_object_id=any(:ids) and visible_hash=any(:places) order by urban_object_id
-            """,auth).param("type",type).param("publication",publication,Types.VARCHAR)
+            """,auth,q->q.param("type",type).param("publication",publication,Types.VARCHAR)
             .param("ids",ids.stream().map(Map.Entry::getKey).toArray(UUID[]::new))
-            .param("places",ids.stream().flatMap(e->Arrays.stream(e.getValue())).distinct().toArray(String[]::new)),auth));
+            .param("places",ids.stream().flatMap(e->Arrays.stream(e.getValue())).distinct().toArray(String[]::new))));
         after=ids.getLast().getKey();
       }
       if(ids.size()<size || found.size()>=limit)return found.subList(0,Math.min(limit,found.size()));

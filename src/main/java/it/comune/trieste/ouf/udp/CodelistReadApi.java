@@ -61,7 +61,8 @@ final class CodelistReadApi {
         return result;
       });
       return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).cacheControl(CacheControl.noStore()).body(answer);
-    }catch(ResponseStatusException denied){return error(denied.getStatusCode().value());}
+    }catch(PublicationAccessFailure unavailable){return new CsvOwnerFailures().failure(unavailable);}
+    catch(ResponseStatusException denied){return error(denied.getStatusCode().value());}
     catch(IllegalArgumentException | java.time.DateTimeException | FrozenContractValidator.ContractViolation invalid){return error(422);}
     catch(org.springframework.dao.DataAccessException unavailable){return error(503);}
   }

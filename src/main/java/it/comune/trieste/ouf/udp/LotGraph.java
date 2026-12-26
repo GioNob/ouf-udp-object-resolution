@@ -733,7 +733,9 @@ final class LotGraph {
 
   private void link(Contribution parent,Contribution child,JsonNode p,JsonNode step,List<Integer> indices,
                     List<List<String>> requires,boolean content){
-    if(parent==null || openAlias(parent))throw new Unresolved("NO_MATCH");
+    if(parent==null)throw new Unresolved("NO_MATCH");
+    // Below a missing record the object remains, without a link: the open reference above it says what is missing.
+    if(openAlias(parent))return;
     var k=key(p,step,parent.record(),indices);
     UUID target=child==null?null:child.urban();
     if(k!=null){
@@ -782,15 +784,9 @@ final class LotGraph {
   private boolean known(Key k){return lot==null?keys.containsKey(k):lot.known(digest(k));}
   private UUID resolve(Key k){return lot==null?resolve(keys,k):lot.target(digest(k));}
 
-  // CSV key comparisons use only Unicode trim, before any reader normalization.
+  // Two spellings with the same reading are the same key, as in the references between rows, in Semantic and in Ingestion.
   private List<String> csvKey(JsonNode row,JsonNode names){
-    var tuple=new ArrayList<String>(names.size());
-    for(var name:names){
-      var value=raw(row,name.asText(),List.of());
-      check(value.isTextual() && !value.textValue().isEmpty());
-      tuple.add(value.textValue());
-    }
-    return tuple;
+    return parts(row,names,false,List.of()).stream().map(JsonNode::toString).toList();
   }
 
   // A complete composite key is minimal iff dropping any one component creates a duplicate.
@@ -924,15 +920,14 @@ final class LotGraph {
       if(contributors.put(new Slot(c.type(),at.indices()),c)!=null)throw new Unresolved("MULTIPLE_MATCHES");
       if(root.equals(c.type()) && !group.get("key").isEmpty()){
         var names=group.get("key");
-        if(local!=null && lot==null)local.add(bundle.get("scope"),group,c.record(),c.urban());
-        else if(local!=null)lot.unique(LotIndex.local(group),CsvLocalKey.tuple(c.record(),group));
+        if(local!=null && lot==null)local.add(bundle.get("scope"),group,csvKey(c.record(),names),c.urban());
+        else if(local!=null)lot.unique(LotIndex.local(group),csvKey(c.record(),names));
         if(local!=null && technicalGroup(group))continue;
         var k=groupKey(group,parts(c.record(),names,false,List.of()));
         if(lot!=null)lot.unique(at.group(),csv?csvKey(c.record(),names):List.of(digest(k)));
         else if(csv){
           var tuples=csvKeys.computeIfAbsent(at.group(),ignored->new HashSet<>());
           if(!tuples.add(csvKey(c.record(),names)))throw new Unresolved("MULTIPLE_MATCHES");
-          // Distinct spellings may share a typed key. A reference must still resolve uniquely.
           keys.computeIfAbsent(k,ignored->new HashSet<>()).add(c.urban());
         }else if(keys.putIfAbsent(k,Set.of(c.urban()))!=null)throw new Unresolved("MULTIPLE_MATCHES");
       }

@@ -74,11 +74,11 @@ class CsvLocalKeyTest {
     assertThat(at.key(at.row(r.at("/handoffs/0/lot"),b))).isNotEqualTo(str(r,"K"));
     assertThat(local).isEqualTo(str(r,"L")).isNotEqualTo(str(r,"K"));
     var index=new CsvLocalKey.Index();
-    index.add(scope,group,first,UUID.randomUUID());
-    index.add(scope,group.deepCopy().put("id","another"),first,UUID.randomUUID());
+    index.add(scope,group,tuple,UUID.randomUUID());
+    index.add(scope,group.deepCopy().put("id","another"),tuple,UUID.randomUUID());
     index.verify();
     var next=new CsvLocalKey.Index();
-    next.add(scope,group,first,UUID.randomUUID());
+    next.add(scope,group,tuple,UUID.randomUUID());
     next.verify();
     var variant=JSON.createObjectNode().put("id_sede","\u0085 0  07\u00a0");
     assertThat(CsvLocalKey.tuple(variant,group)).containsExactly("0  07");

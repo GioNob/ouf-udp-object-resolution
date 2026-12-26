@@ -2,8 +2,10 @@ package it.comune.trieste.ouf.udp;
 
 import static it.comune.trieste.ouf.udp.LotRuntimeTest.*;
 import static org.assertj.core.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
@@ -179,6 +181,88 @@ class LotReadingTest extends LotPostgresContext {
       assertThat(found).isEqualTo(expected.subList(0,44));
     });
     assertThat(costs.get(400)).as(costs.toString()).isLessThan(2*costs.get(5)+100+2*400);
+  }
+
+  // --- The rule of the files, only for the rows of the files ---
+
+  private static void unreadable(LotServing lots,String error){
+    when(lots.policy.health()).thenReturn(new it.comune.trieste.ouf.authorization.LocalAuthorization.AuthorizationHealth(
+        true,"policy",1,java.time.Instant.now(),error));
+  }
+
+  private static void waits(org.assertj.core.api.ThrowableAssert.ThrowingCallable read){
+    assertThatExceptionOfType(org.springframework.web.server.ResponseStatusException.class).isThrownBy(read)
+        .satisfies(wait->{
+          assertThat(wait.getStatusCode().value()).isEqualTo(503);
+          assertThat(wait.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+        });
+  }
+
+  private static List<List<UUID>> pages(GovernedServingService service,int size,String publication){
+    var pages=new ArrayList<List<UUID>>();
+    for(String cursor=null;;){
+      var page=service.search("urn:x",size,cursor,publication,LotVisible.READER);
+      pages.add(page.items().stream().map(item->(UUID)item.get("urbanObjectId")).toList());
+      cursor=page.nextCursor();
+      if(cursor==null)return pages;
+    }
+  }
+
+  @Test void anUnreadablePolicySuspendsOnlyTheRowsBoundToTheirOwner() throws Exception {
+    published(3);
+    beside(OTHERS,()->{
+      db.sql("""
+          update ouf_udp.lot_object set body=cast('{"labels":[{"labelId":"OPEN"}],"properties":{"urn:p":"a"},"datatypes":{"urn:p":"string"},
+            "lineageId":"l","handoffId":"h"}' as jsonb) where canonical_type='urn:x'
+          """).update();
+      // Half of the lots are files bound to their owner, mixed with the others in the order of the identifiers.
+      db.sql("update ouf_udp.lot_attestation set capabilities=capabilities-'sourceBinding' where bundle_ref like 'other%'").update();
+      assertThat(db.sql("""
+          update ouf_udp.lot_attestation set capabilities=capabilities||'{"sourceBinding":"OWNER"}'
+          where bundle_ref like 'other%' and cast(substr(bundle_ref,6) as integer)<=:n
+          """).param("n",OTHERS/2).update()).isEqualTo(OTHERS/2);
+      var all=new ArrayList<UUID>();
+      for(int n=1;n<=OTHERS;n++)all.add(object(n));
+      var bound=List.copyOf(all.subList(0,OTHERS/2));
+      var free=new ArrayList<>(all.subList(OTHERS/2,OTHERS));
+      all.sort(Comparator.comparing(UUID::toString));
+      free.sort(Comparator.comparing(UUID::toString));
+      var lots=LotHeadPostgresTest.serving(db);
+      var service=new GovernedServingService(db,LotContract.JSON,mock(AcquisitionEvidenceService.class));
+      org.springframework.test.util.ReflectionTestUtils.setField(service,"lots",lots);
+      var whole=List.of(all.subList(0,5),all.subList(5,10),all.subList(10,12));
+      assertThat(pages(service,5,null)).isEqualTo(whole);
+
+      // A copy still valid, one failed refresh: the mixed page waits whole, never shorter.
+      unreadable(lots,"POLICY_REFRESH_FAILURE");
+      waits(()->service.search("urn:x",12,null,LotVisible.READER));
+      for(int n=1;n<=OTHERS;n++){
+        UUID id=object(n);
+        String publication="other"+n;
+        if(bound.contains(id)){
+          waits(()->service.search("urn:x",5,null,publication,LotVisible.READER));
+          waits(()->service.current(id,LotVisible.READER));
+          waits(()->service.lineage(id,null,LotVisible.READER));
+          waits(()->service.history(id,5,null,null,LotVisible.READER));
+          waits(()->service.relationships(id,5,null,LotVisible.READER));
+        }else{
+          assertThat(pages(service,5,publication)).containsExactly(List.of(id));
+          assertThat(service.current(id,LotVisible.READER)).containsEntry("properties",Map.of("urn:p","a"));
+          assertThat(service.lineage(id,null,LotVisible.READER)).hasSize(1);
+          assertThat(service.history(id,5,null,null,LotVisible.READER).items()).isNotNull();
+          assertThat(service.relationships(id,5,null,LotVisible.READER).items()).isEmpty();
+        }
+      }
+      unreadable(lots,null);
+      assertThat(pages(service,5,null)).isEqualTo(whole);
+
+      // A readable policy without the role hides the bound rows: the page is filled with those that follow.
+      lots.reader="replaced";
+      assertThat(pages(service,5,null)).isEqualTo(List.of(free.subList(0,5),free.subList(5,6)));
+      assertThat(lots.current(bound.getFirst(),LotVisible.READER)).isEmpty();
+      lots.reader="synthetic-u";
+      assertThat(pages(service,5,null)).isEqualTo(whole);
+    });
   }
 
   // --- Equivalence of the views ---
