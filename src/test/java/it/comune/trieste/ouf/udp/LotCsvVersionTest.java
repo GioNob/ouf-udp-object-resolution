@@ -140,6 +140,61 @@ class LotCsvVersionTest extends LotPostgresContext {
     same(x.get("result"),read(db.queryForObject("select frozen from ouf_udp.csv_comparison",String.class)));
   }
 
+  private ObjectNode plan(String json){
+    ObjectNode plan=examples.at("/0/start/identityPlan").deepCopy();
+    plan.setAll((ObjectNode)read(json.replace("'","\"")));
+    return plan;
+  }
+  private void continues(String code,ObjectNode next,ObjectNode previous){
+    ObjectNode start=examples.at("/0/start").deepCopy(), old=start.deepCopy();
+    start.set("identityPlan",next);
+    start.put("identityPlanHash",hash(next));
+    old.set("identityPlan",previous);
+    if(code==null)new CsvIdentities(start).continuity(old);
+    else assertEquals(code,assertThrows(CsvComparison.Refusal.class,()->new CsvIdentities(start).continuity(old)).getMessage());
+  }
+
+  /** The same cases as the verifier of the contract. */
+  @Test void theModelGrowsAndKnownRolesAreNeverForgotten(){
+    String root=str(examples.at("/0/start/identityPlan/groups/0"),"roleRef");
+    String all=examples.at("/0/start/identityPlan/groups/0").toString(),detail=examples.at("/0/start/identityPlan/nodes/0").toString();
+    java.util.function.BiFunction<Integer,String,String> part=(n,field)->
+        "{'componentRef':'30000000-0000-4000-8000-00000000000"+n+"',"+field+"}";
+    java.util.function.Function<String,String> group=key->
+        "{'group':'added','roleRef':'"+root+"','scope':'LOT','key':["+key+"]}";
+    String code="'field':'code','type':'TEXT'";
+    String added=group.apply(part.apply(1,code));
+    String other=detail.replace("urn:test:detail","urn:test:other").replace("\"node\":\"detail\"","\"node\":\"added\"")
+        .replace(str(examples.at("/0/start/identityPlan/nodes/0"),"roleRef"),"30000000-0000-4000-8000-000000000002");
+    var base=plan("{}");
+    var grown=plan("{'groups':["+all+","+added+"],'nodes':["+detail+","+other+"]}");
+    var less=plan("{'groups':["+added+"],'nodes':["+other+"],'retired':{'groups':["+all+"],'nodes':["+detail+"]}}");
+    continues(null,base,base);
+    continues(null,grown,base);
+    continues(null,less,grown);
+    continues(null,less,less);
+    continues(null,grown,less);
+    // A confirmed name reaches the retired entries too.
+    String rename="{'correspondences':[{'kind':'RENAME','from':'code','to':'identifier','decisionRef':'"+root+"'}],";
+    var named=(ObjectNode)read(less.toString().replace("\"code\"","\"identifier\""));
+    named.setAll((ObjectNode)read((rename+"'x':0}").replace("'","\"")));
+    named.remove("x");
+    continues(null,named,less);
+    var forgotten=less.deepCopy();
+    ((ObjectNode)forgotten.get("retired")).putArray("nodes");
+    continues("CSV_KEY_CHANGE",forgotten,grown);
+    String composite=group.apply(part.apply(1,code)+","+part.apply(3,"'field':'title','type':'TEXT'"));
+    continues(null,plan("{'groups':["+all+","+composite+"]}"),base);
+    for(String bad:List.of(
+        "{'retired':{'groups':["+added+"],'nodes':[]}}",
+        "{'groups':["+all+","+group.apply(part.apply(1,"'field':'title','type':'TEXT'"))+"]}",
+        "{'groups':["+group.apply(part.apply(1,"'field':'code','type':'NUMBER'"))+"],'retired':{'groups':["+all+"],'nodes':[]}}",
+        "{'groups':["+composite+"],'retired':{'groups':["+all+"],'nodes':[]}}",
+        "{'nodes':["+other.replace("urn:test:other","urn:test:detail")+"],'retired':{'groups':[],'nodes':["+detail+"]}}"))
+      continues("CSV_KEY_CHANGE",plan(bad),base);
+    continues("CSV_ROLE",plan("{'retired':{'groups':[],'nodes':["+detail+"]}}"),base);
+  }
+
   @Test void sharedKeyAndNestedOccurrence(){
     var x=examples.get(0);
     ObjectNode start=x.get("start").deepCopy();
