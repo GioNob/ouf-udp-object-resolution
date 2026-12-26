@@ -189,7 +189,7 @@ class CsvAgreementV3Test {
     var mapping=candidate.get("mapping");
     var run=read("lots/keyed");
     var items=new ArrayList<LotGraph.Contribution>();
-    var names=Map.of("Nord","\u00e8","Sud","e\u0300");
+    var names=Map.of("Nord 0","\u00e8","Sud 1","e\u0300");
     for(var metric:run.at("/outcome/measures"))if("sede".equals(str(metric,"field")))
       for(var bucket:metric.get("distribution"))names.forEach((from,to)->{
         if(hash(JSON.valueToTree(from)).equals(str(bucket,"bucketHash")))
