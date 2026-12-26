@@ -977,10 +977,13 @@ class LotRuntimeTest {
     accept(blocked,false);
     assertThat(worker.claim()).isNull();
     assertThat(current()).isOne();
-    accept(tombstone(blocked),true);
-    assertThat(current()).isZero();
-    assertThatThrownBy(()->accept(event,false)).isInstanceOf(ResponseStatusException.class);
-    assertThat(current()).isZero();
+    var gone=tombstone(blocked);
+    accept(gone,true);
+    assertThat(current()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_visible_object").query(Long.class).single()).isPositive();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_readable_delivery where root_id=:r and candidate_id<>:id")
+        .param("r",gone.at("/item/sourceObjectId").asText()).param("id",LotIntake.Scope.of(blocked.get("lot")).id()).query(Long.class).single()).isZero();
+    assertThat(accept(event,false).duplicate()).isTrue();
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
   }
 

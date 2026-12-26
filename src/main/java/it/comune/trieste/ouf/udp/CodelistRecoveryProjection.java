@@ -59,7 +59,7 @@ final class CodelistRecoveryProjection {
     if(!linked.isEmpty() && !db.sql("""
         with item as materialized (select * from jsonb_to_recordset(cast(:items as jsonb)) x(u text)),
         touched as materialized (
-          select g.visible_hash,x.edge,x.requires from ouf_udp.lot_current g join ouf_udp.lot_waiting_edge x using(visible_hash)
+          select g.visible_hash,x.edge,x.requires,coalesce(x.source_hash,x.target_hash) as other from ouf_udp.lot_current g join ouf_udp.lot_waiting_edge x using(visible_hash)
           cross join lateral jsonb_array_elements(x.requires) need
           where g.visible_hash=:h and need->>1=:iri and need->>0 in (select u from item))
         select not exists(select from touched x where x.edge is null or (
@@ -68,7 +68,10 @@ final class CodelistRecoveryProjection {
               where p.visible_hash=x.visible_hash and p.urban_object_id=(req->>0)::uuid and p.iri=req->>1))
           and not exists(select from ouf_udp.codelist_visible_edge e
             where e.visible_hash=x.visible_hash and e.source_object_id=(x.edge->>0)::uuid
-              and e.relation_iri=x.edge->>1 and e.target_object_id=(x.edge->>2)::uuid)))
+              and e.relation_iri=x.edge->>1 and e.target_object_id=(x.edge->>2)::uuid)
+          -- The other end was withdrawn: there is nothing to wait for.
+          and not exists(select from ouf_udp.lot_hidden d where d.visible_hash in (x.visible_hash,x.other)
+            and d.urban_object_id in ((x.edge->>0)::uuid,(x.edge->>2)::uuid))))
         """).param("items",items.toString()).param("h",lot).param("iri",iri).query(Boolean.class).single())
       throw PublicationAccessFailure.network();
     return linked;

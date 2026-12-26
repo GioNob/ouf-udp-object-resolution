@@ -23,8 +23,8 @@ class LotHeldRowsTest extends LotPostgresContext {
   @Autowired AutowireCapableBeanFactory beans;
   @Autowired JdbcClient db;
   @Autowired TransactionTemplate tx;
-  private LotBulkPromotionTest lots;
-  private LotRuntimeTest runtime;
+  LotBulkPromotionTest lots;
+  LotRuntimeTest runtime;
   private ObjectNode mapping;
 
   @BeforeEach void setup() throws Exception {
@@ -40,12 +40,12 @@ class LotHeldRowsTest extends LotPostgresContext {
   /** @param body null for a deletion */
   record Row(String id,int revision,String body){}
   /** The object as it is at a revision, with an office of its own unless another one is given: its code, its name, the name of the row. */
-  private static Row row(String id,int revision){return row(id,revision,"office of "+id);}
-  private static Row row(String id,int revision,String office){return new Row(id,revision,office);}
-  private static Row gone(String id,int revision){return new Row(id,revision,null);}
+  static Row row(String id,int revision){return row(id,revision,"office of "+id);}
+  static Row row(String id,int revision,String office){return new Row(id,revision,office);}
+  static Row gone(String id,int revision){return new Row(id,revision,null);}
 
   /** What Ingestion says of the rows it held. */
-  private record Held(int rows,int withoutId,boolean complete,List<String> ids,List<String> excluded){
+  record Held(int rows,int withoutId,boolean complete,List<String> ids,List<String> excluded){
     static final Held NONE=new Held(0,0,true,List.of(),List.of());
     static Held of(String... ids){return new Held(ids.length,0,true,List.of(ids),List.of());}
     static Held unnamed(String... excluded){return new Held(1,1,true,List.of(),List.of(excluded));}
@@ -60,9 +60,9 @@ class LotHeldRowsTest extends LotPostgresContext {
     return hash(List.of(TENANT,SOURCE,str(BUNDLE.get("scope"),"typeCode"),id));
   }
 
-  private record Lot(ObjectNode outcome,List<ObjectNode> deliveries){}
+  record Lot(ObjectNode outcome,List<ObjectNode> deliveries){}
 
-  private Lot lot(int sequence,Held held,Row... rows){
+  Lot lot(int sequence,Held held,Row... rows){
     var outcome=lots.sequence(sequence);
     ((ObjectNode)outcome.get("lot")).set("bundleHash",mapping.get("bundleHash"));
     ((ObjectNode)outcome.get("lot")).set("scope",mapping.get("scope"));
@@ -137,17 +137,17 @@ class LotHeldRowsTest extends LotPostgresContext {
     return message;
   }
 
-  private Lot publish(int sequence,boolean grouped,Held held,Row... rows) throws Exception {
+  Lot publish(int sequence,boolean grouped,Held held,Row... rows) throws Exception {
     var lot=lot(sequence,held,rows);
     lots.load(lot.outcome(),lot.deliveries(),grouped);
     assertThat(db.sql("select held_rows from ouf_udp.lot_generation where visible_hash=:h").param("h",lots.current())
         .query(Integer.class).single()).isEqualTo(held.rows());
     return lot;
   }
-  private void first(boolean grouped) throws Exception {publish(1,grouped,Held.NONE,row("A-1",1),row("A-2",1),row("A-3",1));}
+  void first(boolean grouped) throws Exception {publish(1,grouped,Held.NONE,row("A-1",1),row("A-2",1),row("A-3",1));}
 
   /** Another way of describing the offices, installed in place of the first one. */
-  private void mapping(Consumer<ObjectNode> change){
+  void mapping(Consumer<ObjectNode> change){
     String before=str(mapping,"bundleHash");
     change.accept(mapping);
     mapping.put("bundleHash",unsigned(mapping,"bundleHash"));
@@ -161,7 +161,7 @@ class LotHeldRowsTest extends LotPostgresContext {
     });
   }
   /** The offices have a key. @param across whether it holds from one lot to the next */
-  private void offices(boolean across){
+  void offices(boolean across){
     mapping(b->{
       var hop=(ObjectNode)b.at("/nodes/0/path/0");
       hop.putArray("key").add("/codice");
@@ -170,11 +170,24 @@ class LotHeldRowsTest extends LotPostgresContext {
     });
   }
 
+  /** An office is another record, named by its code. */
+  void records(){
+    mapping(b->{
+      var hop=(ObjectNode)b.at("/nodes/0/path/0");
+      hop.put("recordGroup","all").put("classIri",str(b.get("roots"),"record")).putArray("key").add("/codice");
+      ((ObjectNode)b.at("/projections/1")).put("resolutionStrategy","CANONICAL_KEY").put("onNoMatch","QUARANTINE_RELATION")
+          .put("classIri",str(b.get("roots"),"record"));
+      ((ObjectNode)b.at("/include/2/target")).put("node","record");
+      // What a row says of the one it names must be what that one says of itself.
+      ((ObjectNode)b.at("/include/3/target")).set("propertyIri",b.at("/include/0/target/propertyIri"));
+    });
+  }
+
   // --- What is visible ---
 
   /** @param office its links, each with what it links to */
   record Seen(UUID id,String body,List<String> office){}
-  private Map<String,Seen> visible(){
+  Map<String,Seen> visible(){
     var out=new TreeMap<String,Seen>();
     db.sql("""
         select coalesce(d.root_id,k.root_id) code,o.urban_object_id id,(o.body-'columnAccess'-'datatypes')::text body,(
@@ -192,14 +205,14 @@ class LotHeldRowsTest extends LotPostgresContext {
         });
     return out;
   }
-  private Set<String> names(){return visible().keySet();}
-  private void assertNew(Map<String,Seen> before,Map<String,Seen> after,String... names){
+  Set<String> names(){return visible().keySet();}
+  void assertNew(Map<String,Seen> before,Map<String,Seen> after,String... names){
     for(String name:names){
       assertThat(after.get(name).id()).as(name).isEqualTo(before.get(name).id());
       assertThat(after.get(name).body()).as(name).isNotEqualTo(before.get(name).body());
     }
   }
-  private String cause(String id){
+  String cause(String id){
     return db.sql("select cause from ouf_udp.lot_kept join ouf_udp.lot_current using(visible_hash) where root_id=:r").param("r",id)
         .query(String.class).optional().orElse(null);
   }
@@ -207,7 +220,7 @@ class LotHeldRowsTest extends LotPostgresContext {
     return db.sql("select since from ouf_udp.lot_kept join ouf_udp.lot_current using(visible_hash) where root_id=:r").param("r",id)
         .query(OffsetDateTime.class).single();
   }
-  private long objects(){return db.sql("select count(*) from ouf_udp.lot_visible_object").query(Long.class).single();}
+  long objects(){return db.sql("select count(*) from ouf_udp.lot_visible_object").query(Long.class).single();}
 
   // --- The cases of the contract ---
 
@@ -490,15 +503,7 @@ class LotHeldRowsTest extends LotPostgresContext {
   /** A record that names another one. The one named is held, then the one that names. */
   @ParameterizedTest @ValueSource(booleans={false,true})
   void aLinkTowardsAHeldRowWaitsAndComesBackByItself(boolean grouped) throws Exception {
-    mapping(b->{
-      var hop=(ObjectNode)b.at("/nodes/0/path/0");
-      hop.put("recordGroup","all").put("classIri",str(b.get("roots"),"record")).putArray("key").add("/codice");
-      ((ObjectNode)b.at("/projections/1")).put("resolutionStrategy","CANONICAL_KEY").put("onNoMatch","QUARANTINE_RELATION")
-          .put("classIri",str(b.get("roots"),"record"));
-      ((ObjectNode)b.at("/include/2/target")).put("node","record");
-      // What a row says of the one it names must be what that one says of itself.
-      ((ObjectNode)b.at("/include/3/target")).set("propertyIri",b.at("/include/0/target/propertyIri"));
-    });
+    records();
     publish(1,grouped,Held.NONE,row("A-1",1,"A-3 at 1|A-3 at 1"),row("A-3",1,"A-1 at 1|A-1 at 1"));
     var before=visible();
     assertThat(before.get("A-1").office()).singleElement().asString().contains(before.get("A-3").id().toString());

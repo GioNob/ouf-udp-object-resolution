@@ -322,11 +322,22 @@ sequenza vive un solo lotto alla volta (indice `lot_sequence`, V76):
 | occupato | Pubblicazione | PROMOTED, non si libera mai |
 
 Fra due processi decide l'indice del database: chi arriva secondo trova il posto
-occupato. La testa letta dal mittente resta l'ultima pubblicazione. Se il lotto
-fermato portava una cancellazione, la testa indica comunque da dove ripartire,
-ma i dati ritirati restano nascosti fino alla pubblicazione seguente. I lotti
-fermati non contano nel limite dei lotti pendenti della fonte.
-La cancellazione nega l'intera partizione dipendente in attesa del ricalcolo.
+occupato. La testa letta dal mittente resta l'ultima pubblicazione, anche mentre
+arriva una cancellazione. I lotti fermati non contano nel limite dei lotti
+pendenti della fonte.
+
+Una cancellazione certa nasconde subito il suo oggetto, e nient'altro (D-206, V85):
+
+| Da | Evento | A |
+|---|---|---|
+| visibile | Arriva la cancellazione certa della sua riga | nascosto, nella stessa transazione |
+| nascosto | Il lotto si ferma | nascosto |
+| nascosto | Pubblicazione seguente | assente, con la cancellazione nella storia; di nuovo visibile solo se la riga ha un cambiamento successivo |
+
+Con l'oggetto si nasconde ciò che descrive soltanto la sua riga. Un oggetto con chiave descritto anche da altre righe
+resta finché ne resta una. Un record che altri soltanto nominano segue la propria riga. Le consegne della riga non si
+leggono più, le sue domande aperte si chiudono e i collegamenti verso l'oggetto non compaiono.
+`lot_hidden` contiene solo gli oggetti nascosti della versione in vigore al momento della cancellazione.
 
 Limiti interni di un lotto della strada singola: 10.000 consegne, 64 MiB di documenti e
 64 MiB di letture RAW. L'ammissione di nuovi lotti ordinari si ferma a 128

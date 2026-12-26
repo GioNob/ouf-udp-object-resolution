@@ -542,12 +542,9 @@ final class LotPromotion {
         .param("t",key.tenant()).param("s",key.source()).query(Boolean.class).single());
     if(state.get("visible_hash")!=null && !db.sql("""
         select exists(select from ouf_udp.lot_current where partition_id=:p and visible_hash=:h)
-        """).param("p",key.partition()).param("h",state.get("visible_hash")).query(Boolean.class).single()){
-      // Only a withdrawal at this position allows a rebuild on a temporarily hidden base.
-      // Otherwise the base is not readable now, for example while its authority is being renewed.
-      if(!db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
-          .param("p",key.partition()).param("n",seq).query(Boolean.class).single())throw LotHead.denied();
-    }
+        """).param("p",key.partition()).param("h",state.get("visible_hash")).query(Boolean.class).single())
+      // The base is not readable now, for example while its authority is being renewed.
+      throw LotHead.denied();
     String baseRef=null;
     if((periodic || csv) && state.get("visible_hash")!=null){
       baseRef=db.sql("""
@@ -608,7 +605,7 @@ final class LotPromotion {
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
     if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
-    db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,denied=false,read_number=read_number+1 where id=:p")
+    db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,read_number=read_number+1 where id=:p")
         .param("n",seq).param("h",visible).param("p",key.partition()).update();
     // No candidate says yet from which state it was approved: the most closed of the two counts.
     if(csv && baseRef!=null)new Visibility(db).follow(key.partition(),baseRef,key.ref(),claim.bundle(),null,visibility);

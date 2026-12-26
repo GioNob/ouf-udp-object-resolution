@@ -1038,10 +1038,11 @@ class LotBulkPromotionTest extends LotPostgresContext {
     assertThat(count("lot_tombstone")).isOne();
     db.sql("update ouf_udp.lot_candidate set state='HELD',reason='SYNTHETIC' where id=:id")
         .param("id",LotIntake.Scope.of(stopped.get("lot")).id()).update();
-    // The withdrawal keeps the data closed until the next publication, whose base is the same.
-    assertThat(current()).isNull();
+    // The withdrawal keeps its object hidden until the next publication, whose base is the same.
+    var shown=db.sql("select urban_object_id from ouf_udp.lot_visible_object").query(UUID.class).list();
+    assertThat(shown).isNotEmpty().doesNotContain(id);
     var next=sequence(2);
-    ((ObjectNode)next.get("lot")).set("baseVisibleHash",stopped.at("/lot/baseVisibleHash"));
+    assertThat(next.at("/lot/baseVisibleHash")).isEqualTo(stopped.at("/lot/baseVisibleHash"));
     var ordinal=gone.at("/payload/lotOccurrence/ordinal");
     var rows=then.equals("DELETED")?without(next,ordinal):runtime.deliveries(next);
     if(then.equals("DELETED"))rows.add(removal(next,2));
