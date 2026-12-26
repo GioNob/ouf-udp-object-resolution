@@ -88,13 +88,32 @@ public class UdpIamSecurityConfiguration {
   }
 
   @Bean SecurityFilterChain udpIamChain(HttpSecurity http,
+      org.springframework.beans.factory.ObjectProvider<OpenDataState> openData,
       Converter<Jwt, ? extends AbstractAuthenticationToken> udpTrustedJwtConverter) throws Exception {
     http.csrf(csrf -> csrf.disable());
     http.sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
     http.authorizeHttpRequests(auth -> auth
-        .requestMatchers("/api/udp/v1/governance/**", "/api/internal/v1/**", HandoffApi.ROW_V1_PATH).authenticated()
+        .requestMatchers("/api/udp/v1/governance/**", "/api/internal/v1/**", HandoffApi.ROW_V1_PATH,
+            OpenDataPreview.PATH).authenticated()
         .anyRequest().permitAll());
     http.oauth2ResourceServer(oauth -> oauth.jwt(jwt -> jwt.jwtAuthenticationConverter(udpTrustedJwtConverter)));
+    // Hide the disabled routes before bearer challenge. Enabled private endpoints always reach IAM.
+    http.addFilterBefore(new OncePerRequestFilter(){
+      @Override protected void doFilterInternal(HttpServletRequest request,HttpServletResponse response,FilterChain chain)
+          throws ServletException,IOException {
+        String path=request.getRequestURI().substring(request.getContextPath().length());
+        if(path.equals(OpenDataPreview.PATH) || path.equals(OpenDataPublic.PREFIX) || path.startsWith(OpenDataPublic.PREFIX+"/")
+            || path.matches("/api/internal/v1/udp/row-model/onboarding/open-data(/lookup)?")){
+          var state=openData.getIfAvailable();
+          if(state==null || !state.enabled()){
+            response.setHeader("Cache-Control","no-store");
+            response.setStatus(404);
+            return;
+          }
+        }
+        chain.doFilter(request,response);
+      }
+    },BearerTokenAuthenticationFilter.class);
     // The servlet API adapter wraps the request and supplies its own principal.
     // Bind the SDK principal on the final request passed to the controller.
     http.addFilterAfter(new TrustedPrincipalBridge(), SecurityContextHolderAwareRequestFilter.class);
@@ -145,6 +164,11 @@ public class UdpIamSecurityConfiguration {
     private final TrustedPrincipal principal;
     TrustedJwtToken(Jwt jwt, TrustedPrincipal principal, Collection<? extends GrantedAuthority> authorities) {
       super(authorities); this.jwt = jwt; this.principal = principal; setAuthenticated(true);
+    }
+    boolean validAt(Instant now) {
+      return isAuthenticated() && jwt.getExpiresAt()!=null && now.isBefore(jwt.getExpiresAt())
+          && (jwt.getNotBefore()==null || !now.isBefore(jwt.getNotBefore()))
+          && (jwt.getIssuedAt()==null || !now.isBefore(jwt.getIssuedAt()));
     }
     @Override public Object getCredentials() { return ""; }
     @Override public TrustedPrincipal getPrincipal() { return principal; }

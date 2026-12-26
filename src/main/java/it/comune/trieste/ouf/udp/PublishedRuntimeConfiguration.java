@@ -19,13 +19,34 @@ import org.springframework.stereotype.Component;
 @Component @ConditionalOnProperty(name="ouf.udp.execution.enabled",havingValue="true")
 @org.springframework.boot.context.properties.EnableConfigurationProperties(ReferenceBatchSettings.class)
 public class PublishedRuntimeConfiguration {
+  @Value("${ouf.udp.execution.csv-token-directory:}") String csvTokens="";
+  /** How far the clock of the owner may be ahead of ours. The two modules can be on different machines. */
+  @Value("${ouf.udp.execution.owner-clock-tolerance-ms:5000}") long ownerClockToleranceMs=5000;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) LotContract lotContract;
   private final ReferenceBatchSettings limits;
+  private URI codelistGateway;
+
+  @org.springframework.beans.factory.annotation.Autowired
+  void configureCodelistGateway(@Value("#{${ouf.udp.codelist-v1-enabled:false} or ${ouf.udp.codelist-v2-enabled:false} or ${ouf.udp.codelist-v3-enabled:false}}") boolean enabled,
+      @Value("${ouf.udp.codelist-gateway-url:}") String url){
+    if(enabled)codelistGateway=parseGateway(url,"ouf.udp.codelist-gateway-url");
+  }
+
+  private static URI parseGateway(String url,String error){
+    URI uri;
+    try{uri=URI.create(url);}
+    catch(IllegalArgumentException malformed){throw new IllegalArgumentException(error);}
+    if(!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme())) || uri.getHost()==null
+        || uri.getUserInfo()!=null || uri.getQuery()!=null || uri.getFragment()!=null
+        || !Set.of("","/").contains(uri.getPath()))throw new IllegalArgumentException(error);
+    return uri;
+  }
   private final GatewayReadPacing pacing = new GatewayReadPacing();
   private final ObjectMapper json;private final URI gateway;private final Path token;private final String tenant;private final HttpClient http;
   public PublishedRuntimeConfiguration(ObjectMapper json,@Value("${ouf.udp.execution.gateway-url}") String gateway,@Value("${ouf.udp.execution.token-file}") String token,@Value("${ouf.udp.lake.tenant-id}") String tenant, ReferenceBatchSettings limits){
     this.limits=limits;
-    this.json=json;this.gateway=URI.create(gateway);this.token=Path.of(token);this.tenant=tenant;
-    if(tenant.isBlank()||!Set.of("http","https").contains(this.gateway.getScheme())||this.gateway.getHost()==null||this.gateway.getUserInfo()!=null||this.gateway.getQuery()!=null||this.gateway.getFragment()!=null||!Set.of("","/").contains(this.gateway.getPath()))throw new IllegalArgumentException("UDP_GATEWAY_INVALID");
+    this.json=json;this.gateway=parseGateway(gateway,"UDP_GATEWAY_INVALID");this.token=Path.of(token);this.tenant=tenant;
+    if(tenant.isBlank())throw new IllegalArgumentException("UDP_GATEWAY_INVALID");
     http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
   }
   public Profiles resolve(String ref,String type){
@@ -74,7 +95,7 @@ public class PublishedRuntimeConfiguration {
     return RowPropertyProvenance.verify(handoff,bundle);
   }
 
-  private static void verifyExecutionRefs(Map<String,Object> bundle,Map<String,Object> refs){
+  static void verifyExecutionRefs(Map<String,Object> bundle,Map<String,Object> refs){
     var execution=object(object(object(bundle,"extractionProfile"),"runtime"),"execution");
     for(String key:List.of("sourceSchemaRef","semanticPublicationSetRef","adapterProfileRef"))
       if(!text(execution,key).equals(text(refs,key)))throw invalid();
@@ -82,10 +103,19 @@ public class PublishedRuntimeConfiguration {
       if(!Objects.equals(execution.get(key),refs.get(key)))throw invalid();
   }
   private Profiles resolve(String ref,String type,Map<String,Object> envelope,Map<String,Object> refs){
+    return resolve(ref,type,envelope,refs,null);
+  }
+  private Profiles resolve(String ref,String type,Map<String,Object> envelope,Map<String,Object> refs,JsonNode mappingBundle){
     var bundle=verifiedPublication(ref,type,envelope);
     Object rawBindings=bundle.get("semanticReferenceBindings");
     var semantic=object(bundle,"semanticMapping");var source=object(semantic,"sourceType");
     var profile=object(object(object(bundle,"extractionProfile"),"runtime"),"udp");
+    boolean local=mappingBundle!=null && CsvLocalKey.present(mappingBundle);
+    if(local){
+      if(lotContract==null)throw new IllegalArgumentException("UDP_RESOLUTION_PROFILE_UNSUPPORTED");
+      lotContract.verifyStoredMapping(mappingBundle);
+      CsvLocalKey.publication(mappingBundle,json.valueToTree(bundle));
+    }
     var resolutionDefinition=object(profile,"resolution");
     boolean governed=resolutionDefinition.containsKey("governedIdentity");
     if(governed&&!Set.of("strategyId","strategyVersion","policyRef","governedIdentity")
@@ -95,15 +125,27 @@ public class PublishedRuntimeConfiguration {
     UdpPorts.ResolutionProfile resolution=governed?null:json.convertValue(resolutionDefinition,UdpPorts.ResolutionProfile.class);
     var compositions=compositions(semantic);
     var rawMaterialization=object(profile,"materialization");
+    if(mappingBundle!=null && "CSV".equals(mappingBundle.at("/source/mode").textValue()))
+      csvMaterialization(json.valueToTree(rawMaterialization));
     if(!(rawMaterialization.get("properties") instanceof List<?> rawProperties))throw invalid();
     boolean structured=rawProperties.stream().map(PublishedValueTypes::object).map(p->text(p,"datatype"))
         .anyMatch(d->CanonicalValueType.absolute(d)&&!CanonicalValueType.BASE.containsKey(d));
     if(refs!=null)verifyExecutionRefs(bundle,refs);
     boolean embeddedDefinitions=rawBindings instanceof List<?> bindings
         && bindings.stream().anyMatch(b->b instanceof Map<?,?> pin && PublishedValueTypes.hasEmbeddedDefinition(pin));
-    var types = refs!=null || structured || embeddedDefinitions ? verifyBindings(bundle,structured) : new PublishedValueTypes();
-    var materialization=materialization(json,rawMaterialization,compositions,types);
-    if(!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
+    var types = mappingBundle!=null || refs!=null || structured || embeddedDefinitions
+        ? verifyBindings(bundle,structured || mappingBundle!=null) : new PublishedValueTypes();
+    if(mappingBundle!=null){
+      if(CodelistValueVerifier.present(mappingBundle)){
+        if(lotContract==null)throw invalid();
+        lotContract.verifyStoredMapping(mappingBundle);
+      }
+      types.verifyLotMaps(mappingBundle,exchangeEnabled(mappingBundle));
+    }
+    var materialization=materialization(json,rawMaterialization,compositions,types,exchangeEnabled(mappingBundle)?mappingBundle:null);
+    boolean keyless=mappingBundle!=null && CsvRowNumber.numbered(mappingBundle)
+        && CsvLocalKey.sourceResolution(mappingBundle,json.valueToTree(resolutionDefinition));
+    if(!local&&!keyless&&!governed&&java.util.stream.Stream.of(resolution.strategyId(),resolution.strategyVersion(),resolution.policyRef(),resolution.canonicalType(),
         resolution.canonicalKeyProperty(),resolution.matchProperty()).anyMatch(v->v==null||v.isBlank()))
       throw new IllegalArgumentException("UDP_RESOLUTION_PROFILE_UNSUPPORTED");
     if(materialization.properties().isEmpty())throw invalid();
@@ -115,7 +157,13 @@ public class PublishedRuntimeConfiguration {
     if(!(bundle.get("dataAccessPolicies") instanceof List<?> policies)||policies.isEmpty())throw invalid();
     for(Object p:policies){if(!(p instanceof Map<?,?> policy)||!Set.of("PROPERTY","RELATIONSHIP").contains(policy.get("scope")))throw invalid();labels.put(String.valueOf(policy.get("scope"))+":"+policy.get("target"),String.valueOf(policy.get("label")));}
     if(!(semantic.get("propertyMappings") instanceof List<?> mappings)||(mappings.isEmpty()&&compositions.isEmpty()))throw invalid();
-    var targets=new HashSet<String>();for(Object m:mappings){if(!(m instanceof Map<?,?> mapping))throw invalid();if(!targets.add(String.valueOf(mapping.get("targetPropertyIri"))))throw invalid();}
+    boolean shared=mappingBundle!=null && CsvColumnAccess.enabled(mappingBundle) && CsvColumnAccess.repeated(mappingBundle);
+    if(shared && !local)CsvColumnAccess.verifyPublication(mappingBundle,json.valueToTree(bundle));
+    var targets=new HashSet<String>();
+    for(Object m:mappings){
+      if(!(m instanceof Map<?,?> mapping))throw invalid();
+      if(!targets.add(String.valueOf(mapping.get("targetPropertyIri"))) && !shared)throw invalid();
+    }
     for(var entry:compositions.entrySet())if(!targets.add(entry.getKey()) ||
         !text(entry.getValue(),"dataAccessLabel").equals(labels.get("PROPERTY:"+entry.getKey())))throw invalid();
     for(var property:materialization.properties())if(!targets.remove(property.propertyIri())||!property.sourceField().equals(property.propertyIri())||!property.accessLabel().equals(labels.get("PROPERTY:"+property.propertyIri())))throw invalid();
@@ -186,9 +234,27 @@ public class PublishedRuntimeConfiguration {
     }
     return result;
   }
+  static final class MissingBitemporal extends IllegalArgumentException {
+    MissingBitemporal(){super("UDP_CSV_BITEMPORAL_PROPERTIES_REQUIRED");}
+  }
+
+  static void csvMaterialization(JsonNode materialization){
+    var temporal=materialization.path("bitemporalProperties");
+    if(!temporal.isArray() || !temporal.isEmpty())throw new MissingBitemporal();
+    for(var rule:materialization.path("properties"))
+      if(!CanonicalValueType.absolute(LotContract.str(rule,"datatype")))throw invalid();
+  }
+
   static UdpPorts.MaterializationProfile materialization(ObjectMapper json,Map<String,Object> raw,
       Map<String,Map<String,Object>> compositions,PublishedValueTypes types){
+    return materialization(json,raw,compositions,types,null);
+  }
+  private static UdpPorts.MaterializationProfile materialization(ObjectMapper json,Map<String,Object> raw,
+      Map<String,Map<String,Object>> compositions,PublishedValueTypes types,JsonNode verifiedMapping){
     if(!(raw.get("properties") instanceof List<?> properties))throw invalid();
+    var concepts=new HashSet<String>();
+    if(verifiedMapping!=null)for(var leaf:verifiedMapping.path("include"))
+      if(CodelistValueVerifier.controlled(leaf))concepts.add(LotContract.str(leaf.get("target"),"propertyIri"));
     var rules=new ArrayList<Map<String,Object>>();
     for(Object item:properties){
       var rule=new LinkedHashMap<>(PublishedValueTypes.object(item));
@@ -196,6 +262,8 @@ public class PublishedRuntimeConfiguration {
       var composition=compositions.get(text(rule,"propertyIri"));
       String datatype=text(rule,"datatype");
       if(composition!=null)rule.put("valueType",types.composition(composition,datatype));
+      else if("urn:ns:skos:Concept".equals(datatype) && concepts.contains(rule.get("propertyIri")))
+        rule.put("valueType",CanonicalValueType.base("concept",false));
       else if(CanonicalValueType.absolute(datatype)&&!CanonicalValueType.BASE.containsKey(datatype))
         rule.put("valueType",types.pinned(datatype));
       else if("list".equals(datatype))throw CanonicalValueType.definitionError();
@@ -215,23 +283,220 @@ public class PublishedRuntimeConfiguration {
       if(comparators.get(rule.propertyIri())!=expected)throw new IllegalArgumentException("UDP_IDENTITY_DATATYPE_COMPARATOR_INVALID");
     }
   }
+  private final ThreadLocal<Boolean> lotTransport=new ThreadLocal<>();
+  private <T> T secureLot(URI endpoint,java.util.function.Supplier<T> read){
+    if(endpoint==null || !"https".equals(endpoint.getScheme()))throw invalid();
+    lotTransport.set(true);
+    try{return read.get();}finally{lotTransport.remove();}
+  }
+  Profiles lotCandidate(JsonNode pinned,JsonNode publication){
+    return secureLot(gateway,()->{
+      var scope=pinned.get("scope");
+      // RowPublication sends the native document. Reuse the historical checksum and scope checks.
+      Map<String,Object> envelope=Map.of("tenantId",LotContract.str(scope,"tenant"),
+          "sourceId",LotContract.str(scope,"sourceId"),"checksum",LotContract.str(publication,"checksum"),
+          "bundle",LotIntake.map(publication));
+      var profile=resolve(LotContract.str(scope,"bundleRef"),LotContract.str(scope,"typeCode"),
+          envelope,null,pinned);
+      verifyLotPins(pinned,profile.bundle());
+      return profile;
+    });
+  }
+  Profiles csvPublication(JsonNode pinned){
+    if(!"CSV".equals(pinned.at("/source/mode").asText()))throw invalid();
+    return secureLot(gateway,()->readLot(pinned,true));
+  }
+  Profiles lotPublication(JsonNode pinned){
+    if(CsvLocalKey.present(pinned))throw invalid();
+    return secureLot(gateway,()->readLot(pinned,false));
+  }
+  private Profiles readLot(JsonNode pinned,boolean csv){
+    var scope=pinned.get("scope");
+    String ref=LotContract.str(scope,"bundleRef"),type=LotContract.str(scope,"typeCode");
+    String source=LotContract.str(scope,"sourceId");
+    var historical=verifiedPublication(ref,type,read(configuration(
+        "/api/onboarding/v1/runtime/publications/resolve?bundleRef="+escape(ref),csv)));
+    var answer=configuration("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+escape(ref),csv).body();
+    JsonNode mapping;
+    // An unreadable answer says nothing about the mapping. A readable but different one is definitive.
+    try{mapping=LotContract.decode(answer);}
+    catch(IllegalArgumentException unreadable){throw PublicationAccessFailure.invalid();}
+    if(!pinned.equals(mapping) || !scope.get("bundleVersion").asText().equals(text(historical,"bundleVersion")))
+      throw invalid();
+    var activeEnvelope=read(configuration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active",csv));
+    if(!source.equals(activeEnvelope.get("sourceId")))throw invalid();
+    var active=resolve(ref,type,activeEnvelope,null,pinned);
+    if(!historical.equals(active.bundle()))throw invalid();
+    verifyLotPins(pinned,historical);
+    return active;
+  }
+  private boolean exchangeEnabled(JsonNode mapping){
+    return lotContract!=null && lotContract.codes!=null && lotContract.codes.active(mapping);
+  }
+
+  static void nativeVocabularies(JsonNode pinned,JsonNode nativeBundle){
+    // Shared CSV mappings have already passed verifyPublication, including source order.
+    // A local key closes the native mapping to three fields. The map stays pinned in the lot mapping.
+    boolean local=CsvLocalKey.present(pinned);
+    boolean shared=CsvColumnAccess.enabled(pinned) && CsvColumnAccess.repeated(pinned);
+    for(var leaf:pinned.get("include"))if(CodelistValueVerifier.controlled(leaf)){
+      int matches=0;
+      for(var property:nativeBundle.at("/semanticMapping/propertyMappings")){
+        if(!leaf.at("/target/propertyIri").equals(property.get("targetPropertyIri")))continue;
+        if(shared && !leaf.get("field").equals(property.get("sourceField")))continue;
+        if(!leaf.get("field").equals(property.get("sourceField")) || !leaf.get("reader").equals(property.get("transform"))
+            || (!local || property.has("valueMapRef")) && !leaf.get("valueMapRef").equals(property.get("valueMapRef")))throw invalid();
+        matches++;
+      }
+      if(matches!=1)throw invalid();
+    }
+  }
+
+  private void verifyLotPins(JsonNode pinned,Map<String,Object> historical){
+    JsonNode pins=json.valueToTree(historical.get("semanticReferenceBindings"));
+    boolean controlled=exchangeEnabled(pinned) && CodelistValueVerifier.present(pinned);
+    if(controlled){
+      JsonNode nativeBundle=json.valueToTree(historical);
+      if(CodelistV2.bundle(pinned))LotContract.check(CodelistV2.profile(pinned).equals(nativeBundle.at("/extensions/0").textValue()));
+      LotCompatibility.negotiated(nativeBundle,true,CodelistV2.bundle(pinned));
+      nativeVocabularies(pinned,nativeBundle);
+    }
+    for(var mappingPin:pinned.get("valueMaps")){
+      int found=0;
+      for(var pin:pins){
+        if(!mappingPin.get("valueMapRef").equals(pin.get("valueMapRef")))continue;
+        for(String key:List.of("revisionId","definitionSha256","targetVocabulary","definition"))
+          if(!mappingPin.get(key).equals(pin.get(key)))throw invalid();
+        found++;
+      }
+      if(found==0 && controlled && "INDEX_REF".equals(mappingPin.at("/definition/kind").asText()))continue;
+      if(found!=1)throw invalid();
+    }
+  }
+  private HttpResponse<byte[]> configuration(String path,boolean csv){
+    return csv?exchange(path,null,"ouf.onboarding.configuration.read"):exchange(path,null);
+  }
+
+  /**
+   * The end, on our clock, of an answer that lasts 30 seconds at most. An owner whose clock is a little ahead declares more:
+   * it counts from the question, so a permission never lasts longer here than there.
+   */
+  static long ownerValidity(long declared,long asked,long now,long tolerance){
+    if(declared-30000>now+Math.max(tolerance,0))throw PublicationAccessFailure.clock();
+    return Math.min(declared,asked+30000);
+  }
+
+  byte[] ownerRead(String resource,JsonNode request){
+    String scope=switch(resource){
+      case "lot-runs" -> "ouf.onboarding.lot-run.read";
+      case "lot-candidates" -> "ouf.onboarding.lot-candidate.read";
+      default -> throw PublicationAccessFailure.invalid();
+    };
+    byte[] body=request.toString().getBytes(StandardCharsets.UTF_8);
+    if(body.length>4096)throw PublicationAccessFailure.invalid();
+    var response=exchange("/api/internal/v1/onboarding/"+resource+"/resolve",body,scope);
+    if(response.statusCode()!=200 || !response.headers().firstValue("Content-Type").orElse("")
+        .split(";",2)[0].strip().equalsIgnoreCase("application/json"))throw PublicationAccessFailure.invalid();
+    return response.body();
+  }
+
+  String csvCredential(String scope){
+    if(!Set.of("ouf.onboarding.configuration.read","ouf.onboarding.lot-run.read",
+        "ouf.onboarding.lot-candidate.read").contains(scope))throw PublicationAccessFailure.credential();
+    // Without a usable token nothing was asked, so the owner has refused nothing: wait for the next one.
+    if(csvTokens.isBlank())throw PublicationAccessFailure.credentialUnavailable(null);
+    try{
+      var file=Path.of(csvTokens).resolve(scope);
+      if(!Files.isRegularFile(file) || Files.exists(token) && Files.isSameFile(file,token))
+        throw PublicationAccessFailure.credentialUnavailable(null);
+      try(var input=Files.newInputStream(file)){
+        byte[] bytes=input.readNBytes(16385);
+        String value=new String(bytes,StandardCharsets.US_ASCII).strip();
+        if(bytes.length>16384 || !value.matches("[!-~]+"))throw PublicationAccessFailure.credentialUnavailable(null);
+        return value;
+      }
+    }catch(java.io.IOException | InvalidPathException failure){throw PublicationAccessFailure.credentialUnavailable(null);}
+  }
+
+  private CodelistRetry.Cause credentialCause(){
+    return new CodelistRetry.Cause(LotContract.hash(List.of(gateway.toString(),tenant,token.toString())),"READ_CREDENTIAL");
+  }
+
+  private String gatewayCredential(){
+    if(token.toString().isBlank())throw PublicationAccessFailure.credential();
+    String value;
+    try{value=Files.readString(token).strip();}
+    catch(java.nio.charset.CharacterCodingException malformed){throw PublicationAccessFailure.credential();}
+    catch(java.io.IOException | SecurityException unavailable){
+      throw PublicationAccessFailure.credentialUnavailable(credentialCause());
+    }
+    if(value.isEmpty())throw PublicationAccessFailure.credentialUnavailable(credentialCause());
+    if(value.length()>16384 || !value.matches("[!-~]+"))throw PublicationAccessFailure.credential();
+    return value;
+  }
+
+  void probeCredential(CodelistRetry.Cause cause){
+    LotContract.check(credentialCause().equals(cause));
+    gatewayCredential();
+  }
+
+  void probePublication(String ref,String type,String source){
+    var envelope=publication(ref);
+    if(!source.equals(envelope.get("sourceId")))throw invalid();
+    verifiedPublication(ref,type,envelope);
+  }
+  void probeReference(CodelistRetry.Cause cause){SemanticReferenceBatch.probe(this,cause);}
+
+  String codelistRouteId(String path){return LotContract.hash(List.of(codelistGateway.toString(),path));}
+  String routeId(String path){return LotContract.hash(List.of(gateway.toString(),path));}
+
+  String codelistCredential(CodelistExchange route){
+    // Same credential directory as the other single-scope owner reads.
+    // Never substitute the general gateway token when a scoped file is absent.
+    if(csvTokens.isBlank())throw PublicationAccessFailure.credential();
+    var file=Path.of(csvTokens).resolve(route.scope());
+    try(var input=Files.newInputStream(file)){
+      var bytes=input.readNBytes(16385);
+      var value=new String(bytes,StandardCharsets.US_ASCII).strip();
+      if(value.isEmpty())throw PublicationAccessFailure.network();
+      if(bytes.length>16384 || !value.matches("[!-~]+") || Files.exists(token) && Files.isSameFile(file,token))
+        throw PublicationAccessFailure.credential();
+      return value;
+    }catch(java.io.IOException unavailable){throw PublicationAccessFailure.network();}
+  }
+
+  JsonNode codelist(CodelistExchange route,JsonNode request){
+    return secureLot(codelistGateway,()->{
+      var response=exchange(route.path(),route.request(request),null,route,route.limit(true,request),CodelistV2.extension(request));
+      return route.receive(request,response.statusCode(),response.headers(),response.body(),GatewayReadPacing.now());
+    });
+  }
+
   HttpResponse<byte[]> exchange(String path,byte[] body){
-    boolean publication=path.startsWith("/api/onboarding/");
+    return exchange(path,body,null);
+  }
+  private HttpResponse<byte[]> exchange(String path,byte[] body,String csvScope){
+    return exchange(path,body,csvScope,null,0,false);
+  }
+  private HttpResponse<byte[]> exchange(String path,byte[] body,String csvScope,CodelistExchange codes,int responseLimit,boolean v2){
+    boolean csv=csvScope!=null;
+    if(csv && !"https".equals(gateway.getScheme()))throw PublicationAccessFailure.invalid();
+    boolean publication=path.startsWith("/api/onboarding/") || path.startsWith("/api/internal/v1/onboarding/");
     boolean legacy=!publication && body==null;
-    var route=publication ? GatewayReadPacing.Route.PUBLICATION : legacy ? GatewayReadPacing.Route.LEGACY : GatewayReadPacing.Route.BATCH;
+    var route=csv ? (body==null ? GatewayReadPacing.Route.CSV_CONFIGURATION : GatewayReadPacing.Route.CSV_OWNER)
+        : publication ? GatewayReadPacing.Route.PUBLICATION : legacy ? GatewayReadPacing.Route.LEGACY : GatewayReadPacing.Route.BATCH;
     pacing.before(route,legacy ? limits.fallbackIntervalMs() : limits.gatewayIntervalMs());
 
-    String credential;
-    try{credential=Files.readString(token).strip();}
-    catch(java.io.IOException failure){throw PublicationAccessFailure.credential();}
-    if(credential.isEmpty()||credential.length()>16384||credential.chars().anyMatch(Character::isWhitespace))
-      throw PublicationAccessFailure.credential();
-    var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(4))
+    String credential=codes!=null?codelistCredential(codes):csv?csvCredential(csvScope):gatewayCredential();
+    URI endpoint=codes==null ? gateway : codelistGateway;
+    var builder=HttpRequest.newBuilder(endpoint.resolve(path)).timeout(Duration.ofSeconds(4))
         .header("Authorization","Bearer "+credential);
     var request=body==null ? builder.GET().build() : builder.header("Content-Type","application/json")
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
-    var pending=http.sendAsync(request,info->info.statusCode()==200
-        ? new LimitedResponse(publication ? limits.bundleBytes() : 2*1024*1024)
+    GatewayReadPacing.beforeSend();
+    var pending=http.sendAsync(request,info->codes!=null && (info.statusCode()==200 || info.statusCode()==202)
+        ? new LimitedResponse(responseLimit,v2 && info.statusCode()==200) : info.statusCode()==200 || (csv && info.statusCode()/100!=5)
+        ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
     HttpResponse<byte[]> response;
     try{response=pending.get(5,TimeUnit.SECONDS);}
@@ -240,20 +505,48 @@ public class PublishedRuntimeConfiguration {
     catch(ExecutionException failure){
       pending.cancel(true);Throwable cause=failure.getCause();
       for(Throwable item=cause;item!=null;item=item.getCause()){
-        if(item instanceof javax.net.ssl.SSLException)throw PublicationAccessFailure.invalid();
+        if(!csv && item instanceof javax.net.ssl.SSLException)throw PublicationAccessFailure.invalid();
+        if(item instanceof CodelistV2.Limit limit)throw limit;
         if(item instanceof PublicationAccessFailure classified)throw classified;
       }
-      if(cause instanceof java.io.IOException)throw PublicationAccessFailure.network();
+      // No owner verdict, whatever went wrong on the way. These reads can always be repeated.
+      if(csv || codes!=null || cause instanceof java.io.IOException)throw PublicationAccessFailure.network();
       throw PublicationAccessFailure.invalid();
     }
-    var now=java.time.Instant.now();
+    if(csv || Boolean.TRUE.equals(lotTransport.get())){
+      // Our own certificate is missing or expired: the answer is not used, neither as a permission nor as a refusal.
+      java.util.function.Supplier<PublicationAccessFailure> unproven=csv?PublicationAccessFailure::network:PublicationAccessFailure::invalid;
+      var certs=response.sslSession().orElseThrow(unproven).getLocalCertificates();
+      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw unproven.get();
+      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw unproven.get();}
+    }
+    var now=GatewayReadPacing.now();
+    if(codes!=null){
+      try{pacing.observe(route,response.headers(),now,null);}
+      catch(PublicationAccessFailure malformedQuota){
+        // Optional gateway counters cannot override the owner's status or Retry-After.
+      }
+      return response;
+    }
     String retryAfter=response.headers().firstValue("Retry-After").orElse(null);
     boolean throttled=response.statusCode()==429 || response.statusCode()==503;
-    var admission=throttled ? pacing.deferral(route,response.headers(),retryAfter,now)
-        : pacing.observe(route,response.headers(),now,null);
+    java.time.Instant admission;
+    try{
+      admission=throttled ? pacing.deferral(route,response.headers(),retryAfter,now)
+          : pacing.observe(route,response.headers(),now,null);
+    }catch(PublicationAccessFailure malformed){
+      // A counter that cannot be read says nothing about the permission.
+      if(!csv)throw malformed;
+      admission=null;
+    }
+    if(csv && response.statusCode()==401)throw PublicationAccessFailure.credentialUnavailable(null);
+    if(csv && response.statusCode()!=200)
+      throw PublicationAccessFailure.status(response.statusCode(),retryAfter,now,admission);
     if (response.statusCode()!=200 && !(body!=null && Set.of(404,405,413).contains(response.statusCode()))
         && !(legacy && Set.of(404,410).contains(response.statusCode()))) {
-      throw PublicationAccessFailure.status(response.statusCode(),throttled?null:retryAfter,now,admission);
+      var failure=PublicationAccessFailure.status(response.statusCode(),throttled?null:retryAfter,now,admission);
+      if(throttled)failure.serverFloor=PublicationAccessFailure.retryAfter(retryAfter,now);
+      throw failure;
     }
     return response;
   }
@@ -302,10 +595,12 @@ public class PublishedRuntimeConfiguration {
   }
   private static final class LimitedResponse implements HttpResponse.BodySubscriber<byte[]>{
     private final int limit;
-    LimitedResponse(int limit){this.limit=limit;}
+    private final boolean v2;
+    LimitedResponse(int limit){this(limit,false);}
+    LimitedResponse(int limit,boolean v2){this.limit=limit;this.v2=v2;}
     private final CompletableFuture<byte[]> result=new CompletableFuture<>();private final java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();private java.util.concurrent.Flow.Subscription subscription;
     public CompletionStage<byte[]> getBody(){return result;}public void onSubscribe(java.util.concurrent.Flow.Subscription s){subscription=s;s.request(1);}
-    public void onNext(List<java.nio.ByteBuffer> buffers){for(var b:buffers){if(b.remaining()>limit-bytes.size()){result.completeExceptionally(PublicationAccessFailure.invalid());subscription.cancel();return;}byte[] chunk=new byte[b.remaining()];b.get(chunk);bytes.writeBytes(chunk);}subscription.request(1);}
+    public void onNext(List<java.nio.ByteBuffer> buffers){for(var b:buffers){if(b.remaining()>limit-bytes.size()){result.completeExceptionally(v2?new CodelistV2.Limit():PublicationAccessFailure.invalid());subscription.cancel();return;}byte[] chunk=new byte[b.remaining()];b.get(chunk);bytes.writeBytes(chunk);}subscription.request(1);}
     public void onError(Throwable e){result.completeExceptionally(e);}public void onComplete(){result.complete(bytes.toByteArray());}
   }
 }

@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.OffsetDateTime;
 import java.util.*;
+import java.util.concurrent.*;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -12,6 +13,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class LakeLifecycleService {
+  @org.springframework.beans.factory.annotation.Autowired(required=false) OpenDataExports exports;
   private final LakeCatalogRepository catalog;private final ObjectProvider<LakeObjectStoragePort> storageProvider;
   public LakeLifecycleService(LakeCatalogRepository catalog,ObjectProvider<LakeObjectStoragePort> storageProvider){this.catalog=catalog;this.storageProvider=storageProvider;}
 
@@ -32,6 +34,98 @@ public class LakeLifecycleService {
     if("VERIFIED".equals(object.state()))return object;
     if(!recoverInPlace)return storeCopy(object,content,correlation);
     return storeWithLease(object,content,id.toString(),correlation);
+  }
+
+  // OWNER only. Commit the locator before dispatch so a crash can be reconciled against
+  // the same copy. No HTTP wait, backoff or verification read runs under the source lock.
+  LakeCatalogRepository.LakeObject store(CsvOwnerClient.Proof proof,RuntimeLakeApi.Write body,String fingerprint,
+      long size,String retentionClass,String label,OffsetDateTime until){
+    validate("RAW",retentionClass,until);
+    var key=proof.key();
+    String digest=body.contentHash();
+    var row=catalog.ownerRaw(key,body.idempotencyKey(),fingerprint,()->{
+      var id=UUID.randomUUID();
+      return catalog.stage(id,key.tenant(),key.source(),body.typeCode(),"RAW",digest,"application/json",size,
+          "lake/"+key.tenant()+"/raw/"+digest.substring(7)+"/"+id,retentionClass,label,until,key.run());
+    });
+    if(!row.tenant().equals(key.tenant()) || !row.source().equals(key.source()) || !row.type().equals(body.typeCode())
+        || !"RAW".equals(row.tier()) || !row.hash().equals(digest) || row.size()!=size
+        || !label.equals(row.accessLabel()) || !retentionClass.equals(row.retentionClass())
+        || !"application/json".equals(row.mediaType()))throw new StoreRejected(HttpStatus.CONFLICT,"UDP_RAW_PIN_DRIFT");
+    return row;
+  }
+
+  LakeCatalogRepository.LakeObject finishRaw(LakeCatalogRepository.LakeObject staged,byte[] content,
+      CsvRunAuthority runs,CsvOwnerClient.Proof proof,Runnable authorize){
+    if(Set.of("VERIFIED","COMPACTED").contains(staged.state())){
+      authorize.run();
+      runs.client.checkCurrent(proof);
+      var verified=proveRaw(staged.id(),staged.tenant(),staged.source(),staged.type(),staged.hash());
+      return runs.raw(proof,staged.type(),authorize,()->{
+        if(!verified.equals(catalog.get(staged.id())))throw new StoreRejected(HttpStatus.CONFLICT,"UDP_RAW_REFERENCE_CHANGED");
+        return verified;
+      });
+    }
+    if(!Set.of("STAGED","DURABLE").contains(staged.state()))throw LotHead.denied();
+    var port=storage();
+    authorize.run();
+    runs.client.checkCurrent(proof);
+    // Reconcile first, including on the very first call after a process restart.
+    var head=port.head(staged.locator());
+    if(head.isEmpty() && "STAGED".equals(staged.state())){
+      var uncertain=putRaw(port,staged,content,runs,proof,authorize);
+      if(uncertain!=null && !uncertain.retryable())throw uncertain;
+      authorize.run();
+      runs.client.checkCurrent(proof,uncertain);
+      // Respect storage pacing even if the proof is still valid. The next
+      // submission starts with HEAD on the committed locator.
+      if(uncertain!=null && uncertain.retryNotBefore()!=null)throw uncertain;
+      head=S3LakeObjectStorageAdapter.ownerStorage(()->port.head(staged.locator()));
+      if(head.isEmpty())throw uncertain!=null?uncertain:PublicationAccessFailure.network();
+    }
+    var metadata=head.orElseThrow(()->new StoreRejected(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_MISSING"));
+    authorize.run();
+    runs.client.checkCurrent(proof);
+    if(!metadata.durable() || !staged.locator().equals(metadata.locator()) || !staged.hash().equals(metadata.contentHash())
+        || metadata.sizeBytes()!=content.length || !Arrays.equals(content,port.read(staged.locator())))
+      throw new StoreRejected(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_LAKE_CHECKSUM_MISMATCH");
+    return runs.raw(proof,staged.type(),authorize,()->{
+      // A simultaneous identical request may have finished while storage was being read.
+      // Avoid a losing transactional CAS, which would mark the enclosing transaction rollback-only.
+      var current=catalog.get(staged.id());
+      if("VERIFIED".equals(current.state()) && staged.locator().equals(current.locator())
+          && staged.hash().equals(current.hash()))return current;
+      if(!staged.equals(current))throw new StoreRejected(HttpStatus.CONFLICT,"UDP_RAW_REFERENCE_CHANGED");
+      var durable="STAGED".equals(staged.state())?advanceCopy(staged,"DURABLE",proof.key().run()):staged;
+      return "VERIFIED".equals(durable.state())?durable:advanceCopy(durable,"VERIFIED",proof.key().run());
+    });
+  }
+
+  // A transient failure can still mean the conditional write reached storage.
+  private PublicationAccessFailure putRaw(LakeObjectStoragePort port,LakeCatalogRepository.LakeObject staged,
+      byte[] content,CsvRunAuthority runs,CsvOwnerClient.Proof proof,Runnable authorize){
+    var request=port.prepareRaw(staged.locator(),content,staged.mediaType(),staged.hash());
+    try{
+      var pending=runs.dispatchRaw(proof,staged.type(),authorize,()->{
+        var current=catalog.get(staged.id());
+        if(!staged.equals(current)){
+          if("VERIFIED".equals(current.state()))return CompletableFuture.<Void>completedFuture(null);
+          throw LotHead.denied();
+        }
+        return runs.client.dispatch(proof,authorize,request::start);
+      });
+      pending.get(16,TimeUnit.SECONDS);
+      return null;
+    }catch(InterruptedException interrupted){
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("UDP_RAW_PUT_INTERRUPTED");
+    }catch(TimeoutException timeout){
+      return PublicationAccessFailure.network();
+    }catch(ExecutionException failed){
+      if(failed.getCause() instanceof PublicationAccessFailure f)return f;
+      else if(failed.getCause() instanceof TimeoutException)return PublicationAccessFailure.network();
+      else throw new IllegalStateException("UDP_RAW_PUT_UNCONFIRMED");
+    }catch(PublicationAccessFailure failed){return failed;}
   }
 
   private LakeCatalogRepository.LakeObject storeWithLease(LakeCatalogRepository.LakeObject object,byte[] content,
@@ -107,13 +201,28 @@ public class LakeLifecycleService {
         ||("RAW".equals(object.tier())&&!Arrays.equals(content,storage.read(object.locator()))))return "UDP_LAKE_CHECKSUM_MISMATCH";
     return null;
   }
+  LakeCatalogRepository.LakeObject proveRaw(UUID id,String tenant,String source,String type,String digest){
+    var stored=catalog.get(id);
+    if(!id.equals(stored.id()) || !tenant.equals(stored.tenant()) || !source.equals(stored.source())
+        || !type.equals(stored.type()) || !"RAW".equals(stored.tier()) || !digest.equals(stored.hash())
+        || !Set.of("VERIFIED","COMPACTED").contains(stored.state()))
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_NOT_VERIFIED");
+    if("COMPACTED".equals(stored.state()))verifyCompacted(stored);
+    else readSourceRaw(stored,null);
+    if(!stored.equals(catalog.get(id)))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_RAW_REFERENCE_CHANGED");
+    return stored;
+  }
+
   LakeCatalogRepository.Segment verifyCompacted(LakeCatalogRepository.LakeObject input){
     var segment=catalog.compactedSegment(input);
     readCompacted(input,segment);
+    if(!segment.equals(catalog.compactedSegment(input)))throw new IllegalStateException("UDP_LAKE_MANIFEST_UNVERIFIED");
     return segment;
   }
 
   byte[] readSourceRaw(LakeCatalogRepository.LakeObject input,LakeCatalogRepository.Segment segment){
+    refuseOriginal(input);
     if(segment!=null)return readCompacted(input,segment);
     byte[] content=storage().read(input.locator());
     if(content.length!=input.size()||!hash(content).equals(input.hash()))
@@ -121,8 +230,16 @@ public class LakeLifecycleService {
     return content;
   }
 
+  // Every reader of one element passes here. The original also holds the rows and columns left out.
+  private static void refuseOriginal(LakeCatalogRepository.LakeObject input){
+    if(LakeOriginals.TYPE.equals(input.type()))throw new StoreRejected(HttpStatus.FORBIDDEN,"UDP_RAW_ORIGINAL_RESTRICTED");
+  }
+
   private byte[] readCompacted(LakeCatalogRepository.LakeObject input,LakeCatalogRepository.Segment segment){
-    if(segment.packSize()>67_108_864L||segment.length()!=input.size()||segment.offset()>segment.packSize()-segment.length())
+    refuseOriginal(input);
+    if(!"COMPACTED".equals(input.state()) || segment.offset()<0 || segment.length()<0 || segment.packSize()<0
+        || segment.packSize()>67_108_864L || segment.length()!=input.size()
+        || segment.offset()>segment.packSize()-segment.length())
       throw new IllegalStateException("UDP_LAKE_MANIFEST_UNVERIFIED");
     byte[] pack=storage().read(segment.locator());
     if(pack.length!=segment.packSize()||!hash(pack).equals(segment.hash()))
@@ -171,7 +288,59 @@ public class LakeLifecycleService {
 
   public UUID compact(List<UUID> inputIds,String correlation){if(inputIds==null||inputIds.size()<2||inputIds.size()>100)throw new IllegalArgumentException("UDP_COMPACTION_INPUT_LIMIT");List<LakeCatalogRepository.LakeObject> inputs=inputIds.stream().distinct().map(catalog::get).toList();if(inputs.size()!=inputIds.size())throw new IllegalArgumentException("UDP_COMPACTION_DUPLICATE_INPUT");var first=inputs.getFirst();if(inputs.stream().anyMatch(x->!"VERIFIED".equals(x.state())||!x.tenant().equals(first.tenant())||!x.tier().equals(first.tier())||!x.retentionClass().equals(first.retentionClass())||!x.accessLabel().equals(first.accessLabel())))throw new IllegalArgumentException("UDP_COMPACTION_BOUNDARY_VIOLATION");long total=inputs.stream().mapToLong(LakeCatalogRepository.LakeObject::size).sum();if(total>67_108_864L)throw new IllegalArgumentException("UDP_COMPACTION_SIZE_LIMIT");ByteArrayOutputStream packed=new ByteArrayOutputStream((int)total);for(var input:inputs)packed.writeBytes(storage().read(input.locator()));var output=store(packed.toByteArray(),first.tenant(),"compaction",first.type(),first.tier(),"application/vnd.ouf.compaction-pack",first.retentionClass(),first.accessLabel(),inputs.stream().map(LakeCatalogRepository.LakeObject::retentionUntil).max(Comparator.naturalOrder()).orElseThrow(),correlation);UUID manifest=UUID.randomUUID();catalog.finalizeCompaction(manifest,first.tenant(),output.id(),output.hash(),inputs,correlation);return manifest;}
 
-  public ScanResult reconcile(){UUID scan=UUID.randomUUID();Map<String,LakeObjectStoragePort.StoredObject> inventory=new HashMap<>();for(var stored:storage().inventory())inventory.put(stored.locator(),stored);Set<String> referenced=new HashSet<>();int missing=0,mismatch=0,orphan=0;for(var object:catalog.active()){if("COMPACTED".equals(object.state())){if(object.previousLocator()!=null)referenced.add(object.previousLocator());continue;}referenced.add(object.locator());var actual=inventory.get(object.locator());if(actual==null){catalog.finding(scan,"MISSING_OBJECT","CRITICAL",object.id(),fingerprint(object.locator()),Map.of("state",object.state()));quarantine(object,"UDP_LAKE_MISSING",scan.toString());missing++;}else if(!object.hash().equals(actual.contentHash())||object.size()!=actual.sizeBytes()){catalog.finding(scan,"CHECKSUM_MISMATCH","CRITICAL",object.id(),fingerprint(object.locator()),Map.of("state",object.state()));quarantine(object,"UDP_LAKE_CHECKSUM_MISMATCH",scan.toString());mismatch++;}}for(var stored:inventory.values())if(!referenced.contains(stored.locator())){catalog.finding(scan,"ORPHAN_STORAGE","HIGH",null,fingerprint(stored.locator()),Map.of("sizeBytes",stored.sizeBytes()));orphan++;}return new ScanResult(scan,missing,mismatch,orphan);}
+  /**
+   * Compares the catalogue with the storage. The catalogue is read first: a copy stored while the storage is being listed
+   * is not in it yet, so it cannot look lost. What still looks wrong is asked again alone before the quarantine, because
+   * a quarantined original hides its lot. A quarantine decided here ends here, once the storage proves the same bytes.
+   */
+  public ScanResult reconcile(){
+    var scan=UUID.randomUUID();
+    var objects=catalog.active();
+    var inventory=new HashMap<String,LakeObjectStoragePort.StoredObject>();
+    for(var stored:storage().inventory())inventory.put(stored.locator(),stored);
+    int missing=0,mismatch=0,orphan=0;
+    for(var object:objects){
+      if("COMPACTED".equals(object.state()))continue;
+      var found=inventory.get(object.locator());
+      if(holds(object,found)){
+        if("QUARANTINED".equals(object.state()))release(object,scan.toString());
+        continue;
+      }
+      found=storage().head(object.locator()).orElse(null);
+      // Read again last: a copy that changed state in the meantime belongs to the next scan.
+      if(holds(object,found) || catalog.get(object.id()).version()!=object.version())continue;
+      boolean lost=found==null;
+      catalog.finding(scan,lost?"MISSING_OBJECT":"CHECKSUM_MISMATCH","CRITICAL",object.id(),fingerprint(object.locator()),
+          Map.of("state",object.state()));
+      quarantine(object,lost?"UDP_LAKE_MISSING":"UDP_LAKE_CHECKSUM_MISMATCH",scan.toString());
+      if(lost)missing++;
+      else mismatch++;
+    }
+    inventory.keySet().removeAll(locators(objects));
+    if(!inventory.isEmpty())inventory.keySet().removeAll(locators(catalog.active()));
+    if(exports!=null && !inventory.isEmpty())exports.excludeRegistered(inventory.keySet());
+    for(var stored:inventory.values()){
+      catalog.finding(scan,"ORPHAN_STORAGE","HIGH",null,fingerprint(stored.locator()),Map.of("sizeBytes",stored.sizeBytes()));
+      orphan++;
+    }
+    return new ScanResult(scan,missing,mismatch,orphan);
+  }
+
+  private static Set<String> locators(List<LakeCatalogRepository.LakeObject> objects){
+    var locators=new HashSet<String>();
+    for(var object:objects)locators.add("COMPACTED".equals(object.state())?object.previousLocator():object.locator());
+    return locators;
+  }
+
+  private static boolean holds(LakeCatalogRepository.LakeObject object,LakeObjectStoragePort.StoredObject found){
+    return found!=null && object.hash().equals(found.contentHash()) && object.size()==found.sizeBytes();
+  }
+
+  private void release(LakeCatalogRepository.LakeObject object,String correlation){
+    if(!catalog.quarantinedByScan(object.id())
+        || storage().prove(object.locator()).filter(proof->proof.durable() && holds(object,proof)).isEmpty())return;
+    catalog.transition(object.id(),object.version(),"QUARANTINED","VERIFIED","SYSTEM","",correlation,Map.of("reason","UDP_LAKE_COPY_RETURNED"));
+  }
 
   private void quarantine(LakeCatalogRepository.LakeObject object,String code,String correlation){if(Set.of("DURABLE","VERIFIED","COMPACTED","COLD").contains(object.state()))catalog.transition(object.id(),object.version(),object.state(),"QUARANTINED","SYSTEM","",correlation,Map.of("safeErrorCode",code));}
   private LakeObjectStoragePort storage(){LakeObjectStoragePort port=storageProvider.getIfAvailable();if(port==null)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LAKE_STORAGE_UNAVAILABLE");return port;}

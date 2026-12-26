@@ -4,7 +4,11 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.OffsetDateTime;
 import java.util.*;
+import java.util.function.Supplier;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -12,6 +16,33 @@ import org.springframework.transaction.annotation.Transactional;
 public class LakeCatalogRepository {
   private final JdbcClient db;private final ObjectMapper json;
   public LakeCatalogRepository(JdbcClient db,ObjectMapper json){this.db=db;this.json=json;}
+
+  // The caller holds the transaction-scoped source lock and has pinned the run to that source.
+  // Never look up a replay by content: another copy may now be the latest one.
+  @Transactional(propagation=Propagation.MANDATORY)
+  public LakeObject ownerRaw(CsvOwnerClient.Key key,String token,String fingerprint,
+                             Supplier<LakeObject> stage){
+    var run=UUID.fromString(key.run());
+    var prior=db.sql("""
+        select request_hash,lake_object_id from ouf_udp.lot_owner_raw
+        where tenant_id=:t and run_id=:run and idempotency_key=:key
+        """).param("t",key.tenant()).param("run",run).param("key",token).query().listOfRows().stream().findFirst();
+    if(prior.isPresent()){
+      if(!fingerprint.equals(prior.get().get("request_hash")))throw rawConflict();
+      return get((UUID)prior.get().get("lake_object_id"));
+    }
+    var object=stage.get();
+    if(db.sql("""
+        insert into ouf_udp.lot_owner_raw(tenant_id,run_id,idempotency_key,request_hash,lake_object_id)
+        values(:t,:run,:key,:hash,:id) on conflict do nothing
+        """).param("t",key.tenant()).param("run",run).param("key",token)
+        .param("hash",fingerprint).param("id",object.id()).update()!=1)throw rawConflict();
+    return object;
+  }
+
+  private static ResponseStatusException rawConflict(){
+    return new ResponseStatusException(HttpStatus.CONFLICT,"UDP_RAW_KEY_CONFLICT");
+  }
 
   @Transactional public LakeObject stage(UUID id,String tenant,String source,String type,String tier,String hash,
       String mediaType,long size,String locator,String retentionClass,String label,OffsetDateTime retentionUntil,String correlation){
@@ -31,6 +62,37 @@ public class LakeCatalogRepository {
       if(!"RAW".equals(tier)||!Set.of("COMPACTED","FAILED","QUARANTINED").contains(object.state()))return object;
       copyNo=Math.incrementExact(previous.number());
     }
+    return add(id,tenant,source,type,tier,hash,mediaType,size,locator,retentionClass,label,retentionUntil,correlation,copyNo);
+  }
+
+  /** A copy still being written belongs to one run. A verified one is shared and keeps the longest retention. */
+  @Transactional(propagation=Propagation.MANDATORY)
+  LakeObject stageOriginal(LakeOriginals.Part part,String retentionClass,OffsetDateTime until){
+    db.sql("select pg_advisory_xact_lock(hashtextextended(:key,0))")
+        .param("key",write(List.of("lake-copy",part.tenant(),"RAW",part.source(),LakeOriginals.TYPE,part.hash()))).query().singleRow();
+    var copies=db.sql("""
+        select * from ouf_udp.lake_object where tenant_id=:tenant and tier='RAW' and content_hash=:hash
+          and source_id=:source and type_code=:type order by copy_no desc for update
+        """).param("tenant",part.tenant()).param("hash",part.hash()).param("source",part.source()).param("type",LakeOriginals.TYPE)
+        .query((rs,n)->new Copy(map(rs),rs.getLong("copy_no"))).list();
+    for(var copy:copies){
+      var object=copy.object();
+      if(!"VERIFIED".equals(object.state()) || !CsvColumnAccess.RESTRICTED.equals(object.accessLabel())
+          || !retentionClass.equals(object.retentionClass()) || !part.media().equals(object.mediaType())
+          || object.size()!=part.bytes())continue;
+      if(object.retentionUntil().isBefore(until))db.sql("""
+          update ouf_udp.lake_object set retention_until=:until,state_version=state_version+1 where lake_object_id=:id
+          """).param("until",until).param("id",object.id()).update();
+      return get(object.id());
+    }
+    var id=UUID.randomUUID();
+    return add(id,part.tenant(),part.source(),LakeOriginals.TYPE,"RAW",part.hash(),part.media(),part.bytes(),
+        "lake/"+part.tenant()+"/raw/"+part.hash().substring(7)+"/"+id,retentionClass,CsvColumnAccess.RESTRICTED,until,
+        part.run(),copies.isEmpty()?0:Math.incrementExact(copies.getFirst().number()));
+  }
+
+  private LakeObject add(UUID id,String tenant,String source,String type,String tier,String hash,String mediaType,long size,
+      String locator,String retentionClass,String label,OffsetDateTime retentionUntil,String correlation,long copyNo){
     db.sql("""
         insert into ouf_udp.lake_object(lake_object_id,tenant_id,source_id,type_code,tier,content_hash,
           media_type,logical_size_bytes,locator,state,retention_class,access_label,retention_until,copy_no)
@@ -107,6 +169,10 @@ public class LakeCatalogRepository {
   @Transactional public void manifest(UUID manifest,String tenant,UUID output,String hash,List<LakeObject> inputs,String correlation){db.sql("insert into ouf_udp.compaction_manifest(manifest_id,tenant_id,output_lake_object_id,output_content_hash,state,verified_at) values(:id,:tenant,:output,:hash,'VERIFIED',transaction_timestamp())").param("id",manifest).param("tenant",tenant).param("output",output).param("hash",hash).update();long offset=0;for(LakeObject input:inputs){db.sql("insert into ouf_udp.compaction_manifest_entry(manifest_id,input_lake_object_id,logical_offset,logical_length) values(:m,:i,:o,:l)").param("m",manifest).param("i",input.id()).param("o",offset).param("l",input.size()).update();offset+=input.size();}}
   @Transactional public void finalizeCompaction(UUID manifest,String tenant,UUID output,String hash,List<LakeObject> inputs,String correlation){manifest(manifest,tenant,output,hash,inputs,correlation);String logical="manifest://"+manifest;for(LakeObject input:inputs){int n=db.sql("update ouf_udp.lake_object set state='COMPACTED',previous_locator=locator,locator=:locator,state_version=state_version+1 where lake_object_id=:id and state='VERIFIED' and state_version=:version").param("locator",logical).param("id",input.id()).param("version",input.version()).update();if(n!=1)throw new IllegalStateException("UDP_LAKE_COMPACTION_CONFLICT");event(input.id(),"VERIFIED","COMPACTED","SYSTEM","",correlation,"LAKE_OBJECT_COMPACTED",Map.of("manifestId",manifest.toString()));}}
   @Transactional public UUID finding(UUID scan,String type,String severity,UUID lakeObject,String fingerprint,Map<String,Object> evidence){UUID id=UUID.randomUUID();db.sql("insert into ouf_udp.storage_reconciliation_finding(finding_id,finding_type,severity,lake_object_id,locator_fingerprint,safe_evidence,scan_id) values(:id,:type,:severity,:object,:fingerprint,cast(:e as jsonb),:scan)").param("id",id).param("type",type).param("severity",severity).param("object",lakeObject).param("fingerprint",fingerprint).param("e",write(evidence)).param("scan",scan).update();return id;}
+  boolean quarantinedByScan(UUID id){return db.sql("""
+      select safe_detail->>'safeErrorCode' in ('UDP_LAKE_MISSING','UDP_LAKE_CHECKSUM_MISMATCH') from ouf_udp.lake_object_event
+      where lake_object_id=:id and to_state='QUARANTINED' order by occurred_at desc limit 1
+      """).param("id",id).query(Boolean.class).optional().orElse(false);}
   public LakeObject get(UUID id){return db.sql("select * from ouf_udp.lake_object where lake_object_id=:id").param("id",id).query((rs,n)->map(rs)).single();}
   public List<LakeObject> active(){return db.sql("select * from ouf_udp.lake_object where state in('DURABLE','VERIFIED','COMPACTED','COLD','QUARANTINED','DELETION_PENDING') order by lake_object_id").query((rs,n)->map(rs)).list();}
   @Transactional public List<LakeObject> claimPurge(String owner,int limit){return db.sql("with candidates as(select lake_object_id from ouf_udp.lake_object where state='DELETION_PENDING' and purge_after<=transaction_timestamp() and (lease_until is null or lease_until<transaction_timestamp()) order by purge_after,lake_object_id limit :limit for update skip locked) update ouf_udp.lake_object o set lease_owner=:owner,lease_until=transaction_timestamp()+interval '5 minutes',lease_generation=lease_generation+1,state_version=state_version+1 from candidates c where o.lake_object_id=c.lake_object_id returning o.*").param("owner",owner).param("limit",limit).query((rs,n)->map(rs)).list();}

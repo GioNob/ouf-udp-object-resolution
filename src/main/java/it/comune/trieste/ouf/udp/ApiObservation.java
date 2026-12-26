@@ -6,11 +6,11 @@ import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
 import java.time.OffsetDateTime;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.TreeSet;
 import java.util.UUID;
 
 record ApiObservation(String kind, String epoch, String rendering, String hash, String operation,
@@ -56,10 +56,12 @@ record ApiObservation(String kind, String epoch, String rendering, String hash, 
   }
 
   // The source item digest uses RFC 8785 and the decimal-string revision from the API contract.
-  private static void appendCanonical(JsonNode node,StringBuilder out) {
+  static void appendCanonical(JsonNode node,StringBuilder out) {
     if (node.isObject()) {
-      var keys=new TreeSet<String>();
-      node.fieldNames().forEachRemaining(keys::add);
+      var keys=new String[node.size()];
+      int count=0;
+      for (var names=node.fieldNames();names.hasNext();) keys[count++]=names.next();
+      Arrays.sort(keys);
       out.append('{');
       boolean first=true;
       for (String key:keys) {
@@ -79,6 +81,9 @@ record ApiObservation(String kind, String epoch, String rendering, String hash, 
       out.append(']');
     } else if (node.isTextual()) {
       appendString(node.textValue(),out);
+    } else if (node.isIntegralNumber() && node.canConvertToLong() && Math.abs(node.longValue())<=9007199254740991L
+        && node.longValue()!=Long.MIN_VALUE) {
+      out.append(node.longValue()); // Exact as a double: the general rule below gives the same digits.
     } else if (node.isNumber()) {
       double value=node.doubleValue();
       if (value==0) { out.append('0'); return; }
@@ -98,9 +103,14 @@ record ApiObservation(String kind, String epoch, String rendering, String hash, 
     }
   }
 
-  private static void appendString(String value,StringBuilder out) {
+  private static boolean plain(char c) {return c>=32 && c!='"' && c!='\\' && !Character.isSurrogate(c);}
+
+  static void appendString(String value,StringBuilder out) {
     out.append('"');
-    for (int i=0;i<value.length();i++) {
+    int ordinary=0;
+    while (ordinary<value.length() && plain(value.charAt(ordinary))) ordinary++;
+    out.append(value,0,ordinary);
+    for (int i=ordinary;i<value.length();i++) {
       char c=value.charAt(i);
       switch (c) {
         case '"' -> out.append("\\\"");

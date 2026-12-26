@@ -1,0 +1,428 @@
+{
+ "mapping": {
+  "authorityPolicyRef": "banco-1",
+  "bundleHash": "sha256:3d0840d94cac9f7338ce067c88f35357db096bdc33ff00082db0356176d6e534",
+  "changeRepresentationProfile": "FULL_SNAPSHOT",
+  "configRevision": 10,
+  "configurationHash": "sha256:1acadf35ebec55b5b5d467b4e7b2f249d8f44aa648976bd92395703e57bf817b",
+  "contract": "ouf.mapping-bundle.v1",
+  "generation": "sha256:b79ec8d410fa623bc0c7267868237f7774aabc89f4eac65dd4be069878c852b7",
+  "groups": [
+   {
+    "action": "INCLUDE",
+    "classIri": "https://w3id.org/italia/onto/ACCO/Accommodation",
+    "id": "all",
+    "key": [
+     "id_esercizio"
+    ],
+    "reason": "La persona ha confermato che ogni riga descrive una struttura ricettiva, distinta da id_esercizio. Si pubblicano denominazione e categoria; citta, letti e aperto_dal restano fuori su sua richiesta.",
+    "scope": "LOT",
+    "when": []
+   }
+  ],
+  "include": [
+   {
+    "accessReason": "Riservata per difetto.",
+    "action": "INCLUDE",
+    "alternatives": [],
+    "dataAccessLabel": "RESTRICTED",
+    "dependsOn": [],
+    "evidenceRefs": [
+     "file"
+    ],
+    "field": "id_esercizio",
+    "policyRef": "urn:ouf:csv:access:v1",
+    "reader": "IDENTITY",
+    "reason": "La persona ha chiesto di non pubblicare la colonna: serve solo a distinguere le righe del file, come chiave locale.",
+    "target": {
+     "direction": "FORWARD",
+     "node": "record",
+     "role": "LOCAL_KEY"
+    },
+    "verdict": "FIT"
+   },
+   {
+    "accessReason": "Apertura esplicita in THS.",
+    "action": "INCLUDE",
+    "alternatives": [],
+    "dataAccessLabel": "OPEN",
+    "dependsOn": [],
+    "evidenceRefs": [
+     "file",
+     "assessment-1"
+    ],
+    "field": "denominazione",
+    "policyRef": "urn:ouf:csv:access:v1",
+    "reader": "IDENTITY",
+    "reason": "«nome» La colonna contiene il nome ufficiale della struttura ricettiva, confermato dalla persona.",
+    "target": {
+     "direction": "FORWARD",
+     "node": "record",
+     "propertyIri": "https://w3id.org/italia/onto/l0/name",
+     "role": "PROPERTY"
+    },
+    "verdict": "FIT"
+   },
+   {
+    "accessReason": "Apertura esplicita in THS.",
+    "action": "INCLUDE",
+    "alternatives": [],
+    "codelist": {
+     "approval": {
+      "basisHash": "sha256:40eb2eefe5576f90c06e76e016ff16dc201ae520e377b75619406b61ace2ce5d",
+      "channel": "THS",
+      "decision": "APPROVE",
+      "decisionId": "e8cb7477-f214-4f12-a3ac-46cfb139ce9f",
+      "delegateAdditiveUpdates": false,
+      "receiptRef": "ths:row-model:e8cb7477-f214-4f12-a3ac-46cfb139ce9f",
+      "rulesHash": "sha256:efa3d2dfc57d204af56fe7dc0726e09134e972b82db93f5ce429a01cb2700fb4"
+     },
+     "contract": "ouf.codelist.rule.v2",
+     "rule": {
+      "combination": {
+       "acrossFields": "INTERSECTION",
+       "ignoreEmpty": [],
+       "sameField": "UNION"
+      },
+      "dependsOn": [],
+      "edition": "0.1",
+      "field": "categoria",
+      "generation": "sha256:b79ec8d410fa623bc0c7267868237f7774aabc89f4eac65dd4be069878c852b7",
+      "indexHash": "sha256:74039876bddada74bcf95a32a4865bf90e46b359ed4cd7566ae9b86f331c5630",
+      "indexRef": "urn:ouf:codelist:index:v2:sha256:c2d3c3dce0b3506603c8e50122d19eb7157921d1946bdcbb8513f1115669aadd",
+      "publicationSetId": "32dccd00-c4bc-4350-a6fa-34f6b79be5f7",
+      "revisionId": "50af9740-fa4f-3146-9403-4b43d18f5bc4",
+      "routes": [
+       {
+        "criterion": "LABEL",
+        "field": "categoria",
+        "labelPolicy": {
+         "kinds": [
+          "PREF"
+         ],
+         "languages": [
+          "it",
+          null
+         ]
+        },
+        "normalization": {
+         "algorithm": "NFC_SPACE_LOWER",
+         "unicodeVersion": "15.0.0",
+         "version": 1
+        },
+        "placeholders": []
+       }
+      ],
+      "ruleId": "urn:ouf:codelist:rule:7cadc8d29173e4877099b70ce8d5b55be3666306167308614a8f29358cd03d00",
+      "ruleVersion": 1,
+      "snapshotHash": "sha256:53c59b22962bc5dae4e09bbdc5601da2a0a1905827e47bc268060e4297f3f935",
+      "target": {
+       "branchIri": null,
+       "level": null,
+       "node": "record",
+       "propertyIri": "https://w3id.org/italia/onto/ACCO/hasAccommodationTypology",
+       "rangeIri": "https://w3id.org/italia/onto/ACCO/AccommodationTypology",
+       "schemeIri": "https://w3id.org/italia/controlled-vocabulary/classifications-for-accommodation-facilities/accommodation-typology"
+      },
+      "unmatchedPolicy": "PENDING",
+      "validity": {
+       "clock": "FIXED_DATE",
+       "date": "2026-12-23",
+       "from": null,
+       "requireInterval": false,
+       "until": null
+      },
+      "valueMapRef": "urn:ouf:codelist:map:7cadc8d29173e4877099b70ce8d5b55be3666306167308614a8f29358cd03d00@32dccd00-c4bc-4350-a6fa-34f6b79be5f7"
+     },
+     "ruleHash": "sha256:d3c36718ba8c1239cee3706228c17ba2428bcfd669bd46476888fc48551834f1",
+     "verification": {
+      "assessmentRef": "a0b7111d-3af1-4d04-adcb-520c4d902d61",
+      "receiptHash": "sha256:8404798c542cecd88bf7e2c8223332a56780cbea63155790c1fe82940f7ff398"
+     }
+    },
+    "dataAccessLabel": "OPEN",
+    "dependsOn": [],
+    "evidenceRefs": [
+     "file",
+     "assessment-2"
+    ],
+    "field": "categoria",
+    "policyRef": "urn:ouf:csv:access:v1",
+    "reader": "VALUE_MAP_V2",
+    "reason": "«ha tipologia struttura ricettiva» Ipotesi di vocabolario da verificare.",
+    "target": {
+     "direction": "FORWARD",
+     "node": "record",
+     "propertyIri": "https://w3id.org/italia/onto/ACCO/hasAccommodationTypology",
+     "role": "CONCEPT"
+    },
+    "valueMapRef": "urn:ouf:codelist:map:7cadc8d29173e4877099b70ce8d5b55be3666306167308614a8f29358cd03d00@32dccd00-c4bc-4350-a6fa-34f6b79be5f7",
+    "verdict": "FIT"
+   }
+  ],
+  "model": {
+   "analysisId": "fe5ec382-9c66-506e-954e-604cbab43abb",
+   "approval": {
+    "basisHash": "sha256:40eb2eefe5576f90c06e76e016ff16dc201ae520e377b75619406b61ace2ce5d",
+    "channel": "THS",
+    "receiptRef": "ths:row-model:e8cb7477-f214-4f12-a3ac-46cfb139ce9f",
+    "rulesHash": "sha256:efa3d2dfc57d204af56fe7dc0726e09134e972b82db93f5ce429a01cb2700fb4"
+   },
+   "binding": {
+    "basisHash": "sha256:40eb2eefe5576f90c06e76e016ff16dc201ae520e377b75619406b61ace2ce5d",
+    "planHash": "sha256:f8f336e050cb7346833918df980ca4edbd62db9981ea5cde1559acc80edc918d",
+    "profileHash": "sha256:b3192ea595d3a43b7218176033c3168723989b19ee946a2aaa2c7bf2403d49e5"
+   },
+   "catalog": {
+    "hash": "sha256:d478551a380e57959d53bf079cda44ff5801d6018cb19f7a02aa66596fa8b7bd",
+    "publicationSetId": "32dccd00-c4bc-4350-a6fa-34f6b79be5f7",
+    "version": "1"
+   },
+   "contract": "ouf.row-model.v2",
+   "revision": 3,
+   "status": "PASS"
+  },
+  "nodes": [],
+  "obligations": [],
+  "onboardingVersionId": "692199bc-1fab-4994-b380-76e7833ff00a",
+  "projections": [
+   {
+    "classIri": "https://w3id.org/italia/onto/ACCO/Accommodation",
+    "node": "record",
+    "onNoMatch": "NONE",
+    "resolutionStrategy": "SOURCE",
+    "step": 0,
+    "typeCode": "CSV_235F9B2751CBAF7A"
+   }
+  ],
+  "roots": {
+   "dataset": "http://www.w3.org/ns/dcat#Dataset",
+   "record": "https://w3id.org/italia/onto/ACCO/Accommodation"
+  },
+  "scope": {
+   "bundleRef": "692199bc-1fab-4994-b380-76e7833ff00a:1:sha256:859070f10444f68348ebc44d5561a9de5b1375887834af318694527b211b40b1",
+   "bundleVersion": "1",
+   "sourceId": "csv-6824e32b-fab9-443b-baea-ab5cf9bbcfbd",
+   "tenant": "ente-prova",
+   "typeCode": "CSV_235F9B2751CBAF7A"
+  },
+  "source": {
+   "mode": "CSV",
+   "schemaHash": "sha256:0dd03666d32920b0330f4bee7b971090e323d81a3179f0bbca93d40e0ee5e474",
+   "schemaVersion": "banco-1",
+   "sourceSchemaRef": "onboarding://sources/csv-6824e32b-fab9-443b-baea-ab5cf9bbcfbd/schemas/CSV_235F9B2751CBAF7A",
+   "unitProfileRef": {
+    "profileId": "59cac08c-b68d-48a6-bc1e-1a0077159217",
+    "profileVersion": 1,
+    "schemaHash": "sha256:1eed44fe8846ea1d670ddf8e20d0eb19e713f466fd6df063c1c84e4d7a0e10f7",
+    "unitRef": "table:0"
+   }
+  },
+  "valueMaps": [
+   {
+    "definition": {
+     "indexHash": "sha256:74039876bddada74bcf95a32a4865bf90e46b359ed4cd7566ae9b86f331c5630",
+     "indexRef": "urn:ouf:codelist:index:v2:sha256:c2d3c3dce0b3506603c8e50122d19eb7157921d1946bdcbb8513f1115669aadd",
+     "kind": "INDEX_REF",
+     "targetVocabulary": "https://w3id.org/italia/controlled-vocabulary/classifications-for-accommodation-facilities/accommodation-typology@32dccd00-c4bc-4350-a6fa-34f6b79be5f7"
+    },
+    "definitionSha256": "eca8cd464ddbb4901afdf9b5f3084034a75a1e743394caed1d37bfc15a406a0d",
+    "revisionId": "50af9740-fa4f-3146-9403-4b43d18f5bc4",
+    "targetVocabulary": "https://w3id.org/italia/controlled-vocabulary/classifications-for-accommodation-facilities/accommodation-typology@32dccd00-c4bc-4350-a6fa-34f6b79be5f7",
+    "valueMapRef": "urn:ouf:codelist:map:7cadc8d29173e4877099b70ce8d5b55be3666306167308614a8f29358cd03d00@32dccd00-c4bc-4350-a6fa-34f6b79be5f7"
+   }
+  ],
+  "verification": {
+   "blockScope": [
+    "INCOMPATIBLE_DRIFT",
+    "UNUSABLE_IDENTITY"
+   ],
+   "preRun": "CHECK_BINDINGS_V1",
+   "warn": [
+    "REQUIRED",
+    "TYPE",
+    "FORMAT",
+    "ENUM",
+    "UNRESOLVED_CODE"
+   ]
+  }
+ },
+ "publication": {
+  "activatedAt": "2026-12-23T19:13:08.838048000Z",
+  "bundleId": "692199bc-1fab-4994-b380-76e7833ff00a",
+  "bundleVersion": "1",
+  "changeRepresentationProfile": {
+   "mode": "FULL_SNAPSHOT"
+  },
+  "checksum": "sha256:859070f10444f68348ebc44d5561a9de5b1375887834af318694527b211b40b1",
+  "configurationHash": "sha256:1acadf35ebec55b5b5d467b4e7b2f249d8f44aa648976bd92395703e57bf817b",
+  "createdFromOnboardingVersion": "692199bc-1fab-4994-b380-76e7833ff00a",
+  "dataAccessPolicies": [
+   {
+    "label": "OPEN",
+    "scope": "PROPERTY",
+    "target": "https://w3id.org/italia/onto/l0/name"
+   },
+   {
+    "label": "OPEN",
+    "scope": "PROPERTY",
+    "target": "https://w3id.org/italia/onto/ACCO/hasAccommodationTypology"
+   }
+  ],
+  "effectiveFrom": "2026-12-23T19:13:08.838048000Z",
+  "environment": "banco-completo",
+  "extensions": [
+   "ouf.codelist.v2"
+  ],
+  "extractionProfile": {
+   "profileId": "692199bc-1fab-4994-b380-76e7833ff00a",
+   "projection": {
+    "CSV_235F9B2751CBAF7A": [
+     "id_esercizio",
+     "denominazione",
+     "categoria"
+    ]
+   },
+   "runtime": {
+    "contentHash": "sha256:ad9ae178900ef9896a5c98429ed637fcab81dbecfb5d31b72203fc6c775cd30c",
+    "csvDelimiter": ";",
+    "execution": {
+     "acquisitionMode": "INTERNAL_MANAGED_CSV",
+     "adapterId": "managed-tabular-v1",
+     "adapterProfileRef": "adapter://managed-tabular/1",
+     "adapterRuntimeVersion": "1.0.0",
+     "authorityPolicyRef": "banco-1",
+     "expectedSize": 2439,
+     "mappingRefs": [
+      "692199bc-1fab-4994-b380-76e7833ff00a"
+     ],
+     "maxCellChars": 1000000,
+     "maxColumns": 1024,
+     "maxRows": 10000,
+     "observationPolicy": "ACQUISITION_TIME",
+     "semanticPublicationSetRef": "32dccd00-c4bc-4350-a6fa-34f6b79be5f7",
+     "sourceSchemaId": "csv-6824e32b-fab9-443b-baea-ab5cf9bbcfbd",
+     "sourceSchemaRef": "onboarding://sources/csv-6824e32b-fab9-443b-baea-ab5cf9bbcfbd/schemas/CSV_235F9B2751CBAF7A",
+     "sourceSchemaVersion": "banco-1"
+    },
+    "stagingRef": "object://managed-files/c068435f-e417-4648-a10a-328abbcde4e2",
+    "udp": {
+     "materialization": {
+      "bitemporalProperties": [],
+      "checkpointInterval": 100,
+      "policyRef": "banco-1",
+      "properties": [
+       {
+        "accessLabel": "OPEN",
+        "authorityOrder": [
+         "csv-6824e32b-fab9-443b-baea-ab5cf9bbcfbd"
+        ],
+        "datatype": "http://www.w3.org/2001/XMLSchema#string",
+        "propertyIri": "https://w3id.org/italia/onto/l0/name",
+        "sourceField": "https://w3id.org/italia/onto/l0/name"
+       },
+       {
+        "accessLabel": "OPEN",
+        "authorityOrder": [
+         "csv-6824e32b-fab9-443b-baea-ab5cf9bbcfbd"
+        ],
+        "datatype": "http://www.w3.org/2001/XMLSchema#anyURI",
+        "propertyIri": "https://w3id.org/italia/onto/ACCO/hasAccommodationTypology",
+        "sourceField": "https://w3id.org/italia/onto/ACCO/hasAccommodationTypology"
+       }
+      ]
+     },
+     "resolution": {
+      "canonicalType": "https://w3id.org/italia/onto/ACCO/Accommodation",
+      "policyRef": "banco-1",
+      "strategyId": "SOURCE",
+      "strategyVersion": "1"
+     }
+    }
+   },
+   "selection": {
+    "unitProfileRef": {
+     "profileId": "59cac08c-b68d-48a6-bc1e-1a0077159217",
+     "profileVersion": 1,
+     "schemaHash": "sha256:1eed44fe8846ea1d670ddf8e20d0eb19e713f466fd6df063c1c84e4d7a0e10f7",
+     "unitRef": "table:0"
+    }
+   },
+   "version": "1"
+  },
+  "extractionProfileRef": "onboarding://extraction-profiles/692199bc-1fab-4994-b380-76e7833ff00a/versions/1",
+  "objectTypes": [
+   {
+    "schemaRef": "onboarding://sources/csv-6824e32b-fab9-443b-baea-ab5cf9bbcfbd/schemas/CSV_235F9B2751CBAF7A",
+    "semanticMappingRef": "onboarding://semantic-mappings/692199bc-1fab-4994-b380-76e7833ff00a",
+    "typeCode": "CSV_235F9B2751CBAF7A"
+   }
+  ],
+  "semanticMapping": {
+   "mappingId": "692199bc-1fab-4994-b380-76e7833ff00a",
+   "propertyMappings": [
+    {
+     "sourceField": "denominazione",
+     "targetPropertyIri": "https://w3id.org/italia/onto/l0/name",
+     "transform": "IDENTITY"
+    },
+    {
+     "sourceField": "categoria",
+     "targetPropertyIri": "https://w3id.org/italia/onto/ACCO/hasAccommodationTypology",
+     "transform": "VALUE_MAP_V2"
+    }
+   ],
+   "semanticRefs": [
+    "https://w3id.org/italia/onto/ACCO/Accommodation@1.0.0",
+    "https://w3id.org/italia/onto/ACCO/hasAccommodationTypology@1.0.0",
+    "https://w3id.org/italia/onto/l0/name@1.0.0"
+   ],
+   "sourceType": {
+    "sourceId": "csv-6824e32b-fab9-443b-baea-ab5cf9bbcfbd",
+    "typeCode": "CSV_235F9B2751CBAF7A"
+   },
+   "targetClasses": [
+    {
+     "classIri": "https://w3id.org/italia/onto/ACCO/Accommodation"
+    }
+   ]
+  },
+  "semanticReferenceBindings": [
+   {
+    "publicationSetId": "32dccd00-c4bc-4350-a6fa-34f6b79be5f7",
+    "revisionId": "4a994406-97f8-420f-8ffe-7319b776d00b",
+    "semanticId": "https://w3id.org/italia/onto/ACCO/Accommodation",
+    "semanticVersion": "1.0.0"
+   },
+   {
+    "publicationSetId": "32dccd00-c4bc-4350-a6fa-34f6b79be5f7",
+    "revisionId": "d71ccd5c-eeac-4e1e-b010-ec0807863f26",
+    "semanticId": "https://w3id.org/italia/onto/ACCO/hasAccommodationTypology",
+    "semanticVersion": "1.0.0"
+   },
+   {
+    "publicationSetId": "32dccd00-c4bc-4350-a6fa-34f6b79be5f7",
+    "revisionId": "d89f2824-49cb-4c1a-8871-30e111c35ce6",
+    "semanticId": "https://w3id.org/italia/onto/l0/name",
+    "semanticVersion": "1.0.0"
+   }
+  ],
+  "semanticRefs": [
+   "https://w3id.org/italia/onto/ACCO/Accommodation@1.0.0",
+   "https://w3id.org/italia/onto/ACCO/hasAccommodationTypology@1.0.0",
+   "https://w3id.org/italia/onto/l0/name@1.0.0"
+  ],
+  "source": {
+   "acquisitionMode": "MANAGED",
+   "sourceId": "csv-6824e32b-fab9-443b-baea-ab5cf9bbcfbd",
+   "sourceKind": "INTERNAL_MANAGED"
+  },
+  "sourceObjectIdentityPolicy": {
+   "sourceFields": [
+    "$managedRowOrdinal"
+   ]
+  },
+  "status": "ACTIVE",
+  "syncProfile": {}
+ }
+}

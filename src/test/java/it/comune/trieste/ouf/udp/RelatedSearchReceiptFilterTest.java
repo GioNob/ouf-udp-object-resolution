@@ -87,6 +87,34 @@ class RelatedSearchReceiptFilterTest {
     assertThat(runWithRelatedRevision(receipt, 2, List.of(grant)).forwarded()).isTrue();
   }
 
+  @Test void csvCountUsesOnlyTheVerifiedSelector() throws Exception {
+    var json=LotContract.JSON;
+    var service=org.mockito.Mockito.mock(RelatedSearchService.class);
+    var api=new RelatedSearchApi(service,json);
+    api.linksChoice=true;
+    var query=json.createObjectNode().put("sourceId","s").put("canonicalType","t").put("limit",1)
+        .put("practiceRef",UUID.randomUUID().toString()).put("publicationRef","ref:v:"+LotContract.hash("bundle"));
+    var result=json.createObjectNode().put("unit","LINKS").put("count",3);
+    org.mockito.Mockito.when(service.csvCount(org.mockito.Mockito.eq(query),org.mockito.Mockito.any())).thenReturn(result);
+    var bytes=json.writeValueAsBytes(query);
+    var req=new MockHttpServletRequest("POST",RELATED_PATH);
+    TestAuthorization.bind(req,"human-a","HUMAN",Set.of(RELATED));
+    req.addHeader(HEADER,signed(payload(RELATED_PATH,RELATED,bytes)));
+    req.setContent(bytes);
+    var chain=new MockFilterChain();
+    new ObjectSearchReceiptFilter(environment(),Clock.fixed(RECEIPT_TIME,ZoneOffset.UTC))
+        .doFilter(req,new MockHttpServletResponse(),chain);
+    var verified=(HttpServletRequest)chain.getRequest();
+    assertThat(verified).isNotNull();
+    var response=(org.springframework.http.ResponseEntity<?>)api.relatedSearch(query,verified);
+    assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+    assertThat(response.getBody()).isEqualTo(result);
+    for(var bad:List.of(query.deepCopy().put("sourceId","other"),query.deepCopy().put("extra",1)))
+      assertThatThrownBy(()->api.relatedSearch(bad,verified)).hasMessageContaining("400");
+    org.mockito.Mockito.verify(service).csvCount(org.mockito.Mockito.eq(query),org.mockito.Mockito.any());
+    org.mockito.Mockito.verifyNoMoreInteractions(service);
+  }
+
   private Run runWithRelatedRevision(String receipt, int revision, List<Grant> grants) throws Exception {
     var policy = new LocalAuthorization(Clock.fixed(RECEIPT_TIME, ZoneOffset.UTC), Duration.ofHours(1));
     TestAuthorization.install(policy, new PolicyBundle("related-search", revision, RECEIPT_TIME,

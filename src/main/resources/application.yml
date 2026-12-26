@@ -6,6 +6,10 @@ spring:
     url: ${OUF_UDP_DB_URL}
     username: ${OUF_UDP_DB_USER}
     password: ${OUF_UDP_DB_PASSWORD}
+    hikari:
+      # Short queries only: compiling one can take seconds, running it takes milliseconds.
+      # The date is an installation parameter and never a value of the database, which a restore would bring back.
+      connection-init-sql: set jit=off; set ouf.permits_not_before='${OUF_UDP_PERMITS_NOT_BEFORE:}'
   flyway:
     schemas: ouf_udp
     default-schema: ouf_udp
@@ -17,6 +21,45 @@ server:
   port: ${PORT:8080}
   shutdown: graceful
 spring.lifecycle.timeout-per-shutdown-phase: ${OUF_UDP_SHUTDOWN_TIMEOUT:45s}
+ouf.udp.codelist-gateway-url: ${OUF_UDP_CODELIST_GATEWAY_URL:}
+ouf.udp.open-data:
+  enabled: false
+  tenant: ''
+  min-interval: 1h
+  draft-hours: 8
+  max-downloads: 16
+  max-workers: 1
+  title: Catalogo dei dati aperti
+  description: Tabelle pubblicate in formato aperto
+  language: http://publications.europa.eu/resource/authority/language/ITA
+  catalog-territorial: false
+  hold-share: 0.20
+  file-stem: dati
+  license:
+    uri: https://creativecommons.org/licenses/by/4.0/
+    name: Creative Commons Attribuzione 4.0 Internazionale
+    type: https://w3id.org/italia/controlled-vocabulary/licences/A2_Attribution
+    type-label: Attribuzione
+  themes:
+    "[ECON]": Economia e finanze
+    "[TRAN]": Trasporti
+  frequencies:
+    "[CONT]": continuo
+    "[DAILY]": quotidiano
+    "[IRREG]": irregolare
+  national:
+    tax-code: '(?<![A-Z0-9])[A-Z]{3} ?[A-Z]{3} ?[0-9LMNPQRSTUV]{2} ?[ABCDEHLMPRST] ?[0-9LMNPQRSTUV]{2} ?[A-Z] ?[0-9LMNPQRSTUV]{3} ?[A-Z](?![A-Z0-9])'
+    plate: '[A-HJ-NPR-TV-Z]{2} ?\d{3} ?[A-HJ-NPR-TV-Z]{2}'
+    phone: '(?<![\p{L}\d])(?:(?:\+39|0039)[ .-]{0,3})?(?:\(?0\)?\d{1,4}|3\d{2})\)?[ ./-]{0,3}\d(?:[ .-]?\d){4,9}(?![\p{L}\d])'
+    iban-lengths:
+      IT: 27
+ouf.udp.codelist-v2-enabled: ${OUF_UDP_CODELIST_V2_ENABLED:false}
+ouf.udp.codelist-v3-enabled: ${OUF_UDP_CODELIST_V3_ENABLED:false}
+ouf.udp.codelist-doubts.enabled: ${OUF_UDP_CODELIST_DOUBTS_ENABLED:false}
+ouf.udp.codelist-v2-cache-bytes: ${OUF_UDP_CODELIST_V2_CACHE_BYTES:536870912}
+ouf.udp.codelist-heap-fraction: ${OUF_UDP_CODELIST_HEAP_FRACTION:0.4}
+ouf.udp.codelist-v1-enabled: ${OUF_UDP_CODELIST_V1_ENABLED:false}
+ouf.udp.codelist-recovery-enabled: ${OUF_UDP_CODELIST_RECOVERY_ENABLED:false}
 ouf.udp.iam:
   enabled: ${OUF_UDP_IAM_ENABLED:false}
   issuer: ${OUF_UDP_IAM_ISSUER:}
@@ -82,6 +125,37 @@ ouf.udp.publication-recovery:
   max-attempts: ${OUF_UDP_PUBLICATION_RECOVERY_MAX_ATTEMPTS:128}
   max-elapsed-ms: ${OUF_UDP_PUBLICATION_RECOVERY_MAX_ELAPSED_MS:86400000}
 
+ouf.udp.onboarding-workload: ${OUF_UDP_ONBOARDING_WORKLOAD:}
+ouf.udp.authorization-workload: ${OUF_UDP_AUTHORIZATION_WORKLOAD:}
 ouf.udp.ingestion-workload: ${OUF_UDP_INGESTION_WORKLOAD:}
+ouf.udp.links-choice: ${OUF_UDP_LINKS_CHOICE:false}
+ouf.udp.deferred-visibility.enabled: ${OUF_UDP_DEFERRED_VISIBILITY_ENABLED:false}
+# Changes to who may see the columns of a published file. Turning them off keeps the changes already made.
+ouf.udp.visibility.enabled: ${OUF_UDP_VISIBILITY_ENABLED:false}
+# Files whose rows have no code: ouf numbers them. Turning it off refuses new ones, never those already accepted.
+ouf.udp.csv-row-number.enabled: ${OUF_UDP_CSV_ROW_NUMBER_ENABLED:false}
+ouf.udp.permits-not-before: ${OUF_UDP_PERMITS_NOT_BEFORE:}
+ouf.udp.lot-bulk:
+  # Routes of contracts/ouf.lot-bulk.v1. Turning them off never abandons a lot already announced.
+  enabled: ${OUF_UDP_LOT_BULK_ENABLED:false}
+  max-elements: ${OUF_UDP_LOT_BULK_MAX_ELEMENTS:1000000}
+  # Bodies in memory at the same time. Keep the connection pool larger than this.
+  max-in-flight: ${OUF_UDP_LOT_BULK_MAX_IN_FLIGHT:8}
+  # An original nobody came back for is given up after this time, and its bytes are removed after as much again.
+  abandon-minutes: ${OUF_UDP_LOT_BULK_ABANDON_MINUTES:60}
+  # Parts of a lot written at the same time before its publication. Each one uses a connection.
+  publish-workers: ${OUF_UDP_LOT_BULK_PUBLISH_WORKERS:4}
+  # Elements of each of these parts. Together they take at most a sixth of the heap: smaller parts, more of them at work.
+  publish-part-elements: ${OUF_UDP_LOT_BULK_PUBLISH_PART_ELEMENTS:1000}
+  # Prepare a file while its groups are still arriving, instead of after the last one. Nothing is visible any earlier.
+  # Each of its workers uses a connection too, next to those of the groups. After the last group publish-workers count.
+  ahead.enabled: ${OUF_UDP_LOT_BULK_AHEAD_ENABLED:false}
+  ahead.workers: ${OUF_UDP_LOT_BULK_AHEAD_WORKERS:2}
+  # A larger lot is prepared after its last group.
+  ahead.max-elements: ${OUF_UDP_LOT_BULK_AHEAD_MAX_ELEMENTS:1000000}
+  # Without a new group for this long the place goes to another lot.
+  ahead.idle-seconds: ${OUF_UDP_LOT_BULK_AHEAD_IDLE_SECONDS:60}
+  # An outcome lists the distinct values of each column, about 110 bytes each.
+  max-outcome-bytes: ${OUF_UDP_LOT_BULK_MAX_OUTCOME_BYTES:2097152}
 ouf.udp.schema-change.enabled: ${OUF_UDP_SCHEMA_CHANGE_ENABLED:false}
 ouf.udp.property-provenance.enabled: ${OUF_UDP_PROPERTY_PROVENANCE_ENABLED:false}

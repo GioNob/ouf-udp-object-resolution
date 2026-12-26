@@ -52,12 +52,17 @@ final class SemanticReferenceBatch {
     }
   }
 
+  static final class Unstable extends IllegalArgumentException {
+    final CodelistRetry.Cause read;
+    Unstable(CodelistRetry.Cause read){super("UDP_SEMANTIC_REGISTRY_VERSION_UNSTABLE");this.read=read;}
+  }
+
   PublishedValueTypes verify() {
     for (int attempt = 0; attempt < limits.verificationAttempts(); attempt++) {
       PublishedValueTypes types = verifyGeneration();
       if (types != null) return types;
     }
-    throw new IllegalArgumentException("UDP_SEMANTIC_REGISTRY_VERSION_UNSTABLE");
+    throw new Unstable(coordinates(pins.getFirst(),"SEMANTIC_BATCH"));
   }
 
   private PublishedValueTypes verifyGeneration() {
@@ -78,7 +83,9 @@ final class SemanticReferenceBatch {
       }
       body.write(']');
       body.write('}');
-      var response = gateway.exchange(PATH+"-batch",body.toByteArray());
+      HttpResponse<byte[]> response;
+      try{response=gateway.exchange(PATH+"-batch",body.toByteArray());}
+      catch(PublicationAccessFailure failure){throw failure.at(coordinates(pins.get(start),"SEMANTIC_BATCH"));}
       if (response.statusCode() == 404 || response.statusCode() == 405) return verifyLegacy();
       if (response.statusCode() == 413) {
         if (end - start == 1) throw pins.get(start).failure("UDP_SEMANTIC_REFERENCE_TOO_LARGE");
@@ -99,7 +106,7 @@ final class SemanticReferenceBatch {
           throw pin.mismatch();
         try {
           switch (text(result,"outcome")) {
-            case "NOT_RESOLVABLE" -> throw pin.failure("UDP_SEMANTIC_REFERENCE_UNRESOLVABLE");
+            case "NOT_RESOLVABLE" -> throw pin.failure("UDP_SEMANTIC_REFERENCE_UNRESOLVABLE").at(coordinates(pin,"SEMANTIC_BATCH"));
             case "RESOLVED" -> verifyPin(pin,object(result,"resolved"),types,true);
             default -> throw invalid();
           }
@@ -119,13 +126,55 @@ final class SemanticReferenceBatch {
     return types;
   }
 
-  private Map<String,Object> get(Pin pin) {
-    var tuple = pin.tuple();
-    String path = PATH+"?semanticId="+URLEncoder.encode(tuple.get("semanticId"),StandardCharsets.UTF_8)
+  private CodelistRetry.Cause coordinates(Pin pin,String operation){
+    var identity=LotContract.JSON.createObjectNode().put("route",gateway.routeId(PATH));
+    new TreeMap<>(pin.tuple()).forEach(identity::put);
+    return new CodelistRetry.Cause(identity.toString(),operation);
+  }
+
+  // A probe never switches protocol, falls back to another route or reads another page.
+  static void probe(PublishedRuntimeConfiguration gateway,CodelistRetry.Cause cause){
+    var pin=LotContract.read(cause.dependency());
+    LotContract.check(gateway.routeId(PATH).equals(pin.path("route").asText()));
+    var tuple=Map.of("semanticId",LotContract.str(pin,"semanticId"),"revisionId",LotContract.str(pin,"revisionId"),
+        "publicationSetId",LotContract.str(pin,"publicationSetId"));
+    Map<String,Object> resolved;
+    if("SEMANTIC_BATCH".equals(cause.operation())){
+      var request=LotContract.JSON.createObjectNode();
+      request.putArray("references").add(LotContract.JSON.<com.fasterxml.jackson.databind.JsonNode>valueToTree(tuple));
+      var response=gateway.exchange(PATH+"-batch",request.toString().getBytes(StandardCharsets.UTF_8));
+      if(response.statusCode()!=200)throw PublicationAccessFailure.network();
+      var page=gateway.read(response);
+      text(page,"registryVersion");
+      if(!"ouf.semantic.reference-batch.v1".equals(page.get("contract"))
+          || !(page.get("results") instanceof List<?> results) || results.size()!=1)throw invalid();
+      var result=PublishedValueTypes.object(results.getFirst());
+      if(!result.entrySet().containsAll(tuple.entrySet()) || !Integer.valueOf(0).equals(result.get("index")))throw invalid();
+      if(!"RESOLVED".equals(result.get("outcome")))throw PublicationAccessFailure.network();
+      resolved=object(result,"resolved");
+    }else{
+      var response=gateway.exchange(path(tuple),null);
+      if(response.statusCode()!=200)throw PublicationAccessFailure.network();
+      resolved=gateway.read(response);
+    }
+    if(!tuple.get("semanticId").equals(resolved.get("semantic_id"))
+        || !tuple.get("revisionId").equals(resolved.get("revision_id"))
+        || !tuple.get("publicationSetId").equals(resolved.get("publication_set_id"))
+        || !Set.of("ACTIVE","DEPRECATED","RETIRED").contains(text(resolved,"status")))throw invalid();
+  }
+
+  private static String path(Map<String,String> tuple){
+    return PATH+"?semanticId="+URLEncoder.encode(tuple.get("semanticId"),StandardCharsets.UTF_8)
         +"&revisionId="+tuple.get("revisionId")+"&publicationSetId="+tuple.get("publicationSetId");
-    HttpResponse<byte[]> response = gateway.exchange(path,null);
+  }
+
+  private Map<String,Object> get(Pin pin) {
+    String path=path(pin.tuple());
+    HttpResponse<byte[]> response;
+    try{response=gateway.exchange(path,null);}
+    catch(PublicationAccessFailure failure){throw failure.at(coordinates(pin,"SEMANTIC_GET"));}
     if (response.statusCode() == 404 || response.statusCode() == 410)
-      throw pin.failure("UDP_SEMANTIC_REFERENCE_UNRESOLVABLE");
+      throw pin.failure("UDP_SEMANTIC_REFERENCE_UNRESOLVABLE").at(coordinates(pin,"SEMANTIC_GET"));
     return gateway.read(response);
   }
 

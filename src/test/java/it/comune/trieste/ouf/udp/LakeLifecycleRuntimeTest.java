@@ -35,6 +35,47 @@ class LakeLifecycleRuntimeTest {
   @Test void compactionPreservesLogicalIdentityAndRejectsLabelCrossing(){var a=store("a","OPEN");var b=store("b","OPEN");var restricted=store("c","RESTRICTED");assertThatThrownBy(()->lake.compact(List.of(a.id(),restricted.id()),"corr-invalid")).hasMessageContaining("BOUNDARY");UUID manifest=lake.compact(List.of(a.id(),b.id()),"corr-compact");assertThat(catalog.get(a.id()).state()).isEqualTo("COMPACTED");assertThat(catalog.get(a.id()).hash()).isEqualTo(a.hash());assertThat(db.sql("select count(*) from ouf_udp.compaction_manifest_entry where manifest_id=:id").param("id",manifest).query(Long.class).single()).isEqualTo(2);}
   @Test void reconciliationQuarantinesMismatchAndReportsOrphanWithoutDeleting(){var object=store("scan","OPEN");storage.corrupt(object.locator());storage.orphan("lake/orphan");var scan=lake.reconcile();assertThat(scan.checksumMismatch()).isOne();assertThat(scan.orphan()).isOne();assertThat(catalog.get(object.id()).state()).isEqualTo("QUARANTINED");assertThat(storage.inventory()).extracting(LakeObjectStoragePort.StoredObject::locator).contains("lake/orphan");}
 
+  @Test void aCopyStoredWhileTheStorageIsBeingListedIsNeitherLostNorOrphan(){
+    var before=store("before","OPEN");
+    var during=new java.util.concurrent.atomic.AtomicReference<LakeCatalogRepository.LakeObject>();
+    storage.listed=()->during.set(store("during","OPEN"));
+    var scan=lake.reconcile();
+    assertThat(List.of(scan.missing(),scan.checksumMismatch(),scan.orphan())).containsOnly(0);
+    assertThat(List.of(catalog.get(before.id()),catalog.get(during.get().id())))
+        .allSatisfy(copy->assertThat(copy.state()).isEqualTo("VERIFIED"));
+  }
+
+  @Test void anIncompleteListIsNotEnoughForAQuarantine(){
+    var object=store("listed","OPEN");
+    storage.hidden.add(object.locator());
+    assertThat(lake.reconcile().missing()).isZero();
+    assertThat(catalog.get(object.id())).isEqualTo(object);
+    storage.headFailure=new IllegalStateException("storage down");
+    assertThatThrownBy(()->lake.reconcile()).hasMessage("storage down");
+    assertThat(catalog.get(object.id())).isEqualTo(object);
+  }
+
+  @Test void aCopyReturnsByItselfOnlyWhenTheSameBytesAreBack(){
+    var object=store("back","OPEN");
+    byte[] content=storage.data.remove(object.locator());
+    assertThat(lake.reconcile().missing()).isOne();
+    assertThat(catalog.get(object.id()).state()).isEqualTo("QUARANTINED");
+    storage.corrupt(object.locator());
+    assertThat(lake.reconcile().checksumMismatch()).isOne();
+    assertThat(catalog.get(object.id()).state()).isEqualTo("QUARANTINED");
+    storage.data.put(object.locator(),content);
+    var scan=lake.reconcile();
+    assertThat(List.of(scan.missing(),scan.checksumMismatch(),scan.orphan())).containsOnly(0);
+    assertThat(catalog.get(object.id()).state()).isEqualTo("VERIFIED");
+  }
+
+  @Test void aQuarantineDecidedElsewhereDoesNotEndByItself(){
+    var object=store("elsewhere","OPEN");
+    catalog.transition(object.id(),object.version(),"VERIFIED","QUARANTINED","SYSTEM","","corr",Map.of("originalPart",1));
+    assertThat(lake.reconcile().missing()).isZero();
+    assertThat(catalog.get(object.id()).state()).isEqualTo("QUARANTINED");
+  }
+
   @ParameterizedTest
   @ValueSource(strings={"NORMALIZED","CURATED"})
   void failedWriteRestagesTheSameObjectAndLocator(String tier){
@@ -223,9 +264,131 @@ class LakeLifecycleRuntimeTest {
     assertThat(fresh.id()).isNotEqualTo(b.id());
     assertThat(fresh.locator()).isNotEqualTo(b.locator());
     assertThat(lake.verifyCompacted(catalog.get(b.id()))).isEqualTo(segment);
+    assertThat(lake.proveRaw(b.id(),b.tenant(),b.source(),b.type(),b.hash()).state()).isEqualTo("COMPACTED");
     assertThat(catalog.get(b.id()).state()).isEqualTo("COMPACTED");
+    var shifted=new LakeCatalogRepository.Segment(segment.pack(),segment.locator(),segment.hash(),segment.packSize(),
+        segment.offset()-1,segment.length(),segment.state(),segment.catalogLocator());
+    assertThatThrownBy(()->lake.readSourceRaw(catalog.get(b.id()),shifted)).hasMessage("UDP_LAKE_CHECKSUM_MISMATCH");
+    var outside=new LakeCatalogRepository.Segment(segment.pack(),segment.locator(),segment.hash(),segment.packSize(),
+        -1,segment.length(),segment.state(),segment.catalogLocator());
+    assertThatThrownBy(()->lake.readSourceRaw(catalog.get(b.id()),outside)).hasMessage("UDP_LAKE_MANIFEST_UNVERIFIED");
     storage.corrupt(segment.locator());
     assertThatThrownBy(()->lake.verifyCompacted(catalog.get(b.id()))).hasMessage("UDP_LAKE_CHECKSUM_MISMATCH");
+  }
+
+  @Test void negotiatedReceiptComesFromTheVerifiedCopyAndV1StaysClosed() throws Exception {
+    var auth=mock(RuntimeIntakeAuthorization.class);
+    when(auth.require(any(),eq("datalake.write"),eq("source"),anyString())).thenReturn("default");
+    var http=MockMvcBuilders.standaloneSetup(new RuntimeLakeApi(auth,lake,1,"OPERATIONAL","OPEN")).build();
+    String url="/api/internal/v1/lake/objects";
+    byte[] bytes="{\"sigla\":\"M01\"}".getBytes(StandardCharsets.UTF_8);
+    String digest=RuntimeLakeApi.hash(bytes);
+    var body=LotContract.JSON.createObjectNode().put("runId",UUID.randomUUID().toString()).put("sourceId","source")
+        .put("typeCode","TYPE").put("zone","RAW").put("contentBase64",Base64.getEncoder().encodeToString(bytes))
+        .put("contentHash",digest);
+    var legacy=http.perform(post(url).contentType("application/json").content(body.toString()))
+        .andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray();
+    var v1=LotContract.decode(legacy);
+    assertThat(v1.size()).isEqualTo(3);
+    String header=RuntimeLakeApi.RECEIPT_HEADER,version=RuntimeLakeApi.RAW_RECEIPT;
+    http.perform(post(url).header(header,version).contentType("application/json").content(body.toString()))
+        .andExpect(status().isNotAcceptable());
+    auth.deferred=true;
+    for(String invalid:List.of("unknown",version+","+version)){
+      http.perform(post(url).header(header,invalid).contentType("application/json").content(body.toString()))
+          .andExpect(status().isNotAcceptable());
+    }
+    http.perform(post(url).header(header,version).contentType("application/json")
+        .content(body.deepCopy().put("state","VERIFIED").toString())).andExpect(status().isBadRequest());
+    var receipt=http.perform(post(url).header(header,version).contentType("application/json").content(body.toString()))
+        .andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray();
+    var proof=LotContract.decode(receipt);
+    for(boolean v2:List.of(false,true)){
+      var replay=post(url).contentType("application/json").content(body.toString());
+      if(v2)replay.header(header,version);
+      var result=http.perform(replay).andExpect(status().isCreated()).andReturn().getResponse();
+      assertThat(LotContract.decode(result.getContentAsByteArray())).isEqualTo(v2?proof:v1);
+    }
+    assertThat(storage.puts.get()).isOne();
+    assertThat(LotIntake.map(proof)).containsExactlyInAnyOrderEntriesOf(Map.of("objectRef",v1.get("objectRef").asText(),
+        "contentHash",digest,"durable",true,"typeCode","TYPE","state","VERIFIED"));
+    var dir=java.nio.file.Files.createDirectories(java.nio.file.Path.of("target","lot-exchange"));
+    java.nio.file.Files.write(dir.resolve("raw-receipt.json"),receipt);
+    java.nio.file.Files.writeString(dir.resolve("raw-request.json"),body.toString());
+    UUID id=UUID.fromString(proof.get("objectRef").asText().substring(7));
+    assertThatThrownBy(()->lake.proveRaw(id,"other","source","TYPE",digest)).isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(()->lake.proveRaw(id,"default","other","TYPE",digest)).isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(()->lake.proveRaw(id,"default","source","other",digest)).isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(()->lake.proveRaw(id,"default","source","TYPE","other")).isInstanceOf(RuntimeException.class);
+    storage.corrupt(catalog.get(id).locator());
+    assertThatThrownBy(()->lake.proveRaw(id,"default","source","TYPE",digest)).hasMessage("UDP_LAKE_CHECKSUM_MISMATCH");
+  }
+
+  @Test @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="lot.load",matches="true")
+  void pairedRawLoad() throws Exception {
+    var dir=java.nio.file.Files.createDirectories(java.nio.file.Path.of("target","lot-exchange"));
+    var inputs=new ArrayList<RuntimeLakeApi.Write>();
+    var random=new Random(3505);
+    for(int i=0;i<3000;i++){
+      var doc=LotContract.JSON.createObjectNode();
+      for(int f=0;f<1000;f++)doc.put("f"+f,random.nextInt());
+      var bytes=LotContract.JSON.writeValueAsBytes(doc);
+      inputs.add(new RuntimeLakeApi.Write(new UUID(random.nextLong(),random.nextLong()).toString(),"source","TYPE",
+          "row-"+i,"RAW",Base64.getEncoder().encodeToString(bytes),RuntimeLakeApi.hash(bytes),"write-"+i));
+    }
+    for(boolean enabled:List.of(false,true)){
+      clean();
+      for(int i=0;i<100;i++)store("history-"+i,"OPEN");
+      var auth=mock(RuntimeIntakeAuthorization.class);
+      auth.deferred=enabled;
+      when(auth.require(any(),eq("datalake.write"),eq("source"),anyString())).thenReturn("default");
+      var samples=new ArrayList<Long>();
+      int errors=0,limited=0;
+      var file=dir.resolve("raw-"+(enabled?"on":"off")+".csv");
+      try(var out=java.nio.file.Files.newBufferedWriter(file)){
+        out.write("runId,phase,status,rawAckNs,queueNs\n");
+        for(int phase=0;phase<2;phase++){
+          var api=new RuntimeLakeApi(auth,lake,1,"OPERATIONAL","OPEN");
+          var tasks=new ArrayList<Future<long[]>>();
+          try(var pool=Executors.newFixedThreadPool(100)){
+            for(int i=phase*1500;i<(phase+1)*1500;i++){
+              var input=inputs.get(i);
+              long queued=System.nanoTime();
+              tasks.add(pool.submit(()->{
+                var request=new org.springframework.mock.web.MockHttpServletRequest();
+                if(enabled)request.addHeader(RuntimeLakeApi.RECEIPT_HEADER,RuntimeLakeApi.RAW_RECEIPT);
+                long sent=System.nanoTime();
+                int status;
+                try{
+                  Thread.sleep(40);
+                  var reply=api.store(input,request);
+                  Thread.sleep(40);
+                  status=reply.getStatusCode().value();
+                  if(!Boolean.TRUE.equals(reply.getBody().get("durable"))
+                      || !input.contentHash().equals(reply.getBody().get("contentHash"))
+                      || reply.getBody().size()!=(enabled?5:3))status=-2;
+                }catch(org.springframework.web.server.ResponseStatusException failure){
+                  status=failure.getStatusCode().value();
+                }catch(RuntimeException failure){status=-1;}
+                return new long[]{status,System.nanoTime()-sent,sent-queued};
+              }));
+            }
+            for(int i=0;i<tasks.size();i++){
+              var sample=tasks.get(i).get(5,TimeUnit.MINUTES);
+              if(sample[0]==201)samples.add(sample[1]);else errors++;
+              if(sample[0]==429)limited++;
+              out.write(inputs.get(phase*1500+i).runId()+","+phase+","+sample[0]+","+sample[1]+","+sample[2]+"\n");
+            }
+          }
+          out.flush();
+        }
+      }
+      Collections.sort(samples);
+      double p99=samples.isEmpty()?Double.NaN:samples.get((int)Math.ceil(samples.size()*.99)-1)/1e6;
+      System.out.println("UDP_RAW enabled="+enabled+" n="+samples.size()+" p99Ms="+p99+" errors="+errors+" limited="+limited);
+      assertThat(errors).isZero();
+      assertThat(db.sql("select count(*) from ouf_udp.lake_object where state='VERIFIED'").query(Long.class).single()).isEqualTo(3100);
+    }
   }
 
   private LakeCatalogRepository.LakeObject store(String value,String label){return store(value,label,"RAW");}
@@ -256,12 +419,14 @@ class LakeLifecycleRuntimeTest {
     volatile boolean failDurability;
     RuntimeException headFailure;
     volatile Runnable beforePut=()->{};
+    volatile Runnable listed=()->{};
+    final Set<String> hidden=ConcurrentHashMap.newKeySet();
     public StoredObject put(String key,byte[] content,String media,String expected){puts.incrementAndGet();beforePut.run();data.put(key,content.clone());return new StoredObject(key,expected,content.length,!failDurability);}
     public Optional<StoredObject> head(String locator){if(headFailure!=null)throw headFailure;byte[] value=data.get(locator);return value==null?Optional.empty():Optional.of(new StoredObject(locator,hash(value),value.length,true));}
     public byte[] read(String locator){return data.get(locator).clone();}
-    public Collection<StoredObject> inventory(){return data.entrySet().stream().map(e->new StoredObject(e.getKey(),hash(e.getValue()),e.getValue().length,true)).toList();}
+    public Collection<StoredObject> inventory(){var found=data.entrySet().stream().filter(e->!hidden.contains(e.getKey())).map(e->new StoredObject(e.getKey(),hash(e.getValue()),e.getValue().length,true)).toList();listed.run();return found;}
     public void delete(String locator){data.remove(locator);}
-    void corrupt(String locator){data.put(locator,"tampered".getBytes(StandardCharsets.UTF_8));}void orphan(String locator){data.put(locator,"orphan".getBytes(StandardCharsets.UTF_8));}void clear(){data.clear();puts.set(0);failDurability=false;headFailure=null;beforePut=()->{};}
+    void corrupt(String locator){data.put(locator,"tampered".getBytes(StandardCharsets.UTF_8));}void orphan(String locator){data.put(locator,"orphan".getBytes(StandardCharsets.UTF_8));}void clear(){data.clear();puts.set(0);failDurability=false;headFailure=null;beforePut=()->{};listed=()->{};hidden.clear();}
     private static String hash(byte[] bytes){try{return "sha256:"+HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));}catch(Exception e){throw new IllegalStateException(e);}}
   }
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}

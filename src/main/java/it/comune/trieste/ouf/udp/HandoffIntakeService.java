@@ -20,7 +20,10 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class HandoffIntakeService {
+  @Value("${ouf.udp.codelist-v2-enabled:false}") private boolean codelistV2;
+  @Value("${ouf.udp.codelist-v3-enabled:false}") private boolean codelistV3;
   @Value("${ouf.udp.execution.enabled:false}") private boolean executionEnabled;
+  @Value("${ouf.udp.deferred-visibility.enabled:false}") private boolean deferred;
   @Value("${ouf.udp.property-provenance.enabled:false}") private boolean apiProvenanceEnabled;
   @org.springframework.beans.factory.annotation.Autowired private LakeCatalogRepository lakeCatalog;
   @org.springframework.beans.factory.annotation.Autowired(required=false) private PublishedRuntimeConfiguration publications;
@@ -38,7 +41,12 @@ public class HandoffIntakeService {
     return acceptValidatedRoute(payload,true);
   }
   private Receipt acceptValidatedRoute(Map<String,Object> payload,boolean rowV1){
-    contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+    if(payload.containsKey("codeResolutions") && (!executionEnabled || !deferred || !payload.containsKey("apiObservation")))
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_CODELIST_PROFILE_REQUIRED");
+    if(payload.containsKey("codeResolutions") && CodelistV2Profiles.handoff(json.valueToTree(payload))
+        && !(CodelistV2Profiles.thirdHandoff(json.valueToTree(payload))?codelistV3:codelistV2))
+      throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,CodelistV2.UNSUPPORTED);
+    validateShape(payload);
     boolean api=payload.containsKey("apiObservation");
     if(api && rowV1)
       throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_API_OBSERVATION_ROUTE_REQUIRED");
@@ -52,6 +60,15 @@ public class HandoffIntakeService {
     var prior=storedHandoff(id,encoded,api);
     if(prior.isPresent())return duplicate(hash,prior.get());
     if(api)validateApiProvenance(payload);
+    if(payload.containsKey("codeResolutions")){
+      var refs=object(payload,"contractRefs");
+      if(!db.sql("""
+          select exists(select from ouf_udp.lot_profile where tenant_id=:t and source_id=:s and bundle_ref=:r
+            and not revoked and jsonb_path_exists(bundle,'$.include[*].codelist.rule'))
+          """).param("t",tenantId).param("s",text(identity,"sourceId")).param("r",text(refs,"bundleRef"))
+          .query(Boolean.class).single())
+        throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_CODELIST_PROFILE_REQUIRED");
+    }
     if(rowV1){
       if(publications==null)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_RC3_ROW_V1_UNAVAILABLE");
       publications.resolveProvenance(payload);
@@ -120,13 +137,63 @@ public class HandoffIntakeService {
     }
     throw new RowPropertyProvenance.Failure("UDP_HANDOFF_JSON_INVALID","Il JSON dell’handoff non è valido.");
   }
+  // The ingestion report is independent of the later HUMAN and Authorization messages.
+  // Never infer page/offset from a lot ordinal or an event sequence.
+  @org.springframework.transaction.annotation.Transactional
+  public boolean recordLotPage(String tenant,ApiConflictOccurrences.Report report){
+    if(!deferred)return false;
+    ApiQuarantineService.lockSource(db,tenant,report.sourceId());
+    var lot=db.sql("select candidate_id from ouf_udp.lot_observation where handoff_id=:h")
+        .param("h",report.handoffId()).query(String.class).optional();
+    if(lot.isEmpty())return false;
+    var ref=report.occurrenceRef();
+    if(ref==null || !ref.matches("api-page:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/[1-9][0-9]{0,18}/(?:0|[1-9][0-9]{0,3})")
+        || report.itemSha256()==null || !report.itemSha256().matches("[a-f0-9]{64}"))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+    var payload=db.sql("""
+        select payload::text from ouf_udp.lot_readable_delivery where candidate_id=:id and handoff_id=:h
+          and tenant_id=:t and source_id=:s
+          and payload->>'ingestionRunId'=:run and payload#>>'{apiObservation,itemSha256}'=:sha
+        """).param("id",lot.get()).param("h",report.handoffId()).param("t",tenant).param("s",report.sourceId())
+        .param("run",report.ingestionRunId()).param("sha",report.itemSha256()).query(String.class)
+        .optional().orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
+    if(report.envelope()!=null && !LotContract.hash(report.envelope()).equals(LotContract.hash(LotContract.read(payload))))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_HANDOFF_EVIDENCE_CONFLICT");
+    db.sql("""
+        insert into ouf_udp.lot_page_evidence(candidate_id,handoff_id,occurrence_ref,item_sha256)
+        values(:id,:h,:o,:sha) on conflict do nothing
+        """).param("id",lot.get()).param("h",report.handoffId()).param("o",ref).param("sha",report.itemSha256()).update();
+    return true;
+  }
+
+  // Ingestion accepts an outcome without an object only for a withdrawal.
+  private static final String IDENTITY="""
+      case when x.urban_object_id is not null or x.outcome='RETIRED' then x.urban_object_id else (
+        select coalesce(e.urban_id,d.urban_id) from ouf_udp.lot_delivery d
+          left join ouf_udp.lot_source_event e using(candidate_id,handoff_id)
+        where d.candidate_id=%s.candidate_id and d.handoff_id=x.handoff_id) end
+      """;
   Map<String,Object> outcomes(String tenant,String source,String run,long after,int limit){
+    String feed=deferred ? """
+        (select * from ouf_udp.api_handoff_outcome_feed
+         union all select position,handoff_id,tenant_id,source_id,ingestion_run_id,source_object_id,revision,outcome,%1$s
+           from ouf_udp.lot_final x where exists(
+             select from ouf_udp.lot_readable_delivery d where d.candidate_id=x.candidate_id and d.handoff_id=x.handoff_id offset 0)
+         -- A grouped lot has a contiguous block: its page is read by place, never by a scan of the lot.
+         union all select b.results_from+x.ordinal,x.handoff_id,x.tenant_id,x.source_id,x.ingestion_run_id,x.source_object_id,
+             x.revision,x.outcome,%2$s
+           from ouf_udp.lot_build b join ouf_udp.lot_candidate c on c.id=b.candidate_id cross join lateral (
+             select * from ouf_udp.lot_build_result r where r.visible_hash=b.visible_hash and r.ordinal>:after-b.results_from
+               and exists(select from ouf_udp.lot_readable_delivery d where d.candidate_id=b.candidate_id and d.handoff_id=r.handoff_id offset 0)
+             order by r.ordinal limit :lim) x
+           where b.state='PUBLISHED' and b.results>0 and c.lot->>'ingestionRunId'=:run) f
+        """.formatted(IDENTITY.formatted("x"),IDENTITY.formatted("b")) : "ouf_udp.api_handoff_outcome_feed";
     var rows=db.sql("""
         select position,handoff_id as "handoffId",outcome,source_object_id as "sourceObjectId",
           revision::text as "sourceRevision",urban_object_id as "urbanObjectId"
-        from ouf_udp.api_handoff_outcome_feed where tenant_id=:tenant and source_id=:s and ingestion_run_id=:run
+        from %s where tenant_id=:tenant and source_id=:s and ingestion_run_id=:run
           and position>:after order by position limit :lim
-        """).param("tenant",tenant).param("s",source).param("run",run).param("after",after).param("lim",limit+1).query().listOfRows();
+        """.formatted(feed)).param("tenant",tenant).param("s",source).param("run",run).param("after",after).param("lim",limit+1).query().listOfRows();
     boolean more=rows.size()>limit;
     var items=more?rows.subList(0,limit):rows;
     return Map.of("schema","ouf.udp-handoff-outcomes.v1","items",items,"hasMore",more,
@@ -135,6 +202,42 @@ public class HandoffIntakeService {
   @org.springframework.transaction.annotation.Transactional(readOnly=true,
       isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   public Map<String,Object> handoff(String id){
+    if(deferred && id.matches("api:[0-9a-f]{64}")){
+      var lot=db.sql("""
+          select d.handoff_id,d.source_id,d.payload->>'ingestionRunId' as ingestion_run_id,
+            d.payload->>'ingestionId' as ingestion_id,d.item->>'typeCode' as type_code,
+            d.item->>'sourceObjectId' as source_object_id,d.payload->>'contentHash' as content_hash,
+            d.receipt::text as receipt_ref,case when d.state='HELD' then 'QUARANTINED'
+              when f.outcome is not null then 'PROCESSED' else 'DURABLE' end as state,
+            d.reason as failure_code,f.outcome,e.reason as row_reason
+          from ouf_udp.lot_readable_delivery d left join ouf_udp.lot_result f using(candidate_id,handoff_id)
+          left join ouf_udp.lot_source_event e using(candidate_id,handoff_id)
+          where d.candidate_id=(select candidate_id from ouf_udp.lot_observation where handoff_id=:h) and d.handoff_id=:h and d.tenant_id=:t and jsonb_exists(d.payload,'apiObservation')
+          """).param("h",id).param("t",tenantId).query().listOfRows();
+      if(!lot.isEmpty()){
+        var result=new LinkedHashMap<>(lot.getFirst());
+        if(result.get("outcome")==null)result.remove("outcome");
+        // Why this row alone was not applied. A failure code would stop the whole lot in Ingestion.
+        if(result.get("row_reason")==null)result.remove("row_reason");
+        result.put("conclusions",db.sql("""
+            select c.decision_ref::text as "decisionRef",c.disposition,c.occurrence_ref as "occurrenceRef",
+              c.item_sha256 as "itemSha256"
+            from ouf_udp.lot_conclusion c join ouf_udp.governance_audit a on a.audit_id=c.decision_ref
+            join ouf_udp.lot_human_approval u using(decision_ref,handoff_id,occurrence_ref)
+            join ouf_udp.lot_page_evidence p using(candidate_id,handoff_id,occurrence_ref,item_sha256)
+            join ouf_udp.lot_control ctl on ctl.decision_ref=c.decision_ref and ctl.kind='decision'
+            where c.handoff_id=:h and a.tenant_id=:t and a.actor_type='HUMAN' and a.outcome='APPROVED'
+              and a.capability=:approval and a.action=c.disposition
+              and (c.disposition<>'APPLIED' or exists(select from ouf_udp.lot_result f
+                where f.candidate_id=c.candidate_id and f.handoff_id=c.handoff_id and f.outcome<>'CONFLICT'))
+            order by ctl.received_at,c.decision_ref
+            """).param("h",id).param("t",tenantId).param("approval",ApiQuarantineService.APPROVE).query().listOfRows());
+        return result;
+      }
+      if(db.sql("select exists(select from ouf_udp.lot_observation where handoff_id=:h)")
+          .param("h",id).query(Boolean.class).single())
+        throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_HANDOFF_NOT_FOUND");
+    }
     var row=db.sql("""
         select h.handoff_id,h.ingestion_run_id,h.ingestion_id,h.source_id,h.type_code,h.source_object_id,
           h.content_hash,h.receipt_ref,h.raw_lake_object_id,h.state,h.received_at,h.processed_at,h.failure_code,
@@ -225,8 +328,12 @@ public class HandoffIntakeService {
     return new SourceRaw(raw.id(),raw.state(),raw.locator(),"COMPACTED".equals(raw.state())?lake.verifyCompacted(raw):null);
   }
 
+  private void validateShape(Map<String,Object> payload){
+    if(payload.containsKey("codeResolutions"))LotContract.validatePayload(contracts,json.valueToTree(payload));
+    else contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+  }
   void validateApiEnvelope(Map<String,Object> payload){
-    contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",payload);
+    validateShape(payload);
     validateApiProvenance(payload);
     ApiObservation.parse(payload);
     if (payload.containsKey("tenantId") && !tenantId.equals(payload.get("tenantId")))
@@ -242,15 +349,34 @@ public class HandoffIntakeService {
   }
 
   LakeCatalogRepository.LakeObject sourceRaw(Map<String,Object> payload,Map<String,Object> identity){
+    return sourceRaw(payload,identity,false);
+  }
+
+  /**
+   * In a grouped lot the reference is the whole acquisition, excluded rows and columns included. It proves the origin and
+   * nothing else: the content of the element is the record of its row, and lotRaw and readRaw refuse the original.
+   */
+  LakeCatalogRepository.LakeObject sourceRaw(Map<String,Object> payload,Map<String,Object> identity,boolean bulk){
     String ref=text(payload,"rawObjectRef");if(!ref.startsWith("lake://"))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_REQUIRED");
     UUID id;try{id=UUID.fromString(ref.substring(7));}catch(IllegalArgumentException e){throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_INVALID");}
     var raw=lakeCatalog.get(id);
-    if(!tenantId.equals(raw.tenant())||!text(identity,"sourceId").equals(raw.source())||!text(identity,"typeCode").equals(raw.type())||!"RAW".equals(raw.tier())||!Set.of("VERIFIED","COMPACTED").contains(raw.state()))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_NOT_VERIFIED");
+    if(!tenantId.equals(raw.tenant())||!text(identity,"sourceId").equals(raw.source())||bulk!=LakeOriginals.TYPE.equals(raw.type())||!(bulk?LakeOriginals.referenced(db,raw,text(payload,"ingestionRunId")):text(identity,"typeCode").equals(raw.type()))||!"RAW".equals(raw.tier())||!Set.of("VERIFIED","COMPACTED").contains(raw.state()))throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,"UDP_RAW_REFERENCE_NOT_VERIFIED");
     return raw;
   }
 
   LakeCatalogRepository.Segment compactedSegment(LakeCatalogRepository.LakeObject raw){
     return "COMPACTED".equals(raw.state())?lakeCatalog.compactedSegment(raw):null;
+  }
+
+  JsonNode lotRaw(LakeCatalogRepository.LakeObject raw){
+    return lotRaw(raw,compactedSegment(raw));
+  }
+
+  JsonNode lotRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
+    var bytes=lake.readSourceRaw(raw,segment);
+    try{
+      return LotContract.JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(bytes);
+    }catch(java.io.IOException malformed){throw LotContract.invalid();}
   }
 
   JsonNode readRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
@@ -288,8 +414,14 @@ public class HandoffIntakeService {
   }
   private record SourceRaw(UUID id,String state,String locator,LakeCatalogRepository.Segment segment){}
 
-  void retainEvidenceRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
+  void lockEvidenceRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
     lockSourceRaw(new SourceRaw(raw.id(),raw.state(),raw.locator(),segment));
+    if(!Objects.equals(segment,compactedSegment(raw)))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_RAW_REFERENCE_CHANGED");
+  }
+
+  void retainEvidenceRaw(LakeCatalogRepository.LakeObject raw,LakeCatalogRepository.Segment segment){
+    lockEvidenceRaw(raw,segment);
     retainRaw(raw.id());
     if(segment!=null)retainRaw(segment.pack());
   }

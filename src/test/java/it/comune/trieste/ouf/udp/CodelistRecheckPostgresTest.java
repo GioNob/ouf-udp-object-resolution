@@ -1,0 +1,336 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.CodelistDoubtFixture.*;
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.*;
+import java.util.concurrent.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@EnabledIfEnvironmentVariable(named="OUF_UDP_DB_URL",matches=".+")
+class CodelistRecheckPostgresTest extends LotPostgresContext {
+  private static final String ACTIVE="('READY','RUNNING','PROBE','PROBING')";
+  @Autowired JdbcClient db;
+  @Autowired TransactionTemplate tx;
+  @Autowired CanonicalMaterializer materializer;
+
+  private CodelistDoubtFixture source()throws Exception{
+    var source=new CodelistDoubtFixture(db,tx,new CodelistPendingRepository(db,KEY),UUID.randomUUID().toString(),"OPEN","OPEN");
+    // The first publication compares with an earlier rule. The one of the vector arrives with publish().
+    rule(source,"prior");
+    source.install();
+    return source;
+  }
+
+  private static void rule(CodelistDoubtFixture source,String name){
+    var leaf=(ObjectNode)source.bundle.at("/include/0/codelist");
+    leaf.put("ruleHash",name==null?hash(leaf.get("rule")):hash(name));
+  }
+  private static void publish(CodelistDoubtFixture source,String name){
+    rule(source,name);
+    source.install();
+  }
+
+  private static void publishThird(CodelistDoubtFixture source){
+    ((ObjectNode)source.bundle.at("/include/0/codelist/rule")).put("edition","8");
+    publish(source,null);
+  }
+
+  private void load(CodelistDoubtFixture source,int doubts){
+    var rows=new ArrayList<Row>();
+    for(int i=0;i<doubts;i++)rows.add(new Row(UUID.randomUUID(),"%03d".formatted(i%500),"x","2024-01-01",AB));
+    source.load(rows);
+    db.sql("""
+        insert into ouf_udp.lot_delivery(handoff_id,candidate_id,receipt,item,payload,raw_id,idempotency_key,key_digest,row_ref,occurrence_key,root_id)
+        select s.handoff_id,s.visible_hash,gen_random_uuid(),'{}',jsonb_build_object('rawObjectRef','sha256:'||repeat('a',64)),:raw,
+          s.handoff_id,s.handoff_id,s.handoff_id,s.handoff_id,s.handoff_id
+        from ouf_udp.codelist_property_state s where s.visible_hash=:h
+        """).param("raw",source.raw()).param("h",source.visible).update();
+  }
+
+  /** The rule of a source cannot be read when it is not in the list: its operations stay READY and wait. */
+  private CodelistRecoveryOutbox worker(CodelistDoubtFixture... readable)throws Exception{
+    var contract=mock(LotContract.class);
+    contract.codes=mock(CodelistIndexCache.class);
+    contract.pending=new CodelistPendingRepository(db,KEY);
+    when(contract.codes.load(any(),any(),any())).thenThrow(PublicationAccessFailure.network());
+    for(var source:readable){
+      var rule=source.vector.at("/published/rule");
+      var reader=mock(CodelistValueVerifier.class);
+      when(reader.resolveV2(any())).thenAnswer(call->{
+        ObjectNode proof=CodelistV3Test.vector("08-intersection").at("/cases/0/expected").deepCopy();
+        for(var k:List.of("ruleId","ruleVersion","indexHash","revisionId","target","dependsOn"))proof.set(k,rule.get(k));
+        proof.set("originals",call.getArgument(0));
+        return proof.put("ruleHash",hash(rule));
+      });
+      doReturn(reader).when(contract.codes).load(argThat(b->b!=null && source.source.equals(b.at("/scope/sourceId").asText())),any(),any());
+    }
+    var outbox=new CodelistRecoveryOutbox(db,tx,null,contract,materializer,CodelistExchange.RECHECK.path());
+    outbox.v1Enabled=false;
+    outbox.v3Enabled=true;
+    return outbox;
+  }
+
+  private long operations(CodelistDoubtFixture source,String which){
+    return db.sql("""
+        select count(*) from ouf_udp.codelist_recovery_operation r join ouf_udp.codelist_pending_occurrence o on o.id=r.occurrence_id
+        join ouf_udp.codelist_property_state s on s.id=o.property_id where s.source_id=:s and (%s)
+        """.formatted(which)).param("s",source.source).query(Long.class).single();
+  }
+  private long active(CodelistDoubtFixture source){return operations(source,"r.state in "+ACTIVE+" and r.target_ref='"+source.ref+"'");}
+  private long answered(CodelistDoubtFixture source){
+    return operations(source,"exists(select from ouf_udp.codelist_recovery_effect e where e.effect_key=r.effect_key)");
+  }
+  private String states(CodelistDoubtFixture source){
+    return db.sql("select coalesce(string_agg(distinct state,',' order by state),'') from ouf_udp.codelist_recheck where source_id=:s")
+        .param("s",source.source).query(String.class).single();
+  }
+  private boolean busy(){
+    return db.sql("select exists(select from ouf_udp.codelist_recheck where signalled or state='COMPARING')").query(Boolean.class).single();
+  }
+  private void settle(CodelistRecoveryOutbox worker){
+    for(int i=0;i<500 && busy();i++)worker.tick();
+    assertThat(busy()).isFalse();
+  }
+  private void due(CodelistDoubtFixture source,String when){
+    db.sql("""
+        update ouf_udp.codelist_recovery_operation r set due=clock_timestamp()+cast(:w as interval) from ouf_udp.codelist_recheck g
+        where g.id=r.recheck_id and g.source_id=:s and r.state='READY'
+        """).param("w",when).param("s",source.source).update();
+  }
+
+  /** Rows of the module read by one cycle. */
+  private long read(CodelistRecoveryOutbox worker){
+    return tx.execute(status->{
+      long before=counted();
+      worker.tick();
+      return counted()-before;
+    });
+  }
+  private long counted(){
+    return db.sql("select sum(seq_tup_read+coalesce(idx_tup_fetch,0))::bigint from pg_stat_xact_user_tables where schemaname='ouf_udp'")
+        .query(Long.class).single();
+  }
+
+  @Test void anIdleCycleReadsTheSameRowsWhateverIsOpen()throws Exception{
+    var worker=worker();
+    var few=source();
+    load(few,20);
+    for(int i=0;i<10;i++)worker.tick();
+    long small=read(worker);
+    var many=source();
+    load(many,1500);
+    for(int i=0;i<10;i++)source();
+    for(int i=0;i<10;i++)worker.tick();
+    long large=read(worker);
+    assertThat(large).as("rows read with 1520 open doubts, %s with 20",small).isLessThan(small+100);
+  }
+
+  @Test void anotherRuleAnswersEveryDoubtOnce()throws Exception{
+    var source=source();
+    var other=source();
+    load(source,40);
+    load(other,3);
+    var worker=worker(source);
+    settle(worker);
+    assertThat(states(source)).isEqualTo("SETTLED");
+    assertThat(operations(source,"true")).isZero();
+    // The same rule in another publication changes nothing.
+    publish(source,"prior");
+    settle(worker);
+    assertThat(operations(source,"true")).isZero();
+    publish(source,null);
+    for(int i=0;i<60;i++)worker(source).tick();
+    settle(worker);
+    assertThat(operations(source,"true")).isEqualTo(40);
+    assertThat(answered(source)).isEqualTo(40);
+    assertThat(operations(other,"true")).isZero();
+    // Doubts still open have now been compared with the new rule: their next change is found again.
+    long open=source.groups()==0?0:db.sql("""
+        select count(*) from ouf_udp.codelist_pending_occurrence o join ouf_udp.codelist_property_state s on s.id=o.property_id
+        where s.source_id=:s and o.status='OPEN'
+        """).param("s",source.source).query(Long.class).single();
+    publishThird(source);
+    settle(worker());
+    assertThat(active(source)).isEqualTo(open);
+  }
+
+  @Test void aRestartAndTwoInstancesNeitherLoseNorRepeat()throws Exception{
+    var source=source();
+    load(source,300);
+    settle(worker());
+    publish(source,null);
+    worker().tick();
+    assertThat(active(source)).isBetween(1L,20L);
+    assertThat(states(source)).isEqualTo("COMPARING");
+    try(var pool=Executors.newFixedThreadPool(2)){
+      var both=new ArrayList<Future<?>>();
+      for(int n=0;n<2;n++)both.add(pool.submit(()->{
+        // Every cycle is a new process.
+        for(int i=0;i<200 && busy();i++)worker().tick();
+        return null;
+      }));
+      for(var one:both)one.get();
+    }
+    settle(worker());
+    assertThat(active(source)).isEqualTo(300);
+    assertThat(operations(source,"true")).isEqualTo(300);
+  }
+
+  @Test void aLaterPublicationReplacesWorkThatStillWaits()throws Exception{
+    var source=source();
+    load(source,30);
+    publish(source,null);
+    settle(worker());
+    due(source,"1 day");
+    publishThird(source);
+    settle(worker());
+    assertThat(operations(source,"r.state='STALE_TARGET'")).isEqualTo(30);
+    assertThat(active(source)).isEqualTo(30);
+  }
+
+  @Test void revocationClosesWorkEvenWhenItsDateIsFar()throws Exception{
+    var source=source();
+    load(source,30);
+    publish(source,null);
+    settle(worker());
+    due(source,"1 day");
+    db.sql("update ouf_udp.lot_profile set revoked=true where bundle_ref=:r").param("r",source.ref).update();
+    settle(worker());
+    assertThat(operations(source,"r.state='STALE_TARGET'")).isEqualTo(30);
+    assertThat(operations(source,"r.state in "+ACTIVE)).isZero();
+    var after=worker(source);
+    for(int i=0;i<5;i++)after.tick();
+    assertThat(answered(source)).isZero();
+  }
+
+  @Test void withdrawalStopsEffects()throws Exception{
+    var source=source();
+    load(source,5);
+    settle(worker());
+    publish(source,null);
+    source.revoke();
+    var worker=worker(source);
+    for(int i=0;i<10;i++)worker.tick();
+    assertThat(answered(source)).isZero();
+    assertThat(states(source)).isEqualTo("WAITING");
+  }
+
+  @Test void aBlockedSourceWaitsWithoutHoldingTheOthersAndResumes()throws Exception{
+    var blocked=source();
+    var free=source();
+    load(blocked,60);
+    load(free,4);
+    publish(blocked,null);
+    settle(worker());
+    due(blocked,"-1 hour");
+    // Without its evidence, which only the conflict of a vertical API can write.
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("insert into ouf_udp.api_source_block(tenant_id,source_id,evidence_handoff) values(:t,:s,'synthetic')")
+          .param("t",blocked.tenant).param("s",blocked.source).update();
+    });
+    publish(free,null);
+    var worker=worker(blocked,free);
+    for(int i=0;i<30;i++)worker.tick();
+    assertThat(answered(blocked)).isZero();
+    assertThat(answered(free)).isEqualTo(4);
+    assertThat(operations(blocked,"r.suspended")).isEqualTo(60);
+    assertThat(states(blocked)).isEqualTo("WAITING");
+    db.sql("delete from ouf_udp.api_source_block where source_id=:s").param("s",blocked.source).update();
+    for(int i=0;i<150 && answered(blocked)<60;i++)worker.tick();
+    assertThat(answered(blocked)).isEqualTo(60);
+    assertThat(operations(blocked,"true")).isEqualTo(60);
+  }
+
+  @Test void whatReturnsWithoutASignalIsFoundInTurn()throws Exception{
+    var source=source();
+    load(source,3);
+    settle(worker());
+    db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",source.partition).update();
+    publish(source,null);
+    var worker=worker(source);
+    settle(worker);
+    assertThat(states(source)).isEqualTo("WAITING");
+    assertThat(operations(source,"true")).isZero();
+    db.sql("update ouf_udp.lot_partition set denied=false where id=:p").param("p",source.partition).update();
+    for(int i=0;i<400 && answered(source)<3;i++)worker.tick();
+    assertThat(answered(source)).isEqualTo(3);
+  }
+
+  @Test void aLostSignalIsRecoveredByTheRound()throws Exception{
+    var source=source();
+    load(source,3);
+    settle(worker());
+    publish(source,null);
+    db.sql("update ouf_udp.codelist_recheck set signalled=false where source_id=:s").param("s",source.source).update();
+    var worker=worker();
+    for(int i=0;i<1000 && active(source)<3;i++)worker.tick();
+    assertThat(active(source)).isEqualTo(3);
+  }
+
+  @Test void anotherVersionOfTheDoubtReplacesItsOperation()throws Exception{
+    var source=source();
+    load(source,3);
+    publish(source,null);
+    settle(worker());
+    due(source,"1 day");
+    db.sql("""
+        update ouf_udp.codelist_pending_occurrence o set version=version+1 from ouf_udp.codelist_property_state s
+        where s.id=o.property_id and s.source_id=:s
+        """).param("s",source.source).update();
+    settle(worker());
+    assertThat(operations(source,"r.state='STALE_TARGET' and r.expected_version=1")).isEqualTo(3);
+    // A later load closes the doubts and their operations. Its own have already been compared with the new rule.
+    load(source,2);
+    settle(worker());
+    assertThat(operations(source,"r.state in "+ACTIVE)).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.codelist_recheck where source_id=:s").param("s",source.source)
+        .query(Long.class).single()).isOne();
+  }
+
+  /** The same rows as the definition of V62, whatever the state of the source. */
+  @Test void theTargetsAreThoseOfTheEarlierDefinition()throws Exception{
+    String sql;
+    try(var resource=getClass().getResourceAsStream("/db/lot/V62__codelist_v3_recheck.sql")){
+      sql=new String(Objects.requireNonNull(resource).readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
+    }
+    var before=sql.substring(sql.indexOf("create or replace view ouf_udp.codelist_target")).replace("ouf_udp.codelist_target ","ouf_udp.codelist_target_v62 ");
+    var source=source();
+    load(source,6);
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      db.sql(before).update();
+      same(source,0);
+      publish(source,null);
+      same(source,6);
+      db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",source.partition).update();
+      same(source,0);
+      db.sql("update ouf_udp.lot_partition set denied=false where id=:p").param("p",source.partition).update();
+      db.sql("update ouf_udp.codelist_pending_occurrence set status='SUPERSEDED' where id=(select min(occurrence_id::text)::uuid from ouf_udp.codelist_target where source_id=:s)")
+          .param("s",source.source).update();
+      same(source,5);
+      ((ObjectNode)source.bundle.at("/include/0")).put("dataAccessLabel","RESTRICTED");
+      source.install();
+      same(source,0);
+      ((ObjectNode)source.bundle.at("/include/0")).put("dataAccessLabel","OPEN");
+      source.install();
+      same(source,5);
+      source.revoke();
+      same(source,0);
+    });
+  }
+  private void same(CodelistDoubtFixture source,int rows){
+    assertThat(db.sql("select count(*) from ouf_udp.codelist_target where source_id=:s").param("s",source.source).query(Integer.class).single()).isEqualTo(rows);
+    for(var pair:List.of(List.of("codelist_target","codelist_target_v62"),List.of("codelist_target_v62","codelist_target")))
+      assertThat(db.sql("select count(*) from (select * from ouf_udp.%s except select * from ouf_udp.%s) x".formatted(pair.toArray()))
+          .query(Integer.class).single()).isZero();
+  }
+}

@@ -12,7 +12,7 @@ final class PublishedValueTypes {
   private final Map<String,String> conceptVocabularies = new HashMap<>();
   private final Map<String,String> valueMaps = new HashMap<>();
   private final Map<String,String> uniquePins = new HashMap<>();
-  private static final Map<String,String> READER_TYPES = readerTypes();
+  static final Map<String,String> READER_TYPES = readerTypes();
 
   private static Map<String,String> readerTypes() {
     try (var input = PublishedValueTypes.class.getResourceAsStream("/contracts/ouf-value-types-v1.json")) {
@@ -88,6 +88,33 @@ final class PublishedValueTypes {
       throw definitionError();
     }
     recordReference(id,set);
+  }
+
+  void verifyLotMaps(com.fasterxml.jackson.databind.JsonNode mapping){
+    verifyLotMaps(mapping,false);
+  }
+
+  void verifyLotMaps(com.fasterxml.jackson.databind.JsonNode mapping,boolean exchange){
+    for(var map:mapping.get("valueMaps")){
+      String vocabulary=valueMaps.get(LotContract.str(map,"valueMapRef"));
+      // CHECK can bind an index directly in mapping.valueMaps. The full index,
+      // revision and digest were verified by LotContract before this call.
+      if(exchange && vocabulary==null && "INDEX_REF".equals(map.at("/definition/kind").asText())
+          && CodelistValueVerifier.present(mapping))continue;
+      if(vocabulary==null || !vocabulary.equals(semanticId(LotContract.str(map,"targetVocabulary"))))
+        throw definitionError();
+      // INDEX_REF membership is proved per occurrence against the pinned full index.
+      if("INDEX_REF".equals(map.at("/definition/kind").asText())){
+        if(!CodelistValueVerifier.present(mapping))throw definitionError();
+        continue;
+      }
+      for(var entry:map.at("/definition/entries")){
+        String concept=LotContract.str(entry,"concept");
+        if(!vocabulary.equals(conceptVocabularies.get(concept))
+            || !(concept+"@"+mapping.at("/model/catalog/publicationSetId").asText()).equals(uniquePins.get(concept)))
+          throw definitionError();
+      }
+    }
   }
 
   CanonicalValueType pinned(String datatype) {
