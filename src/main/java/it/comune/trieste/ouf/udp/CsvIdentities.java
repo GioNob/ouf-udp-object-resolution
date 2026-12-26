@@ -110,11 +110,18 @@ final class CsvIdentities {
       return;
     }
     ObjectNode old=previous.get("identityPlan").deepCopy();
+    var types=new HashMap<String,JsonNode>();
     for(var k:old.findParents("componentRef")){
       var to=rename.get(str(k,"field"));
       // Two known columns under one name would become one.
       require(to!=null || !targets.contains(str(k,"field")),"CSV_KEY_CHANGE");
       if(to!=null)((ObjectNode)k).put("field",to);
+      var known=types.putIfAbsent(str(k,"field"),k.get("type"));
+      require(known==null || known.equals(k.get("type")),"CSV_KEY_CHANGE");
+    }
+    for(String section:List.of("groups","nodes"))for(var owner:current.get(section))for(var k:owner.path("key")){
+      var known=types.get(str(k,"field"));
+      require(known==null || known.equals(k.get("type")),"CSV_KEY_CHANGE");
     }
     require(root.equals(old.at("/groups/0/roleRef").asText()),"CSV_KEY_CHANGE");
     groups(current,old);
@@ -139,8 +146,6 @@ final class CsvIdentities {
       // Keys with the same types share their values: from other columns two objects could become one.
       boolean clash=false,same=false;
       for(var entries:List.of(live,left))for(var x:entries){
-        for(var k:g.get("key"))for(var o:x.get("key"))
-          require(!k.get("field").equals(o.get("field")) || k.get("type").equals(o.get("type")),"CSV_KEY_CHANGE");
         if(parts(x,"type").equals(parts(g,"type"))){
           clash=true;
           same|=alike(x,g);

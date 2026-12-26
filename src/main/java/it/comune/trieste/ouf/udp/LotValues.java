@@ -160,7 +160,13 @@ final class LotValues {
     String type=keyType(reader);
     check(type!=null);
     var value=type.equals("TEXT")?scalar("TEXT_NFC_TRIM_V1",input):lotScalar(reader,input);
-    if(value==null)return null;
+    return value==null?null:typedPart(reader,value);
+  }
+
+  /** Keep the value read by the declared reader for ordinary lots. */
+  static JsonNode typedPart(String reader,JsonNode value){
+    String type=keyType(reader);
+    check(type!=null);
     return JSON.createObjectNode().put("type",type).set("value",value.has("decimal")?value.get("decimal"):value);
   }
 

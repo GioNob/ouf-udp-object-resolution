@@ -162,6 +162,30 @@ class LotCsvVersionTest extends LotPostgresContext {
     return "{'group':'added','roleRef':'"+str(examples.at("/0/start/identityPlan/groups/0"),"roleRef")+"','scope':'LOT','key':["+key+"]}";
   }
 
+  @Test void linkedKeyKeepsItsTypeAcrossRelationsAndRetirement(){
+    var before=plan("{}");
+    var node=(ObjectNode)before.at("/nodes/0");
+    node.remove("singlePerParent");
+    node.put("resolutionStrategy","CANONICAL_KEY").put("identityScope","LOT").put("optionalKey",false);
+    node.putArray("key").addObject().put("componentRef","30000000-0000-4000-8000-000000000001")
+        .put("field","amount").put("type","NUMBER");
+    var retired=plan("{'nodes':[]}");
+    ((ObjectNode)retired.get("retired")).putArray("nodes").add(node);
+    continues(null,retired,before);
+    var next=retired.deepCopy();
+    var other=node.deepCopy().put("node","other").put("propertyIri","urn:test:other")
+        .put("roleRef","30000000-0000-4000-8000-000000000002");
+    var part=(ObjectNode)other.at("/key/0");
+    part.put("componentRef","30000000-0000-4000-8000-000000000003");
+    next.putArray("nodes").add(other);
+    for(var previous:List.of(before,retired)){
+      part.put("type","NUMBER");
+      continues(null,next,previous);
+      part.put("type","DATE");
+      continues("CSV_KEY_CHANGE",next,previous);
+    }
+  }
+
   /** The same cases as the verifier of the contract. */
   @Test void theModelGrowsAndKnownRolesAreNeverForgotten(){
     String root=str(examples.at("/0/start/identityPlan/groups/0"),"roleRef"),all=entry("groups"),detail=entry("nodes");

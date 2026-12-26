@@ -165,6 +165,56 @@ class CsvAgreementV3Test {
   @ParameterizedTest @MethodSource("cases")
   void everyLotCanBePromoted(String name)throws Exception{promotable(name);}
 
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+      "IDENTITY,false,true","TEXT_NFC_TRIM_V1,true,true","VALUE_MAP_V2,false,true"})
+  void keySpellings(String reader,boolean ordinary,boolean versioned)throws Exception{
+    var mapping=read("keyed").at("/candidate/mapping");
+    for(var leaf:mapping.get("include"))if("sede".equals(str(leaf,"field")))
+      ((ObjectNode)leaf).put("reader",reader);
+    var graph=new LotGraph(mapping,JSON.createObjectNode());
+    var key=mapping.at("/nodes/0/path/0/key");
+    var a=JSON.createObjectNode().put("sede","\u00e8");
+    var b=JSON.createObjectNode().put("sede","e\u0300");
+    assertEquals(ordinary,graph.names(key,a).equals(graph.names(key,b)));
+    assertEquals(versioned,LotValues.keyPart(reader,a.get("sede")).equals(LotValues.keyPart(reader,b.get("sede"))));
+  }
+
+  @Test void unversionedLotKeepsBothLinkedObjects()throws Exception{
+    var fixture=read("keyed");
+    var candidate=fixture.get("candidate");
+    assertFalse(candidate.get("asset").has("version"));
+    var contract=contract();
+    LotCompatibility.verifyCandidate(candidate,contract,source(read("index"),fixture.get("artifacts")));
+    var mapping=candidate.get("mapping");
+    var run=read("lots/keyed");
+    var items=new ArrayList<LotGraph.Contribution>();
+    var names=Map.of("Nord","\u00e8","Sud","e\u0300");
+    for(var metric:run.at("/outcome/measures"))if("sede".equals(str(metric,"field")))
+      for(var bucket:metric.get("distribution"))names.forEach((from,to)->{
+        if(hash(JSON.valueToTree(from)).equals(str(bucket,"bucketHash")))
+          ((ObjectNode)bucket).put("bucketHash",hash(JSON.valueToTree(to)));
+      });
+    for(var row:run.get("rows")){
+      var name=names.get(row.path("sede").asText());
+      if(name!=null)((ObjectNode)row).put("sede",name);
+    }
+    String property="urn:fixture:prisma:nome";
+    for(var message:run.get("handoffs")){
+      var p=message.get("payload");
+      var row=run.get("rows").get((int)LotOccurrence.parse(p).ordinal());
+      var values=(ObjectNode)p.get("canonicalPayload");
+      if(values.has(property))values.set(property,row.get("sede"));
+      items.add(new LotGraph.Contribution(UUID.fromString(str(p,"handoffId")),p,row));
+    }
+    var graph=new LotGraph(mapping,run.get("outcome"),JSON.createObjectNode(),
+        candidate.at("/evidence/model/source/projection/columns"));
+    graph.prepareIdentities(items);
+    var document=graph.build(items,contract.readers(mapping));
+    var found=document.get("objects").findValuesAsText(property);
+    for(var name:names.values())assertEquals(1,Collections.frequency(found,name));
+  }
+
   /** The generation a promotion would store. */
   private JsonNode promotable(String name)throws Exception{
     var fixture=read(name);
