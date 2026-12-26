@@ -229,4 +229,33 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
         .doesNotContain("absent-target",fingerprints.getFirst(),"openLinks");
     assertThat(LotReadings.same(db,owner.tx,csv.search,"open references")).isPositive();
   }
+
+  /** Below the record met by its key there is one more object, described by the row that refers to it. */
+  private static void further(ObjectNode mapping,ObjectNode plan,JsonNode rows){
+    var node=(ObjectNode)mapping.at("/nodes/0").deepCopy();
+    node.put("id","below").put("parent",str(mapping.at("/nodes/0"),"id"));
+    reference(mapping,plan,rows);
+    mapping.withArray("nodes").add(node);
+    ((ObjectNode)plan).set("nodes",mapping.get("nodes").deepCopy());
+    mapping.withArray("projections").addObject().put("typeCode","BELOW").put("node","below").put("step",1)
+        .put("classIri","urn:linked").put("resolutionStrategy","OCCURRENCE").put("onNoMatch","NONE");
+    for(var target:List.of(mapping.at("/include/1/target"),plan.at("/leaves/1/target")))((ObjectNode)target).put("node","below");
+    // The last row is the one looked for. It refers to the first.
+    ((ObjectNode)rows.get(2)).put(str(mapping.at("/include/1"),"field"),rows.get(0).get(str(mapping.at("/include/0"),"field")).asText());
+  }
+
+  @ParameterizedTest @CsvSource({"false,false","false,true","true,false","true,true"})
+  void whatIsBelowAMissingRecordDoesNotStopTheFile(boolean grouped,boolean held) throws Exception {
+    var csv=new CsvLotFixture(runtime,owner.head.partitionKey,3,true,LotCsvHeldRowsTest::further);
+    if(held)csv.codes(Map.of(2,"!COLUMN_COUNT"));
+    owner.installOwner(csv,owner.configureOwner());
+    receive(csv,grouped);
+    publish();
+    int rows=held?2:3;
+    assertThat(db.sql("select count(*) from ouf_udp.lot_object").query(Integer.class).single()).isEqualTo(2*rows);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_open_link").query(Integer.class).single()).isEqualTo(held?2:0);
+    assertThat(lots.relatedCount(csv.search,LotVisible.READER).get("count").asInt()).isEqualTo(held?0:6);
+    readings(csv,rows,held?1:0);
+    assertThat(LotReadings.same(db,owner.tx,csv.search,"below a missing record")).isPositive();
+  }
 }

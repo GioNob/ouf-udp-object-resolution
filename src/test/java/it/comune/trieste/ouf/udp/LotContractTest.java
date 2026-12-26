@@ -198,4 +198,51 @@ class LotContractTest {
     }
     verifyNoInteractions(store);
   }
+
+  private static JsonNode typedKeys(String reader,List<List<String>> keys){
+    var mapping=vector("esempi/bundle-esclusione");
+    var group=(ObjectNode)mapping.at("/groups/0");
+    var names=group.putArray("key");
+    for(int i=0;i<2;i++){
+      var leaf=(ObjectNode)mapping.at("/include/"+i);
+      if(i==1)leaf.put("reader",reader);
+      names.add(str(leaf,"field"));
+    }
+    var event=JSON.createObjectNode().put("status","COMPLETE").put("rows",keys.size())
+        .put("represented",keys.size()).put("handoffCount",keys.size());
+    event.putObject("lot");
+    for(String empty:List.of("reviews","measures","excluded"))event.putArray(empty);
+    var items=new ArrayList<LotGraph.Contribution>();
+    for(var key:keys){
+      String id="row"+items.size();
+      var raw=JSON.createObjectNode();
+      var p=JSON.createObjectNode().put("operation","UPSERT").put("handoffId",id).put("lineageId",id);
+      p.putObject("sourceIdentity").put("typeCode",str(mapping.get("scope"),"typeCode")).put("sourceObjectId",id);
+      p.putArray("dataAccessLabels");
+      p.putObject("lotOccurrence").put("ordinal",items.size()).put("group",str(group,"id")).put("node","record")
+          .put("step",0).putArray("indices");
+      var values=p.putObject("canonicalPayload");
+      for(int i=0;i<2;i++){
+        var leaf=mapping.at("/include/"+i);
+        raw.put(str(leaf,"field"),key.get(i));
+        values.set(str(leaf.get("target"),"propertyIri"),LotValues.lotScalar(str(leaf,"reader"),raw.get(str(leaf,"field"))));
+      }
+      items.add(new LotGraph.Contribution(UUID.randomUUID(),p,raw));
+    }
+    return LotParts.build(items,Map.of(),mapping,event);
+  }
+
+  @Test void aRepeatedKeyIsRecognizedAfterReading(){
+    var keys=List.of(List.of("A","7"),List.of("A","07"),List.of("B","7"));
+    assertThatThrownBy(()->typedKeys("INTEGER_V1",keys)).isInstanceOf(LotGraph.Unresolved.class).hasMessage("MULTIPLE_MATCHES");
+  }
+
+  @Test void aColumnIsNecessaryAfterReading(){
+    // Without the first column the two rows are the same number, and without the second the two texts A.
+    assertThat(typedKeys("INTEGER_V1",List.of(List.of("A","7"),List.of("B","07"),List.of("A","8"))).get("objects")).hasSize(3);
+  }
+
+  @Test void textKeysKeepTheirSpelling(){
+    assertThat(typedKeys("IDENTITY",List.of(List.of("A","7"),List.of("A","07"),List.of("B","7"))).get("objects")).hasSize(3);
+  }
 }
