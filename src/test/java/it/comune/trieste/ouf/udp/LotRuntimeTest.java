@@ -56,6 +56,7 @@ class LotRuntimeTest {
   LotControl control;
   LotCompatibility gate;
   ObjectNode installedQuery;
+  ObjectNode checkedCandidate;
   private final List<ObjectNode> messages=new ArrayList<>();
   final ObjectNode event=outcome("esito");
 
@@ -90,7 +91,7 @@ class LotRuntimeTest {
     setupPending(head,false);
   }
 
-  private void setupPending(LotHead head,boolean renewCheck) throws Exception {
+  void setupPending(LotHead head,boolean renewCheck) throws Exception {
     db.sql("truncate ouf_udp.lot_object,ouf_udp.lot_edge,ouf_udp.lot_stable_key,ouf_udp.lot_external_edge,ouf_udp.codelist_property_state,ouf_udp.codelist_recheck,ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_late,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
     contract=new LotContract(validator);
     intake=new LotIntake(db,tx,nativeIntake,contract);
@@ -111,6 +112,7 @@ class LotRuntimeTest {
     }
     var evidence=(ObjectNode)candidate.get("evidence");
     evidence.remove("attestations");
+    checkedCandidate=candidate.deepCopy();
     String digest=hash(candidate);
     var profiles=new PublishedRuntimeConfiguration.Profiles(LotIntake.map(candidate.get("publication")),null,
         new UdpPorts.MaterializationProfile(str(BUNDLE,"authorityPolicyRef"),rules),null);
@@ -133,8 +135,24 @@ class LotRuntimeTest {
     gate.head=head;
     var response=gate.checkMapping(JSON.writeValueAsBytes(candidate),new org.springframework.mock.web.MockHttpServletRequest());
     if(renewCheck){
-      JsonNode first=JSON.valueToTree(response.getBody());
+      ObjectNode first=JSON.valueToTree(response.getBody());
       ageAttestation();
+      first.put("expiresAt",OffsetDateTime.parse(str(first,"expiresAt")).minusHours(30).toString());
+      var lost=ownerEvent();
+      var original=checkedCandidate.deepCopy();
+      ObjectNode runtime=first.deepCopy();
+      ((ObjectNode)original.get("evidence")).putArray("attestations")
+          .add(runtime.put("consumer","INGESTION_RUNTIME").put("attestationRef","ingestion:"+digest.substring(7))).add(first);
+      lost.set("candidate",original);
+      if(head.enabled){
+        for(String producer:List.of("ONBOARDING","AUTHORIZATION"))authority(producer,1,false);
+        var stale=deliver("ONBOARDING","install",lost);
+        assertThat(stale.getStatusCode().value()).isEqualTo(503);
+        assertThat(stale.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+        assertThat(count("lot_install_request")).isZero();
+      }
+      assertThat(lookup("ONBOARDING","install",lost)).isEqualTo(JSON.createObjectNode()
+          .put("status","ABSENT").put("eventId",str(lost,"eventId")).put("bodyHash",hash(lost)));
       response=gate.checkMapping(JSON.writeValueAsBytes(candidate),new org.springframework.mock.web.MockHttpServletRequest());
       JsonNode renewed=JSON.valueToTree(response.getBody());
       assertThat(renewed.get("attestationRef")).isEqualTo(first.get("attestationRef"));
@@ -157,7 +175,8 @@ class LotRuntimeTest {
     var receipts=evidence.putArray("attestations").add(ingestion).add(udp);
     assertThat(LotCompatibility.candidateHash(candidate)).isEqualTo(digest);
     assertThat(db.sql("select candidate_hash from ouf_udp.lot_attestation").query(String.class).single()).isEqualTo(digest);
-    for(String producer:List.of("ONBOARDING","AUTHORIZATION"))authority(producer,1,false);
+    if(!renewCheck || !head.enabled)
+      for(String producer:List.of("ONBOARDING","AUTHORIZATION"))authority(producer,1,false);
     gate.installNext();
     assertThat(db.sql("select count(*) from ouf_udp.lot_profile").query(Long.class).single()).isZero();
     ObjectNode install=ownerEvent();
@@ -1758,7 +1777,7 @@ class LotRuntimeTest {
         """).update();
   }
 
-  private void recheck(String state){
+  void recheck(String state){
     recheck(state,null);
   }
 
@@ -1768,7 +1787,7 @@ class LotRuntimeTest {
       var expected=JSON.createObjectNode().put("contract","ouf.lot-recheck.v1")
           .put("effect",count("lot_installation")==0?"INSTALL":"PROMOTE:"+str(event,"outcomeHash"))
           .put("attestationRef",str(installedQuery,"attestationRef")).put("candidateHash",str(installedQuery,"candidateHash"))
-          .put("publicationHash",hash(vector("onboarding").get("publication")));
+          .put("publicationHash",hash(checkedCandidate.get("publication")));
       for(String key:List.of("scope","onboardingVersionId","configurationHash","configRevision","bundleHash"))
         expected.set(key,BUNDLE.get(key));
       assertThat(request).isEqualTo(expected);

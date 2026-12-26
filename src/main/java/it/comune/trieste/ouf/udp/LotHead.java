@@ -144,8 +144,25 @@ final class LotHead {
 
   private JsonNode proof(String tenant,String source,String ref,UUID attestation,String digest,boolean csv,
                          JsonNode headScope,boolean historical){
+    // The immutable pair proves the original INSTALL. Only a CHECK on that same
+    // attestation can renew technical validity. Evaluate expiry after all vetoes.
+    String expiry=csv?"":"""
+        coalesce((select max(g.expires_at) from ouf_udp.lot_check_generation g
+          where g.attestation_ref=a.attestation_ref),a.expires_at)<=clock_timestamp() as expired,
+        """;
+    String csvTime="case when :historical then prior.installed_at else clock_timestamp() end";
+    String validity=csv?"a.expires_at>"+csvTime:"""
+        not exists(select from ouf_udp.lot_consent_limit l
+          where l.attestation_ref=a.attestation_ref and l.consent_until<=extract(epoch from clock_timestamp())*1000)
+        """;
+    String udpReceipt=csv?"(x->>'expiresAt')::timestamptz=a.expires_at":"""
+        (x->>'expiresAt')::timestamptz>r.created_at
+        and ((x->>'expiresAt')::timestamptz=a.expires_at or exists(
+          select from ouf_udp.lot_check_generation g where g.attestation_ref=a.attestation_ref
+            and g.expires_at=(x->>'expiresAt')::timestamptz))
+        """;
     var jobs=db.sql("""
-        select j.state,j.reason,r.mapping::text as mapping,\s"""+VERSION+"""
+        select j.state,j.reason,r.mapping::text as mapping,\s"""+expiry+VERSION+"""
           as version from ouf_udp.lot_attestation a
         join ouf_udp.lot_install_job j using(attestation_ref)
         join ouf_udp.lot_install_request r using(attestation_ref)
@@ -170,18 +187,18 @@ final class LotHead {
                 and exists(select from ouf_udp.lot_asset x where x.attestation_ref=a.attestation_ref
                   and x.file_hash=a.capabilities->>'fileHash' and x.unit_hash=a.capabilities->>'unitHash'
                   and jsonb_array_length(x.row_hashes)::text=a.capabilities->>'rowCount')))
-          and a.expires_at>case when :historical then prior.installed_at else clock_timestamp() end
+          and %s
           and jsonb_array_length(r.attestations)=2
           and exists(select from jsonb_array_elements(r.attestations) x
               where x->>'consumer'='INGESTION_RUNTIME' and x->>'attestationRef'='ingestion:'||substring(a.candidate_hash from 8)
                 and x->'compatible'='true'::jsonb and x->>'bundleHash'=a.bundle_hash
                 and x->>'configurationHash'=a.configuration_hash and x->>'configRevision'=a.config_revision::text
-                and (x->>'expiresAt')::timestamptz>case when :historical then prior.installed_at else clock_timestamp() end)
+                and (x->>'expiresAt')::timestamptz>%s)
           and exists(select from jsonb_array_elements(r.attestations) x
               where x->>'consumer'='UDP' and x->>'attestationRef'=a.attestation_ref::text
                 and x->'compatible'='true'::jsonb and x->>'bundleHash'=a.bundle_hash
                 and x->>'configurationHash'=a.configuration_hash and x->>'configRevision'=a.config_revision::text
-                and (x->>'expiresAt')::timestamptz=a.expires_at)
+                and %s)
           and not exists(select from ouf_udp.lot_v62 v where not v.applies and v.producer='AUTHORIZATION'
             and v.tenant_id=a.tenant_id and v.source_id=a.source_id and v.bundle_ref=a.bundle_ref
             and v.wire_body::jsonb->>'allowed'='false')
@@ -204,7 +221,8 @@ final class LotHead {
                   and exists(select from jsonb_array_elements(r.mapping->'include') leaf
                     where leaf#>>'{target,propertyIri}'=d.property_iri)))
           )
-        """).param("t",tenant).param("s",source).param("r",ref).param("key",partitionKey)
+        """.formatted(validity,csv?csvTime:"r.created_at",udpReceipt))
+        .param("t",tenant).param("s",source).param("r",ref).param("key",partitionKey)
         .param("historical",historical).param("csvHead",headScope!=null)
         .param("csv",csv).param("contracts",JSON.valueToTree(LotCompatibility.CONTRACTS).toString())
         .param("id",attestation,java.sql.Types.OTHER).param("h",digest,java.sql.Types.VARCHAR)
@@ -213,6 +231,7 @@ final class LotHead {
     var job=jobs.getFirst();
     var mapping=LotContract.read((String)job.get("mapping"));
     if(headScope!=null && !headScope.equals(mapping.get("scope")))throw denied();
+    if(!csv && Boolean.TRUE.equals(job.get("expired")))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
     if("READY".equals(job.get("state")))throw job.get("reason")==null?new Installing():new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
     if(csv && !historical && job.get("version")!=null)
       installations.put(List.of(tenant,source,ref),new LotRowCache.Known((String)job.get("version"),mapping));

@@ -64,7 +64,12 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   @PostMapping(path={PATH,ROW},consumes=MediaType.APPLICATION_JSON_VALUE)
   ResponseEntity<?> receive(@PathVariable("producer") String producer,@PathVariable("kind") String kind,
                             HttpServletRequest request){
-    return dispatch(producer,kind,request,false);
+    try{
+      return dispatch(producer,kind,request,false);
+    }catch(ExpiredCheck expired){
+      return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).cacheControl(CacheControl.noStore())
+          .header(HttpHeaders.RETRY_AFTER,"5").build();
+    }
   }
 
   @PostMapping(path={PATH+"/lookup",ROW+"/lookup"},consumes=MediaType.APPLICATION_JSON_VALUE)
@@ -391,6 +396,8 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     return original.deepCopy();
   }
 
+  private static final class ExpiredCheck extends RuntimeException {}
+
   private void install(Event e){
     UUID id=requireReady(e.tenant(),e.source(),e.ref());
     ObjectNode candidate=installCandidate(e.body());
@@ -401,21 +408,31 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     var scope=b.get("scope");
     check(e.tenant().equals(str(scope,"tenant")) && e.source().equals(str(scope,"sourceId"))
         && e.ref().equals(str(scope,"bundleRef")));
-    var pair=receipts(b,attestations,OffsetDateTime.now());
+    boolean periodic="SCHEMA".equals(b.at("/source/mode").asText()) && LotHead.isPeriodic(db,e.tenant(),e.source(),e.ref());
+    var pair=receipts(b,attestations,periodic?null:OffsetDateTime.now());
     if(CodelistV2.bundle(b))verifyCandidate(candidate,contract);
     var udp=pair.get("UDP");
     check(id.toString().equals(uuid(udp,"attestationRef")));
     String digest=hash(candidate);
     check(("ingestion:"+digest.substring(7)).equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
-    check(db.sql("""
+    // CHECK generations never overlap under the source lock. For periodic requests
+    // compare both deadlines to the actual insert time, after matching the receipt.
+    var insert=db.sql("""
         insert into ouf_udp.lot_install_request(attestation_ref,candidate_hash,mapping,attestations)
         select attestation_ref,candidate_hash,cast(:b as jsonb),cast(:a as jsonb)
         from ouf_udp.lot_attestation where attestation_ref=:id and candidate_hash=:hash
-          and publication_hash=:pub and :until>clock_timestamp()
+          and publication_hash=:pub%s
           and (expires_at=:until or exists(select from ouf_udp.lot_check_generation g
             where g.attestation_ref=:id and g.expires_at=:until)) on conflict do nothing
-        """).param("b",b.toString()).param("a",attestations.toString()).param("id",id)
-        .param("hash",digest).param("pub",hash(candidate.get("publication"))).param("until",OffsetDateTime.parse(str(udp,"expiresAt"))).update()==1);
+        """.formatted(periodic?"":" and :until>clock_timestamp()")
+        +(periodic?"returning created_at>=:until or created_at>=:ingestion":""))
+        .param("b",b.toString()).param("a",attestations.toString()).param("id",id)
+        .param("hash",digest).param("pub",hash(candidate.get("publication"))).param("until",OffsetDateTime.parse(str(udp,"expiresAt")));
+    if(periodic){
+      boolean expired=insert.param("ingestion",OffsetDateTime.parse(str(pair.get("INGESTION_RUNTIME"),"expiresAt")))
+          .query(Boolean.class).optional().orElseThrow(LotContract::invalid);
+      if(expired)throw new ExpiredCheck(); // Roll back the request and its scheduled job together.
+    }else check(insert.update()==1);
     if("CSV".equals(b.at("/source/mode").asText())){
       var asset=e.body().get("asset");
       db.sql("""
