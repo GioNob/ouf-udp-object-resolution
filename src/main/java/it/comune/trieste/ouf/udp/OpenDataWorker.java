@@ -379,13 +379,16 @@ final class OpenDataWorker {
   }
 
   private void issue(String scope,String reason,boolean job){
-    db.sql("""
+    int opened=db.sql("""
         insert into ouf_udp.open_data_issue(scope,reason)
           select :scope,:reason from ouf_udp.%s where %s=:scope
             and (attempts>=128 or retry_since<=clock_timestamp()-interval '24 hours')
           on conflict(scope) do nothing
         """.formatted(job?"open_data_job":"open_data_file",job?"edition_id::text":"locator"))
         .param("scope",scope).param("reason",reason).update();
+    // Still waiting after a day: nothing else tells whoever looks after the service.
+    if(opened==1)org.slf4j.LoggerFactory.getLogger(OpenDataWorker.class).warn("UDP_OPEN_DATA_WAITING {}={} reason={}",
+        job?"edition":"file",scope,reason);
   }
 
   /** Deleting a missing object also succeeds. Each deletion has its own persistent due date. */
