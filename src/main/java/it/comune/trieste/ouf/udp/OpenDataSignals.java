@@ -54,30 +54,13 @@ final class OpenDataSignals {
     return found;
   }
 
-  // Only a whole date can override the phone profile. Keep impossible dates visible.
+  // A whole cell written as a date is not a phone, even when that day does not exist in the calendar.
+  private static final Pattern DATE_SHAPE=Pattern.compile(
+      "(?:[12]\\d{3}([.-])\\d{2}\\1\\d{2}|(?:0?[1-9]|[12]\\d|3[01])([./-])(?:0?[1-9]|1[0-2])\\2[12]\\d{3})"
+      +"(?:[T ]\\d{2}:\\d{2}(?::\\d{2}(?:[.,]\\d{1,9})?)? ?(?:Z|[+-]\\d{2}:?\\d{2})?)?");
+
   private static boolean isPhone(String s,Pattern phone){
-    class CalendarText {
-      static final Pattern DATE=Pattern.compile(
-          "(\\d{4}-\\d{2}-\\d{2}|\\d{2}([./-])\\d{2}\\2\\d{4})"
-          +"(?:[T ](\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?) ?(Z|[+-]\\d{2}:?\\d{2})?)?");
-    }
-    if(s.length()>=10 && s.length()<=36 && Character.isDigit(s.charAt(0))){
-      var date=CalendarText.DATE.matcher(s);
-      if(date.matches()){
-        try{
-          boolean iso=s.charAt(4)=='-';
-          int year=Integer.parseInt(s,iso?0:6,iso?4:10,10);
-          int month=Integer.parseInt(s,iso?5:3,iso?7:5,10);
-          int day=Integer.parseInt(s,iso?8:0,iso?10:2,10);
-          if(year==0)return true;
-          java.time.LocalDate.of(year,month,day);
-          if(date.group(3)!=null)java.time.LocalTime.parse(date.group(3));
-          if(date.group(4)!=null)java.time.ZoneOffset.of(date.group(4));
-          return false;
-        }catch(java.time.DateTimeException invalid){return true;}
-      }
-    }
-    return phone.matcher(s).find();
+    return !DATE_SHAPE.matcher(s).matches() && phone.matcher(s).find();
   }
 
   private static boolean validTax(String text){
