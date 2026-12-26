@@ -327,7 +327,7 @@ final class LotServing {
           values.put(entry.getKey(),entry.getValue());
           if(page==null)break;
         }
-        if(values.isEmpty())continue;
+        if(values.isEmpty() && !visible(row,body,auth,capability))continue;
         if(page!=null)page.add((UUID)row.get("urban_object_id"),values,pinned.visibleHash());
         if(overview==null)count++;
         else if(page.more)break;
@@ -541,6 +541,61 @@ final class LotServing {
     return true;
   }
 
+  /** @param rowType the type of the rows of the file @param own the properties that the plan gives to each type */
+  record Planned(String rowType,Map<String,Set<String>> own){
+    Set<String> of(String type){return own.getOrDefault(type,Set.of());}
+    static Planned of(JsonNode plan){
+      if(!"CSV".equals(plan.path("mode").textValue()))return new Planned(null,Map.of());
+      var byNode=new HashMap<String,Set<String>>();
+      for(var leaf:plan.path("include"))if(!CsvLocalKey.technical(leaf))
+        byNode.computeIfAbsent(str(leaf.get("target"),"node"),k->new TreeSet<>()).add(str(leaf.get("target"),"propertyIri"));
+      String row=str(plan,"type");
+      var own=new HashMap<String,Set<String>>(Map.of(row,byNode.getOrDefault("record",Set.of())));
+      var nodes=index(plan.path("nodes"),"id");
+      for(var projection:plan.path("projections")){
+        var path=nodes.containsKey(str(projection,"node"))?nodes.get(str(projection,"node")).path("path"):JSON.createArrayNode();
+        int step=projection.get("step").intValue();
+        // What lies on the way has no column of its own. Another row met on a path is described by its own columns.
+        if(step==0 || step!=path.size() || path.get(step-1).has("recordGroup") || row.equals(str(projection,"typeCode")))continue;
+        own.computeIfAbsent(str(projection,"typeCode"),k->new TreeSet<>()).addAll(byNode.getOrDefault(str(projection,"node"),Set.of()));
+      }
+      return new Planned(row,own);
+    }
+  }
+  private final Map<String,Planned> planned=new java.util.concurrent.ConcurrentHashMap<>();
+  /** The plan of a generation never changes. Two readers may look for it together: neither waits for the other. */
+  Planned planned(String visible){
+    var known=planned.get(visible);
+    if(known!=null)return known;
+    if(planned.size()>1_000)planned.clear();
+    var found=Planned.of(read(db.sql("""
+        select jsonb_build_object('type',p.bundle#>'{scope,typeCode}','mode',p.bundle#>'{source,mode}','include',p.bundle->'include',
+          'nodes',p.bundle->'nodes','projections',p.bundle->'projections')::text
+        from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref where g.visible_hash=:h
+        """).param("h",visible).query(String.class).optional().orElseThrow(LotServing::invisible)));
+    planned.put(visible,found);
+    return found;
+  }
+
+  /** Whether the reader may see one of the columns of this object, full or empty. */
+  private boolean entitled(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String capability){
+    for(String iri:planned((String)row.get("visible_hash")).of(body.path("typeCode").asText()))
+      if(property(row,body,auth,capability,iri))return true;
+    return false;
+  }
+
+  /**
+   * A row of the file is there for whoever may read one of its columns, and an empty cell changes nothing: otherwise the
+   * row would be missing without a word. Any other object is there only if it shows a value.
+   */
+  boolean visible(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String capability){
+    var names=body.path("properties").fieldNames();
+    while(names.hasNext())if(property(row,body,auth,capability,names.next()))return true;
+    return body.path("typeCode").asText().equals(planned((String)row.get("visible_hash")).rowType())
+        && entitled(row,body,auth,capability);
+  }
+
   static boolean anyReadable(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String capability){
     var names=body.path("properties").fieldNames();
     while(names.hasNext())if(readable(row,body,auth,capability,names.next()))return true;
@@ -621,14 +676,14 @@ final class LotServing {
       }
       if(!states.isEmpty())out.put("conceptStatus",states);
     }
-    if(columns)return !properties.isEmpty() && live(row,auth)?out:null;
+    if(columns)return (!properties.isEmpty() || visible(row,body,auth,capability)) && live(row,auth)?out:null;
     return permits(row,auth,capability,"object",id,Map.of("canonicalType",row.get("canonical_type").toString()))?out:null;
   }
 
   GovernedServingService.Page<Map<String,Object>> history(Map<String,Object> current,long before,
       java.time.OffsetDateTime asOf,int size,ServingAuthorizationContext auth){
     var body=stored((String)current.get("lot_body"));
-    if(body.has("columnAccess") && (!live(current,auth) || !anyReadable(current,body,auth,"urban.object.history.read")))
+    if(body.has("columnAccess") && (!live(current,auth) || !visible(current,body,auth,"urban.object.history.read")))
       throw invisible();
     var rows=db.sql("""
         with versions as (
@@ -681,7 +736,7 @@ final class LotServing {
     String cap=property==null?"lineage.object.read":"lineage.property.read";
     var object=stored((String)origin.get("lot_body"));
     boolean columns=object.has("columnAccess");
-    if(columns && (!live(origin,auth) || !anyReadable(origin,object,auth,cap)))throw invisible();
+    if(columns && (!live(origin,auth) || !visible(origin,object,auth,cap)))throw invisible();
     var id=origin.get("urban_object_id");
     var result=new ArrayList<Map<String,Object>>();
     var values=object.get("properties").fieldNames();
@@ -714,7 +769,7 @@ final class LotServing {
     var body=stored((String)origin.get("lot_body"));
     boolean columns=body.has("columnAccess");
     if(columns){
-      if(!live(origin,auth) || !anyReadable(origin,body,auth,"urban.object.read"))throw invisible();
+      if(!live(origin,auth) || !visible(origin,body,auth,"urban.object.read"))throw invisible();
     }else if(!permits(origin,auth,"urban.object.read","object",id,Map.of()))throw new SecurityException("UDP_AUTHORIZATION_DENIED");
     String anchor=inbound?"target_object_id":"source_object_id";
     var edges=db.sql("""
@@ -760,31 +815,40 @@ final class LotServing {
     return new GovernedServingService.Page<>(visible,next,partial);
   }
 
+  static boolean open(JsonNode body,String relation){
+    return "OPEN".equals(body.path("columnAccess").path("relations").path(relation).path("label").textValue());
+  }
+
   /**
    * An element without any value has nothing to hide or to show, as an address known only by its city. An open link passes
    * through it: Onboarding opens a link only when every column on its path is open.
    */
   static boolean bridge(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String relation){
     return body.path("properties").isEmpty()
-        && "OPEN".equals(body.path("columnAccess").path("relations").path(relation).path("label").textValue())
+        && open(body,relation)
         && auth.permits("urban.object.read","object",row.get("urban_object_id"),"OPEN",
             Map.of("sourceRef",row.get("_policy_source").toString(),"jobRef",row.get("_policy_job").toString(),
                 "canonicalType",row.get("canonical_type").toString(),"revisionRef",row.get("current_revision_id").toString()));
+  }
+
+  /** Empty cells are no obstacle on the way to what lies below. An element without values still opens no reserved link. */
+  boolean passes(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,String capability,String relation){
+    return visible(row,body,auth,capability) || open(body,relation) && entitled(row,body,auth,capability)
+        || bridge(row,body,auth,relation);
   }
 
   /** A step on a path of the installed plan. Both ends are readable, or are only passed through. */
   boolean authorizedStep(Map<String,Object> origin,JsonNode body,Map<String,Object> other,JsonNode otherBody,
                          boolean inbound,Map<String,Object> edge,ServingAuthorizationContext auth){
     String relation=edge.get("relation_iri").toString();
-    return (anyReadable(origin,body,auth,"urban.object.read") || bridge(origin,body,auth,relation))
-        && (anyReadable(other,otherBody,auth,"urban.object.read") || bridge(other,otherBody,auth,relation))
+    return passes(origin,body,auth,"urban.object.read",relation) && passes(other,otherBody,auth,"urban.object.read",relation)
         && joined(origin,body,other,otherBody,inbound,edge,auth);
   }
 
   // Bulk readers fence the pinned generation (including its dependencies) once after evaluation.
   boolean authorizedEdge(Map<String,Object> origin,JsonNode body,Map<String,Object> other,JsonNode otherBody,
                          boolean inbound,Map<String,Object> edge,ServingAuthorizationContext auth){
-    return anyReadable(origin,body,auth,"urban.object.read") && anyReadable(other,otherBody,auth,"urban.object.read")
+    return visible(origin,body,auth,"urban.object.read") && visible(other,otherBody,auth,"urban.object.read")
         && joined(origin,body,other,otherBody,inbound,edge,auth);
   }
 

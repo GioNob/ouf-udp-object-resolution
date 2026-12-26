@@ -103,12 +103,6 @@ final class CsvLinks {
 
   private boolean property(Vertex v,String capability,String iri){return LotServing.property(v.row,v.body,auth,capability,iri);}
 
-  private boolean visibleRoot(Vertex v){
-    var names=v.body.path("properties").fieldNames();
-    while(names.hasNext())if(property(v,aggregate?RELATED:SEARCH,names.next()))return true;
-    return false;
-  }
-
   private void load(){
     if(pinned.represented()<1 || pinned.represented()>lots.csvMaxRows)throw invisible();
     var mapping=read(lots.db.sql("""
@@ -150,7 +144,7 @@ final class CsvLinks {
       var v=new Vertex(row,stored((String)row.get("lot_body")));
       if(rules==null)rules=v.body.path("columnAccess").path("relations");
       open=seek==null || pathHash==null;
-      if(!visibleRoot(v))continue;
+      if(!lots.visible(row,v.body,auth,aggregate?RELATED:SEARCH))continue;
       if(overview==null)total++;
       if(aggregate || (pathHash!=null?root.equals(v.id()):
           (root==null || ORDER.compare(v.id(),root)>0) && roots.size()<=size)){
@@ -231,8 +225,8 @@ final class CsvLinks {
             if(to==null || !step.type().equals(to.type())
                 || !lots.authorizedStep(from.row,from.body,to.row,to.body,step.inverse(),edge,auth))continue;
             if(aggregate){
-              if(anyReadable(to.row,to.body,auth,RELATED))counted.add((UUID)edge.get("relationship_id"));
-              else if(!bridge(to.row,to.body,auth,step.iri()))continue;
+              if(lots.visible(to.row,to.body,auth,RELATED))counted.add((UUID)edge.get("relationship_id"));
+              else if(!lots.passes(to.row,to.body,auth,RELATED,step.iri()))continue;
             }else if(step.terminal() && (pathHash==null || pathHash.equals(hash(step.node())))){
               groups.computeIfAbsent(visit.root,k->new TreeMap<>())
                   .computeIfAbsent(step.node(),k->new TreeSet<>(ORDER)).add(id);

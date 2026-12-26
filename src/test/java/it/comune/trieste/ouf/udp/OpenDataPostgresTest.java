@@ -85,6 +85,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
     var rule=OpenDataFixture.draft();
     var columns=rule.withArray("columns");
     for(var leaf:csv.mapping.get("include")){
+      if(!"OPEN".equals(str(leaf,"dataAccessLabel")))continue;
       var target=leaf.get("target");
       columns.addObject().put("node",str(target,"node")).put("iri",str(target,"propertyIri"))
           .put("header","record".equals(str(target,"node"))?"first":"second");
@@ -472,6 +473,42 @@ class OpenDataPostgresTest extends LotPostgresContext {
         .parse(new StringReader(readFile().getContentAsString()))){
       for(var line:lines)ids.add(UUID.fromString(line.get("id")).toString());
     }
+    assertThat(ids).hasSize(9);
+  }
+
+  /** The rows whose own column is empty leave with the others, and the person sees them before. */
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aRowWithEmptyCellsIsInThePreviewAndInEveryFile(boolean code) throws Exception {
+    db.sql("truncate ouf_udp.csv_source cascade").update();
+    base.runtime.gate.rowNumbers=true;
+    csv=base.next(2,code?LotCsvEmptyCellsTest::coded:LotCsvEmptyCellsTest::numbered);
+    // A column that the version before did not have is opened by a person.
+    if(code)base.applied(base.opening(csv,base.state(csv),LotCsvEmptyCellsTest.THIRD,true));
+    String own=str(csv.mapping.at(code?"/include/2":"/include/0"),"field"),other=str(csv.mapping.at("/include/1"),"field");
+    var expected=new ArrayList<String>();
+    for(var row:csv.rows)expected.add(row.get(own).asText("")+"|"+row.get(other).asText(""));
+    Collections.sort(expected);
+    assertThat(expected).hasSize(9).contains("|","|T0");
+    draft();
+    var shown=new ArrayList<String>();
+    for(var item:preview(OpenDataSelection.Part.FILE))shown.add(item.at(code?"/values/1":"/values/0").asText()+"|"+item.at(code?"/values/0":"/values/1").asText());
+    Collections.sort(shown);
+    assertThat(shown).isEqualTo(expected);
+    assertThat(send(event("APPROVE")).at("/state/status").asText()).isEqualTo("ACTIVE");
+    var lines=new ArrayList<String>();
+    var ids=new HashSet<String>();
+    try(var file=org.apache.commons.csv.CSVFormat.RFC4180.builder().setHeader().setSkipHeaderRecord(true).get()
+        .parse(new StringReader(readFile().getContentAsString()))){
+      for(var line:file){
+        lines.add(line.get("first")+"|"+line.get("second"));
+        ids.add(line.get("id"));
+      }
+    }
+    Collections.sort(lines);
+    assertThat(lines).isEqualTo(expected);
+    var turtle=graph(OpenDataFiles.Format.ttl);
+    assertThat(turtle.isIsomorphicWith(graph(OpenDataFiles.Format.jsonld))).isTrue();
+    for(var id:ids)assertThat(turtle.getResource(OpenDataFixture.BASE+"/items#"+id).listProperties().toList()).isNotEmpty();
     assertThat(ids).hasSize(9);
   }
 

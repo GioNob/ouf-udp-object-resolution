@@ -180,7 +180,7 @@ class PublishedDataTest {
     serving.linksChoice=true;
     var plan=mock(JdbcClient.MappedQuerySpec.class);
     when(plan.optional()).thenReturn(Optional.of("""
-        {"include":[{"target":{"node":"child","propertyIri":"urn:p"}},
+        {"type":"t","mode":"CSV","include":[{"target":{"node":"child","propertyIri":"urn:p"}},
                     {"target":{"node":"child","propertyIri":"urn:private"}}],
          "nodes":[{"id":"child","parent":"record","path":[{"direction":"INVERSE","propertyIri":"urn:r"}]}],
          "projections":[{"typeCode":"B","node":"child","step":1}]}
@@ -251,7 +251,7 @@ class PublishedDataTest {
     lots.linksChoice=true;
     var plan=mock(JdbcClient.MappedQuerySpec.class);
     when(plan.optional()).thenReturn(Optional.of("""
-        {"include":[{"target":{"node":"record","propertyIri":"urn:p"}},{"target":{"node":"city","propertyIri":"urn:p"}},
+        {"type":"t","mode":"CSV","include":[{"target":{"node":"record","propertyIri":"urn:p"}},{"target":{"node":"city","propertyIri":"urn:p"}},
                     {"target":{"node":"address","propertyIri":"urn:zip"}}],
          "nodes":[{"id":"address","parent":"record","path":[{"direction":"FORWARD","propertyIri":"urn:r"}]},
                   {"id":"city","parent":"address","path":[{"direction":"FORWARD","propertyIri":"urn:r"}]}],
