@@ -271,6 +271,8 @@ class OpenDataPostgresTest extends LotPostgresContext {
     fenced.setReadOnly(true);
     rows.snapshot.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRED);
     fenced.executeWithoutResult(status->{
+      // The refused reads join this transaction and mark it: it only carries the fence.
+      status.setRollbackOnly();
       db.sql("select set_config('ouf.permits_not_before',(clock_timestamp()+interval '1 day')::text,true)")
           .query(String.class).single();
       try{
