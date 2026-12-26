@@ -47,7 +47,7 @@ class LotCsvVersionApiTest extends LotPostgresContext {
     String tenant=str(sample,"tenant"),source=str(sample,"sourceId"),practice=str(sample,"practiceRef");
     when(auth.require(any(),eq(LotCompatibility.CHECK),eq(source),eq(practice)))
         .thenReturn("unrelated").thenThrow(PublicationAccessFailure.network()).thenReturn(tenant);
-    db.execute("truncate ouf_udp.csv_source cascade");
+    db.execute(LotCsvVersionTest.CLEAR);
     assertEquals(403,api.receive("start",request(sample.toString())).getStatusCode().value());
     var wait=api.receive("start",request(sample.toString()));
     assertEquals(503,wait.getStatusCode().value());

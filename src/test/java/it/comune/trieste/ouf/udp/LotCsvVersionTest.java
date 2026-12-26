@@ -14,6 +14,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class LotCsvVersionTest extends LotPostgresContext {
+  static final String CLEAR="""
+      truncate ouf_udp.csv_source,ouf_udp.csv_input,ouf_udp.csv_slot,ouf_udp.csv_identity,ouf_udp.csv_member,
+        ouf_udp.csv_support,ouf_udp.csv_last_root,ouf_udp.csv_effect cascade""";
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;
   @Autowired FrozenContractValidator validator;
@@ -29,7 +32,7 @@ class LotCsvVersionTest extends LotPostgresContext {
 
   @BeforeEach void setup() throws Exception {
     try(var in=getClass().getResourceAsStream("/csv-version.json")){examples=JSON.readTree(in);}
-    db.execute("truncate ouf_udp.csv_source cascade");
+    db.execute(CLEAR);
     service=new CsvComparison(db,tx,validator,()->now,()->ids.isEmpty()?UUID.randomUUID():ids.remove(),146800);
     now=Instant.parse(str(examples.at("/0/opened"),"openedAt"));
   }

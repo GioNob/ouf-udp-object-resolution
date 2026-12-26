@@ -1,4 +1,7 @@
 -- Private. No backfill. The source row serializes the first generation too.
+-- The tables with one line per object have no foreign key towards the comparison and towards each other: the database
+-- would look each one up line by line. CsvVersionSql writes a whole generation from what is already there, checks its
+-- references once as a set in the same transaction, and the immutability below keeps them true.
 set local lock_timeout='30s';
 create table ouf_udp.csv_source (
   id bigint generated always as identity primary key,
@@ -28,30 +31,29 @@ create table ouf_udp.csv_input (
   ref uuid not null, batch int not null, pos int not null, label text not null, row_hash text not null,
   kind text not null check(kind in ('VALID','HELD','EXCLUDED','COPY','OTHER')),
   digest text collate "C", canonical text collate "C",
-  primary key(ref,pos), foreign key(ref,batch) references ouf_udp.csv_batch,
+  primary key(ref,pos),
   check((digest is null)=(canonical is null)), check(kind<>'VALID' or digest is not null),
   check(digest='sha256:'||encode(sha256(convert_to(canonical,'UTF8')),'hex'))
 );
 create index csv_input_key on ouf_udp.csv_input(ref,digest);
 
 -- A seed is private to the occurrence. Only BOUND resolves occurrences to reservations.
+-- BOUND updates every line once: the free half of each page keeps the indexes out of it.
 create table ouf_udp.csv_slot (
   ref uuid, pos int, role_id uuid, parent_role uuid, depth int not null,
   kind text not null check(kind in ('ROOT','KEY','CHILD','REFERENCE')),
   digest text collate "C", canonical text collate "C", seed uuid not null,
   parent_id uuid, object_id uuid,
-  primary key(ref,pos,role_id), foreign key(ref,pos) references ouf_udp.csv_input,
+  primary key(ref,pos,role_id),
   check((kind='CHILD')=(canonical is null)), check((canonical is null)=(digest is null)),
   check(digest='sha256:'||encode(sha256(convert_to(canonical,'UTF8')),'hex'))
-);
-create index csv_slot_depth on ouf_udp.csv_slot(ref,depth);
+) with (fillfactor=45);
 create index csv_slot_key on ouf_udp.csv_slot(ref,digest);
 
 -- Hash is a bounded index discriminator. Full canonical equality is mandatory on every lookup.
 create table ouf_udp.csv_identity (
-  source bigint not null references ouf_udp.csv_source, object_id uuid primary key,
+  source bigint not null, object_id uuid primary key,
   role_id uuid not null, parent_id uuid, digest text collate "C", canonical text collate "C",
-  unique(source,object_id), foreign key(source,parent_id) references ouf_udp.csv_identity(source,object_id),
   unique(source,digest), unique(source,parent_id,role_id),
   check((parent_id is null)=(canonical is not null)),
   check((digest is null)=(canonical is null)),
@@ -63,30 +65,23 @@ create trigger csv_identity_immutable before update or delete on ouf_udp.csv_ide
 create table ouf_udp.csv_member (
   source bigint not null, generation uuid, object_id uuid, is_root boolean not null,
   origin_lot uuid not null, origin_seq bigint not null, origin_pos int not null,
-  primary key(generation,object_id),
-  foreign key(source,origin_lot,origin_seq) references ouf_udp.csv_comparison(source,lot,seq),
-  foreign key(source,generation) references ouf_udp.csv_comparison(source,generation),
-  foreign key(source,object_id) references ouf_udp.csv_identity(source,object_id)
+  primary key(generation,object_id)
 );
-create index csv_member_history on ouf_udp.csv_member(source,object_id,origin_seq desc) where is_root;
 create table ouf_udp.csv_support (
   generation uuid, root_id uuid, object_id uuid, parent_id uuid, role_id uuid,
-  primary key(generation,root_id,parent_id,role_id,object_id),
-  foreign key(generation,root_id) references ouf_udp.csv_member,
-  foreign key(generation,object_id) references ouf_udp.csv_member,
-  foreign key(generation,parent_id) references ouf_udp.csv_member
+  primary key(generation,root_id,parent_id,role_id,object_id)
 );
 create index csv_support_target on ouf_udp.csv_support(generation,object_id);
 create index csv_support_parent on ouf_udp.csv_support(generation,parent_id,role_id);
 
--- Last valid root, including ceased roots. Its generation also pins the old support graph.
+-- Last valid root, including ceased roots. Its generation also pins the old support graph. Every version rewrites it.
 create table ouf_udp.csv_last_root (
   source bigint not null, object_id uuid primary key, generation uuid not null,
-  foreign key(source,object_id) references ouf_udp.csv_identity(source,object_id),
-  foreign key(generation,object_id) references ouf_udp.csv_member
-);
+  origin_seq bigint not null, origin_pos int not null
+) with (fillfactor=45);
+create index csv_last_root_source on ouf_udp.csv_last_root(source);
 create table ouf_udp.csv_effect (
-  ref uuid references ouf_udp.csv_comparison, idx bigint, digest text collate "C" not null,
+  ref uuid, idx bigint, digest text collate "C" not null,
   action text not null check(action in ('NEW','RECOGNIZED','RETURNED','KEPT','CEASED')),
   pos int, uncertain boolean not null, previous jsonb, old_id uuid,
   primary key(ref,idx), unique(ref,digest)
