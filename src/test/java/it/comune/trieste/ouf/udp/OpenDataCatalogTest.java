@@ -137,6 +137,12 @@ class OpenDataCatalogTest extends OpenDataFixture {
       Assumptions.assumeTrue(input!=null,"Missing licensed SEMIC resources. Set OUF_UDP_OPEN_DATA_TEST_SOURCES.");
       RDFDataMgr.read(shapes,input,Lang.TURTLE);
     }
+    // The published file refers to property shapes that it does not define. Jena refuses it as it is.
+    var property=shapes.createProperty("http://www.w3.org/ns/shacl#property");
+    var path=shapes.createProperty("http://www.w3.org/ns/shacl#path");
+    var undefined=shapes.listStatements(null,property,(RDFNode)null).filterKeep(s->!s.getResource().hasProperty(path)).toList();
+    assertThat(undefined).allMatch(s->s.getSubject().getURI().endsWith("DataServiceShape"));
+    shapes.remove(undefined);
     var rules=Shapes.parse(shapes.getGraph());
     var validator=ShaclValidator.get();
     var report=validator.validate(rules,g.getGraph());

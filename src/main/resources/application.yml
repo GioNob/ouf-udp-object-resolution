@@ -43,9 +43,9 @@ ouf.udp.open-data:
     "[DAILY]": quotidiano
     "[IRREG]": irregolare
   national:
-    tax-code: '(?<![A-Z0-9])[A-Z]{6}[0-9LMNPQRSTUV]{2}[ABCDEHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z](?![A-Z0-9])'
+    tax-code: '(?<![A-Z0-9])[A-Z]{3} ?[A-Z]{3} ?[0-9LMNPQRSTUV]{2} ?[ABCDEHLMPRST] ?[0-9LMNPQRSTUV]{2} ?[A-Z] ?[0-9LMNPQRSTUV]{3} ?[A-Z](?![A-Z0-9])'
     plate: '[A-HJ-NPR-TV-Z]{2} ?\d{3} ?[A-HJ-NPR-TV-Z]{2}'
-    phone: '(?<![\p{L}\d])(?:(?:\+39|0039)[ .-]?)?(?:0\d{1,4}|3\d{2})[ ./-]?\d(?:[ .-]?\d){4,9}(?![\p{L}\d])'
+    phone: '(?<![\p{L}\d])(?:(?:\+39|0039)[ .-]{0,3})?(?:\(?0\)?\d{1,4}|3\d{2})\)?[ ./-]{0,3}\d(?:[ .-]?\d){4,9}(?![\p{L}\d])'
     iban-lengths:
       IT: 27
 ouf.udp.codelist-v2-enabled: ${OUF_UDP_CODELIST_V2_ENABLED:false}
