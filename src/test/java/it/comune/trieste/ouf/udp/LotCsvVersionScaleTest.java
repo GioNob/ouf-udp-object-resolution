@@ -44,14 +44,20 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
   <T> T bounded(int count,java.util.function.Supplier<T> work){
     return tx.execute(status->{
       db.execute("set local statement_timeout='60s'");
+      long before=rowsRead(); // the view still holds what the connection has not reported of earlier transactions
       T result=work.get();
-      long read=db.queryForObject("""
-          select sum(coalesce(seq_tup_read,0)+coalesce(idx_tup_fetch,0))::bigint from pg_stat_xact_user_tables
-          where schemaname='ouf_udp' and relname like 'csv\\_%'
-          """,Long.class);
+      long read=rowsRead()-before;
+      if("true".equals(System.getProperty("csv.scale")))System.out.printf("read=%d for each of %d rows%n",read/count,count);
       assertTrue(read<=100L*Math.max(count,1000),()->"rows="+count+" read="+read);
       return result;
     });
+  }
+
+  long rowsRead(){
+    return db.queryForObject("""
+        select sum(coalesce(seq_tup_read,0)+coalesce(idx_tup_fetch,0))::bigint from pg_stat_xact_user_tables
+        where schemaname='ouf_udp' and relname like 'csv\\_%'
+        """,Long.class);
   }
 
   record Prepared(UUID ref,JsonNode start,JsonNode bound,String hash,CsvComparison.Publication pub){}
