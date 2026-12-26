@@ -332,9 +332,13 @@ class CsvColumnAccessTest {
 
   /** The same, that knows the installed plan. */
   private JdbcClient planned(){
+    return planned(csv.type,csv.mapping);
+  }
+
+  static JdbcClient planned(String type,JsonNode mapping){
     var db=database();
-    var plan=JSON.createObjectNode().put("type",csv.type).put("mode","CSV");
-    for(String part:List.of("include","nodes","projections"))if(csv.mapping.has(part))plan.set(part,csv.mapping.get(part));
+    var plan=JSON.createObjectNode().put("type",type).put("mode","CSV");
+    for(String part:List.of("include","nodes","projections"))if(mapping.has(part))plan.set(part,mapping.get(part));
     var known=mock(JdbcClient.MappedQuerySpec.class);
     when(known.optional()).thenAnswer(call->Optional.of(plan.toString()));
     when(db.sql("plan").query(String.class)).thenReturn(known);

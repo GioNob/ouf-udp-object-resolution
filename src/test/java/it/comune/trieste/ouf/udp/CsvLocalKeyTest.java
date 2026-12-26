@@ -762,11 +762,13 @@ class CsvLocalKeyTest {
     body.set("properties",r.at("/handoffs/0/payload/canonicalPayload"));
     body.set("columnAccess",CsvColumnAccess.classification(r.get("mapping")));
     body.putObject("datatypes").put(CsvColumnAccessTest.TITLE,str(r.at("/configuration/extractionProfile/runtime/udp/materialization/properties/0"),"datatype"));
+    String type=r.at("/mapping/scope/typeCode").asText();
+    body.put("typeCode",type);
     var row=CsvColumnAccessTest.row(body);
     row.put("_policy_source",str(v,"sourceId"));
     var auth=new ServingAuthorizationContext("HUMAN","user",str(v,"tenant"),Set.of("urban.object.search","lineage.object.read"),
         Set.of(mutation.at("/context/allowedDataLabels/0").textValue()),"d","r");
-    var service=new LotServing(CsvColumnAccessTest.database());
+    var service=new LotServing(CsvColumnAccessTest.planned(type,r.get("mapping")));
     assertThat(service.project(row,"urban.object.search",auth)).isNull();
     assertThatThrownBy(()->service.lineage(row,null,auth)).hasMessageContaining(str(mutation,"expectedCode"));
   }
