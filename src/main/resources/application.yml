@@ -22,6 +22,32 @@ server:
   shutdown: graceful
 spring.lifecycle.timeout-per-shutdown-phase: ${OUF_UDP_SHUTDOWN_TIMEOUT:45s}
 ouf.udp.codelist-gateway-url: ${OUF_UDP_CODELIST_GATEWAY_URL:}
+ouf.udp.open-data:
+  enabled: false
+  title: Catalogo dei dati aperti
+  description: Tabelle pubblicate in formato aperto
+  language: http://publications.europa.eu/resource/authority/language/ITA
+  catalog-territorial: false
+  hold-share: 0.20
+  file-stem: dati
+  license:
+    uri: https://creativecommons.org/licenses/by/4.0/
+    name: Creative Commons Attribuzione 4.0 Internazionale
+    type: https://w3id.org/italia/controlled-vocabulary/licences/A2_Attribution
+    type-label: Attribuzione
+  themes:
+    "[ECON]": Economia e finanze
+    "[TRAN]": Trasporti
+  frequencies:
+    "[CONT]": continuo
+    "[DAILY]": quotidiano
+    "[IRREG]": irregolare
+  national:
+    tax-code: '(?<![A-Z0-9])[A-Z]{6}[0-9LMNPQRSTUV]{2}[ABCDEHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z](?![A-Z0-9])'
+    plate: '[A-HJ-NPR-TV-Z]{2} ?\d{3} ?[A-HJ-NPR-TV-Z]{2}'
+    phone: '(?<![\p{L}\d])(?:(?:\+39|0039)[ .-]?)?(?:0\d{1,4}|3\d{2})[ ./-]?\d(?:[ .-]?\d){4,9}(?![\p{L}\d])'
+    iban-lengths:
+      IT: 27
 ouf.udp.codelist-v2-enabled: ${OUF_UDP_CODELIST_V2_ENABLED:false}
 ouf.udp.codelist-v3-enabled: ${OUF_UDP_CODELIST_V3_ENABLED:false}
 ouf.udp.codelist-doubts.enabled: ${OUF_UDP_CODELIST_DOUBTS_ENABLED:false}

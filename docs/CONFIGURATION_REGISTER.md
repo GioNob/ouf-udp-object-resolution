@@ -1,5 +1,26 @@
 # Registro della configurazione UDP
 
+## ouf.udp.open-data@1
+
+Il custode dell'installazione fornisce i valori effettivi nel profilo privato. Le chiavi seguenti hanno prefisso `ouf.udp.open-data.`. Sono parametri del calcolo, senza esposizione HTTP. Se si chiede l'accensione con un campo obbligatorio mancante, il profilo resta spento e segnala `UDP_OPEN_DATA_DISABLED` con il solo nome del campo.
+
+| Parametro | Valore iniziale e uso |
+|---|---|
+| `enabled` | `false`. Verificare anche la disponibilità degli identificativi stabili prima dell'accensione. |
+| `public-base-url` | Obbligatorio, HTTPS con prefisso pubblico, senza credenziali, query o frammento. |
+| `organization`, `ipa` | Nome dell'ente e codice IPA, entrambi obbligatori. |
+| `offices.<chiave>.name`, `offices.<chiave>.email` | Almeno un ufficio. Nome e recapito istituzionale obbligatori, mai di una persona. |
+| `title`, `description` | Titolo e descrizione del catalogo, di serie «Catalogo dei dati aperti» e «Tabelle pubblicate in formato aperto». |
+| `language`, `file-stem` | IRI UE della lingua (ITA) e nome comune dei file senza estensione (`dati`). |
+| `license.uri`, `license.name`, `license.type`, `license.type-label` | Licenza dei file, di serie CC BY 4.0, tipo italiano A2_Attribution, etichetta «Attribuzione». Aggiornare insieme dalle voci ufficiali. |
+| `themes`, `frequencies`, `hvd-categories` | Mappe da codice ufficiale a nome italiano, verificate dal custode. Di serie ECON e TRAN, CONT, DAILY e IRREG, nessuna categoria HVD. Conservare maiuscole e trattini bassi usando chiavi tra parentesi quadre. Voci mancanti rifiutate. |
+| `catalog-territorial` | `false`. Filtra solo il catalogo DCAT. |
+| `hold-share` | Frazione da 0 a 1, di serie 0,20. Il gestore delle edizioni confronta con questa soglia la quota di righe da decidere. |
+| `national.tax-code`, `national.plate`, `national.phone` | Espressioni regolari del profilo italiano in `application.yml`. Codice fiscale con controllo finale e telefono anche nel testo, targa a cella intera. |
+| `national.iban-lengths` | Lunghezza per sigla nazionale, IT 27. Per le altre sigle si applica il limite internazionale di 15–34 caratteri. Sempre verifica modulo 97. |
+
+Il lettore fornisce una fotografia coerente ordinata per UUID come `LotServing.roots`, con testo sorgente anche riservato, esito del lettore approvato ed elenchi della stessa versione. Il calcolo richiede spazio temporaneo privato per contare gli unici oltre un blocco di 8.192 celle. Usa due flussi eliminati alla chiusura, fino a 72 byte complessivi per cella pubblicata non vuota, contenenti solo indice di colonna e impronta. Su guasto di lettura o scrittura il chiamante scarta i flussi parziali e riprende il lavoro secondo `LotRetry`.
+
 ## udp.publication-reader@1
 
 Il custode dell'installazione UDP gestisce questi parametri nella configurazione runtime (ConfigMap o ambiente equivalente). La classe è configurazione. I parametri sono numerici e pubblicabili come schema. I valori effettivi appartengono alla distinta privata dell'installazione. Il riferimento al token M2M resta in custodia separata.

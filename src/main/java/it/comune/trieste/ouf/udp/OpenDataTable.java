@@ -1,0 +1,117 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.OpenDataRule.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.*;
+
+/** One pinned read. No authority comes from the requested rule or from values in a row. */
+record OpenDataTable(String classIri,Map<Key,Field> fields) {
+  OpenDataTable {
+    require(iri(classIri));
+    for(var key:fields.keySet())require(iri(key.iri()));
+    fields=Map.copyOf(fields);
+  }
+
+  /** Missing entry = unknown. An unavailable index must throw, never simulate an unknown. */
+  interface Vocabulary { Entry lookup(String iri); }
+  record Entry(String label,LocalDate until) {
+    Entry {require(OpenDataConfig.plain(label));}
+    static Entry official(JsonNode concept,LocalDate until){
+      var label=ConceptLabels.official(concept).orElseThrow(()->new IllegalStateException("UDP_LABEL_UNAVAILABLE"));
+      return new Entry(label.path(label.has("value")?"value":"text").asText(),until);
+    }
+  }
+
+  record Field(String type,boolean open,Vocabulary vocabulary) {
+    Field {
+      require(CanonicalValueType.BASE.containsValue(type) && ("concept".equals(type)==(vocabulary!=null)));
+    }
+    boolean controlled(){return vocabulary!=null;}
+    String datatype(){
+      return switch(type){
+        case "geometry" -> "http://www.opengis.net/ont/geosparql#wktLiteral";
+        case "datetime" -> CanonicalValueType.XSD+"dateTime";
+        default -> CanonicalValueType.XSD+type;
+      };
+    }
+  }
+
+  /** The installed paths, including intermediate and inverse hops, must all be open in 512. */
+  static OpenDataTable from(JsonNode mapping,Visibility.Open visibility,Map<Key,Vocabulary> vocabularies){
+    var nodes=LotContract.index(mapping.get("nodes"),"id");
+    var fields=new HashMap<Key,Field>();
+    String root=null;
+    for(var p:mapping.path("projections"))
+      if("record".equals(p.path("node").asText()) && p.path("step").asInt()==0)
+        root=LotContract.str(p,"classIri");
+    for(var leaf:mapping.path("include")){
+      if(CsvLocalKey.technical(leaf))continue;
+      var target=leaf.get("target");
+      var key=new Key(LotContract.str(target,"node"),LotContract.str(target,"propertyIri"));
+      boolean open=visibility.columns().contains(key.iri());
+      var seen=new HashSet<String>();
+      for(String id=key.node();!"record".equals(id);){
+        var node=nodes.get(id);
+        require(node!=null && seen.add(id) && !node.path("path").isEmpty());
+        for(var hop:node.get("path"))open&=visibility.links().contains(LotContract.str(hop,"propertyIri"));
+        id=LotContract.str(node,"parent");
+      }
+      var type=LotValues.output(leaf);
+      if("concept".equals(type) && !vocabularies.containsKey(key))
+        throw new IllegalStateException("UDP_VOCABULARY_UNAVAILABLE");
+      require(fields.put(key,new Field(type,open,vocabularies.get(key)))==null);
+    }
+    return new OpenDataTable(root,fields);
+  }
+
+  /** Source text is internal only. The second component is the approved reader's output, null on failure. */
+  record Cell(String source,JsonNode read) {
+    Cell {source=source==null?"":source;}
+    static Cell scalar(String reader,String raw){
+      var value=LotValues.lotScalar(reader,LotContract.JSON.valueToTree(raw));
+      return new Cell(raw,value==null?null:LotValues.nativeValue(value));
+    }
+    @Override public String toString(){return "Cell";}
+  }
+
+  /** Include reserved and unselected fields. Local keys have no public IRI. */
+  record Row(UUID id,Map<Key,List<Cell>> values,Map<String,String> localKeys) {
+    Row(UUID id,Map<Key,List<Cell>> values){this(id,values,Map.of());}
+    @Override public String toString(){return "Row";}
+  }
+
+  record Value(String text,String uri,String until) {
+    String identity(){return uri.isEmpty()?text:uri;}
+    @Override public String toString(){return "Value";}
+  }
+
+  static Value recognized(Field field,Cell cell){
+    JsonNode read=cell.read();
+    if(LotValues.missing(read))return null;
+    if(field.controlled()){
+      if(!read.isTextual() || !iri(read.textValue()))return null;
+      var entry=field.vocabulary().lookup(read.textValue());
+      return entry==null?null:new Value(entry.label(),read.textValue(),Objects.toString(entry.until(),""));
+    }
+    if("geometry".equals(field.type()))return point(read);
+    if(!read.isValueNode() || "string".equals(field.type()) && !read.isTextual())return null;
+    String text=read.asText();
+    if(("date".equals(field.type()) || "datetime".equals(field.type())) && text.startsWith("0000-"))return null;
+    try{
+      CanonicalValueType.validateBase(field.type(),read.isBoolean()?read.booleanValue():text,(crs,geo)->{});
+    }catch(IllegalArgumentException invalid){return null;}
+    return new Value(text,"","");
+  }
+
+  private static Value point(JsonNode read){
+    var xy=read.at("/geoJson/coordinates");
+    if(!"EPSG:4326".equals(read.path("crs").asText()) || !"Point".equals(read.at("/geoJson/type").asText())
+        || !xy.isArray() || xy.size()!=2 || !xy.get(0).isNumber() || !xy.get(1).isNumber())return null;
+    if(!Double.isFinite(xy.get(0).doubleValue()) || !Double.isFinite(xy.get(1).doubleValue()))return null;
+    BigDecimal lon=xy.get(0).decimalValue(),lat=xy.get(1).decimalValue();
+    if(lon.abs().compareTo(BigDecimal.valueOf(180))>0 || lat.abs().compareTo(BigDecimal.valueOf(90))>0)return null;
+    return new Value("POINT("+lon.stripTrailingZeros().toPlainString()+" "+lat.stripTrailingZeros().toPlainString()+")","","");
+  }
+}
