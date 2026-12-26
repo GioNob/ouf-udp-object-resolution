@@ -38,7 +38,8 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   }
 
   static final String PATH="/api/internal/v1/udp/lot-control/{producer:ONBOARDING|AUTHORIZATION}/{kind:install|decision}";
-  static final String ROW="/api/internal/v1/udp/row-model/{producer:onboarding|authorization}/{kind:withdrawals|decisions|visibility}";
+  static final String ROW="/api/internal/v1/udp/row-model/{producer:onboarding|authorization}/{kind:withdrawals|decisions|visibility|open-data}";
+  @org.springframework.beans.factory.annotation.Autowired(required=false) OpenDataState openData;
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.mapping-reader:}") String udpReader="";
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.ingestion-workload:}") String ingestionReader="";
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
@@ -49,7 +50,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
 
   static String admit(RuntimeIntakeAuthorization auth,HttpServletRequest request,String producer,String kind){
     String capability=switch(producer+"/"+kind){
-      case "onboarding/withdrawals","onboarding/decisions","onboarding/visibility","authorization/decisions" ->
+      case "onboarding/withdrawals","onboarding/decisions","onboarding/visibility","onboarding/open-data","authorization/decisions" ->
           "ouf.udp."+producer+"."+kind+".write";
       case "ONBOARDING/install","AUTHORIZATION/decision" ->
           "ouf.udp.lot."+producer.toLowerCase(Locale.ROOT)+"."+kind;
@@ -85,13 +86,15 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   }
 
   private ResponseEntity<?> dispatch(String producer,String kind,HttpServletRequest request,boolean lookup){
+    boolean internet="open-data".equals(kind);
+    if(internet && (openData==null || !openData.enabled()))throw new ResponseStatusException(HttpStatus.NOT_FOUND);
     String cap=admit(auth,request,producer,kind);
     if(auth.ownerBound(request) && "decision".equals(kind))throw forbidden();
     // Switched off, it waits: the owner repeats the same message later.
     if("visibility".equals(kind) && !visibility)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
     var bytes=boundedBody(request,lookup?Visibility.LOOKUP_BYTES:switch(kind){
       case "install" -> LotOccurrence.bodyLimit(csvMaxRows);
-      case "visibility" -> Visibility.EVENT_BYTES;
+      case "visibility","open-data" -> Visibility.EVENT_BYTES;
       default -> 65536;
     });
     var body=decode(bytes);
@@ -99,14 +102,14 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         && !auth.ownerBound(request))throw forbidden();
     String source=str(body,"sourceId"),tenant=str(body,"tenant"),event=uuid(body,"eventId");
     check(request.getQueryString()==null && Collections.list(request.getHeaders("Idempotency-Key")).equals(List.of(event)));
-    if(lookup && "visibility".equals(kind))exact(body,"eventId","bodyHash","tenant","sourceId","bundleRef");
+    if(lookup && (internet || "visibility".equals(kind)))exact(body,"eventId","bodyHash","tenant","sourceId","bundleRef");
     else if(lookup)exact(body,"eventId","bodyHash","tenant","sourceId");
     String run=!lookup && "decision".equals(kind)?uuid(body,"ingestionRunId"):null;
     if(!lookup || !"decision".equals(kind))authorize(request,cap,tenant,source,run);
     String digest=lookup?str(body,"bodyHash"):hash(body);
     check(digest.matches("sha256:[a-f0-9]{64}"));
-    if("visibility".equals(kind)){
-      var receipt=tx.execute(status->visibility(body,digest,lookup,request,()->authorize(request,cap,tenant,source,null)));
+    if(internet || "visibility".equals(kind)){
+      var receipt=tx.execute(status->visibility(body,digest,lookup,internet,request,()->authorize(request,cap,tenant,source,null)));
       return ResponseEntity.status(receipt==null?409:200).cacheControl(CacheControl.noStore()).body(receipt);
     }
     String channel=switch(kind){
@@ -122,7 +125,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ack);
   }
 
-  private JsonNode visibility(JsonNode body,String digest,boolean lookup,HttpServletRequest request,Runnable authorized){
+  private JsonNode visibility(JsonNode body,String digest,boolean lookup,boolean internet,HttpServletRequest request,Runnable authorized){
     String tenant=str(body,"tenant"),source=str(body,"sourceId");
     ApiQuarantineService.lockSource(db,tenant,source);
     boolean owner=auth.ownerBound(request);
@@ -131,7 +134,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
       RuntimeIntakeAuthorization.beforeCommit(authorized);
     }
     var state=new Visibility(db);
-    var answer=lookup?state.lookup(body,digest):state.receive(body,digest);
+    var answer=internet?openData.receive(body,digest,lookup):lookup?state.lookup(body,digest):state.receive(body,digest);
     // That a publication is not here is an answer too: a restored copy may have lost it.
     if(owner && !(lookup && answer!=null && answer.get("state").isNull()))
       CsvRunAuthority.requireOwner(db,tenant,source,str(body,"bundleRef"));

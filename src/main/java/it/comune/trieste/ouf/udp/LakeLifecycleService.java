@@ -13,6 +13,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class LakeLifecycleService {
+  @org.springframework.beans.factory.annotation.Autowired(required=false) OpenDataExports exports;
   private final LakeCatalogRepository catalog;private final ObjectProvider<LakeObjectStoragePort> storageProvider;
   public LakeLifecycleService(LakeCatalogRepository catalog,ObjectProvider<LakeObjectStoragePort> storageProvider){this.catalog=catalog;this.storageProvider=storageProvider;}
 
@@ -317,6 +318,7 @@ public class LakeLifecycleService {
     }
     inventory.keySet().removeAll(locators(objects));
     if(!inventory.isEmpty())inventory.keySet().removeAll(locators(catalog.active()));
+    if(exports!=null && !inventory.isEmpty())exports.excludeRegistered(inventory.keySet());
     for(var stored:inventory.values()){
       catalog.finding(scan,"ORPHAN_STORAGE","HIGH",null,fingerprint(stored.locator()),Map.of("sizeBytes",stored.sizeBytes()));
       orphan++;

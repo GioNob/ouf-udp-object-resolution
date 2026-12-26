@@ -24,6 +24,11 @@ spring.lifecycle.timeout-per-shutdown-phase: ${OUF_UDP_SHUTDOWN_TIMEOUT:45s}
 ouf.udp.codelist-gateway-url: ${OUF_UDP_CODELIST_GATEWAY_URL:}
 ouf.udp.open-data:
   enabled: false
+  tenant: ''
+  min-interval: 1h
+  draft-hours: 8
+  max-downloads: 16
+  max-workers: 1
   title: Catalogo dei dati aperti
   description: Tabelle pubblicate in formato aperto
   language: http://publications.europa.eu/resource/authority/language/ITA

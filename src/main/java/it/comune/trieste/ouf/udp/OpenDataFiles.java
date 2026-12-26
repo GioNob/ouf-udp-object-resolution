@@ -93,8 +93,7 @@ final class OpenDataFiles {
         if(result.part()==OpenDataSelection.Part.HELD)held++;
         if(result.part()!=OpenDataSelection.Part.FILE)continue;
         for(var key:result.unread())unread.merge(key,1L,Long::sum);
-        var line=new ArrayList<String>();
-        line.add(id);
+        var line=line(id,result,rule,table);
         var graph=new OpenDataRdf();
         String subject=base+id;
         graph.type(subject,table.classIri());
@@ -103,23 +102,12 @@ final class OpenDataFiles {
           var key=column.key();
           var field=table.fields().get(key);
           var values=result.values().getOrDefault(key,List.of());
-          var texts=new StringJoiner("|");
-          var uris=new StringJoiner("|");
-          var dates=new StringJoiner("|");
           for(var v:values){
-            texts.add(v.text());
             if(field.controlled()){
-              uris.add(v.uri());
-              dates.add(v.until());
               graph.link(subject,key.iri(),v.uri());
             }else graph.literal(subject,key.iri(),v.text(),field.datatype());
           }
           unique.add(index++,values.stream().map(Value::identity).toList());
-          line.add(texts.toString());
-          if(field.controlled()){
-            line.add(uris.toString());
-            line.add(dates.toString());
-          }
         }
         csv(csv,line);
         graph.write(ttl,json,published>0);
@@ -148,6 +136,27 @@ final class OpenDataFiles {
     }
     return new Report(published,read-published+quarantined,held,List.copyOf(files),List.copyOf(counts),
         List.copyOf(uniqueCounts.values()),List.copyOf(missingCounts.values()),LotContract.hash(hashes));
+  }
+
+  static List<String> line(String id,OpenDataSelection.Result result,OpenDataRule rule,OpenDataTable table){
+    var line=new ArrayList<String>();
+    line.add(id);
+    for(var column:rule.columns()){
+      var texts=new StringJoiner("|");
+      var uris=new StringJoiner("|");
+      var dates=new StringJoiner("|");
+      for(var value:result.values().getOrDefault(column.key(),List.of())){
+        texts.add(value.text());
+        uris.add(value.uri());
+        dates.add(value.until());
+      }
+      line.add(texts.toString());
+      if(table.fields().get(column.key()).controlled()){
+        line.add(uris.toString());
+        line.add(dates.toString());
+      }
+    }
+    return line;
   }
 
   private static void csv(Writer out,List<String> fields) throws IOException {

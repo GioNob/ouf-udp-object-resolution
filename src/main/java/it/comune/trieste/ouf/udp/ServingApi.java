@@ -58,7 +58,7 @@ public class ServingApi {
     return csvIdentity(body);
   }
 
-  private static boolean csvIdentity(JsonNode body){
+  static boolean csvIdentity(JsonNode body){
     for(String key:List.of("sourceId","canonicalType","publicationRef","practiceRef"))
       if(!reference(body.path(key)))return false;
     return PUBLICATION_REF.matcher(body.get("publicationRef").textValue()).matches()

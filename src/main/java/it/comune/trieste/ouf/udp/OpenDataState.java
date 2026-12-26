@@ -1,0 +1,327 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.LotCompatibility.uuid;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.charset.StandardCharsets;
+import java.sql.Types;
+import java.time.*;
+import java.util.*;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+
+@Component
+@ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
+final class OpenDataState {
+  static final String CONTRACT="ouf.open-data.v1";
+  final JdbcClient db;
+  final LotServing lots;
+  final OpenDataConfig config;
+
+  OpenDataState(LotServing lots,OpenDataConfig config){
+    this.db=lots.db;
+    this.lots=lots;
+    this.config=config;
+    if(config.enabled() && !enabled())
+      org.slf4j.LoggerFactory.getLogger(OpenDataState.class).warn("UDP_OPEN_DATA_DISABLED field=runtime");
+  }
+
+  boolean enabled(){
+    return config.enabled() && OpenDataConfig.plain(config.tenant()) && config.draftHours()>0
+        && config.minInterval()!=null && !config.minInterval().isNegative()
+        && config.maxWorkers()>0 && config.maxDownloads()>0;
+  }
+  OpenDataRule rule(JsonNode rule){
+    return OpenDataRule.read(rule.toString().getBytes(StandardCharsets.UTF_8),config);
+  }
+
+  record Head(long number,String status,JsonNode rule,JsonNode effective,String meaning,JsonNode waiting){
+    ObjectNode json(boolean withdrawn){
+      var node=JSON.createObjectNode().put("contract",CONTRACT).put("number",number)
+          .put("status",withdrawn?"STOPPED":status).put("withdrawn",withdrawn);
+      node.set("rule",rule);
+      node.put("stateHash",hash(node));
+      node.remove("contract");
+      return node;
+    }
+  }
+  static Head head(JdbcClient db,String partition){
+    return db.sql("""
+        select d.number,d.status,r.rule::text,d.effective_rule::text,d.meaning,d.waiting::text
+        from ouf_udp.open_data d left join ouf_udp.open_data_revision r using(partition_id,number)
+        where partition_id=:p
+        """).param("p",partition).query((r,i)->new Head(r.getLong(1),r.getString(2),json(r.getString(3)),
+            json(r.getString(4)),r.getString(5),json(r.getString(6)))).optional()
+        .orElse(new Head(0,"OFF",JSON.nullNode(),JSON.nullNode(),null,JSON.nullNode()));
+  }
+  private static JsonNode json(String text){return text==null?JSON.nullNode():read(text);}
+
+  static record Edition(UUID id,String partition,long number,JsonNode rule,boolean draft,String state,String code,
+                        String base,String digest,long read,long visibility,String permit,String meaning,
+                        JsonNode report,Instant published){
+    boolean ready(){return "READY".equals(state);}
+    boolean matches(OpenDataSource source){
+      return source.visibility().number()==visibility && source.permit().equals(permit)
+          && (!draft || source.readNumber()==read);
+    }
+    ObjectNode summary(){
+      var out=JSON.createObjectNode().put("number",number).put("status",code==null?state:"REFUSED")
+          .put("draftHash",digest).put("code",code);
+      for(String key:List.of("rows","notIncluded","toDecide"))out.put(key,report.path(key).asLong());
+      for(String key:List.of("files","signals","unique","unread"))
+        out.set(key,report.has(key)?report.get(key):JSON.createArrayNode());
+      return out;
+    }
+  }
+  static List<Edition> editions(JdbcClient db,String partition){
+    return db.sql("""
+        select * from ouf_udp.open_data_edition where partition_id=:p
+          and (state='PUBLISHED' or state in ('READY','COMPUTING') and (not draft or expires_at>clock_timestamp()))
+        """).param("p",partition).query((r,i)->new Edition(r.getObject("id",UUID.class),partition,r.getLong("number"),
+            LotContract.read(r.getString("rule")),r.getBoolean("draft"),r.getString("state"),r.getString("code"),
+            r.getString("base_hash"),r.getString("draft_hash"),r.getLong("read_number"),r.getLong("visibility_number"),
+            r.getString("permit"),r.getString("meaning"),json(r.getString("report")),
+            r.getTimestamp("published_at")==null?null:r.getTimestamp("published_at").toInstant())).list();
+  }
+
+  ObjectNode state(Visibility.DataSet data,boolean withdrawn){
+    var now=head(db,data.partition());
+    var out=now.json(withdrawn).put("bundleRef",data.ref()).putNull("draft").putNull("published");
+    out.set("waiting",now.waiting());
+    for(var e:editions(db,data.partition())){
+      if(e.published()!=null){
+        var report=e.report();
+        out.putObject("published").put("edition",e.published().atOffset(ZoneOffset.UTC).toLocalDate()+"-"+e.id())
+            .put("contentHash",str(report,"contentHash")).put("rows",report.path("rows").asLong())
+            .put("notIncluded",report.path("notIncluded").asLong()).put("publishedAt",e.published().toString())
+            .put("url",config.publicBaseUrl()+"/"+str(e.rule(),"name"));
+      }else if(e.draft())out.set("draft",e.summary());
+    }
+    return out;
+  }
+
+  private static long number(JsonNode node,String key,long min){
+    var n=node.path(key);
+    check(n.isIntegralNumber() && n.canConvertToLong() && n.longValue()>=min);
+    return n.longValue();
+  }
+  private static boolean digest(String s){return s.matches("sha256:[a-f0-9]{64}");}
+
+  JsonNode receive(JsonNode body,String digest,boolean lookup){
+    var tenant=str(body,"tenant");
+    if(!tenant.equals(config.tenant()))throw new org.springframework.web.server.ResponseStatusException(
+        org.springframework.http.HttpStatus.FORBIDDEN);
+    var event=UUID.fromString(uuid(body,"eventId"));
+    var visibility=new Visibility(db);
+    var data=visibility.dataSet(tenant,str(body,"sourceId"),str(body,"bundleRef"));
+    var out=JSON.createObjectNode().put("eventId",event.toString()).put("bodyHash",digest);
+    var previous=db.sql("select * from ouf_udp.open_data_receipt where event_id=:event")
+        .param("event",event).query().listOfRows();
+    boolean withdrawn=data!=null && visibility.withdrawn(data.partition());
+    if(!previous.isEmpty()){
+      var row=previous.getFirst();
+      if(data==null || !data.partition().equals(row.get("partition_id")) || !digest.equals(row.get("body_hash")))return null;
+      out.put("receiptRef",Objects.toString(row.get("receipt_ref"),null)).put("duplicate",true)
+          .put("applied",row.get("receipt_ref")!=null);
+    }else if(lookup)out.put("status","ABSENT");
+    else {
+      if(data==null)return null;
+      check(body.size()==12);
+      for(String key:List.of("eventId","tenant","sourceId","bundleRef","number","baseNumber","baseHash","action",
+          "rule","draftHash","decisionRef","effectiveAt"))check(body.has(key));
+      var decision=UUID.fromString(uuid(body,"decisionRef"));
+      var at=OffsetDateTime.parse(str(body,"effectiveAt"));
+      check(at.getOffset().equals(ZoneOffset.UTC));
+      db.sql("insert into ouf_udp.open_data(partition_id,tenant_id) values(:p,:t) on conflict do nothing")
+          .param("p",data.partition()).param("t",tenant).update();
+      UUID receipt=apply(data.partition(),body,event,withdrawn)?UUID.randomUUID():null;
+      db.sql("""
+          insert into ouf_udp.open_data_receipt(event_id,partition_id,body_hash,receipt_ref,decision_ref,effective_at)
+          values(:id,:p,:hash,:receipt,:decision,:at)
+          """).param("id",event).param("p",data.partition()).param("hash",digest).param("receipt",receipt,Types.OTHER)
+          .param("decision",decision).param("at",at).update();
+      out.put("receiptRef",Objects.toString(receipt,null)).put("duplicate",false).put("applied",receipt!=null);
+    }
+    out.set("state",data==null?JSON.nullNode():state(data,withdrawn));
+    check(LotServing.jsonBytes(out)<=Visibility.EVENT_BYTES);
+    return out;
+  }
+
+  private boolean apply(String partition,JsonNode body,UUID event,boolean withdrawn){
+    String action=str(body,"action"),base=str(body,"baseHash");
+    long n=number(body,"number",1),from=number(body,"baseNumber",0);
+    check(digest(base) && Set.of("PREPARE","APPROVE","STOP").contains(action));
+    var requested="PREPARE".equals(action)?rule(body.get("rule")):null;
+    check(requested!=null || body.get("rule").isNull());
+    check("APPROVE".equals(action)?digest(str(body,"draftHash")):body.get("draftHash").isNull());
+    if(withdrawn)return false;
+    var now=head(db,partition);
+    if("STOP".equals(action)){
+      stop(db,partition,now,Math.max(n,now.number()+1),event);
+      return true;
+    }
+    if(n<=now.number() || from!=now.number() || !base.equals(str(now.json(false),"stateHash")))return false;
+    if(requested!=null){
+      db.sql("""
+          insert into ouf_udp.open_data_name(tenant_id,name,partition_id) values(:t,:name,:p) on conflict do nothing
+          """).param("t",config.tenant()).param("name",requested.name()).param("p",partition).update();
+      if(!db.sql("""
+          select exists(select from ouf_udp.open_data_name where partition_id=:p and name=:name)
+          """).param("p",partition).param("name",requested.name()).query(Boolean.class).single())return false;
+      cancel(db,partition,true);
+      enqueue(partition,n,body.get("rule"),base);
+      return true;
+    }
+    for(var e:editions(db,partition))if(e.draft() && e.ready() && e.code()==null && n==e.number()
+        && base.equals(e.base()) && str(body,"draftHash").equals(e.digest())){
+      try{
+        if(!e.matches(OpenDataSource.current(lots,partition,config.tenant())))return false;
+      }catch(org.springframework.web.server.ResponseStatusException denied){
+        if(denied.getStatusCode().value()==404)return false;
+        throw denied;
+      }
+      revision(db,partition,n,"APPROVE",e.rule(),event);
+      cancel(db,partition,false);
+      publish(e);
+      return true;
+    }
+    return false;
+  }
+
+  void enqueue(String partition,long n,JsonNode rule,String base){
+    var id=UUID.randomUUID();
+    db.sql("""
+        insert into ouf_udp.open_data_edition(id,partition_id,number,name,rule,draft,base_hash,expires_at,state)
+        values(:id,:p,:n,:name,cast(:rule as jsonb),:draft,:base,
+          case when :draft then clock_timestamp()+:hours*interval '1 hour' end,'COMPUTING')
+        """).param("id",id).param("p",partition).param("n",n).param("name",str(rule,"name"))
+        .param("rule",rule.toString()).param("draft",base!=null).param("base",base,Types.VARCHAR)
+        .param("hours",config.draftHours()).update();
+    db.sql("insert into ouf_udp.open_data_job(edition_id,partition_id) values(:id,:p)")
+        .param("id",id).param("p",partition).update();
+  }
+
+  private static void revision(JdbcClient db,String p,long n,String action,JsonNode rule,UUID event){
+    db.sql("""
+        insert into ouf_udp.open_data_revision(partition_id,number,action,rule,event_id)
+        values(:p,:n,:action,cast(:rule as jsonb),:event)
+        """).param("p",p).param("n",n).param("action",action).param("rule",rule.toString())
+        .param("event",event,Types.OTHER).update();
+  }
+
+  static void finish(JdbcClient db,UUID id){
+    db.sql("delete from ouf_udp.open_data_job where edition_id=:id").param("id",id).update();
+    db.sql("update ouf_udp.open_data_issue set resolved_at=clock_timestamp() where scope=:scope and resolved_at is null")
+        .param("scope",id.toString()).update();
+  }
+
+  static void discard(JdbcClient db,UUID id){
+    db.sql("""
+        update ouf_udp.open_data_edition set
+          state=case when state='PUBLISHED' then 'REMOVED' else 'CANCELLED' end,
+          removed_at=case when state='PUBLISHED' then clock_timestamp() end,
+          report=case when state='PUBLISHED' then report end
+        where id=:id and state in ('READY','COMPUTING','PUBLISHED')
+        """).param("id",id).update();
+    db.sql("update ouf_udp.open_data_file set obsolete=true where edition_id=:id and not obsolete")
+        .param("id",id).update();
+    finish(db,id);
+  }
+  static void cancel(JdbcClient db,String p,boolean draft){
+    db.sql("""
+        select id from ouf_udp.open_data_edition where partition_id=:p and draft=:draft and state in ('READY','COMPUTING')
+        """).param("p",p).param("draft",draft).query(UUID.class).list().forEach(id->discard(db,id));
+  }
+  private static void remove(JdbcClient db,String p){
+    db.sql("select id from ouf_udp.open_data_edition where partition_id=:p and state='PUBLISHED'")
+        .param("p",p).query(UUID.class).list().forEach(id->discard(db,id));
+  }
+  private static void stop(JdbcClient db,String p,Head now,long number,UUID event){
+    revision(db,p,number,event==null?"WITHDRAW":"STOP",now.rule(),event);
+    cancel(db,p,true);
+    cancel(db,p,false);
+    remove(db,p);
+    db.sql("update ouf_udp.open_data set status='STOPPED',number=:n,waiting=null,urgent=false where partition_id=:p")
+        .param("p",p).param("n",number).update();
+  }
+
+  static String hold(OpenDataConfig config,JsonNode report){
+    long total=report.path("rows").asLong()+report.path("notIncluded").asLong();
+    if(total==0)return "EMPTY";
+    var decided=java.math.BigDecimal.valueOf(report.path("toDecide").asLong());
+    return decided.compareTo(config.holdShare().multiply(java.math.BigDecimal.valueOf(total)))>0?"TOO_MANY_HELD":null;
+  }
+  static ObjectNode waiting(String code,long rows){
+    return JSON.createObjectNode().put("code",code).put("rows",rows);
+  }
+
+  boolean unchanged(Edition e){
+    return editions(db,e.partition()).stream().anyMatch(old->old.published()!=null
+        && old.report().get("contentHash").equals(e.report().get("contentHash")) && old.rule().equals(e.rule()));
+  }
+
+  void publish(Edition e){
+    String p=e.partition();
+    long count=e.report().path("toDecide").asLong();
+    // The automatic threshold protects an existing edition. APPROVE releases the exact reviewed selection.
+    var hold=e.draft()?null:hold(config,e.report());
+    boolean replace=hold==null && !unchanged(e);
+    if(replace){
+      remove(db,p);
+      check(db.sql("""
+          update ouf_udp.open_data_edition set state='PUBLISHED',published_at=clock_timestamp()
+          where id=:id and state='READY' and (not draft or expires_at>clock_timestamp())
+          """).param("id",e.id()).update()==1);
+      finish(db,e.id());
+    }else discard(db,e.id());
+    String code=hold!=null?hold:count>0?"ROWS_TO_DECIDE":null;
+    db.sql("""
+        update ouf_udp.open_data set status=:status,observed=:read,number=:n,meaning=:meaning,
+          effective_rule=cast(:rule as jsonb),waiting=cast(:waiting as jsonb),urgent=false,
+          last_publication=case when :replace then clock_timestamp() else last_publication end where partition_id=:p
+        """).param("p",p).param("n",e.number()).param("read",e.read()).param("meaning",e.meaning())
+        .param("rule",e.rule().toString()).param("status",hold==null?"ACTIVE":"HELD")
+        .param("waiting",code==null?null:waiting(code,count).toString(),Types.VARCHAR).param("replace",replace).update();
+  }
+
+  /** Called by 512 even on a replica with HTTP switched off. Reopening does not expand the effective selection. */
+  static void visibility(JdbcClient db,String p,Visibility.Open open,boolean withdrawn,String origin){
+    var now=head(db,p);
+    if(now.status().equals("OFF") && !db.sql("select exists(select from ouf_udp.open_data where partition_id=:p)")
+        .param("p",p).query(Boolean.class).single())return;
+    if(withdrawn){stop(db,p,now,now.number()+1,null);return;}
+    cancel(db,p,true);
+    cancel(db,p,false);
+    if(!Set.of("ACTIVE","HELD").contains(now.status()))return;
+    var mapping=read(db.sql("""
+        select b.bundle::text from ouf_udp.lot_partition s join ouf_udp.lot_generation g on s.visible_hash=g.visible_hash
+        join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile b using(bundle_ref) where s.id=:p
+        """).param("p",p).query(String.class).single());
+    var nodes=index(mapping.get("nodes"),"id");
+    ObjectNode effective=now.effective().deepCopy();
+    var kept=effective.putArray("columns");
+    for(var column:now.effective().get("columns")){
+      boolean visible=open.columns().contains(str(column,"iri"));
+      var visited=new HashSet<String>();
+      for(String id=str(column,"node");visible && !"record".equals(id);){
+        var node=nodes.get(id);
+        if(node==null || !visited.add(id)){visible=false;break;}
+        for(var hop:node.path("path"))visible&=open.links().contains(str(hop,"propertyIri"));
+        id=str(node,"parent");
+      }
+      if(visible)kept.add(column);
+    }
+    boolean reduced=!effective.equals(now.effective());
+    if(reduced)remove(db,p);
+    boolean changed=kept.isEmpty() || "VERSION".equals(origin) && !OpenDataSource.meaning(mapping).equals(now.meaning());
+    if(reduced || changed)db.sql("""
+        update ouf_udp.open_data set effective_rule=cast(:rule as jsonb),urgent=(:reduced or urgent) and not :changed,
+          status=case when :changed then 'HELD' else status end,
+          waiting=case when :changed then '{"code":"COLUMNS_CHANGED","rows":0}'::jsonb else waiting end,
+          observed=case when :changed then (select read_number from ouf_udp.lot_partition where id=:p) else observed end
+        where partition_id=:p
+        """).param("p",p).param("rule",effective.toString()).param("reduced",reduced).param("changed",changed).update();
+  }
+}

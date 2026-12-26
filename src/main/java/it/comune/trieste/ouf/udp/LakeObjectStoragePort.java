@@ -22,6 +22,13 @@ public interface LakeObjectStoragePort {
     return head(locator).map(h->new StoredObject(locator,RuntimeLakeApi.hash(read(locator)),h.sizeBytes(),h.durable()));
   }
   Optional<StoredObject> head(String locator);
+  record Range(long first,long last){
+    public Range {if(first<0 || last<first)throw new IllegalArgumentException();}
+  }
+  /** Inclusive byte interval, null for the entire stream. The caller closes it. */
+  default InputStream open(String locator,Range range){
+    throw new IllegalStateException("UDP_LAKE_STREAM_UNAVAILABLE");
+  }
   byte[] read(String locator);
   Collection<StoredObject> inventory();
   void delete(String locator);

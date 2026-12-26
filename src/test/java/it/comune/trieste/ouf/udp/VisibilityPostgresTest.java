@@ -37,7 +37,7 @@ class VisibilityPostgresTest extends LotPostgresContext {
     return new ServingAuthorizationContext("HUMAN","reader",TENANT,CAPABILITIES,Set.of(labels),"d","r");
   }
   private LotHeadPostgresTest base;
-  private LotRuntimeTest runtime;
+  LotRuntimeTest runtime;
   private LotGroupApi groups;
   private LotClosure closure;
 
@@ -58,7 +58,11 @@ class VisibilityPostgresTest extends LotPostgresContext {
 
   /** Two columns, both open: one on the row and one on the object linked to it. */
   private CsvLotFixture installed() throws Exception {
-    var csv=CsvLotFixture.manyLinked(runtime,base.head.partitionKey,9,1);
+    return installed(null);
+  }
+  private CsvLotFixture installed(CsvLotFixture.Example example) throws Exception {
+    var csv=example==null?CsvLotFixture.manyLinked(runtime,base.head.partitionKey,9,1):
+        new CsvLotFixture(runtime,base.head.partitionKey,9,true,example);
     csv.commonRaw=runtime.lake.store("{\"many\":true}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
         OffsetDateTime.now().plusDays(365),"many");
     base.installOwner(csv,base.configureOwner());
@@ -95,13 +99,18 @@ class VisibilityPostgresTest extends LotPostgresContext {
   private String visible(){
     return db.sql("select visible_hash from ouf_udp.lot_partition where visible_hash is not null").query(String.class).single();
   }
-  private CsvLotFixture published() throws Exception {
+  CsvLotFixture published() throws Exception {
     var csv=installed();
     promoted(received(csv,1,null));
     return csv;
   }
-  private CsvLotFixture next(int sequence) throws Exception {
+  CsvLotFixture next(int sequence) throws Exception {
     var csv=installed();
+    promoted(received(csv,sequence,visible()));
+    return csv;
+  }
+  CsvLotFixture next(int sequence,CsvLotFixture.Example example) throws Exception {
+    var csv=installed(example);
     promoted(received(csv,sequence,visible()));
     return csv;
   }
@@ -127,7 +136,7 @@ class VisibilityPostgresTest extends LotPostgresContext {
   }
   private static JsonNode lists(Collection<String> columns,Collection<String> links){return VisibilityTest.open(columns,links).json();}
 
-  private JsonNode state(CsvLotFixture csv){
+  JsonNode state(CsvLotFixture csv){
     var empty=JSON.createObjectNode().put("eventId",UUID.randomUUID().toString()).put("tenant",TENANT).put("sourceId",SOURCE).put("bundleRef",csv.ref);
     var answer=lookup(empty);
     assertThat(str(answer,"status")).isEqualTo("ABSENT");
@@ -147,17 +156,17 @@ class VisibilityPostgresTest extends LotPostgresContext {
     return out;
   }
   /** Closes the title, and with it the link to its object. */
-  private ObjectNode closing(CsvLotFixture csv,JsonNode from){
+  ObjectNode closing(CsvLotFixture csv,JsonNode from){
     var columns=texts(from.at("/open/columns"));
     columns.remove(TITLE);
     return event(csv,from,"CLOSE",lists(columns,List.of()),lists(List.of(),List.of()));
   }
-  private ObjectNode opening(CsvLotFixture csv,JsonNode from,boolean link){
+  ObjectNode opening(CsvLotFixture csv,JsonNode from,boolean link){
     var columns=new TreeSet<>(texts(from.at("/open/columns")));
     columns.add(TITLE);
     return event(csv,from,"OPEN",lists(columns,link?List.of(LINK):List.of()),lists(List.of(TITLE),link?List.of(LINK):List.of()));
   }
-  private JsonNode applied(JsonNode body){
+  JsonNode applied(JsonNode body){
     var answer=send(body);
     assertThat(answer.status()).as(String.valueOf(answer.body())).isEqualTo(200);
     assertThat(answer.body().get("applied").booleanValue()).isTrue();
@@ -166,7 +175,7 @@ class VisibilityPostgresTest extends LotPostgresContext {
 
   // --- The readings ---
 
-  private LotServing lots(){return lots(db);}
+  LotServing lots(){return lots(db);}
   private static LotServing lots(JdbcClient db){
     var lots=LotHeadPostgresTest.serving(db);
     lots.linksChoice=true;
@@ -569,7 +578,7 @@ class VisibilityPostgresTest extends LotPostgresContext {
   // --- Withdrawals ---
 
   private int sequence;
-  private void withdraw(CsvLotFixture csv){
+  void withdraw(CsvLotFixture csv){
     assertThat(runtime.deliver("onboarding","withdrawals",JSON.createObjectNode().put("eventId",UUID.randomUUID().toString()).put("tenant",TENANT)
         .put("sourceId",SOURCE).put("bundleRef",csv.ref).put("sequence",++sequence).put("version",csv.practice)
         .put("effectiveAt",Instant.now().toString())).getStatusCode().value()).isEqualTo(200);

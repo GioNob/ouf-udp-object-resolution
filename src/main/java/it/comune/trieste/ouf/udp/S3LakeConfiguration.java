@@ -23,6 +23,13 @@ public class S3LakeConfiguration {
   }
   static final int ORIGINAL_SECONDS=120;
 
+  // Independent HTTP connection pool. A slow public transfer cannot consume the original upload pool.
+  @Lazy @Bean(destroyMethod="close",defaultCandidate=false)
+  S3Client exportClient(@Value("${ouf.udp.lake.s3.region:us-east-1}") String region,
+      @Value("${ouf.udp.lake.s3.endpoint:}") String endpoint,@Value("${ouf.udp.lake.s3.path-style:false}") boolean pathStyle){
+    return originalClient(region,endpoint,pathStyle);
+  }
+
   // The body of an original can be read once, so the sender repeats it and not this client.
   @Lazy @Bean(destroyMethod="close",defaultCandidate=false)
   S3Client originalClient(@Value("${ouf.udp.lake.s3.region:us-east-1}") String region,

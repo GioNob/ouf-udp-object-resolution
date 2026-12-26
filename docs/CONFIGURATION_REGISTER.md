@@ -1,12 +1,17 @@
 # Registro della configurazione UDP
 
-## ouf.udp.open-data@1
+## ouf.udp.open-data@2
 
-Il custode dell'installazione fornisce i valori effettivi nel profilo privato. Le chiavi seguenti hanno prefisso `ouf.udp.open-data.`. Sono parametri del calcolo, senza esposizione HTTP. Se si chiede l'accensione con un campo obbligatorio mancante, il profilo resta spento e segnala `UDP_OPEN_DATA_DISABLED` con il solo nome del campo.
+Il custode dell'installazione fornisce i valori effettivi nel profilo privato. Le chiavi seguenti hanno prefisso `ouf.udp.open-data.`. La configurazione incompleta disabilita la pubblicazione. Le repliche che servono lo stesso catalogo devono avere lo stesso profilo.
 
 | Parametro | Valore iniziale e uso |
 |---|---|
-| `enabled` | `false`. Verificare anche la disponibilità degli identificativi stabili prima dell'accensione. |
+| `enabled` | `false`. Attivare solo dopo la seconda parte del 514 con identificativi stabili tra caricamenti, V79, 512 e integrazione Gateway/MCP. Occorre la visibilità differita. L'anteprima richiede anche `published-data.enabled` e `links-choice` di UDP. |
+| `tenant` | Obbligatorio, vuoto di serie. Un solo ente per indirizzo pubblico. Il client anonimo non può selezionarlo. |
+| `min-interval` | Durata non negativa, di serie `1h`. Intervallo minimo fra edizioni automatiche. Chiusure e bozze hanno precedenza immediata. |
+| `draft-hours` | Ore positive dalla preparazione alla scadenza, di serie 8. |
+| `max-workers` | Intero positivo, di serie 1. Limite complessivo dei calcoli prenotati nel database, al massimo uno per partizione. |
+| `max-downloads` | Intero positivo, di serie 16 per replica. Oltre il limite UDP risponde 503 con `Retry-After`. |
 | `public-base-url` | Obbligatorio, HTTPS con prefisso pubblico, senza credenziali, query o frammento. |
 | `organization`, `ipa` | Nome dell'ente e codice IPA, entrambi obbligatori. |
 | `offices.<chiave>.name`, `offices.<chiave>.email` | Almeno un ufficio. Nome e recapito istituzionale obbligatori, mai di una persona. |
@@ -18,6 +23,10 @@ Il custode dell'installazione fornisce i valori effettivi nel profilo privato. L
 | `hold-share` | Frazione da 0 a 1, di serie 0,20. Il gestore delle edizioni confronta con questa soglia la quota di righe da decidere. |
 | `national.tax-code`, `national.plate`, `national.phone` | Espressioni regolari del profilo italiano in `application.yml`. Codice fiscale con controllo finale e telefono anche nel testo, targa a cella intera. |
 | `national.iban-lengths` | Lunghezza per sigla nazionale, IT 27. Per le altre sigle si applica il limite internazionale di 15–34 caratteri. Sempre verifica modulo 97. |
+
+La consegna e il lookup richiedono `ouf.udp.onboarding.open-data.write`. La lettura anonima usa solo il prefisso `/api/public/v1/open-data/`. Ogni file richiede una nuova verifica della generazione, compreso il limite `ouf.udp.permits-not-before` dopo un ripristino. Il gestore riserva spazio temporaneo privato per i tre formati e per il conteggio dei valori unici. Il registro `open_data_file` conserva le chiavi opache EXPORT fino alla conferma della cancellazione. Le vecchie edizioni non hanno URL dedicati.
+
+Il ciclo controlla la coda ogni due secondi. Una prenotazione dura cinque minuti e si rinnova durante il lavoro. `LotRetry` governa le attese del singolo lavoro e di ogni cancellazione. Dopo 128 tentativi o 24 ore `open_data_issue` registra il problema e i tentativi continuano. Un arresto non rinnova il budget. Il passaggio a Pubblicata e la rimozione della precedente sono atomici. Una chiusura del 512 continua a togliere i file anche sulle repliche con pubblicazione spenta.
 
 Il lettore fornisce una fotografia coerente ordinata per UUID come `LotServing.roots`, con testo sorgente anche riservato, esito del lettore approvato ed elenchi della stessa versione. Il calcolo richiede spazio temporaneo privato per contare gli unici oltre un blocco di 8.192 celle. Usa due flussi eliminati alla chiusura, fino a 72 byte complessivi per cella pubblicata non vuota, contenenti solo indice di colonna e impronta. Su guasto di lettura o scrittura il chiamante scarta i flussi parziali e riprende il lavoro secondo `LotRetry`.
 

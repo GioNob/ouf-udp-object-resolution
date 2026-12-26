@@ -11,7 +11,7 @@ record OpenDataConfig(boolean enabled, String publicBaseUrl, String organization
     Map<String,Office> offices, String title, String description, String language,
     License license, BigDecimal holdShare, boolean catalogTerritorial, String fileStem,
     Map<String,String> themes, Map<String,String> frequencies, Map<String,String> hvdCategories,
-    National national) {
+    National national,String tenant,java.time.Duration minInterval,int draftHours,int maxDownloads,int maxWorkers) {
   @Configuration(proxyBeanMethods=false)
   @EnableConfigurationProperties(OpenDataConfig.class)
   static class Registration {}

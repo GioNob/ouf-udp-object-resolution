@@ -73,8 +73,11 @@ final class OpenDataSelection {
     for(var criterion:rule.person().rowCriteria()){
       var key=criterion.key();
       var entries=values.getOrDefault(key,List.of());
-      if(entries.stream().anyMatch(v->criterion.out().contains(v.uri())))
-        return new Result(Part.OUT,hash,Set.of(),Map.of(),Set.of());
+      if(entries.stream().anyMatch(v->criterion.out().contains(v.uri()))){
+        // OUT is also a HUMAN preview page. Keep only the selected, open values there.
+        values.keySet().retainAll(chosen);
+        return new Result(Part.OUT,hash,Set.of(),Map.copyOf(values),Set.of());
+      }
       if(entries.isEmpty() || entries.size()!=row.values().get(key).size()
           || entries.stream().anyMatch(v->!criterion.known().contains(v.uri())))
         signals.add(new Acceptance(key,Signal.NEW_VALUE));

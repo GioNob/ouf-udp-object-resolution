@@ -38,8 +38,8 @@ final class Visibility {
   }
   /** The state from which another version was approved. */
   record Base(long number,String stateHash){}
-  private record DataSet(String partition,String ref,JsonNode mapping){}
-  private record State(long number,Open open,String hash,boolean withdrawn){
+  record DataSet(String partition,String ref,JsonNode mapping){}
+  record State(long number,Open open,String hash,boolean withdrawn){
     boolean is(long number,String hash){return this.number==number && this.hash.equals(hash);}
   }
 
@@ -95,7 +95,7 @@ final class Visibility {
   // The state in force
 
   /** The visible version of the data set to which a publication belongs, old or new. Null if UDP does not show one. */
-  private DataSet dataSet(String tenant,String source,String ref){
+  DataSet dataSet(String tenant,String source,String ref){
     var partitions=db.sql("""
         select id from ouf_udp.lot_partition where id in (select partition_id from ouf_udp.lot_candidate where bundle_ref=:r)
         order by id for update
@@ -120,7 +120,7 @@ final class Visibility {
         """).param("p",partition).query((rs,n)->new State(rs.getLong(1),new Open(texts(read(rs.getString(2))),texts(read(rs.getString(3)))),
             rs.getString(4),rs.getBoolean(5))).optional();
   }
-  private State state(DataSet data){
+  State state(DataSet data){
     return saved(data.partition()).orElseGet(()->{
       var open=approved(data.mapping());
       return new State(0,open,open.hash(false),false);
@@ -143,6 +143,7 @@ final class Visibility {
         .param("receipt",receipt,java.sql.Types.OTHER).param("decision",event==null?null:event.decision(),java.sql.Types.OTHER)
         .param("at",event==null?null:event.effective(),java.sql.Types.TIMESTAMP_WITH_TIMEZONE).update();
     db.sql("update ouf_udp.lot_partition set read_number=read_number+1 where id=:p").param("p",partition).update();
+    OpenDataState.visibility(db,partition,open,withdrawn,origin);
   }
 
   // The messages of the owner
@@ -240,7 +241,8 @@ final class Visibility {
   void follow(String partition,String previous,String ref,JsonNode mapping,Base base,boolean enabled){
     if(previous.equals(ref) || !classified(mapping))return;
     var saved=saved(partition);
-    if(saved.isEmpty() && base==null && !enabled)return;
+    if(saved.isEmpty() && base==null && !enabled && !db.sql(
+        "select exists(select from ouf_udp.open_data where partition_id=:p)").param("p",partition).query(Boolean.class).single())return;
     var before=read(db.sql("select bundle::text from ouf_udp.lot_profile where bundle_ref=:r").param("r",previous).query(String.class).single());
     if(saved.isEmpty() && !classified(before))return;
     var now=state(new DataSet(partition,previous,before));

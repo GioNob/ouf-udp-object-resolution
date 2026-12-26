@@ -126,7 +126,7 @@ final class CsvLinks {
       projected.computeIfAbsent(str(target,"node"),k->new HashSet<>()).add(str(target,"propertyIri"));
     }
     int size=Math.min(50,selector.path("pageSize").asInt(50));
-    var plan=plan(mapping);
+    var plan=plan(mapping,selector);
     var overview=LotOverview.of(lots,selector,pinned,auth);
     JsonNode rules=null;
     LotServing.Seek seek=null;
@@ -194,7 +194,7 @@ final class CsvLinks {
 
   private record Visit(UUID root,Position position,UUID object){}
 
-  private Map<Position,List<Step>> plan(JsonNode mapping){
+  static Map<Position,List<Step>> plan(JsonNode mapping,JsonNode selector){
     var nodes=index(mapping.get("nodes"),"id");
     var children=new HashMap<Position,List<Step>>();
     for(var projection:mapping.get("projections")){

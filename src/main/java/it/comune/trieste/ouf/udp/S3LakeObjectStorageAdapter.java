@@ -21,6 +21,10 @@ public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
   @org.springframework.beans.factory.annotation.Qualifier("originalClient")
   org.springframework.beans.factory.ObjectProvider<S3Client> originalClient;
 
+  @org.springframework.beans.factory.annotation.Autowired
+  @org.springframework.beans.factory.annotation.Qualifier("exportClient")
+  org.springframework.beans.factory.ObjectProvider<S3Client> exportClient;
+
   // Storage compares the bytes it receives with this checksum before creating the object.
   @Override public void putOriginal(String key,java.io.InputStream body,long size,String media,String hash){
     var sum=Base64.getEncoder().encodeToString(HexFormat.of().parseHex(hash.substring(7)));
@@ -51,6 +55,12 @@ public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
     });
   }
 
+  @Override public java.io.InputStream open(String key,Range range){
+    var request=GetObjectRequest.builder().bucket(bucket).key(key);
+    if(range!=null)request.range("bytes="+range.first()+"-"+range.last());
+    return original(()->exportClient.getObject().getObject(request.build()));
+  }
+
   // Storage without checksums: read the bytes back, a block at a time.
   private String digest(S3Client client,String key){
     try(var body=new java.security.DigestInputStream(client.getObject(r->r.bucket(bucket).key(key)),
@@ -67,8 +77,8 @@ public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
     catch(S3Exception e){
       var details=e.awsErrorDetails();
       var response=details==null?null:details.sdkHttpResponse();
-      throw PublicationAccessFailure.codelist(503,response==null?null:response.firstMatchingHeader("Retry-After").orElse(null),
-          java.time.Instant.now());
+      throw PublicationAccessFailure.deferred(PublicationAccessFailure.readable(
+          response==null?null:response.firstMatchingHeader("Retry-After").orElse(null),java.time.Instant.now()));
     }catch(software.amazon.awssdk.core.exception.SdkException e){throw PublicationAccessFailure.network();}
   }
 
