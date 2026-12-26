@@ -100,7 +100,19 @@ final class OpenDataParts {
         delete from ouf_udp.open_data_excluded where edition_id<>:e
           and edition_id=(select excluded from ouf_udp.open_data where partition_id=:p)
         """).param("e",edition).param("p",partition).update();
+    // What a row said is kept to show it to the person once more. After that only its identifier is needed.
+    db.sql("update ouf_udp.open_data_excluded set cells='[]' where edition_id=:e and not found and cells<>'[]'")
+        .param("e",edition).update();
     db.sql("update ouf_udp.open_data set excluded=:e where partition_id=:p").param("e",edition).param("p",partition).update();
+  }
+
+  /** This edition does not leave, but the rows it found are there again: the next time they are missing is news. */
+  static void returned(JdbcClient db,String partition,UUID edition){
+    db.sql("""
+        update ouf_udp.open_data_excluded old set found=true,cells=x.cells from ouf_udp.open_data_excluded x
+        where old.edition_id=(select excluded from ouf_udp.open_data where partition_id=:p) and not old.found
+          and x.edition_id=:e and x.found and x.urban_object_id=old.urban_object_id
+        """).param("p",partition).param("e",edition).update();
   }
 
   static void discard(JdbcClient db,UUID edition){

@@ -228,7 +228,8 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(files).isEmpty();
   }
 
-  @Test void sameKeyAfterAmbiguousPutReadyRestartAndDurableDelete() throws Exception {
+  @Test @org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
+  void sameKeyAfterAmbiguousPutReadyRestartAndDurableDelete(org.springframework.boot.test.system.CapturedOutput log) throws Exception {
     approve();
     var old=readFile().getContentAsByteArray();
     csv=base.next(2,(mapping,plan,data)->((ObjectNode)data.get(0)).put("titolo","Stella"));
@@ -241,6 +242,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
     run();
     assertThat(db.sql("select count(*) from ouf_udp.open_data_issue where resolved_at is null")
         .query(Integer.class).single()).isOne();
+    assertThat(log.getAll()).containsOnlyOnce("UDP_OPEN_DATA_WAITING edition=");
     unavailable.set(false);
     db.sql("update ouf_udp.open_data_job set renew_at=clock_timestamp()").update();
     worker.prepare(worker.claim());
@@ -640,6 +642,41 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(state.get("waiting").isNull()).isTrue();
   }
 
+  /** No automatic edition has said anything yet, or can: the draft itself says that a row left out is not among these. */
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aDraftSaysThatARowLeftOutCannotBeFound(boolean stopped) throws Exception {
+    draft();
+    var first=preview(OpenDataSelection.Part.FILE).get(0);
+    prepared(first);
+    confirmed();
+    if(stopped)send(event("STOP"));
+    csv=base.next(2);
+    prepared(first);
+    // The same row is in the file under another name.
+    assertThat(preview(OpenDataSelection.Part.FILE)).hasSize(9).anyMatch(item->item.get("values").equals(first.get("values")));
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
+    assertThat(current().at("/waiting/rows").asInt()).isOne();
+    confirmed();
+    // The person has seen it.
+    prepared(first);
+    assertThat(current().get("waiting").isNull()).isTrue();
+  }
+
+  /** The row is no longer at the source, and the person has seen it: its values do not stay here for ever. */
+  @Test void whatALostRowSaidIsNotKeptAfterThePersonHasSeenIt() throws Exception {
+    draft();
+    var first=preview(OpenDataSelection.Part.FILE).get(0);
+    prepared(first);
+    confirmed();
+    csv=base.next(2);
+    prepared(first);
+    assertThat(preview(OpenDataSelection.Part.OUT).get(0).get("values")).isEqualTo(first.get("values"));
+    confirmed();
+    assertThat(db.sql("select cells::text from ouf_udp.open_data_excluded").query(String.class).list()).containsExactly("[]");
+    prepared(first);
+    assertThat(preview(OpenDataSelection.Part.OUT).get(0).get("id")).isEqualTo(first.get("id"));
+  }
+
   /** The objects of another file have other names. No row that a person left out comes back without that person. */
   @Test void theRowsLeftOutThatCannotBeFoundGoBackToThePerson() throws Exception {
     draft();
@@ -852,6 +889,32 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(current().at("/published/rows").asInt()).isEqualTo(9);
     assertThat(readFile().getContentAsString()).contains(str(first,"id"));
     assertThat(db.sql("select count(*) from ouf_udp.open_data_excluded").query(Integer.class).single()).isZero();
+  }
+
+  /** It came back with a file that did not leave. The next time it is missing the person is asked again. */
+  @Test void aRowLeftOutThatComesBackWithAFileThatDoesNotLeaveIsKnownAgain() throws Exception {
+    csv=base.next(2,(mapping,plan,data)->{
+      for(int i=0;i<2;i++)((ObjectNode)data.get(i)).put("titolo",OpenDataFixture.TAX);
+    });
+    var doubtful=csv;
+    String one=visible();
+    draft();
+    var first=preview(OpenDataSelection.Part.FILE).get(0);
+    prepared(first);
+    assertThat(send(event("APPROVE")).at("/state/status").asText()).isEqualTo("ACTIVE");
+    csv=base.next(3);
+    var good=csv;
+    String two=visible();
+    prepared(first);
+    confirmed();
+    back(one);
+    csv=doubtful;
+    run();
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("TOO_MANY_HELD");
+    back(two);
+    csv=good;
+    run();
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
   }
 
   @Test void aRowLeftOutWithOtherValuesStaysOut() throws Exception {

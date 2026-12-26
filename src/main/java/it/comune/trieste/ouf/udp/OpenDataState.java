@@ -97,7 +97,12 @@ final class OpenDataState {
             .put("contentHash",str(report,"contentHash")).put("rows",report.path("rows").asLong())
             .put("notIncluded",report.path("notIncluded").asLong()).put("publishedAt",e.published().toString())
             .put("url",config.publicBaseUrl()+"/"+str(e.rule(),"name"));
-      }else if(e.draft())out.set("draft",e.summary());
+      }else if(e.draft()){
+        out.set("draft",e.summary());
+        // The person must know before approving, also when no automatic edition has had the time or the state to say it.
+        long unknown=e.ready() && e.code()==null?OpenDataParts.unknown(db,data.partition(),e.id()):0;
+        if(unknown>0)out.set("waiting",waiting("EXCLUDED_ROWS_UNKNOWN",unknown));
+      }
     }
     return out;
   }
@@ -276,6 +281,7 @@ final class OpenDataState {
     var hold=e.draft()?null:hold(config,e.report(),unknown);
     boolean replace=hold==null && !unchanged(e);
     if(hold==null)OpenDataParts.adopt(db,p,e.id());
+    else OpenDataParts.returned(db,p,e.id());
     if(replace){
       remove(db,p);
       check(db.sql("""
