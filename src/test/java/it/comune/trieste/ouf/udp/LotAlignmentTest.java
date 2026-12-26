@@ -501,12 +501,12 @@ class LotAlignmentTest {
     graph.build(items);
   }
 
-  @Test void decimalSpellingsAloneDistinguishCsvRows(){
-    buildDecimalCsvKey(false);
+  @Test void decimalSpellingsAloneDoNotDistinguishCsvRows(){
+    assertThatThrownBy(()->buildDecimalCsvKey(false)).hasMessage("MULTIPLE_MATCHES");
   }
 
-  @Test void decimalSpellingsMakeCompositeCsvKeyRedundant(){
-    assertThatThrownBy(()->buildDecimalCsvKey(true)).hasMessage("UDP_LOT_INVALID");
+  @Test void decimalSpellingsKeepCompositeCsvKeyNecessary(){
+    buildDecimalCsvKey(true);
   }
 
   @Test void occurrenceDigestMatchesTheIndependentPythonVector(){

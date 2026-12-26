@@ -166,8 +166,7 @@ final class CsvLocalKey {
     private record Entry(List<String> tuple,UUID urban){}
     private final Map<String,Map<String,Entry>> groups=new HashMap<>();
 
-    void add(JsonNode scope,JsonNode group,JsonNode raw,UUID urban){
-      var parts=tuple(raw,group);
+    void add(JsonNode scope,JsonNode group,List<String> parts,UUID urban){
       var groupKeys=groups.computeIfAbsent(str(group,"id"),ignored->new HashMap<>());
       var previous=groupKeys.putIfAbsent(digest(scope,group,parts),new Entry(parts,urban));
       if(previous!=null){
