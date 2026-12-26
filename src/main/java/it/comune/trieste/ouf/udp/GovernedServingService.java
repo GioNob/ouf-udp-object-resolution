@@ -154,7 +154,7 @@ public class GovernedServingService {
       return auth.permits(capability,"object",row.get("urban_object_id"),"OPEN",dataScope(row,Map.of("canonicalType",type)))?identity(row):null;
     // The columns first, without the database: a whole source may be unreadable to this person.
     var body=LotContract.read((String)row.get("lot_body"));
-    return body.has("columnAccess") && !LotServing.anyReadable(row,body,auth,capability)?null:lots.project(row,capability,auth);
+    return body.has("columnAccess") && !lots.visible(row,body,auth,capability)?null:lots.project(row,capability,auth);
   }
 
   private static final int PAGE_BYTES=3*1024*1024;

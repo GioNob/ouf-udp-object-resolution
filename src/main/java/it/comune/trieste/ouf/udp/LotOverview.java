@@ -108,10 +108,18 @@ final class LotOverview {
     return projected || !Collections.disjoint(readable,kind.present())?Extent.SOME:Extent.NONE;
   }
 
+  /** The columns of the plan are asked for, not the values: an empty cell does not stop the way (LotServing.passes). */
+  private Extent passing(Kind kind,String capability){
+    var own=lots.planned(visible).of(kind.type());
+    return readable(kind,capability).stream().map(names::get).anyMatch(own::contains)?Extent.ALL:extent(kind,capability);
+  }
+  /** Those that are there for this reader (LotServing.visible). */
+  private Extent seen(Kind kind,String capability){return kind.type().equals(type)?passing(kind,capability):extent(kind,capability);}
+
   /** Readable roots only. Held rows belong to the pinned generation, independent of the reader's grants. */
   long rows(String capability){
     long rows=0;
-    for(var kind:roots())rows+=switch(extent(kind,capability)){
+    for(var kind:roots())rows+=switch(seen(kind,capability)){
       case NONE->0;
       case ALL->kind.objects();
       case SOME->some(kind,readable(kind,capability));
@@ -177,11 +185,12 @@ final class LotOverview {
         var far=step.inverse()?link.source():link.target();
         if(!link.iri().equals(step.iri()) || !near.type().equals(from) || !far.type().equals(step.type()))continue;
         // A row that shows nothing is not in the table: only the elements below a row are passed through.
-        boolean hidden=at.equals(START) && extent(near,capability)==Extent.NONE;
+        boolean hidden=at.equals(START) && seen(near,capability)==Extent.NONE;
         var allowed=!reached || hidden?Boolean.FALSE:allowed(near,far,link,step.inverse(),capability);
         if(allowed==null)return false;
         // A link to an element that is only passed through is followed, not counted.
-        boolean counted=allowed && extent(far,capability)!=Extent.NONE;
+        if(allowed && seen(far,capability)==Extent.SOME)return false;
+        boolean counted=allowed && seen(far,capability)!=Extent.NONE;
         // The same link met by two steps, of which only one is open.
         if(open.getOrDefault(link,counted)!=counted)return false;
         open.put(link,counted);
@@ -197,7 +206,7 @@ final class LotOverview {
   private Boolean allowed(Kind near,Kind far,Links link,boolean inverse,String capability){
     boolean single=false;
     for(var kind:List.of(near,far)){
-      var extents=EnumSet.of(extent(kind,capability),extent(kind,READ));
+      var extents=EnumSet.of(passing(kind,capability),passing(kind,READ));
       if(extents.contains(Extent.NONE)){
         // Only an element without values is passed through.
         if(!kind.always().isEmpty() || !LotServing.bridge(kind.row(),kind.body(),auth,link.iri()))return false;

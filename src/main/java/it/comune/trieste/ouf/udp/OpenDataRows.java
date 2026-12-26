@@ -166,7 +166,7 @@ final class OpenDataRows {
     var groups=linked(source,roots,origins,viewer,selected,links);
     var result=new ArrayList<Row>();
     for(var root:roots.values()){
-      if(viewer!=null && !LotServing.anyReadable(root.row(),root.body(),viewer,"urban.object.search"))throw LotServing.invisible();
+      if(viewer!=null && !state.lots.visible(root.row(),root.body(),viewer,"urban.object.search"))throw LotServing.invisible();
       var raw=origins.get(str(root.body(),"handoffId")).record();
       var values=new HashMap<OpenDataRule.Key,List<Cell>>();
       var local=new TreeMap<String,String>();
