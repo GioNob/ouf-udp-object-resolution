@@ -717,8 +717,35 @@ class VisibilityPostgresTest extends LotPostgresContext {
         || e.getValue().contains("b.shared") || e.getValue().matches("(?s).*\\bo\\.body\\b.*")).toList();
     // codelist_target only compares the labels of two versions.
     assertThat(stored).extracting(Map.Entry::getKey).containsExactlyInAnyOrder("lot_visible_object","codelist_object_history",
-        "codelist_question_access","codelist_target");
+        "lot_model_object","codelist_question_access","codelist_target");
     for(var view:stored)if(!view.getKey().equals("codelist_target"))
       assertThat(view.getValue()).as(view.getKey()).containsAnyOf("visible_body","original_label").contains("publication_visibility_current");
+  }
+
+  @Test void csvRowsAndTheirTextStayIdenticalBeforeAndAfterAClosure() throws Exception {
+    var csv=published();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_model where bundle_ref=:r")
+        .param("r",csv.ref).query(Integer.class).single()).isZero();
+    compareCsvViews();
+    applied(closing(csv,state(csv)));
+    compareCsvViews();
+  }
+
+  private void compareCsvViews() throws Exception {
+    // Run the previous SELECTs against the very same rows, including shared metadata and revisions.
+    for(var entry:Map.of("lot_visible_object","V85__lot_hidden","codelist_object_history","V77__publication_visibility").entrySet()){
+      String name=entry.getKey();
+      String sql=java.nio.file.Files.readString(java.nio.file.Path.of("src/main/resources/db/lot/"+entry.getValue()+".sql"));
+      String marker="view ouf_udp."+name+" with (security_barrier=true) as";
+      int start=sql.indexOf(marker);
+      assertThat(start).isNotNegative();
+      String previous=sql.substring(start+marker.length(),sql.indexOf(';',start));
+      var expected=db.sql("select row_to_json(x)::text from ("+previous+") x").query(String.class).list();
+      assertThat(expected).isNotEmpty();
+      assertThat(db.sql("select row_to_json(x)::text from ouf_udp."+name+" x").query(String.class).list())
+          .as(name).containsExactlyInAnyOrderElementsOf(expected);
+    }
+    assertThat(db.sql("select * from ouf_udp.lot_model_object").query().listOfRows())
+        .containsExactlyInAnyOrderElementsOf(db.sql("select visible_hash,urban_object_id from ouf_udp.lot_object").query().listOfRows());
   }
 }

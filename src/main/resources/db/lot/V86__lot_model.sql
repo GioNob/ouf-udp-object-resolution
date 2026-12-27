@@ -28,6 +28,14 @@ language sql immutable parallel safe as $$
   where previous is null or jsonb_exists(previous,iri)
 $$;
 
+-- Only for model bundles. A null limit imposes no restriction, an empty array closes everything.
+create function ouf_udp.model_allowed(model_limit jsonb,published jsonb) returns jsonb
+language sql immutable parallel safe as $$
+  select case when published is null then model_limit
+              when model_limit is null then published
+              else ouf_udp.model_intersection(model_limit,published) end
+$$;
+
 create function ouf_udp.narrow_model() returns trigger language plpgsql as $$
 begin
   if tg_op='DELETE' or (old.attestation_ref,old.bundle_ref,old.tenant_id,old.source_id,old.pins)
@@ -74,12 +82,13 @@ select o.visible_hash,o.urban_object_id
 from ouf_udp.lot_object o join ouf_udp.lot_generation g using(visible_hash)
 join ouf_udp.lot_candidate c on c.id=g.candidate_id
 left join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref
-where ouf_udp.model_shown(o.visible_hash,o.urban_object_id,o.body,m.columns);
+left join ouf_udp.publication_visibility_current v on v.partition_id=g.partition_id
+where m.bundle_ref is null or ouf_udp.model_shown(o.visible_hash,o.urban_object_id,
+  ouf_udp.visible_body(o.body,v.columns,v.links),ouf_udp.model_allowed(m.columns,v.columns));
 
 create or replace view ouf_udp.lot_visible_object with (security_barrier=true) as
   select g.visible_hash,o.urban_object_id,o.revision_id,o.canonical_type,
-    case when m.columns is not null then ouf_udp.model_body(whole.body,m.columns)
-         when v.columns is null then whole.body else ouf_udp.visible_body(whole.body,v.columns,v.links) end body,
+    ouf_udp.model_body(shown.body,limits.allowed) body,
     g.tenant_id,g.source_id,g.seq,g.recorded_at,c.bundle_ref,c.lot->>'ingestionRunId' as run_id
   from ouf_udp.lot_current g join ouf_udp.lot_object o using(visible_hash)
   join ouf_udp.lot_candidate c on c.id=g.candidate_id
@@ -87,7 +96,9 @@ create or replace view ouf_udp.lot_visible_object with (security_barrier=true) a
   left join ouf_udp.lot_build b on b.visible_hash=o.visible_hash
   left join ouf_udp.publication_visibility_current v on v.partition_id=g.partition_id
   cross join lateral (select case when b.visible_hash is null then o.body else o.body||b.shared end body) whole
-  where ouf_udp.model_shown(o.visible_hash,o.urban_object_id,o.body,m.columns)
+  cross join lateral (select case when v.columns is null then whole.body else ouf_udp.visible_body(whole.body,v.columns,v.links) end body) shown
+  cross join lateral (select case when m.bundle_ref is not null then ouf_udp.model_allowed(m.columns,v.columns) end allowed) limits
+  where (limits.allowed is null or ouf_udp.model_shown(o.visible_hash,o.urban_object_id,shown.body,limits.allowed))
     and not exists(select from ouf_udp.lot_hidden x where x.visible_hash=o.visible_hash and x.urban_object_id=o.urban_object_id offset 0);
 
 create or replace view ouf_udp.codelist_object_history with (security_barrier=true) as
@@ -98,7 +109,7 @@ select o.visible_hash,o.urban_object_id,o.canonical_type,coalesce(d.revision_id,
          where pg.partition_id=g.partition_id and prior.urban_object_id=o.urban_object_id
            and (pg.seq<g.seq or (pg.seq=g.seq and prior.position<=d.position))) revision,
        ouf_udp.model_body(case when d.position is null then whole.body else
-         jsonb_set(whole.body,'{properties}',(whole.body->'properties')||d.props) end,m.columns) body
+         jsonb_set(whole.body,'{properties}',(whole.body->'properties')||d.props) end,limits.allowed) body
 from ouf_udp.lot_object o join ouf_udp.lot_generation g using(visible_hash)
 join ouf_udp.lot_candidate c on c.id=g.candidate_id
 left join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref
@@ -107,6 +118,7 @@ left join ouf_udp.publication_visibility_current v on v.partition_id=g.partition
 cross join lateral (select case when b.visible_hash is null then o.body else o.body||b.shared end body) stored
 cross join lateral (select case when v.columns is null then stored.body
   else ouf_udp.visible_body(stored.body,v.columns,v.links) end body) whole
+cross join lateral (select case when m.bundle_ref is not null then ouf_udp.model_allowed(m.columns,v.columns) end allowed) limits
 cross join lateral (
   select null::uuid revision_id,null::timestamptz effective_at,null::bigint position,null::jsonb props
   union all
@@ -115,7 +127,8 @@ cross join lateral (
   from ouf_udp.codelist_authorized_projection p
   where p.visible_hash=o.visible_hash and p.urban_object_id=o.urban_object_id
 ) d
-where b.state is null or b.state='PUBLISHED';
+where (b.state is null or b.state='PUBLISHED')
+  and (limits.allowed is null or ouf_udp.model_shown(o.visible_hash,o.urban_object_id,whole.body,limits.allowed));
 
 -- The columns shown together, each with its label. A column without a label is readable by nobody.
 create or replace view ouf_udp.codelist_question_access with (security_barrier=true) as
@@ -140,5 +153,6 @@ from ouf_udp.codelist_projection p left join ouf_udp.codelist_recovery_effect e 
 left join ouf_udp.codelist_recovery_operation r using(effect_key)
 cross join lateral (select x.bundle_ref from ouf_udp.lot_authorized x where x.bundle_ref=coalesce(r.target_ref,p.target_ref) offset 0) a
 where not exists(select from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
-  join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref where g.visible_hash=p.visible_hash
-  and m.columns is not null and not jsonb_exists(m.columns,p.iri));
+  join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref
+  left join ouf_udp.publication_visibility_current v on v.partition_id=g.partition_id
+  where g.visible_hash=p.visible_hash and not jsonb_exists(ouf_udp.model_allowed(m.columns,v.columns),p.iri));

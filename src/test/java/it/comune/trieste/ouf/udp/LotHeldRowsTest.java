@@ -464,6 +464,36 @@ class LotHeldRowsTest extends LotPostgresContext {
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
+  void publicationAndModelMustAllowTheSameValue(boolean grouped) throws Exception {
+    first(grouped);
+    trackOriginal();
+    var id=visible().get("A-3").id();
+    addDecision(id,"urn:fixture:prisma:nomeEnte");
+    approve(successor(4));
+    assertThat(db.sql("select count(*) from ouf_udp.codelist_authorized_projection where urban_object_id=:id")
+        .param("id",id).query(Long.class).single()).isOne();
+    // A partition can retain a previous publication state. Only the colour is open.
+    assertThat(db.sql("""
+        insert into ouf_udp.publication_visibility(partition_id,number,origin,bundle_ref,columns,links,state_hash)
+        select g.partition_id,1,'VERSION',c.bundle_ref,'["urn:fixture:prisma:tono"]','[]','fixture'
+        from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        """).update()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.codelist_authorized_projection where urban_object_id=:id")
+        .param("id",id).query(Long.class).single()).isZero();
+    for(String view:List.of("lot_visible_object","codelist_object_history","codelist_visible_object")){
+      var props=db.sql("select (body->'properties')::text from ouf_udp."+view+" where urban_object_id=:id")
+          .param("id",id).query(String.class).single();
+      assertThat(props).as(view).contains("urn:fixture:prisma:tono").doesNotContain("urn:fixture:prisma:sigla");
+    }
+    var restricted=successor(5);
+    ((com.fasterxml.jackson.databind.node.ArrayNode)restricted.get("include")).remove(1);
+    approve(restricted);
+    for(String view:List.of("lot_model_object","lot_visible_object","codelist_object_history","codelist_visible_object"))
+      assertThat(db.sql("select count(*) from ouf_udp."+view+" where urban_object_id=:id")
+          .param("id",id).query(Long.class).single()).as(view).isZero();
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
   void approvalClosesImmediatelyAndAnotherApprovalCannotReopenTheRetainedValue(boolean grouped) throws Exception {
     first(grouped);
     trackOriginal();
@@ -573,6 +603,17 @@ class LotHeldRowsTest extends LotPostgresContext {
   @ParameterizedTest @ValueSource(booleans={false,true})
   void aValueDecidedByAPersonStaysInTheKeptObject(boolean grouped) throws Exception {
     first(grouped);
+    var decision=addDecision(visible().get("A-3").id(),"urn:fixture:decided");
+    var before=decided();
+    assertThat(before).singleElement().asString().contains("urn:fixture:concept",decision.toString());
+    for(int n=2;n<=3;n++){
+      publish(n,grouped==(n==2),Held.of("A-3"),row("A-1",n),row("A-2",n));
+      assertThat(decided()).isEqualTo(before);
+    }
+    publish(4,grouped,Held.NONE,row("A-1",4),row("A-2",4),row("A-3",4));
+    assertThat(decided()).isEmpty();
+  }
+  private UUID addDecision(UUID id,String iri){
     var decision=UUID.randomUUID();
     tx.executeWithoutResult(status->{
       db.sql("set local session_replication_role=replica").update();
@@ -582,18 +623,11 @@ class LotHeldRowsTest extends LotPostgresContext {
           """).param("d",decision).update();
       assertThat(db.sql("""
           insert into ouf_udp.codelist_projection(visible_hash,urban_object_id,decision_id,target_ref,iri,concept)
-          select visible_hash,:id,:decision,bundle_ref,'urn:fixture:decided','urn:fixture:concept' from ouf_udp.lot_visible_object
+          select visible_hash,:id,:decision,bundle_ref,:iri,'urn:fixture:concept' from ouf_udp.lot_visible_object
           where urban_object_id=:id
-          """).param("id",visible().get("A-3").id()).param("decision",decision).update()).isOne();
+          """).param("id",id).param("iri",iri).param("decision",decision).update()).isOne();
     });
-    var before=decided();
-    assertThat(before).singleElement().asString().contains("urn:fixture:concept",decision.toString());
-    for(int n=2;n<=3;n++){
-      publish(n,grouped==(n==2),Held.of("A-3"),row("A-1",n),row("A-2",n));
-      assertThat(decided()).isEqualTo(before);
-    }
-    publish(4,grouped,Held.NONE,row("A-1",4),row("A-2",4),row("A-3",4));
-    assertThat(decided()).isEmpty();
+    return decision;
   }
   private List<String> decided(){
     return db.sql("""

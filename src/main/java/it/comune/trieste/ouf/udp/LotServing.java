@@ -835,8 +835,10 @@ final class LotServing {
         -- A link with a hidden object is not there: a page that lost it would look incomplete. In order, until the page is full.
         where not ouf_udp.hidden(:h,e.%2$s) and not ouf_udp.hidden(e.other,e.%2$s)
           and not exists(select from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
-            join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref where g.visible_hash in (:h,e.other)
-              and m.links is not null and not jsonb_exists(m.links,e.relation_iri))
+            join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref
+            left join ouf_udp.publication_visibility_current v on v.partition_id=g.partition_id
+            where g.visible_hash in (:h,e.other)
+              and not jsonb_exists(ouf_udp.model_allowed(m.links,v.links),e.relation_iri))
         order by e.relationship_id limit :lim
         """.formatted(anchor,inbound?"source_object_id":"target_object_id")).param("h",origin.get("visible_hash")).param("tenant",auth.tenantId())
         .param("id",id).param("after",after,Types.OTHER).param("lim",size+1).query().listOfRows();

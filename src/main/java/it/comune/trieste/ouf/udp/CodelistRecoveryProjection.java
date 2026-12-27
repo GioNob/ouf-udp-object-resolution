@@ -49,8 +49,9 @@ final class CodelistRecoveryProjection {
         select v.visible_hash,v.urban_object_id,:k,:d,:target,:iri,:concept from ouf_udp.lot_visible_object v
         join item on item.u=v.urban_object_id and item.handoff=v.body->>'handoffId'
         where v.visible_hash=:h and not jsonb_exists(v.body->'properties',:iri)
-          and not exists(select from ouf_udp.lot_model m where m.bundle_ref=v.bundle_ref
-            and m.columns is not null and not jsonb_exists(m.columns,:iri))
+          and not exists(select from ouf_udp.lot_current g join ouf_udp.lot_model m on m.bundle_ref=v.bundle_ref
+            left join ouf_udp.publication_visibility_current s on s.partition_id=g.partition_id
+            where g.visible_hash=v.visible_hash and not jsonb_exists(ouf_udp.model_allowed(m.columns,s.columns),:iri))
         returning urban_object_id
         """).param("items",items.toString()).param("h",lot).param("k",origin.effect(),java.sql.Types.VARCHAR)
         .param("d",origin.decision(),java.sql.Types.OTHER)

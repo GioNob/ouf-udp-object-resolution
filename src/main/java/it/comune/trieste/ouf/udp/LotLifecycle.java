@@ -134,8 +134,11 @@ final class LotLifecycle {
   private List<String> roots(JdbcClient db,LotIntake.Scope scope,String visible,List<String> absent){
     base=visible==null?null:db.sql("""
         select g.candidate_id,c.bundle_ref=:ref or (m.successor=:ref and m.same_identity),
-          m.columns::text,m.links::text from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+          case when m.bundle_ref is not null then ouf_udp.model_allowed(m.columns,v.columns)::text end,
+          case when m.bundle_ref is not null then ouf_udp.model_allowed(m.links,v.links)::text end
+        from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
         left join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref
+        left join ouf_udp.publication_visibility_current v on v.partition_id=g.partition_id
         where g.visible_hash=:h and g.partition_id=:p and c.state='PROMOTED'
         """).param("ref",scope.ref()).param("h",visible).param("p",scope.partition())
         .query((rs,i)->{
