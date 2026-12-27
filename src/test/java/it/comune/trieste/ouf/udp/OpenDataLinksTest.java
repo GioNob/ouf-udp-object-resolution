@@ -269,8 +269,10 @@ class OpenDataLinksTest extends OpenDataFixture {
   }
 
   @Test void nothingTemporaryRemainsAfterAFailure() throws Exception {
+    // Only the files this code creates: other programs write in the same folder.
     var folder=Path.of(System.getProperty("java.io.tmpdir")).toFile();
-    int before=folder.list().length;
+    java.io.FilenameFilter ours=(ignored,name)->name.endsWith(".tmp");
+    var before=List.of(folder.list(ours));
     var sink=OutputStream.nullOutputStream();
     var files=new OpenDataFiles(CONFIG,rule(draft(LINK)),table(Map.of(LINK,STRING)));
     var rows=new ArrayList<Row>();
@@ -278,6 +280,6 @@ class OpenDataLinksTest extends OpenDataFixture {
     rows.add(rows.getFirst());
     assertThatThrownBy(()->files.write(rows,rows.size(),0,Map.of(Format.csv,sink,Format.ttl,sink,Format.jsonld,sink)))
         .hasMessage("INVALID_ROW_ORDER");
-    assertThat(folder.list()).hasSize(before);
+    assertThat(folder.list(ours)).isSubsetOf(before);
   }
 }
