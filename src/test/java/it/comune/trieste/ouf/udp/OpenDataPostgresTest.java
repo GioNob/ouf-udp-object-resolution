@@ -535,6 +535,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
     send(request);
     run();
     assertThat(send(event("APPROVE")).get("applied").asBoolean()).isTrue();
+    assertThat(get("catalogo.ttl",null).getContentAsString()).contains("downloadURL").doesNotContain("WITHDRAWN");
     for(var f:OpenDataFiles.Format.values()){
       var response=get("items",state.config.fileStem()+"."+f);
       assertThat(response.getStatus()).isEqualTo(200);
@@ -1248,6 +1249,9 @@ class OpenDataPostgresTest extends LotPostgresContext {
   @ParameterizedTest @ValueSource(booleans={false,true})
   void aRemovedTableSaysOnlyThatItWasThere(boolean withdrawn) throws Exception {
     approve();
+    var tags=new LinkedHashMap<String,String>();
+    for(String path:List.of("catalogo.ttl","catalogo.jsonld","catalogo.rdf"))
+      tags.put(path,get(path,null).getHeader("ETag"));
     if(withdrawn)base.withdraw(csv);
     else send(event("STOP"));
     var page=get("items",null);
@@ -1258,6 +1262,20 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(page.getHeader("ETag")).isNull();
     for(String path:Arrays.asList(null,"catalogo.ttl","catalogo.jsonld","catalogo.rdf"))
       assertThat(get(path,null).getContentAsString()).contains("Descrizione").doesNotContain("first","second","righe","byteSize","Luce",state.config.fileStem()+".csv");
+    for(var entry:tags.entrySet()){
+      assertThat(entry.getValue()).isNotBlank();
+      var response=get(entry.getKey(),null,"If-None-Match",entry.getValue());
+      assertThat(response.getStatus()).isEqualTo(200);
+      assertThat(response.getContentAsString()).contains("dataset-status/WITHDRAWN").doesNotContain("downloadURL","distribution");
+      var tag=response.getHeader("ETag");
+      assertThat(tag).isNotBlank().isNotEqualTo(entry.getValue());
+      assertThat(get(entry.getKey(),null,"If-None-Match",tag).getStatus()).isEqualTo(304);
+    }
+    if(!withdrawn){
+      approve();
+      for(String path:tags.keySet())
+        assertThat(get(path,null).getContentAsString()).contains("downloadURL").doesNotContain("WITHDRAWN");
+    }
   }
 
   private void nowhere(int count,String... secrets) throws Exception {

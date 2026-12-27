@@ -14,6 +14,7 @@ final class OpenDataCatalog {
       SKOS="http://www.w3.org/2004/02/skos/core#", VCARD="http://www.w3.org/2006/vcard/ns#",
       RDFS="http://www.w3.org/2000/01/rdf-schema#";
   private static final String LAW="http://data.europa.eu/eli/reg_impl/2023/138/oj";
+  private static final String ADMS="http://www.w3.org/ns/adms#";
   private static final Map<String,String> PREFIXES=Map.of(RDF,"rdf",DCAT,"dcat",AP,"dcatap",
       DCT,"dct",FOAF,"foaf",SKOS,"skos",VCARD,"vcard");
 
@@ -62,8 +63,10 @@ final class OpenDataCatalog {
     g.link(catalog,DCT+"language",config.language());
     date(g,catalog,"issued",created);
     LocalDate modified=created;
+    var prefixes=new HashMap<>(PREFIXES);
     for(var t:ordered(tables)){
       if(t.rule.territorial() && !config.catalogTerritorial())continue;
+      if(t.removed())prefixes.put(ADMS,"adms");
       if(t.modified.isAfter(modified))modified=t.modified;
       dataset(g,t);
     }
@@ -73,7 +76,7 @@ final class OpenDataCatalog {
     json.write('[');
     g.write(ttl,json,false);
     json.write("]\n");
-    return new Documents(ttl.toString(),g.xml(PREFIXES),json.toString());
+    return new Documents(ttl.toString(),g.xml(prefixes),json.toString());
   }
 
   private static void date(OpenDataRdf g,String subject,String property,LocalDate date){
@@ -118,7 +121,12 @@ final class OpenDataCatalog {
       describe(g,r.hvd(),SKOS+"Concept");
       g.link(dataset,AP+"hvdCategory",r.hvd());
     }
-    if(t.removed())return;
+    if(t.removed()){
+      String withdrawn=OpenDataConfig.EU+"dataset-status/WITHDRAWN";
+      g.type(withdrawn,SKOS+"Concept");
+      g.link(dataset,ADMS+"status",withdrawn);
+      return;
+    }
     var license=config.license();
     g.type(license.uri(),IT+"LicenseDocument",DCT+"LicenseDocument");
     g.type(license.type(),SKOS+"Concept");

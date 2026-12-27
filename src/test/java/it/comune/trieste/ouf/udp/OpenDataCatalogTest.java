@@ -115,7 +115,16 @@ class OpenDataCatalogTest extends OpenDataFixture {
     var territory=new Table(rule(draft(TEXT).put("name","area").put("territorial",true)),DATE1,DATE1,REPORT);
     var tables=List.of(territory,removed);
     var docs=cat.render(tables,DATE1);
-    assertThat(docs.turtle()).contains(DATASET).doesNotContain(DCAT+"distribution",BASE+"/area");
+    var g=graph(docs.turtle(),Lang.TURTLE);
+    var dataset=g.getResource(DATASET);
+    assertThat(dataset.getPropertyResourceValue(g.getProperty("http://www.w3.org/ns/adms#status")))
+        .isEqualTo(g.getResource("http://publications.europa.eu/resource/authority/dataset-status/WITHDRAWN"));
+    var modified=dataset.getRequiredProperty(g.getProperty(DCT+"modified")).getLiteral();
+    assertThat(modified.getLexicalForm()).isEqualTo("2026-01-04");
+    assertThat(modified.getDatatypeURI()).isEqualTo(CanonicalValueType.XSD+"date");
+    assertThat(g.isIsomorphicWith(graph(docs.xml(),Lang.RDFXML))).isTrue();
+    assertThat(g.isIsomorphicWith(graph(docs.jsonLd(),Lang.JSONLD))).isTrue();
+    assertThat(docs.turtle()).doesNotContain(DCAT+"distribution",DCAT+"Distribution",DCAT+"downloadURL",DCAT+"accessURL",BASE+"/area");
     assertThat(cat.page(removed)).contains("Non più pubblica dal ").doesNotContain("Ritirata").doesNotContain(CONFIG.fileStem()+".csv");
     assertThat(cat.index(tables)).contains(BASE+"/area");
     assertThat(cat.page(active)).contains("&lt;script&gt;","&amp;","&quot;","2 righe non incluse",
