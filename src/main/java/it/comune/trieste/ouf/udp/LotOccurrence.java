@@ -76,11 +76,12 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
   }
 
   // Fixed wire values. Copies and non-records affect the sample but are not held rows.
-  private static final Set<String> HELD=Set.of("!COLUMN_COUNT","!HEADER_REPEATED","!NO_GROUP",
-      "!KEY_MISSING","!KEY_REPEATED","!NODE_KEY_MISSING","!NODE_IDENTITY_AMBIGUOUS");
-  static boolean code(String reason){
-    return HELD.contains(reason) || "!NOT_A_RECORD".equals(reason) || "!IDENTICAL_COPY".equals(reason);
-  }
+  private static final Map<String,String> KINDS=Map.of(
+      "!COLUMN_COUNT","HELD","!HEADER_REPEATED","HELD","!NO_GROUP","HELD",
+      "!KEY_MISSING","HELD","!KEY_REPEATED","HELD","!NODE_KEY_MISSING","HELD",
+      "!NODE_IDENTITY_AMBIGUOUS","HELD","!NOT_A_RECORD","OTHER","!IDENTICAL_COPY","COPY");
+  static boolean code(String reason){return KINDS.containsKey(reason);}
+  static String kind(String reason){return KINDS.get(reason);}
 
   // For a complete CSV, verifyOutcome proves that this histogram is exactly that of the attested rowGroups.
   static boolean hasCodes(JsonNode event){
@@ -92,7 +93,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
   static int heldRows(JsonNode event){
     if(event.has(HELD_ROWS))return Math.toIntExact(event.get(HELD_ROWS).path("rows").asLong());
     int held=0;
-    for(var entry:event.path("excluded"))if(HELD.contains(str(entry,"reason")))held+=entry.get("count").intValue();
+    for(var entry:event.path("excluded"))if("HELD".equals(kind(str(entry,"reason"))))held+=entry.get("count").intValue();
     return held;
   }
 
@@ -119,7 +120,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
         check(!str(group,"id").startsWith("!") && !group.path("reason").asText().startsWith("!"));
       var ordered=asset.get("rowGroups");
       check(ordered.isArray() && ordered.size()==asset.get("rowHashes").size());
-      for(var id:ordered)check(id.isTextual() && (groups.containsKey(id.textValue()) || code(id.textValue()) && !"!NODE_IDENTITY_AMBIGUOUS".equals(id.textValue())));
+      for(var id:ordered)check(id.isTextual() && (groups.containsKey(id.textValue()) || code(id.textValue())));
     }else LotCompatibility.exact(asset,"fileHash","unitProfileRef","rowHashes");
     var hashes=asset.get("rowHashes");
     check("CSV".equals(source.path("mode").asText()) && hashes.isArray() && hashes.size()<=MAX_ROWS

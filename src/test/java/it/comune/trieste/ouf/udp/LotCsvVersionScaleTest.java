@@ -210,7 +210,15 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     chain(100_000,true,false);
   }
 
+  @Test void newFileWithAmbiguousChildAndMissingKey() throws Exception {
+    chain(4,false,false,true);
+  }
+
   private void chain(int count,boolean grouped,boolean references) throws Exception {
+    chain(count,grouped,references,false);
+  }
+
+  private void chain(int count,boolean grouped,boolean references,boolean mixed) throws Exception {
     var owner=new LotHeadPostgresTest();
     beans.autowireBean(owner);
     owner.setup();
@@ -239,6 +247,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       long began=System.nanoTime();
       int step=sequence;
       var csv=new CsvLotFixture(runtime,owner.head.partitionKey,count,source,sequence,(b,plan,rows)->{
+        if(mixed)((ObjectNode)rows.get(1)).put("sigla","");
         if(references){
           LotCsvHeldRowsTest.reference(b,plan,rows);
           if(step%2==0)((ObjectNode)rows.get(count-1)).put("sigla","absent-target").put("titolo","next");
@@ -250,9 +259,14 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       int held=references && sequence>1?count-1:sequence==2?Math.max(1,count/100):0;
       for(int i=0;i<held;i++)csv.asset.withArray("rowGroups").set(i,JSON.getNodeFactory().textNode("!NODE_KEY_MISSING"));
       var labels=csv.asset.get("rowGroups");
+      if(mixed){
+        held=2;
+        csv.asset.withArray("rowGroups").set(0,JSON.getNodeFactory().textNode("!NODE_IDENTITY_AMBIGUOUS"));
+        csv.asset.withArray("rowGroups").set(1,JSON.getNodeFactory().textNode("!KEY_MISSING"));
+      }
       var start=LotCsvVersionWireTest.compact(csv,previous,exchange);
       var counts=csv.asset.at("/version/confirmedCounts");
-      int added=sequence==1?count:sequence==2?1:0;
+      int added=sequence==1?count-held:sequence==2?1:0;
       assertEquals(added,counts.required("new").intValue());
       assertEquals(count-held-added,counts.required("recognized").intValue());
       boolean returning=sequence==3 || references && sequence==4;
@@ -314,13 +328,14 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       var pinned=lots.generation(csv.search,LotRuntimeTest.TENANT);
       assertEquals(sequence,pinned.sequence());
       assertEquals(count-held,pinned.represented());
-      assertEquals(held,pinned.kept());
+      assertEquals(sequence==1?0:held,pinned.kept());
       assertEquals(held,pinned.heldRows());
-      assertEquals(count,lots.csvReceipt(csv.search,LotVisible.READER).count());
+      int visible=count-held+pinned.kept();
+      assertEquals(visible,lots.csvReceipt(csv.search,LotVisible.READER).count());
       var query=csv.search.deepCopy().put("contract","ouf.published-data.v1").put("pageSize",4);
       query.remove("limit");
       var page=lots.published(query,LotVisible.READER);
-      assertEquals(count,page.count());
+      assertEquals(visible,page.count());
       var members=new HashSet<>(db.queryForList("""
           select m.object_id from ouf_udp.csv_member m join ouf_udp.lot_object o on o.urban_object_id=m.object_id
           where m.generation=? and o.visible_hash=?
@@ -337,8 +352,12 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
         continue;
       }
       int width=1+csv.mapping.get("nodes").size();
-      assertEquals(count*width,members.size());
-      assertEquals(count*(width-1),db.queryForObject("select count(*) from ouf_udp.lot_edge where visible_hash=?",Integer.class,pinned.visibleHash()));
+      assertEquals(visible*width,members.size());
+      assertEquals(visible*(width-1),db.queryForObject("select count(*) from ouf_udp.lot_edge where visible_hash=?",Integer.class,pinned.visibleHash()));
+      if(mixed){
+        LotOccurrence.verifyOutcome(csv.mapping,labels,claim.event());
+        return;
+      }
       if(count<10000 && sequence<=2)openData(runtime,lots,claim,csv,members);
       if(count<10000 && sequence==2){
         var before=Visibility.approved(previous.csv().mapping);

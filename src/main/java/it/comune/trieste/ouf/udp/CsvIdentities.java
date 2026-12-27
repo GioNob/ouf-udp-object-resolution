@@ -254,11 +254,11 @@ final class CsvIdentities {
       require(pos==item.get("ordinal").asInt() && pos<start.path("rows").asInt(),"CSV_GROUP_CONFLICT");
       String label=str(item,"group");
       var owner=groups.get(label);
-      String kind=switch(label){
-        case "!NOT_A_RECORD" -> "OTHER";
-        case "!IDENTICAL_COPY" -> "COPY";
-        default -> label.startsWith("!")?"HELD":owner==null?"EXCLUDED":"VALID";
-      };
+      String kind=LotOccurrence.kind(label);
+      if(kind==null){
+        require(!label.startsWith("!"),"CSV_ROLE");
+        kind=owner==null?"EXCLUDED":"VALID";
+      }
       var row=rows.addObject().put("pos",pos++).put("label",label).put("row_hash",str(item,"rowHash")).put("kind",kind);
       if(!item.get("identity").isNull())key(row,item.get("identity"),root,"LOT",owner);
       if(owner==null){

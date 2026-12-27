@@ -14,6 +14,65 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.mock.web.MockHttpServletRequest;
 
 class LotCsvVersionWireTest {
+  static JsonNode codes() throws Exception {
+    return JSON.readTree(LotCsvVersionWireTest.class.getResourceAsStream("/ouf.csv-version.v1.schema.json"))
+        .requiredAt("/$defs/row/properties/group/oneOf/1/enum");
+  }
+
+  @Test void independentPositionsKeepTheirClassification() throws Exception {
+    var random=new Random(775);
+    var example=JSON.readTree(getClass().getResourceAsStream("/csv-version.json")).get(0);
+    var plan=new CsvIdentities(example.get("start"));
+    ObjectNode group=example.at("/groups/0").deepCopy();
+    var items=group.withArray("items");
+    items.remove(3); // the fourth position in the vector is already held
+    group.put("lastRow",2).put("itemsHash",hash(items));
+    UUID seed=new UUID(0,775);
+    var baseline=plan.inspect(group,()->seed);
+    var candidate=CsvLocalKeyTest.candidate(CsvLocalKeyTest.vector(2).get("revision1"));
+    var asset=(ObjectNode)candidate.get("asset");
+    for(var reason:codes())for(int trial=0;trial<8;trial++){
+      int pos=random.nextInt(items.size());
+      var changed=group.deepCopy();
+      var row=(ObjectNode)changed.get("items").get(pos);
+      row.set("group",reason);
+      row.putArray("nodes");
+      if(!"!NODE_IDENTITY_AMBIGUOUS".equals(reason.asText()))row.putNull("identity");
+      changed.put("itemsHash",hash(changed.get("items")));
+      var actual=plan.inspect(changed,()->seed);
+      String expected=switch(reason.asText()){
+        case "!NOT_A_RECORD" -> "OTHER";
+        case "!IDENTICAL_COPY" -> "COPY";
+        default -> "HELD";
+      };
+      assertEquals(expected,actual.rows().get(pos).path("kind").asText());
+      for(int i=0;i<items.size();i++)if(i!=pos)assertTrue(baseline.rows().get(i).equals(actual.rows().get(i)));
+      var slots=JSON.createArrayNode();
+      for(var slot:baseline.slots())if(slot.path("pos").asInt()!=pos)slots.add(slot);
+      assertTrue(slots.equals(actual.slots()));
+      asset.withArray("rowGroups").set(0,reason);
+      LotOccurrence.verifyAsset(candidate,asset);
+    }
+  }
+
+  @Test void mixedFileTransmitsMissingKeyWithoutIdentity() throws Exception {
+    var runtime=new LotRuntimeTest();
+    runtime.owner=mock(PublishedRuntimeConfiguration.class);
+    runtime.contract=new LotContract(new FrozenContractValidator(JSON));
+    runtime.contract.linksChoice=true;
+    var csv=new CsvLotFixture(runtime,"part-0",4,SOURCE,1,null);
+    csv.asset.withArray("rowGroups").set(0,JSON.getNodeFactory().textNode("!NODE_IDENTITY_AMBIGUOUS"));
+    csv.asset.withArray("rowGroups").set(1,JSON.getNodeFactory().textNode("!KEY_MISSING"));
+    var answer=JSON.readTree(getClass().getResourceAsStream("/csv-version.json")).at("/0/result");
+    compact(csv,null,(op,body)->{
+      if("group".equals(op)){
+        assertTrue(body.at("/items/1/identity").isNull());
+        assertTrue(body.at("/items/0/identity").isObject());
+      }
+      return answer;
+    });
+  }
+
   @Test @EnabledIfSystemProperty(named="csv.check.file",matches=".+")
   void onboardingCheck() throws Exception {
     var candidate=decode(Files.readAllBytes(Path.of(System.getProperty("csv.check.file"))));
@@ -108,7 +167,8 @@ class LotCsvVersionWireTest {
         var row=items.addObject().put("ordinal",i);
         row.set("group",labels.get(i));
         row.set("rowHash",hashes.get(i));
-        row.putObject("identity").put("roleRef",root).put("scope","LOT").putArray("parts")
+        if("!KEY_MISSING".equals(labels.get(i).asText()))row.putNull("identity");
+        else row.putObject("identity").put("roleRef",root).put("scope","LOT").putArray("parts")
             .addObject().put("type","TEXT").set("value",csv.rows.get(i).get("sigla"));
         var live=row.putArray("nodes");
         if("all".equals(labels.get(i).asText()))for(var node:nodes){

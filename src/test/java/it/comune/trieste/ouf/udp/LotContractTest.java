@@ -151,9 +151,8 @@ class LotContractTest {
     var candidate=CsvLocalKeyTest.candidate(CsvLocalKeyTest.vector(2).get("revision1"));
     var asset=(ObjectNode)candidate.get("asset");
     var groups=asset.withArray("rowGroups");
-    for(String reason:List.of("!NO_GROUP","!KEY_REPEATED","!COLUMN_COUNT","!KEY_MISSING",
-        "!HEADER_REPEATED","!NODE_KEY_MISSING","!NOT_A_RECORD","!IDENTICAL_COPY")){
-      groups.set(0,JSON.getNodeFactory().textNode(reason));
+    for(var reason:LotCsvVersionWireTest.codes()){
+      groups.set(0,reason);
       LotOccurrence.verifyAsset(candidate,asset);
     }
     for(String other:List.of("!UNKNOWN","!KEY_MISSING ","!node_key_missing","unlisted")){
