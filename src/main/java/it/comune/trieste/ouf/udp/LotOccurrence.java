@@ -77,7 +77,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
 
   // Fixed wire values. Copies and non-records affect the sample but are not held rows.
   private static final Set<String> HELD=Set.of("!COLUMN_COUNT","!HEADER_REPEATED","!NO_GROUP",
-      "!KEY_MISSING","!KEY_REPEATED","!NODE_KEY_MISSING");
+      "!KEY_MISSING","!KEY_REPEATED","!NODE_KEY_MISSING","!NODE_IDENTITY_AMBIGUOUS");
   static boolean code(String reason){
     return HELD.contains(reason) || "!NOT_A_RECORD".equals(reason) || "!IDENTICAL_COPY".equals(reason);
   }
@@ -101,6 +101,17 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
   static void verifyAsset(JsonNode candidate,JsonNode asset){
     // A CHECK or its archived copy must carry the classification. The standalone
     // file proof predating CHECK only attests the row hashes.
+    var source=candidate.at("/evidence/model/source");
+    var count=source.at("/observed/rowCount");
+    if(asset.has("version")){
+      CsvComparison.asset(asset);
+      CsvComparison.require("CSV".equals(source.path("mode").asText()) && count.equals(asset.get("rows"))
+          && count.asInt()<=MAX_ROWS && source.path("unitProfileRef").equals(asset.get("unitProfileRef"))
+          && candidate.at("/mapping/source/unitProfileRef").equals(asset.get("unitProfileRef"))
+          && source.at("/observed/fileHash").equals(asset.get("fileHash")),"CSV_DRIFT");
+      CsvIdentities.mapping(candidate.get("mapping"),asset.at("/version/identityPlan"));
+      return;
+    }
     if(candidate.has("asset") || asset.has("rowGroups")){
       LotCompatibility.exact(asset,"fileHash","unitProfileRef","rowHashes","rowGroups");
       var groups=index(candidate.at("/mapping/groups"),"id");
@@ -108,10 +119,8 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
         check(!str(group,"id").startsWith("!") && !group.path("reason").asText().startsWith("!"));
       var ordered=asset.get("rowGroups");
       check(ordered.isArray() && ordered.size()==asset.get("rowHashes").size());
-      for(var id:ordered)check(id.isTextual() && (groups.containsKey(id.textValue()) || code(id.textValue())));
+      for(var id:ordered)check(id.isTextual() && (groups.containsKey(id.textValue()) || code(id.textValue()) && !"!NODE_IDENTITY_AMBIGUOUS".equals(id.textValue())));
     }else LotCompatibility.exact(asset,"fileHash","unitProfileRef","rowHashes");
-    var source=candidate.at("/evidence/model/source");
-    var count=source.at("/observed/rowCount");
     var hashes=asset.get("rowHashes");
     check("CSV".equals(source.path("mode").asText()) && hashes.isArray() && hashes.size()<=MAX_ROWS
         && count.isIntegralNumber() && hashes.size()==count.longValue()
@@ -120,6 +129,11 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
         && source.at("/observed/fileHash").equals(asset.get("fileHash"))
         && str(asset,"fileHash").matches("sha256:[0-9a-f]{64}"));
     for(var digest:hashes)check(digest.isTextual() && digest.asText().matches("sha256:[0-9a-f]{64}"));
+  }
+
+  static void verifyGroups(JsonNode bundle,JsonNode labels){
+    var groups=index(bundle.get("groups"),"id");
+    for(var label:labels)CsvComparison.require(groups.containsKey(label.asText()) || code(label.asText()),"CSV_DRIFT");
   }
 
   static JsonNode installedGroups(org.springframework.jdbc.core.simple.JdbcClient db,String ref){

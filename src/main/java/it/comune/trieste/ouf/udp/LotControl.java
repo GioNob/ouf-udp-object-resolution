@@ -40,6 +40,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   static final String PATH="/api/internal/v1/udp/lot-control/{producer:ONBOARDING|AUTHORIZATION}/{kind:install|decision}";
   static final String ROW="/api/internal/v1/udp/row-model/{producer:onboarding|authorization}/{kind:withdrawals|decisions|visibility|open-data}";
   @org.springframework.beans.factory.annotation.Autowired(required=false) OpenDataState openData;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CsvComparison versions;
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.mapping-reader:}") String udpReader="";
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.ingestion-workload:}") String ingestionReader="";
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.draining:false}") boolean draining;
@@ -103,6 +104,11 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
       default -> 65536;
     });
     var body=decode(bytes);
+    if(!lookup && "install".equals(kind) && (body.path("asset").has("version") || body.at("/candidate/asset").has("version"))){
+      if(versions==null)throw new CsvComparison.Refusal("CSV_VERSION_DISABLED");
+      CsvComparison.asset(body.path("asset"));
+      CsvComparison.require(body.path("asset").equals(body.at("/candidate/asset")),"CSV_DRIFT");
+    }
     if(!lookup && "install".equals(kind) && CsvColumnAccess.enabled(body.at("/candidate/mapping"))
         && !auth.ownerBound(request))throw forbidden();
     String source=str(body,"sourceId"),tenant=str(body,"tenant"),event=uuid(body,"eventId");
@@ -124,7 +130,14 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     };
     var incoming=new Event(producer.toUpperCase(Locale.ROOT),channel,UUID.fromString(event),tenant,source,
         lookup?null:str(body,"bundleRef"),digest,body);
-    var ack=tx.execute(status->apply(incoming,lookup,request,cap,bytes));
+    Map<String,Object> ack;
+    try{
+      ack=tx.execute(status->apply(incoming,lookup,request,cap,bytes));
+    }catch(IllegalArgumentException | FrozenContractValidator.ContractViolation invalid){
+      if("install".equals(kind) && body.path("asset").has("version"))throw new CsvComparison.Refusal("CSV_DRIFT");
+      throw invalid;
+    }
+    if(body.path("asset").has("version") && ack!=null && ack!=NOT_CURRENT && ack.containsKey("code"))return CsvVersionApi.rejected((String)ack.get("code"));
     if(ack==null)return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).build();
     if(ack==NOT_CURRENT)return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(ack);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ack);
@@ -173,6 +186,8 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   private Map<String,Object> apply(Event e,boolean lookup,HttpServletRequest request,String cap,byte[] bytes){
     db.sql("select pg_advisory_xact_lock(hashtextextended(:k,0))")
         .param("k","lot-control:"+e.producer()+":"+e.id()).query().singleRow();
+    if(!lookup && "install".equals(e.kind()) && e.body().path("asset").has("version"))
+      versions.fence(e.body().get("asset"));
     ApiQuarantineService.lockSource(db,e.tenant(),e.source());
     var matches=db.sql("""
         select * from ouf_udp.lot_receipts where producer=:p and event_id=:id
@@ -321,8 +336,12 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
         revoke=denied;
       }
       case "install" -> {
-        if(draining)throw forbidden();
-        install(e);
+        if(draining){
+          if(b.path("asset").has("version"))throw new CsvComparison.Wait(5);
+          throw forbidden();
+        }
+        String refusal=install(e,request,cap);
+        if(refusal!=null)return Map.of("code",refusal);
       }
       case "decision" -> conclude(e);
       default -> throw invalid();
@@ -401,7 +420,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
 
   private static final class ExpiredCheck extends RuntimeException {}
 
-  private void install(Event e){
+  private String install(Event e,HttpServletRequest request,String capability){
     UUID id=requireReady(e.tenant(),e.source(),e.ref());
     ObjectNode candidate=installCandidate(e.body());
     var attestations=((ObjectNode)candidate.get("evidence")).remove("attestations");
@@ -418,6 +437,20 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
     check(id.toString().equals(uuid(udp,"attestationRef")));
     String digest=hash(candidate);
     check(("ingestion:"+digest.substring(7)).equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
+    var asset=e.body().path("asset");
+    var hashes=asset.get("rowHashes");
+    if(asset.has("version")){
+      var checked=read(db.sql("select (capabilities->'csvAsset')::text from ouf_udp.lot_attestation where attestation_ref=:id")
+          .param("id",id).query(String.class).optional().orElseThrow(()->new CsvComparison.Refusal("CSV_DRIFT")));
+      CsvComparison.require(checked.equals(asset),"CSV_DRIFT");
+      var result=versions.bind(candidate,checked,digest,(op,start,page)->{
+        authorize(request,capability,e.tenant(),e.source(),str(start,"practiceRef"));
+        CsvComparison.require(e.tenant().equals(str(start,"tenant")) && e.source().equals(str(start,"sourceId")),"CSV_AUTHORITY");
+        return CsvVersionApi.local(db,op,start,page,request);
+      });
+      if(result.has("code"))return str(result,"code");
+      hashes=versions.list(checked,true);
+    }
     // CHECK generations never overlap under the source lock. For periodic requests
     // compare both deadlines to the actual insert time, after matching the receipt.
     var insert=db.sql("""
@@ -438,13 +471,13 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
       LotModel.approve(db,id,b,candidate.get("publication"));
     }else check(insert.update()==1);
     if("CSV".equals(b.at("/source/mode").asText())){
-      var asset=e.body().get("asset");
       db.sql("""
           insert into ouf_udp.lot_asset(attestation_ref,file_hash,unit_hash,row_hashes)
           values(:id,:h,:unit,cast(:rows as jsonb))
           """).param("id",id).param("h",str(asset,"fileHash")).param("unit",hash(asset.get("unitProfileRef")))
-          .param("rows",asset.get("rowHashes").toString()).update();
+          .param("rows",hashes.toString()).update();
     }
+    return null;
   }
 
   private void conclude(Event e){

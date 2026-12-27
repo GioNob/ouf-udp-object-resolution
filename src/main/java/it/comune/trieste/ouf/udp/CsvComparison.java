@@ -38,7 +38,9 @@ final class CsvComparison {
    * Refusal for an unrelated caller, Wait for missing evidence. Return the locked visibility base. */
   interface Access { JsonNode check(String operation,JsonNode start,JsonNode evidence); }
   record Publication(UUID generation,UUID lot,String outcomeHash){}
-  record Resolved(int ordinal,UUID role,UUID id){}
+  record Resolved(int ordinal,UUID role,UUID id,String canonical){
+    @Override public String toString(){return "Resolved[ordinal="+ordinal+"]";}
+  }
   private record Job(UUID ref,long source,JsonNode start,Instant opened,Instant expires,String state,
                      ObjectNode result,JsonNode finish,long seq){
     boolean receiving(){return state.equals("RECEIVING");}
@@ -76,6 +78,34 @@ final class CsvComparison {
       for(String name:List.of("start","group","finish","lookup","differences","lists","resume","asset","visibilityBase","hash"))
         rules.put(name,validator.fragment(doc,name));
     }
+  }
+
+  private static final class Asset {
+    static final SchemaRules RULE=load();
+    private static SchemaRules load(){
+      try(var in=CsvComparison.class.getResourceAsStream("/ouf.csv-version.v1.schema.json")){
+        return new FrozenContractValidator(JSON).fragment(JSON.readTree(Objects.requireNonNull(in)),"asset");
+      }catch(IOException failure){throw new IllegalStateException("UDP_CSV_VERSION_SCHEMA");}
+    }
+  }
+
+  static void asset(JsonNode value){
+    try{Asset.RULE.validate(value);}
+    catch(FrozenContractValidator.ContractViolation invalid){throw new Refusal("CSV_DRIFT");}
+  }
+
+  static void accepted(JsonNode result){
+    if(result.has("code"))throw new Refusal(str(result,"code"));
+  }
+
+  JsonNode list(JsonNode asset,boolean hashes){
+    UUID ref=UUID.fromString(asset.at("/version/comparisonRef").textValue());
+    var list=JSON.createArrayNode();
+    db.query("select "+(hashes?"row_hash":"label")+" from ouf_udp.csv_input where ref=? order by pos",
+        (org.springframework.jdbc.core.RowCallbackHandler)r->list.add(r.getString(1)),ref);
+    require(list.size()==asset.path("rows").intValue()
+        && hash(list).equals(str(asset,hashes?"rowHashesHash":"rowGroupsHash")),"CSV_HASH");
+    return list;
   }
 
   private void shape(String op,JsonNode body){
@@ -139,6 +169,11 @@ final class CsvComparison {
         now.plus(7,ChronoUnit.DAYS).atOffset(ZoneOffset.UTC),start.path("baseSequenceNo").asLong()+1);
     return db.queryForObject("select ref from ouf_udp.csv_comparison where source=? and practice=? and revision=?",
         UUID.class,key,practice,revision);
+  }
+
+  // INSTALL and publication already take the lot source lock. Keep the order of call() and resolve().
+  void fence(JsonNode asset){
+    lock(UUID.fromString(asset.at("/version/comparisonRef").asText()));
   }
 
   private Job lock(UUID ref){
@@ -339,6 +374,10 @@ final class CsvComparison {
 
   /** Page by file ordinal, including every live role of each selected position. Unresolved references have no UUID. */
   List<Resolved> resolve(UUID ref,String candidateHash,int first,int length,Access access){
+    return resolve(ref,candidateHash,first,length,access,false);
+  }
+
+  List<Resolved> resolve(UUID ref,String candidateHash,int first,int length,Access access,boolean includeOpen){
     require(first>=0 && first<limit && length>0 && length<=1000,"ROW_ARGUMENTS");
     var result=new ArrayList<Resolved>();
     var stopped=tx.execute(status->{
@@ -350,9 +389,9 @@ final class CsvComparison {
         require(j.state.equals("BOUND") && str(j.result,"candidateHash").equals(candidateHash),"CSV_DRIFT");
         if(!current(j))return stale(j);
         result.addAll(db.query("""
-            select pos,role_id,object_id from ouf_udp.csv_slot
-            where ref=? and pos>=? and pos<? and object_id is not null order by pos,depth,role_id
-            """,(r,n)->new Resolved(r.getInt(1),r.getObject(2,UUID.class),r.getObject(3,UUID.class)),ref,first,first+length));
+            select pos,role_id,object_id,canonical from ouf_udp.csv_slot
+            where ref=? and pos>=? and pos<? and (? or object_id is not null) order by pos,depth,role_id
+            """,(r,n)->new Resolved(r.getInt(1),r.getObject(2,UUID.class),r.getObject(3,UUID.class),r.getString(4)),ref,first,first+length,includeOpen));
         return null;
       }catch(Revoked revoked){return block(j,revoked.getMessage());}
     });

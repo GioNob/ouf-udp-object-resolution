@@ -207,15 +207,16 @@ final class LotBuild {
     var first=crossing?timed(Stage.PLACES,this::parts):null;
     boolean hasCodes=lifecycle.missing() || elements.csv && LotOccurrence.hasCodes(event);
     var index=new LotIndex(urban->uuid("revision",visible,urban.toString()),hasCodes);
+    index.versioned=elements.version!=null;
     boolean numbered=controlled && elements.csv;
     if(crossing)each(first,part->room(part,()->timed(Stage.IDENTITY,()->{
-      var graph=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
-      positions(part,c->graph.identify(lifecycle.apply(c)));
+      var graph=elements.graph(index);
+      positions(part,c->graph.identify(lifecycle.apply(elements.resolve(c))));
     })));
     var before=new Digests(2);
     var identities=new Total();
     var links=new Total();
-    timed(Stage.KEYS,()->known(db,key,event.at("/lot/baseVisibleHash").textValue(),index,(digest,urban)->{
+    if(elements.version==null)timed(Stage.KEYS,()->known(db,key,event.at("/lot/baseVisibleHash").textValue(),index,(digest,urban)->{
       before.update(Digests.Digest.of(digest),(table,at)->{
         table[at]=urban.getMostSignificantBits();
         table[at+1]=urban.getLeastSignificantBits();
@@ -232,7 +233,8 @@ final class LotBuild {
     });
     var shared=elements.shared();
     // Parts of another size would write again the rows of those already there.
-    String inputs=hash(List.of(VERSION,lifecycle.digest(),String.valueOf(size),key.ref(),hash(elements.publication),shared,identities.toString(),links.toString()));
+    String originalInputs=hash(List.of(VERSION,lifecycle.digest(),String.valueOf(size),key.ref(),hash(elements.publication),shared,identities.toString(),links.toString()));
+    String inputs=elements.version==null?originalInputs:hash(List.of(originalInputs,elements.version.candidate));
     if(begin(inputs,shared))return built(inputs,lifecycle);
     // Only for who still has something to write.
     var parts=crossing?first:arrivals==null?timed(Stage.PLACES,this::parts):null;
@@ -241,7 +243,7 @@ final class LotBuild {
         .query(UUID.class).list());
     LOG.info("UDP_LOT_BUILD_PARTS lot={} attempt={} parts={} already={}",key.id(),fence,parts==null?"arriving":parts.size(),written.size());
 
-    var whole=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
+    var whole=elements.graph(index);
     var outside=new Crossing();
     Set<String> epochs=ConcurrentHashMap.newKeySet();
     Consumer<Part> second=part->room(part,()->{
@@ -255,7 +257,7 @@ final class LotBuild {
         items.add(c.resolved(index.urban(c.binding(),c.urban())));
         roots.put(c.handoff(),e.root());
       }
-      var graph=new LotGraph(bundle,event,JSON.createObjectNode(),elements.columns,index);
+      var graph=elements.graph(index);
       timed(Stage.GRAPH,()->{
         graph.part(items,elements.readers);
         graph.objects().values().forEach(elements::properties);

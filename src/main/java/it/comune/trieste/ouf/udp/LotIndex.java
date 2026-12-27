@@ -55,6 +55,7 @@ final class LotIndex {
   private final Map<String,Tuples> tuples=new ConcurrentHashMap<>();
 
   final boolean hasCodes;
+  boolean versioned;
   LotIndex(UnaryOperator<UUID> revision){this(revision,false);}
   LotIndex(UnaryOperator<UUID> revision,boolean hasCodes){
     this.revision=revision;
@@ -250,7 +251,7 @@ final class LotIndex {
     canonicals.each(true,(chunk,at,keyed,scoped)->{
       if(!keyed)throw new LotGraph.Unresolved("NO_MATCH");
       var key=Canonicals.digest(chunk,at+4);
-      if(hasCodes && !keys.contains(key)){
+      if((hasCodes || versioned) && !keys.contains(key)){
         identity(Canonicals.digest(chunk,at),id(chunk,at+8),Kind.OPEN);
         return;
       }

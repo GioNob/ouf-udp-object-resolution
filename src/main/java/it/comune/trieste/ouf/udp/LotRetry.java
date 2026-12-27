@@ -51,6 +51,9 @@ final class LotRetry {
   private LotRetry(){}
 
   static Verdict of(RuntimeException failure){
+    if(failure instanceof CsvComparison.Refusal || failure instanceof CsvComparison.Revoked)
+      return definitive(failure.getMessage());
+    if(failure instanceof CsvComparison.Wait)return temporary("CSV_SERVICE_WAIT");
     if(failure instanceof PublicationAccessFailure)
       return temporary("UDP_PUBLICATION_UNAVAILABLE".equals(failure.getMessage())?"PUBLICATION_UNAVAILABLE":failure.getMessage());
     if(LotDatabaseFailure.database(failure))
@@ -92,6 +95,8 @@ final class LotRetry {
     var after=now.plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
     if(failure instanceof PublicationAccessFailure remote && remote.retryNotBefore()!=null
         && after.isBefore(remote.retryNotBefore()))after=remote.retryNotBefore();
+    if(failure instanceof CsvComparison.Wait pause && after.isBefore(now.plusSeconds(pause.seconds)))
+      after=now.plusSeconds(pause.seconds);
     return after.atOffset(ZoneOffset.UTC);
   }
 

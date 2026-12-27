@@ -158,8 +158,7 @@ final class OpenDataRows {
     var db=state.db;
     var h=source.generation().visibleHash();
     var roots=vertices(h,ids);
-    var handoffs=roots.values().stream().map(v->str(v.body(),"handoffId")).toArray(String[]::new);
-    var origins=origins(h,handoffs);
+    var origins=origins(source,roots.values());
     if(origins.size()!=roots.size())throw new IllegalStateException("UDP_INCOMPLETE_READ");
     var selected=selection.chosen;
     var links=new HashMap<UUID,List<Link>>();
@@ -196,23 +195,55 @@ final class OpenDataRows {
   }
 
   /** The row that an element comes from. */
-  private record Origin(String row,JsonNode record){@Override public String toString(){return "Origin";}}
-  private Map<String,Origin> origins(String h,String... handoffs){
+  private record Origin(String row,JsonNode record,UUID root){@Override public String toString(){return "Origin";}}
+  private Map<String,Origin> origins(OpenDataSource source,Collection<Vertex> objects){
     var result=new HashMap<String,Origin>();
-    if(handoffs.length==0)return result;
-    var records=state.db.sql("""
+    if(objects.isEmpty())return result;
+    var pin=source.generation();
+    var handoffs=objects.stream().map(v->str(v.body(),"handoffId")).toArray(String[]::new);
+    // Membership pins the original even after several generations with no delivery for this object.
+    var records=pin.comparison()==null?state.db.sql("""
         select d.handoff_id,d.raw_id,d.row_ref,d.row_ordinal,r.record,r.record_hash
         from ouf_udp.lot_delivery d join ouf_udp.lot_generation g on g.candidate_id=d.candidate_id
         left join ouf_udp.lot_row r on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
         where g.visible_hash=:h and d.handoff_id=any(:ids)
-        """).param("h",h).param("ids",handoffs).query().listOfRows();
+        """).param("h",pin.visibleHash()).param("ids",handoffs).query().listOfRows():state.db.sql("""
+        select d.handoff_id,d.raw_id,d.row_ref,d.row_ordinal,r.record,r.record_hash,s.object_id as root
+        from unnest(cast(:ids as uuid[]),cast(:handoffs as text[])) x(id,handoff)
+        join ouf_udp.csv_comparison j on j.ref=:ref and j.state='APPLIED'
+        join ouf_udp.csv_member m on m.generation=j.generation and m.object_id=x.id
+        join ouf_udp.csv_comparison o on o.source=m.source and o.lot=m.origin_lot and o.seq=m.origin_seq
+        join ouf_udp.lot_generation g on g.partition_id=:p and g.seq=m.origin_seq
+        join ouf_udp.lot_candidate c on c.id=g.candidate_id and c.state='PROMOTED' and c.bundle_ref=o.publication
+        join ouf_udp.lot_delivery d on d.candidate_id=c.id and d.handoff_id=x.handoff
+        join ouf_udp.csv_slot s on s.ref=o.ref and s.pos=(d.payload#>>'{lotOccurrence,ordinal}')::int and s.depth=0
+        left join ouf_udp.lot_row r on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
+        """).param("ref",pin.comparison()).param("p",source.data().partition()).param("handoffs",handoffs)
+        .param("ids",objects.stream().map(Vertex::id).toArray(UUID[]::new)).query().listOfRows();
+    var segments=new HashMap<UUID,LakeCatalogRepository.Segment>();
+    var ids=records.stream().filter(r->r.get("row_ordinal")==null).map(r->(UUID)r.get("raw_id")).distinct().toArray(UUID[]::new);
+    var originals=pin.comparison()!=null && ids.length>0?catalog.originals(ids,segments):null;
     for(var r:records){
-      var raw=r.get("row_ordinal")==null?intake.lotRaw(catalog.get((UUID)r.get("raw_id"))):
-          LotRow.read((String)r.get("record"),(String)r.get("record_hash"));
-      result.put((String)r.get("handoff_id"),new Origin((String)r.get("row_ref"),raw));
+      var id=(UUID)r.get("raw_id");
+      var raw=r.get("row_ordinal")!=null?LotRow.read((String)r.get("record"),(String)r.get("record_hash")):
+          originals==null?intake.lotRaw(catalog.get(id)):intake.lotRaw(originals.get(id),segments.get(id));
+      result.put((String)r.get("handoff_id"),new Origin((String)r.get("row_ref"),raw,(UUID)r.get("root")));
     }
     return result;
   }
+
+  private Map<String,UUID> members(LotServing.Generation pin,Set<UUID> roots){
+    var result=new HashMap<String,UUID>();
+    state.db.sql("""
+        select o.body->>'handoffId',o.urban_object_id from ouf_udp.csv_comparison j
+        join ouf_udp.csv_support s on s.generation=j.generation
+        join ouf_udp.lot_object o on o.visible_hash=:h and o.urban_object_id=s.object_id
+        where j.ref=:ref and s.root_id=any(:roots)
+        """).param("h",pin.visibleHash()).param("ref",pin.comparison()).param("roots",roots.toArray(UUID[]::new))
+        .query(r->{result.put(r.getString(1),r.getObject(2,UUID.class));});
+    return result;
+  }
+
   /** The object that each of these elements was given on arrival. That of a row never changes. */
   private Map<String,UUID> delivered(String h,Collection<String> handoffs){
     var result=new HashMap<String,UUID>();
@@ -246,6 +277,8 @@ final class OpenDataRows {
     var nodes=index(mapping.get("nodes"),"id");
     var groups=index(mapping.get("groups"),"id");
     var graph=new LotGraph(mapping,JSON.createObjectNode());
+    graph.versioned=source.generation().comparison()!=null;
+    var members=graph.versioned?members(source.generation(),roots.keySet()):null;
     for(var key:selected)for(String id=key.node();!"record".equals(id) && needed.add(id);id=str(nodes.get(id),"parent")){}
     var objects=new HashMap<>(roots);
     var known=new HashMap<>(origins);
@@ -258,7 +291,7 @@ final class OpenDataRows {
         for(var step:plan.get(visit.position()))places.add(new Place(visit,step,nodes.get(step.node()).get("path").get(step.step()-1),
             LotOccurrence.handoff(row,step.node(),step.step())));
       }
-      var delivered=delivered(h,places.stream().map(Place::sent).toList());
+      var delivered=members!=null?members:delivered(h,places.stream().map(Place::sent).toList());
       // Very many rows can meet at one object. What has no key is looked for from its own side, where it is alone.
       var out=new HashSet<UUID>();
       var in=new HashSet<UUID>();
@@ -292,7 +325,7 @@ final class OpenDataRows {
           .filter(m->m.place().step().type().equals(m.to().body().path("typeCode").asText())).toList();
       // An object with a key is written once for all the rows that name it: compare what they call it.
       var others=met.stream().filter(m->!m.own()).toList();
-      known.putAll(origins(h,others.stream().map(Met::teller).filter(t->!known.containsKey(t)).distinct().toArray(String[]::new)));
+      known.putAll(origins(source,others.stream().map(Met::to).filter(v->!known.containsKey(str(v.body(),"handoffId"))).distinct().toList()));
       var said=Collections.<Met>newSetFromMap(new IdentityHashMap<>());
       var tellers=new HashSet<String>();
       for(var m:others){
@@ -305,7 +338,7 @@ final class OpenDataRows {
         said.add(m);
         if(group==null && !delivered.containsKey(m.place().sent()))tellers.add(LotOccurrence.handoff(teller.row(),"record",0));
       }
-      delivered.putAll(delivered(h,tellers));
+      if(members==null)delivered.putAll(delivered(h,tellers));
       var next=new LinkedHashSet<Visit>();
       for(var m:met){
         if(!m.own() && !said.contains(m))continue;
@@ -320,7 +353,8 @@ final class OpenDataRows {
         UUID teller=row?to.id():null;
         if(!row && !m.own() && !delivered.containsKey(m.place().sent())){
           // This row names the object and says nothing about it: what is known of it comes from another one.
-          teller=delivered.get(LotOccurrence.handoff(known.get(m.teller()).row(),"record",0));
+          var origin=known.get(m.teller());
+          teller=members!=null?origin.root():delivered.get(LotOccurrence.handoff(origin.row(),"record",0));
           if(teller==null)throw new IllegalStateException("UDP_INCOMPLETE_READ");
         }
         if(needed.contains(step.node()))links.computeIfAbsent(visit.root(),k->new ArrayList<>())

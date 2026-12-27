@@ -325,8 +325,8 @@ class CodelistV2FlowTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
-  void checkThenColdInstallAndNoDowngrade(boolean third)throws Exception{
+  @org.junit.jupiter.params.provider.CsvSource({"false,false","true,false","false,true","true,true"})
+  void checkThenColdInstallAndNoDowngrade(boolean third,boolean version)throws Exception{
     String profile=third?CodelistV2.V3:CodelistV2.V2;
     var v=third?CodelistV3Test.vector("01-lexical"):vector("01-lexical");
     ObjectNode c=CodelistExchangeTest.vectors().at("/CHECK_U/request/body").deepCopy();
@@ -398,6 +398,7 @@ class CodelistV2FlowTest {
     contract.codes=new CodelistIndexCache(directory.toString(),false);
     contract.codes.v3Enabled=third;
     contract.codes.configureV2(!third,1<<24);
+    if(version)LotCsvVersionWireTest.vocabularyAsset(c);
     var wire=decode(CodelistExchange.CHECK_U.request(c));
     assertTrue(wire.equals(c));
     ObjectNode answer=CodelistExchangeTest.vectors().at("/CHECK_U/response/body").deepCopy();

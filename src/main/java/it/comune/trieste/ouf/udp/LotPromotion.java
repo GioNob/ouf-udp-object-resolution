@@ -20,6 +20,7 @@ import org.springframework.web.server.ResponseStatusException;
 final class LotPromotion {
   private static final Logger LOG=LoggerFactory.getLogger(LotPromotion.class);
   @org.springframework.beans.factory.annotation.Autowired LotHead head;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CsvComparison versions;
   @org.springframework.beans.factory.annotation.Autowired CsvRunAuthority runs;
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistPendingRepository pending;
   @org.springframework.beans.factory.annotation.Autowired(required=false) LotClosure closure;
@@ -50,7 +51,7 @@ final class LotPromotion {
   }
 
   record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event,boolean owner,boolean bulk){}
-  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof,LotRecheck renewal,LotBuild.Built built,LotLifecycle lifecycle){}
+  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof,LotRecheck renewal,LotBuild.Built built,LotLifecycle lifecycle,CsvApplication version){}
 
   // Not the thread of the scheduler: a large lot lasts minutes, and the other periodic work must go on.
   private final java.util.concurrent.ExecutorService thread=java.util.concurrent.Executors.newSingleThreadExecutor(
@@ -272,7 +273,7 @@ final class LotPromotion {
         keep(claim);
         if(granted!=null && runs.client.state(granted)==CsvOwnerClient.State.DENIED)throw LotHead.denied();
       },null).run();
-      return prepared(claim,profiles,permission,null,null,built,built.lifecycle());
+      return prepared(claim,profiles,permission,null,null,built,built.lifecycle(),basis.version());
     }
     var columns=basis.columns();
     var items=new ArrayList<LotGraph.Contribution>();
@@ -281,6 +282,15 @@ final class LotPromotion {
         select d.item::text,d.payload::text,d.urban_id,d.raw_id,d.row_ref,d.occurrence_key,d.root_id,d.source_clock
         from ouf_udp.lot_delivery d where d.candidate_id=:id
         """).param("id",claim.scope().id()).query().listOfRows();
+    if(basis.version()!=null && CsvLocalKey.present(b))LotOccurrence.rowPin(b,db.sql("""
+        select not exists(select from ouf_udp.lot_delivery d where d.candidate_id=:id
+          and not exists(select from ouf_udp.lot_owner_raw r
+            where r.tenant_id=:tenant and r.run_id=(d.payload->>'ingestionRunId')::uuid
+              and r.idempotency_key='raw:'||substring(d.item->>'sourceObjectId' from 8) and r.lake_object_id=d.raw_id))
+        """).param("id",claim.scope().id()).param("tenant",claim.scope().tenant()).query(Boolean.class).single());
+    var segments=new HashMap<UUID,LakeCatalogRepository.Segment>();
+    var originals=basis.version()==null?null:intake.originals(rows.stream()
+        .map(row->(UUID)row.get("raw_id")).distinct().toArray(UUID[]::new),segments);
     String approved=basis.fileHash();
     long rawBytes=0,kept=worker.nanos.getAsLong();
     for(var row:rows){
@@ -294,13 +304,18 @@ final class LotPromotion {
       manifest.add(item);
       var payload=map(p);
       elements.delivery(item,p,payload);
-      var raw=intake.sourceRaw(payload,map(p.get("sourceIdentity")));
+      var identity=map(p.get("sourceIdentity"));
+      var raw=originals==null?intake.sourceRaw(payload,identity):intake.sourceRaw(payload,identity,false,originals::get);
       check(raw.id().equals(row.get("raw_id")) && CsvColumnAccess.rawAllowed(b,raw.accessLabel()));
       rawBytes=Math.addExact(rawBytes,raw.size());
       check(rawBytes<=67108864L);
       if(permission!=null)permission=current(event,permission);
-      var record=S3LakeObjectStorageAdapter.ownerStorage(()->intake.lotRaw(raw));
-      items.add(elements.contribution(row,p,record,raw,()->LotOccurrence.verifyRow(db,b,p,record,approved)));
+      var record=S3LakeObjectStorageAdapter.ownerStorage(()->originals==null?
+          intake.lotRaw(raw):intake.lotRaw(raw,segments.get(raw.id())));
+      items.add(elements.contribution(row,p,record,raw,()->{
+        if(basis.version()==null)LotOccurrence.verifyRow(db,b,p,record,approved);
+        else LotOccurrence.verifyRow(b,p,record,basis.attested());
+      }));
     }
     manifest.sort(Comparator.comparing(i->str(i,"handoffId")));
     check(hash(manifest).equals(str(event,"handoffsHash")));
@@ -309,7 +324,7 @@ final class LotPromotion {
     items.replaceAll(lifecycle::apply);
     var external=new ArrayList<Map.Entry<String,LotGraph.External>>();
     boolean grouped=grouped(claim.scope());
-    var base=grouped?known(claim,items,columns,external):db.sql("""
+    var base=basis.version()!=null?JSON.createObjectNode():grouped?known(claim,items,columns,external):db.sql("""
         select jsonb_build_object('stableKeys',coalesce((
           select jsonb_object_agg(k.key_digest,jsonb_build_object('urban',k.urban_object_id)) from ouf_udp.lot_known_key k
           where k.visible_hash=g.visible_hash),'{}'))::text from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
@@ -317,7 +332,8 @@ final class LotPromotion {
         """).param("p",claim.scope().partition()).param("h",event.at("/lot/baseVisibleHash").textValue(),java.sql.Types.VARCHAR)
         .param("ref",claim.scope().ref()).query(String.class).optional().map(LotContract::read).orElseGet(JSON::createObjectNode);
     var graph=new LotGraph(b,event,base,columns,null,lifecycle.missing());
-    if(grouped)external.forEach(x->graph.available(x.getKey(),x.getValue().urban(),x.getValue().visible()));
+    if(basis.version()!=null)graph.versioned=true;
+    else if(grouped)external.forEach(x->graph.available(x.getKey(),x.getValue().urban(),x.getValue().visible()));
     else{
       var others=db.sql("""
           select k.key_digest as key,k.urban_object_id::text as urban,g.visible_hash from ouf_udp.lot_current g
@@ -332,7 +348,7 @@ final class LotPromotion {
     var document=graph.build(items,elements.readers);
     document.setAll(elements.shared());
     document.get("objects").forEach(elements::properties);
-    return prepared(claim,profiles,permission,document,items,null,lifecycle);
+    return prepared(claim,profiles,permission,document,items,null,lifecycle,basis.version());
   }
 
   private void outcome(Claim claim){
@@ -343,34 +359,40 @@ final class LotPromotion {
     check("COMPLETE".equals(str(claim.event(),"status")) && claim.event().path("blocks").isEmpty());
   }
 
-  /** What the elements are compared with. @param attested the ordered hashes of the file, only for a grouped lot */
-  private record Basis(PublishedRuntimeConfiguration.Profiles profiles,JsonNode columns,JsonNode groups,RowHashes attested,String fileHash){}
+  /** What the elements are compared with. @param attested the ordered hashes of a grouped or versioned file */
+  private record Basis(PublishedRuntimeConfiguration.Profiles profiles,JsonNode columns,JsonNode groups,RowHashes attested,String fileHash,CsvApplication version){}
   private Basis basis(Claim claim){
     var b=claim.bundle();
     var event=claim.event();
     String fileHash=null;
+    CsvApplication version=null;
     JsonNode groups=null,columns=JSON.createObjectNode();
     RowHashes attested=null;
     if("CSV".equals(b.at("/source/mode").asText())){
       var pins=db.sql("""
-          select (a.capabilities-'rowGroups')::text from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
+          select ((a.capabilities-'rowGroups')||jsonb_build_object('candidateHash',a.candidate_hash))::text from ouf_udp.lot_asset x join ouf_udp.lot_installation i using(attestation_ref)
           join ouf_udp.lot_attestation a using(attestation_ref)
           where i.bundle_ref=:r and jsonb_array_length(x.row_hashes)=:n and x.file_hash=a.capabilities->>'fileHash'
-          """).param("r",claim.scope().ref()).param("n",event.get("rows").asLong()).query(String.class).single();
+            and (not jsonb_exists(a.capabilities,'csvAsset') or x.unit_hash=:unit)
+          """).param("unit",hash(b.at("/source/unitProfileRef"))).param("r",claim.scope().ref()).param("n",event.get("rows").asLong()).query(String.class).single();
       var caps=read(pins);
       fileHash=str(caps,"fileHash");
       groups=groups(claim.scope().ref());
       columns=caps.path("csvColumns");
-      if(claim.bulk())attested=attested(claim.scope().ref(),event.get("rows").intValue());
+      if(caps.has("csvAsset"))
+        version=new CsvApplication(versions,db,caps.get("csvAsset"),str(caps,"candidateHash"),b,event);
+      if(claim.bulk() || version!=null)attested=attested(claim.scope().ref(),event.get("rows").intValue());
       check(columns.isObject() && columns.size()==b.path("include").size());
       LotOccurrence.verifyOutcome(b,groups,event);
     }
     var profiles=claim.owner()?publications.csvPublication(b):publications.lotPublication(b);
     LotCompatibility.nativePins(b,profiles);
-    return new Basis(profiles,columns,groups,attested,fileHash);
+    return new Basis(profiles,columns,groups,attested,fileHash,version);
   }
   private LotElements elements(Claim claim,Basis basis){
-    return new LotElements(claim.bundle(),claim.event(),basis.profiles(),basis.columns(),basis.groups(),contract,types);
+    var elements=new LotElements(claim.bundle(),claim.event(),basis.profiles(),basis.columns(),basis.groups(),contract,types);
+    elements.version=basis.version();
+    return elements;
   }
   private LotBuild build(Claim claim,Basis basis,LotElements elements,Runnable alive,LotBuild.Arrivals arrivals){
     var originals=new java.util.concurrent.ConcurrentHashMap<String,LakeCatalogRepository.LakeObject>();
@@ -391,7 +413,7 @@ final class LotPromotion {
   }
 
   private Prepared prepared(Claim claim,PublishedRuntimeConfiguration.Profiles profiles,CsvOwnerClient.Proof permission,
-                            JsonNode document,List<LotGraph.Contribution> items,LotBuild.Built built,LotLifecycle lifecycle){
+                            JsonNode document,List<LotGraph.Contribution> items,LotBuild.Built built,LotLifecycle lifecycle,CsvApplication version){
     var b=claim.bundle();
     keep(claim);
     // Refresh activation after slow reads. All remote I/O is outside the publication transaction.
@@ -404,7 +426,7 @@ final class LotPromotion {
     if(claim.bulk() && permission!=null)runs.client.forget(permission);
     var proof=claim.owner()?runs.promotion(claim.event().get("lot"),permission):null;
     keep(claim);
-    return new Prepared(document,items,document==null?null:HistoricalContractCatalog.hash(document.toString()),proof,renewal,built,lifecycle);
+    return new Prepared(document,items,document==null?null:HistoricalContractCatalog.hash(document.toString()),proof,renewal,built,lifecycle,version);
   }
 
   private CsvOwnerClient.Proof current(JsonNode event,CsvOwnerClient.Proof permission){
@@ -466,6 +488,7 @@ final class LotPromotion {
   void publish(Claim claim,Prepared prepared){
     var key=claim.scope();
     var event=claim.event();
+    if(prepared.version()!=null)versions.fence(prepared.version().asset);
     ApiQuarantineService.lockSource(db,key.tenant(),key.source());
     var locked=db.sql("""
         select s.seq,s.visible_hash,c.accepted,
@@ -533,7 +556,7 @@ final class LotPromotion {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_QUESTIONS_UNFINISHED");
     long seq=event.at("/lot/sequenceNo").longValue();
     if(seq!=(Long)state.get("seq")+1 || !Objects.equals(state.get("visible_hash"),event.at("/lot/baseVisibleHash").textValue())){
-      hold(db,key.id(),"STALE_BASE");
+      hold(db,key.id(),prepared.version()==null?"STALE_BASE":"CSV_BASE_CHANGED");
       return;
     }
     if("CSV".equals(claim.bundle().at("/source/mode").asText()) && CsvRowNumber.again(db,key)){
@@ -607,18 +630,40 @@ final class LotPromotion {
       if(requiresRecheck(key.id()))throw PublicationAccessFailure.network();
     });
     if(CodelistValueVerifier.present(claim.bundle()))check(pending!=null);
+    var version=prepared.version();
+    String previous=baseRef;
+    if(version==null){
+      if(csv && versions!=null)CsvComparison.require(!db.sql("""
+          select exists(select from ouf_udp.csv_source where tenant=:tenant and source_id=:source and head is not null)
+          """).param("tenant",key.tenant()).param("source",key.source()).query(Boolean.class).single(),"CSV_BASE_CHANGED");
+      commit(claim,prepared,previous,null,periodic,serialized);
+      return;
+    }
+    CsvComparison.require(Objects.equals(previous,version.version.path("basePublicationRef").textValue()),"CSV_BASE_CHANGED");
+    var pub=new CsvComparison.Publication(UUID.randomUUID(),UUID.fromString(str(event.get("lot"),"lotId")),str(event,"outcomeHash"));
+    var result=versions.promote(version.ref,version.candidate,pub,CsvApplication.access(db,claim.bundle(),event),
+        ()->commit(claim,prepared,previous,pub,periodic,serialized));
+    if(result.has("code"))hold(db,key.id(),str(result,"code"));
+  }
+
+  private void commit(Claim claim,Prepared prepared,String baseRef,CsvComparison.Publication pub,boolean periodic,String serialized){
+    var key=claim.scope();
+    var event=claim.event();
+    boolean csv="CSV".equals(claim.bundle().at("/source/mode").asText());
+    long seq=event.at("/lot/sequenceNo").longValue();
     String visible=LotBuild.visible(event);
     if(claim.bulk())publishBuild(claim,prepared.built());
     else write(claim,prepared,visible,serialized);
-    if(csv)CsvRowNumber.assign(db,key,event);
+    if(pub!=null)prepared.version().compose(db,visible,event.at("/lot/baseVisibleHash").textValue(),pub);
+    else if(csv)CsvRowNumber.assign(db,key,event);
     prepared.lifecycle().publish(db,key,visible);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
     if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);
     db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h,read_number=read_number+1 where id=:p")
         .param("n",seq).param("h",visible).param("p",key.partition()).update();
-    // No candidate says yet from which state it was approved: the most closed of the two counts.
-    if(csv && baseRef!=null)new Visibility(db).follow(key.partition(),baseRef,key.ref(),claim.bundle(),null,visibility);
+    if(csv && baseRef!=null)new Visibility(db).follow(key.partition(),baseRef,key.ref(),claim.bundle(),
+        pub==null?null:prepared.version().base(),visibility);
     // An authority that ends during this transaction rolls it back, without judging the lot.
     if(db.sql("""
         update ouf_udp.lot_candidate c set state='PROMOTED',reason=null,retry_since=null where id=:id and fence=:f

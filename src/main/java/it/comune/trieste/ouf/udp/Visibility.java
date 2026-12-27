@@ -190,6 +190,27 @@ final class Visibility {
     var known=known(event.id());
     if(known.isPresent())return replay(known.get(),data,body,digest);
     var now=state(data);
+    // A closure approved on a predecessor may arrive after VERSION used its number. Apply only
+    // the removals proved by that earlier state. Columns introduced since then were never named.
+    String ref=str(body,"bundleRef");
+    if(!now.withdrawn() && !event.opening() && !ref.equals(data.ref())){
+      var prior=db.sql("""
+          select p.bundle::text from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+          join ouf_udp.lot_installation i using(bundle_ref) join ouf_udp.lot_attestation a using(attestation_ref)
+          where c.partition_id=:p and c.bundle_ref=:r and c.state='PROMOTED'
+            and jsonb_exists(a.capabilities,'csvAsset') limit 1
+          """).param("p",data.partition()).param("r",ref).query(String.class).optional();
+      if(prior.isPresent()){
+        var before=at(data.partition(),ref,read(prior.get()),new Base(event.baseNumber(),event.baseHash()));
+        var asked=new Open(new TreeSet<>(now.open().columns()),new TreeSet<>(now.open().links()));
+        asked.columns().removeIf(x->before.columns().contains(x) && !event.asked().columns().contains(x));
+        asked.links().removeIf(x->before.links().contains(x) && !event.asked().links().contains(x));
+        var receipt=UUID.randomUUID();
+        save(data.partition(),Math.max(now.number()+1,event.number()),"EVENT",data.ref(),
+            next(data.mapping(),now.open(),asked,Open.NOTHING),event,receipt);
+        return receipt(body,digest,receipt,false,data,state(data));
+      }
+    }
     if(now.withdrawn() || event.number()<=now.number() || event.opening() && !now.is(event.baseNumber(),event.baseHash()))
       return receipt(body,digest,null,false,data,now);
     var receipt=UUID.randomUUID();
@@ -239,16 +260,50 @@ final class Visibility {
    * @param enabled false while nobody can change the visibility: then a state exists only if it was changed before
    */
   void follow(String partition,String previous,String ref,JsonNode mapping,Base base,boolean enabled){
-    if(previous.equals(ref) || !classified(mapping))return;
+    if(previous.equals(ref) || base==null && !classified(mapping))return;
     var saved=saved(partition);
     if(saved.isEmpty() && base==null && !enabled && !db.sql(
         "select exists(select from ouf_udp.open_data where partition_id=:p)").param("p",partition).query(Boolean.class).single())return;
     var before=read(db.sql("select bundle::text from ouf_udp.lot_profile where bundle_ref=:r").param("r",previous).query(String.class).single());
+    if(base!=null)CsvComparison.require(classified(before)==classified(mapping),"CSV_VISIBILITY");
     if(saved.isEmpty() && !classified(before))return;
     var now=state(new DataSet(partition,previous,before));
     var own=approved(mapping);
-    var open=base!=null && now.is(base.number(),base.stateHash())?own:next(mapping,now.open(),own,Open.NOTHING);
+    var named=Open.NOTHING;
+    var current=now.open();
+    if(base!=null){
+      // An ordinary replacement is never a reopening, even when the approved base is still current.
+      var approvedBase=now.is(base.number(),base.stateHash())?current:at(partition,previous,before,base);
+      current=new Open(new TreeSet<>(current.columns()),new TreeSet<>(current.links()));
+      current.columns().retainAll(approvedBase.columns());
+      current.links().retainAll(approvedBase.links());
+      named=new Open(new TreeSet<>(own.columns()),new TreeSet<>(own.links()));
+      for(var prior:db.sql("""
+          select distinct p.bundle::text from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+          join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
+          where g.partition_id=:p and c.state='PROMOTED'
+          """).param("p",partition).query(String.class).list()){
+        var model=read(prior);
+        named.columns().removeAll(LotClasses.names(model.get("include")));
+        for(var node:model.get("nodes"))for(var hop:node.get("path"))named.links().remove(str(hop,"propertyIri"));
+      }
+    }
+    var open=next(mapping,current,own,named);
     save(partition,now.number()+1,"VERSION",ref,open,null,null);
+  }
+
+  private Open at(String partition,String previous,JsonNode before,Base base){
+    if(base.number()==0){
+      var implicit=approved(before);
+      CsvComparison.require(implicit.hash(false).equals(base.stateHash()),"CSV_VISIBILITY");
+      return implicit;
+    }
+    return db.sql("""
+        select columns::text,links::text from ouf_udp.publication_visibility
+        where partition_id=:p and bundle_ref=:r and number=:n and state_hash=:h and not withdrawn
+        """).param("p",partition).param("r",previous).param("n",base.number()).param("h",base.stateHash())
+        .query((rs,i)->new Open(texts(read(rs.getString(1))),texts(read(rs.getString(2))))).optional()
+        .orElseThrow(()->new CsvComparison.Refusal("CSV_VISIBILITY"));
   }
 
   /** Only the version that is visible takes the data set with it. Another one is stopped by its own revocation. */

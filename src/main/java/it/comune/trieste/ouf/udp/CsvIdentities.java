@@ -62,6 +62,59 @@ final class CsvIdentities {
     }
   }
 
+  /** The plan names roles, the approved mapping names the actual fields and hops. Check both directions. */
+  static void mapping(JsonNode mapping,JsonNode plan){
+    var fields=index(mapping.get("include"),"field");
+    var included=new HashMap<String,JsonNode>();
+    for(var g:mapping.get("groups")){
+      require(!str(g,"id").startsWith("!") && !g.path("reason").asText().startsWith("!"),"CSV_ROLE");
+      if("INCLUDE".equals(str(g,"action")))included.put(str(g,"id"),g);
+    }
+    for(var g:plan.get("groups")){
+      var group=included.remove(str(g,"group"));
+      require(group!=null && group.path("scope").equals(g.path("scope")),"CSV_ROLE");
+      keyFields(g,group,fields);
+    }
+    require(included.isEmpty(),"CSV_ROLE");
+    var links=new HashMap<String,JsonNode>();
+    for(var n:plan.get("nodes"))links.put(str(n,"node")+":"+n.get("step"),n);
+    var nodes=index(mapping.get("nodes"),"id");
+    for(var node:nodes.values()){
+      String parent=str(node,"parent");
+      String previous=plan.at("/groups/0/roleRef").asText();
+      if(!"record".equals(parent)){
+        require(nodes.containsKey(parent),"CSV_ROLE");
+        var predecessor=links.get(parent+":"+nodes.get(parent).get("path").size());
+        require(predecessor!=null,"CSV_ROLE");
+        previous=str(predecessor,"roleRef");
+      }
+      int step=0;
+      for(var hop:node.get("path")){
+        var link=links.get(str(node,"id")+":"+(++step));
+        require(link!=null && previous.equals(str(link,"parentRoleRef")),"CSV_ROLE");
+        for(String k:List.of("direction","propertyIri","recordGroup"))require(hop.path(k).equals(link.path(k)),"CSV_ROLE");
+        if(hop.get("key").isEmpty())require(link.has("singlePerParent") && !hop.has("identityScope"),"CSV_ROLE");
+        else{
+          keyFields(link,hop,fields);
+          if(!hop.has("recordGroup"))require(hop.path("identityScope").equals(link.path("identityScope"))
+              && hop.path("optionalKey").asBoolean()==link.path("optionalKey").asBoolean(),"CSV_ROLE");
+        }
+        previous=str(link,"roleRef");
+      }
+    }
+    require(links.size()==mapping.get("projections").size()-1,"CSV_ROLE");
+  }
+
+  private static void keyFields(JsonNode owner,JsonNode model,Map<String,JsonNode> fields){
+    int i=0;
+    for(var key:owner.get("key")){
+      String name=str(key,"field");
+      require(key.get("field").equals(model.path("key").path(i++)) && fields.containsKey(name)
+          && str(key,"type").equals(LotValues.keyType(str(fields.get(name),"reader"))),"CSV_KEY_CHANGE");
+    }
+    require(i==model.get("key").size(),"CSV_KEY_CHANGE");
+  }
+
   private static void components(JsonNode owner){
     var fields=new HashSet<String>();
     var refs=new HashSet<String>();

@@ -57,6 +57,7 @@ final class CsvVersionApi {
         case 413 -> rejected("UDP_LOT_TOO_LARGE");
         case 400,422 -> rejected("ROW_ARGUMENTS");
         case 503,429 -> ResponseEntity.status(failure.getStatusCode()).headers(failure.getHeaders())
+            .headers(h->{if(h.getFirst(HttpHeaders.RETRY_AFTER)==null)h.set(HttpHeaders.RETRY_AFTER,"5");})
             .cacheControl(CacheControl.noStore()).body(Map.of("status","WAITING","code",
                 failure.getStatusCode().value()==429?"RATE_LIMITED":"CSV_SERVICE_WAIT"));
         default -> rejected("CSV_AUTHORITY");
@@ -72,6 +73,11 @@ final class CsvVersionApi {
   private JsonNode authorize(HttpServletRequest request,String capability,String op,JsonNode start,JsonNode page){
     String tenant=str(start,"tenant"),source=str(start,"sourceId"),practice=str(start,"practiceRef");
     require(tenant.equals(auth.require(request,capability,source,practice)),"CSV_AUTHORITY");
+    return local(db,op,start,page,request);
+  }
+
+  static JsonNode local(JdbcClient db,String op,JsonNode start,JsonNode page,HttpServletRequest request){
+    String tenant=str(start,"tenant"),source=str(start,"sourceId"),practice=str(start,"practiceRef");
     ApiQuarantineService.lockSource(db,tenant,source);
     var visibility=new Visibility(db);
     String partition=hash(List.of(tenant,source,str(start,"typeCode"),str(start,"partitionKey")));
@@ -104,7 +110,15 @@ final class CsvVersionApi {
     }
     if(!op.equals("finish") || page!=null || !start.has("baseGenerationRef"))return JSON.getNodeFactory().nullNode();
     var data=visibility.dataSet(tenant,source,start.at("/destination/basePublicationRef").asText());
-    if(data==null)throw new Wait(5);
+    if(data==null){
+      // Files without column classification have an implicit empty set of explicit openings.
+      if(!db.sql("""
+          select exists(select from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+            where g.partition_id=:p and c.bundle_ref=:r and g.tenant_id=:t and g.source_id=:s)
+          """).param("p",partition).param("r",start.at("/destination/basePublicationRef").asText())
+          .param("t",tenant).param("s",source).query(Boolean.class).single())throw new Wait(5);
+      return JSON.createObjectNode().put("number",0).put("stateHash",Visibility.Open.NOTHING.hash(false));
+    }
     require(partition.equals(data.partition()),"CSV_DRIFT");
     var state=visibility.state(data);
     return JSON.createObjectNode().put("number",state.number()).put("stateHash",state.hash());
@@ -124,14 +138,14 @@ final class CsvVersionApi {
       default -> 422;
     };
   }
-  private static ResponseEntity<?> rejected(String code){
+  static ResponseEntity<?> rejected(String code){
     var body=JSON.createObjectNode().put("status","REJECTED").put("code",code);
     if(code.equals("CSV_RENAME"))body.put("instruction","Conferma quale colonna ha cambiato nome");
     if(code.equals("CSV_KEY_CHANGE"))body.put("instruction",
         "Ripristina la chiave e i ruoli precedenti. Se hai un altro elenco, crealo come elenco distinto");
     return ResponseEntity.status(status(code)).cacheControl(CacheControl.noStore()).body(body);
   }
-  private static ResponseEntity<?> waiting(long seconds){
+  static ResponseEntity<?> waiting(long seconds){
     return ResponseEntity.status(503).cacheControl(CacheControl.noStore()).header(HttpHeaders.RETRY_AFTER,Long.toString(seconds))
         .body(Map.of("status","WAITING","code","CSV_SERVICE_WAIT"));
   }

@@ -645,7 +645,7 @@ class LotRuntimeTest {
     ((ObjectNode)doc.at("/suspendedEdges/0")).putArray("requires").addArray().add(from).add(iri);
     tx.executeWithoutResult(status->{
       status.setRollbackOnly();
-      worker.publish(claim,new LotPromotion.Prepared(doc,plan.items(),HistoricalContractCatalog.hash(doc.toString()),plan.proof(),plan.renewal(),null,plan.lifecycle()));
+      worker.publish(claim,new LotPromotion.Prepared(doc,plan.items(),HistoricalContractCatalog.hash(doc.toString()),plan.proof(),plan.renewal(),null,plan.lifecycle(),plan.version()));
       // Synthetic installed rule, scoped to this rolled-back fixture.
       var bundle=BUNDLE.deepCopy().put("generation",request.at("/target/generation").asText());
       var leaf=bundle.withArray("include").addObject().put("field",str(request,"field")).put("dataAccessLabel","OPEN");

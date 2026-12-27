@@ -196,7 +196,7 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
     invisible();
   }
 
-  private static void reference(ObjectNode mapping,ObjectNode plan,JsonNode rows){
+  static void reference(ObjectNode mapping,ObjectNode plan,JsonNode rows){
     var group=mapping.at("/groups/0");
     String key=str(mapping.at("/include/0"),"field"),ref=str(mapping.at("/include/1"),"field");
     for(var hop:List.of(mapping.at("/nodes/0/path/0"),plan.at("/nodes/0/path/0"))){

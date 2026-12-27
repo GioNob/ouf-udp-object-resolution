@@ -40,7 +40,8 @@ final class LotOverview {
 
   /** Null when there is none. */
   static LotOverview of(LotServing lots,JsonNode selector,LotServing.Generation pinned,ServingAuthorizationContext auth){
-    if(!uniform(lots,auth))return null;
+    // The part summaries cover the deliveries only. With carried objects, scan the authorized generation.
+    if(pinned.kept()>0 || !uniform(lots,auth))return null;
     var classes=new ArrayList<Kind>();
     lots.db.sql("select class,type_code,objects,body::text,present,always from ouf_udp.lot_class where visible_hash=:h order by class")
         .param("h",pinned.visibleHash()).query(rs->{
@@ -50,7 +51,7 @@ final class LotOverview {
     if(classes.isEmpty())return null;
     var found=new LotOverview(lots,selector,pinned,auth,classes);
     if(!lots.live(Map.of("visible_hash",pinned.visibleHash()),auth)
-        || found.roots().stream().mapToLong(Kind::objects).sum()!=pinned.represented())throw LotServing.invisible();
+        || found.roots().stream().mapToLong(Kind::objects).sum()!=pinned.roots())throw LotServing.invisible();
     return found;
   }
 

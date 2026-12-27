@@ -106,7 +106,9 @@ final class LotServing {
   record CsvReceipt(String publicationRef,String lotId,long sequenceNo,String visibleHash,int count,int heldRows,String state){}
   /** @param visibleHash the key of its rows, never shown
    * @param shown what readers receive as visibleHash: it changes also with who may see the data */
-  record Generation(String lotId,long sequence,String visibleHash,int represented,String shown,int heldRows){}
+  record Generation(String lotId,long sequence,String visibleHash,int represented,String shown,int heldRows,int kept,UUID comparison){
+    int roots(){return Math.addExact(represented,kept);}
+  }
 
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.csv-max-rows:10000}")
   int csvMaxRows=10000;
@@ -125,8 +127,9 @@ final class LotServing {
         select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer,
           ouf_udp.read_hash(g.visible_hash,s.read_number,
             (select v.state_hash from ouf_udp.publication_visibility_current v where v.partition_id=s.id)),version.held_rows,
-          exists(select from ouf_udp.lot_attestation a where a.attestation_ref=i.attestation_ref
-            and a.capabilities->>'sourceBinding'='OWNER')
+          a.capabilities->>'sourceBinding'='OWNER',
+          coalesce((a.capabilities#>>'{csvAsset,version,confirmedCounts,kept}')::integer,0),
+          (a.capabilities#>>'{csvAsset,version,comparisonRef}')::uuid
         from ouf_udp.lot_candidate c join ouf_udp.lot_partition s on s.id=c.partition_id
         -- Asked for one generation at a time, the view never opens the others.
         cross join lateral (select * from ouf_udp.lot_current x where x.visible_hash=s.visible_hash and x.candidate_id=c.id offset 0) g
@@ -134,6 +137,7 @@ final class LotServing {
         join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
         join ouf_udp.lot_installation i on i.bundle_ref=p.bundle_ref
         join ouf_udp.lot_install_job j on j.attestation_ref=i.attestation_ref
+        join ouf_udp.lot_attestation a on a.attestation_ref=i.attestation_ref
         where g.tenant_id=:tenant and g.source_id=:source and c.bundle_ref=:publication
           and p.bundle->>'onboardingVersionId'=:practice and p.bundle#>>'{source,mode}'='CSV'
           and p.bundle#>>'{scope,typeCode}'=:type and c.lot->'scope'=p.bundle->'scope'
@@ -147,7 +151,7 @@ final class LotServing {
         .query((rs,i)->{
           // Also checked at the end of scans, including counts served entirely by LotOverview.
           if(rs.getBoolean(7))requireReader(tenant);
-          return new Generation(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getInt(4),rs.getString(5),rs.getInt(6));
+          return new Generation(rs.getString(1),rs.getLong(2),rs.getString(3),rs.getInt(4),rs.getString(5),rs.getInt(6),rs.getInt(8),rs.getObject(9,UUID.class));
         }).list();
     if(matches.size()!=1)throw invisible();
     return matches.getFirst();
@@ -317,7 +321,7 @@ final class LotServing {
     if(page!=null && page.previousHash!=null && !page.previousHash.equals(pinned.shown()))throw changed();
     // typeCode identifies the record projection. canonical_type in lot_object is its class IRI.
     // Count only readable roots, even when a graph contains additional derived objects.
-    if(pinned.represented()<=0 || pinned.represented()>csvMaxRows)throw invisible();
+    if(pinned.roots()<=0 || pinned.represented()>csvMaxRows)throw invisible();
     var overview=LotOverview.of(this,selector,pinned,auth);
     int count=0;
     if(overview!=null){
@@ -364,7 +368,7 @@ final class LotServing {
   /**
    * The roots of a generation in order, a page at a time: a file can have more rows than fit in memory. The rows of a
    * generation never change, and a page of one no longer current is empty: whoever reads to the end has seen exactly
-   * the number represented by the lot, otherwise the reading fails.
+   * the represented and kept roots, otherwise the reading fails.
    * @param seek null for all of them
    */
   Iterable<Map<String,Object>> roots(JsonNode selector,ServingAuthorizationContext auth,Generation pinned,boolean conceptNode,Seek seek){
@@ -390,7 +394,7 @@ final class LotServing {
           read+=page.size();
           last=ids.size()<size;
           size=Math.min(roots,size*2);
-          if(page.size()!=ids.size() || read>pinned.represented() || last && seek==null && read!=pinned.represented())throw invisible();
+          if(page.size()!=ids.size() || read>pinned.roots() || last && seek==null && read!=pinned.roots())throw invisible();
           if(!ids.isEmpty())after=ids.getLast();
         }
         return next<page.size();

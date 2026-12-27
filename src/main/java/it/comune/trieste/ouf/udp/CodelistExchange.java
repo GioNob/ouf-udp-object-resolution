@@ -58,7 +58,10 @@ enum CodelistExchange {
     byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     boolean v2=v2(body);
     // A candidate carries a hash and a group for every row of its file.
-    int limit=v2 && this==CHECK_U?LotOccurrence.bodyLimit(body.at("/asset/rowHashes").size()):limit(false,body);
+    boolean version=this==CHECK_U && body.path("asset").has("version");
+    if(version)CsvComparison.asset(body.get("asset"));
+    int limit=version?LotOccurrence.bodyLimit(body.at("/asset/rows").intValue())
+        :v2 && this==CHECK_U?LotOccurrence.bodyLimit(body.at("/asset/rowHashes").size()):limit(false,body);
     if(v2 && bytes.length>limit)throw new CodelistV2.Limit();
     check(bytes.length<=limit);
     boolean choice=this==CHECK_U && body.path("mapping").has(CsvColumnAccess.CHOICE);
@@ -69,12 +72,16 @@ enum CodelistExchange {
         CodelistV2Profiles.expect(body.path("evidence"),"CHECK",true,true);
       }
     }
-    if(choice){
+    if(choice || version){
       var schema=(ObjectNode)(v2?CodelistV2Profiles.profile("exchange",SCHEMA,third(body)):SCHEMA).deepCopy();
       var defs=(ObjectNode)schema.get("$defs");
-      defs.set("bundle",CsvColumnAccess.choiceSchema(defs.get("bundle")));
-      var proof=(ObjectNode)defs.at("/proof/properties");
-      proof.set("thsApproval",CsvColumnAccess.choiceSchema(proof.get("thsApproval")));
+      // Resolve the closed asset against its own document. All other definitions stay pinned.
+      if(version)defs.putObject("asset").put("type","object");
+      if(choice){
+        defs.set("bundle",CsvColumnAccess.choiceSchema(defs.get("bundle")));
+        var proof=(ObjectNode)defs.at("/proof/properties");
+        proof.set("thsApproval",CsvColumnAccess.choiceSchema(proof.get("thsApproval")));
+      }
       VALIDATOR.validateFragment(schema,str(route(),"request"),body);
     }else if(v2){
       validateV2(str(route(),"request"),body);

@@ -80,7 +80,7 @@ final class BulkLot {
   /** The delivery of one part. The same call again is what a sender does after a stop. */
   LakeOriginals.Receipt receive(LakeOriginals originals,int part){
     var bytes=contents.get(part-1);
-    return originals.receive(new LakeOriginals.Part(TENANT,SOURCE,str(lot(),"ingestionRunId"),part,RuntimeLakeApi.hash(bytes),bytes.length,
+    return originals.receive(new LakeOriginals.Part(TENANT,str(lot().get("scope"),"sourceId"),str(lot(),"ingestionRunId"),part,RuntimeLakeApi.hash(bytes),bytes.length,
         media.get(part-1)),new java.io.ByteArrayInputStream(bytes),originals.runs!=null,()->{});
   }
 

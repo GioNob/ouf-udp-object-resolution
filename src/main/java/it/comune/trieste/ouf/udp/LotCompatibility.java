@@ -28,6 +28,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   @org.springframework.beans.factory.annotation.Autowired CsvOwnerClient ownerClient;
   @org.springframework.beans.factory.annotation.Autowired CodelistLotRecovery codelistRecovery;
   @org.springframework.beans.factory.annotation.Autowired(required=false) CodelistArtifacts.Fetch artifacts;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) CsvComparison versions;
   private final RuntimeIntakeAuthorization auth;
   private final LotContract contract;
   private final PublishedRuntimeConfiguration publications;
@@ -397,15 +398,30 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
   @PostMapping(path=PATH,consumes=MediaType.APPLICATION_JSON_VALUE)
   ResponseEntity<?> checkMapping(@RequestBody byte[] bytes,HttpServletRequest request){
     auth.admitMapping(request);
-    if(draining)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    if(draining){
+      if(versions!=null)return CsvVersionApi.waiting(5);
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    }
     if(bytes.length>LotOccurrence.bodyLimit(csvMaxRows))throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
     check(request.getQueryString()==null);
     var candidate=decode(bytes);
+    try{
+      return checkMapping(candidate,request);
+    }catch(IllegalArgumentException | FrozenContractValidator.ContractViolation invalid){
+      if(!candidate.path("asset").has("version"))throw invalid;
+      if(LotRetry.of(invalid).temporary())throw new CsvComparison.Wait(5);
+      throw new CsvComparison.Refusal("CSV_DRIFT");
+    }
+  }
+
+  private ResponseEntity<?> checkMapping(JsonNode candidate,HttpServletRequest request){
     var b=candidate.path("mapping");
     var scope=b.path("scope");
     String source=str(scope,"sourceId"),ref=str(scope,"bundleRef");
     String tenant=auth.require(request,CHECK,source,null);
     if(!tenant.equals(str(scope,"tenant")))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    boolean version=candidate.path("asset").has("version");
+    if(version && versions==null)throw new CsvComparison.Refusal("CSV_VERSION_DISABLED");
     boolean numbered=CsvRowNumber.admit(candidate,rowNumbers);
     contract.checkChoice(b);
     boolean v2=CodelistV2.bundle(b);
@@ -423,7 +439,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       check(request.getHeader("Idempotency-Key")==null);
       var model=candidate.at("/evidence/model");
       LotOccurrence.verifyProfile(model.get("source"),csvMaxRows);
-      int rows=candidate.at("/asset/rowHashes").size();
+      int rows=version?candidate.at("/asset/rows").intValue():candidate.at("/asset/rowHashes").size();
       var declared=candidate.at("/publication/extractionProfile/runtime/execution/maxRows");
       check(rows<=csvMaxRows && (declared.isMissingNode() || rows<=declared.intValue()));
       boolean observed=false,passed=false;
@@ -454,7 +470,19 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
       var observed=candidate.at("/evidence/model/source/observed");
       caps.put("fileHash",str(observed,"fileHash")).put("rowCount",observed.get("rowCount").intValue())
           .put("unitHash",hash(b.at("/source/unitProfileRef")));
-      caps.set("rowGroups",candidate.at("/asset/rowGroups"));
+      if(version){
+        var result=versions.checkCandidate(candidate,digest,(op,start,page)->{
+          CsvComparison.require(tenant.equals(auth.require(request,CHECK,source,str(start,"practiceRef")))
+              && tenant.equals(str(start,"tenant")) && source.equals(str(start,"sourceId")),"CSV_AUTHORITY");
+          return CsvVersionApi.local(db,op,start,page,request);
+        });
+        CsvComparison.accepted(result);
+        var asset=candidate.get("asset");
+        var labels=versions.list(asset,false);
+        LotOccurrence.verifyGroups(b,labels);
+        caps.set("csvAsset",asset);
+        caps.set("rowGroups",labels);
+      }else caps.set("rowGroups",candidate.at("/asset/rowGroups"));
       // Retain the reader constraints needed to check TYPE/ENUM, without the cell literals.
       var columns=caps.putObject("csvColumns");
       for(var leaf:b.get("include")){
@@ -469,7 +497,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     }
     if(numbered)caps.put(CsvRowNumber.CAPABILITY,true);
     if(owner)caps.put("sourceBinding","OWNER");
-    if(CsvColumnAccess.choice(b))caps.put("evidenceHash",evidenceHash);
+    if((version && owner) || CsvColumnAccess.choice(b))caps.put("evidenceHash",evidenceHash);
     if(CsvLocalKey.present(b)){
       var refs=candidate.at("/publication/extractionProfile/runtime/execution/mappingRefs");
       check(refs.isArray() && !csvPartitionKey.isBlank());
@@ -483,10 +511,11 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
     if(head!=null)head.recordProfile(caps,b,candidate.get("publication"));
     var row=tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
-      if(owner || controlled){
+      if(owner || controlled || version){
         Runnable authorize=()->{
           if(controlled)auth.admitCodelist(request,CodelistExchange.CHECK_U);
-          auth.require(request,CHECK,source,null);
+          if(version)CsvComparison.require(tenant.equals(auth.require(request,CHECK,source,str(b,"onboardingVersionId"))),"CSV_AUTHORITY");
+          else auth.require(request,CHECK,source,null);
           if(owner)ownerClient.checkExpiry(validUntil);
         };
         authorize.run();
@@ -657,12 +686,13 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         """.formatted(revoked,conflict)).param("reasons",LotRetry.RESUMABLE).update();
     // A long Retry-After can cross the reporting threshold before the next attempt.
     // Mark the same job once, without changing its due time or starting another session.
-    if(contract.linksChoice)db.sql("""
+    if(contract.linksChoice || versions!=null)db.sql("""
         update ouf_udp.lot_install_job j set issue_opened_at=clock_timestamp()
-        from ouf_udp.lot_install_request r where r.attestation_ref=j.attestation_ref
-          and r.mapping->'openLinksV1'='true'::jsonb and j.state='READY' and j.issue_opened_at is null
-          and j.retry_since<=clock_timestamp()-interval '24 hours'
-        """).update();
+        from ouf_udp.lot_install_request r join ouf_udp.lot_attestation a using(attestation_ref)
+        where r.attestation_ref=j.attestation_ref and j.state='READY' and j.issue_opened_at is null
+          and ((:links and r.mapping->'openLinksV1'='true'::jsonb) or jsonb_exists(a.capabilities,'csvAsset'))
+          and j.retry_since is not null and (j.attempts>=128 or j.retry_since<=clock_timestamp()-interval '24 hours')
+        """).param("links",contract.linksChoice).update();
     var work=db.sql("""
         with pending as (
           select j.attestation_ref,a.expires_at<=clock_timestamp() as expired,r.mapping,r.attestations,r.candidate_hash,a.publication_hash,a.bundle_hash,
@@ -746,7 +776,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         .equals(str(pair.get("INGESTION_RUNTIME"),"attestationRef")));
     boolean owner="OWNER".equals(request.get("binding"));
     check(owner || !CsvColumnAccess.enabled(b));
-    boolean verifyOwner=CsvLocalKey.present(b) || CsvColumnAccess.choice(b);
+    boolean verifyOwner=CsvLocalKey.present(b) || CsvColumnAccess.choice(b) || owner && request.get("evidence_hash")!=null;
     if(CodelistValueVerifier.present(b)){
       contract.publication(b);
       codelistRecovery.prepare(b,(UUID)request.get("attestation_ref"));

@@ -104,7 +104,7 @@ final class CsvLinks {
   private boolean property(Vertex v,String capability,String iri){return LotServing.property(v.row,v.body,auth,capability,iri);}
 
   private void load(){
-    if(pinned.represented()<1 || pinned.represented()>lots.csvMaxRows)throw invisible();
+    if(pinned.roots()<1 || pinned.represented()>lots.csvMaxRows)throw invisible();
     var mapping=read(lots.db.sql("""
         select jsonb_build_object('include',p.bundle->'include','nodes',p.bundle->'nodes',
           'projections',p.bundle->'projections','dependencies',coalesce(g.document->'dependencies','{}'))::text

@@ -175,6 +175,33 @@ public class LakeCatalogRepository {
   }
 
   public record Segment(UUID pack,String locator,String hash,long packSize,long offset,long length,String state,String catalogLocator){}
+  /** The single-delivery path needs one original per handoff, even after compaction. Read their pins together. */
+  Map<UUID,LakeObject> originals(UUID[] ids,Map<UUID,Segment> segments){
+    var result=new HashMap<UUID,LakeObject>();
+    db.sql("""
+        select i.*,p.lake_object_id pack,case when p.state='COMPACTED' then p.previous_locator else p.locator end pack_uri,
+          p.content_hash pack_hash,p.logical_size_bytes pack_size,e.logical_offset,e.logical_length,p.state pack_state,p.locator pack_locator
+        from ouf_udp.lake_object i
+        left join ouf_udp.compaction_manifest_entry e on i.state='COMPACTED' and e.input_lake_object_id=i.lake_object_id
+          and 'manifest://'||e.manifest_id::text=i.locator
+        left join ouf_udp.compaction_manifest m on m.manifest_id=e.manifest_id and m.state='VERIFIED' and m.tenant_id=i.tenant_id
+        left join ouf_udp.lake_object p on p.lake_object_id=m.output_lake_object_id and p.tenant_id=m.tenant_id
+          and (p.state='VERIFIED' or (p.state='COMPACTED' and p.previous_locator is not null))
+          and p.content_hash=m.output_content_hash and p.tier=i.tier and p.access_label=i.access_label
+        where i.lake_object_id=any(:ids)
+        """).param("ids",ids).query((org.springframework.jdbc.core.RowCallbackHandler)rs->{
+      var input=map(rs);
+      if("COMPACTED".equals(input.state())){
+        var pack=rs.getObject("pack",UUID.class);
+        if(pack==null)throw new IllegalStateException("UDP_LAKE_MANIFEST_UNVERIFIED");
+        segments.put(input.id(),new Segment(pack,rs.getString("pack_uri"),rs.getString("pack_hash"),rs.getLong("pack_size"),
+            rs.getLong("logical_offset"),rs.getLong("logical_length"),rs.getString("pack_state"),rs.getString("pack_locator")));
+      }
+      result.put(input.id(),input);
+    });
+    return result;
+  }
+
   public Segment compactedSegment(LakeObject input){
     return db.sql("""
         select p.lake_object_id,case when p.state='COMPACTED' then p.previous_locator else p.locator end,p.content_hash,

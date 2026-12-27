@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.udp;
 
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -189,6 +190,199 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     long began=System.nanoTime();
     assertEquals("APPLIED",bounded(p.start.get("rows").asInt(),()->right.promote(p.ref,p.hash,p.pub,access,()->{})).path("state").asText());
     if("true".equals(System.getProperty("csv.scale")))System.out.printf("promotion=%d ms%n",(System.nanoTime()-began)/1000000);
+  }
+
+
+  @Autowired org.springframework.beans.factory.config.AutowireCapableBeanFactory beans;
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void onboardingCheckThroughPublishedReads(boolean grouped) throws Exception {
+    chain(4,grouped,false);
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void linksOfKeptRowsCloseAndReopen(boolean grouped) throws Exception {
+    chain(4,grouped,true);
+  }
+
+  @Test @EnabledIfSystemProperty(named="csv.scale",matches="true")
+  void oneHundredThousandThroughPublication() throws Exception {
+    chain(100_000,true,false);
+  }
+
+  private void chain(int count,boolean grouped,boolean references) throws Exception {
+    var owner=new LotHeadPostgresTest();
+    beans.autowireBean(owner);
+    owner.setup();
+    var runtime=owner.fixture;
+    var client=owner.configureOwner();
+    runtime.contract.linksChoice=true;
+    runtime.gate.csvMaxRows=146800;
+    runtime.gate.versions=runtime.control.versions=runtime.worker.versions=left;
+    runtime.intake.grouped=grouped;
+    String source=LotCsvVersionWireTest.SOURCE;
+    when(runtime.authorization.require(any(),anyString(),eq(source),nullable(String.class))).thenReturn(LotRuntimeTest.TENANT);
+    var api=new CsvVersionApi(runtime.authorization,left,owner.db);
+    java.util.function.BiFunction<String,JsonNode,JsonNode> exchange=(op,body)->{
+      var request=new org.springframework.mock.web.MockHttpServletRequest();
+      request.setContent(body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      var response=api.receive(op,request);
+      assertEquals(200,response.getStatusCode().value(),op);
+      return (JsonNode)response.getBody();
+    };
+    var lots=LotHeadPostgresTest.serving(owner.db);
+    lots.linksChoice=true;
+    lots.csvMaxRows=146800;
+    LotCsvVersionWireTest.Base previous=null;
+    Set<UUID> original=null;
+    for(int sequence=1;sequence<=(count>10000?2:4);sequence++){
+      long began=System.nanoTime();
+      int step=sequence;
+      var csv=new CsvLotFixture(runtime,owner.head.partitionKey,count,source,sequence,(b,plan,rows)->{
+        if(references){
+          LotCsvHeldRowsTest.reference(b,plan,rows);
+          if(step%2==0)((ObjectNode)rows.get(count-1)).put("sigla","absent-target").put("titolo","next");
+          return;
+        }
+        if(step==2)((ObjectNode)rows.get(count-1)).put("sigla","new");
+        if(step>=3)((ObjectNode)rows.get(1)).put("titolo","Updated");
+      });
+      int held=references && sequence>1?count-1:sequence==2?Math.max(1,count/100):0;
+      for(int i=0;i<held;i++)csv.asset.withArray("rowGroups").set(i,JSON.getNodeFactory().textNode("!NODE_KEY_MISSING"));
+      var labels=csv.asset.get("rowGroups");
+      var start=LotCsvVersionWireTest.compact(csv,previous,exchange);
+      var lookup=JSON.createObjectNode().set("comparisonRef",csv.asset.at("/version/comparisonRef"));
+      // checkAndGrant sends the actual CHECK bytes, archives both attestations and creates the independent asset copy.
+      csv.checkAndGrant();
+      var profile=runtime.owner.lotPublication(csv.mapping);
+      when(runtime.owner.csvPublication(csv.mapping)).thenReturn(profile);
+      if(sequence==1 && count<10000){
+        // The caller lost the installation and no receipt or reservation survived.
+        tx.executeWithoutResult(status->{csv.enqueue();status.setRollbackOnly();});
+        assertEquals("READY",exchange.apply("lookup",lookup).path("state").asText());
+      }
+      csv.enqueue();
+      csv.enqueue();
+      assertEquals("BOUND",exchange.apply("lookup",lookup).path("state").asText());
+      runtime.gate.installNext();
+      if(grouped)csv.commonRaw=runtime.lake.store("{}".getBytes(),LotRuntimeTest.TENANT,source,"row","RAW",
+          "application/json","AUDIT","RESTRICTED",OffsetDateTime.now().plusDays(365),"many");
+      csv.prepare(sequence,previous==null?null:LotBuild.visible(previous.event()),labels);
+      doAnswer(owner.ownerRun(csv)).when(runtime.owner).ownerRead(eq("lot-runs"),any());
+      runtime.intake.runs=runtime.worker.runs=new CsvRunAuthority(owner.db,tx,owner.head,client);
+      if(grouped){
+        var bulk=new LotGroupApi(runtime.authorization,new LotGroupIntake(owner.db,tx,runtime.intake,runtime.contract,
+            runtime.nativeIntake,owner.lakes,BulkLot.originals(runtime),runtime.validator),16);
+        var lot=BulkLot.csv(csv);
+        if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
+        runtime.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+        var groups=lot.groups(count>10000?1000:2);
+        assertEquals(200,lot.announce(bulk,lot.manifest(true,groups)).status());
+        for(var g:groups)assertEquals(200,lot.send(bulk,g).status());
+        new LotClosure(owner.db,tx).run();
+        runtime.worker.partSize=count>10000?1000:2;
+      }else owner.completeOwner(csv);
+      if(sequence==1 && count<10000 && !references){
+        runtime.worker.versions=null;
+        runtime.worker.tick();
+        assertEquals("BOUND",exchange.apply("lookup",lookup).path("state").asText());
+        assertEquals(1,db.update("""
+            update ouf_udp.lot_candidate set due=clock_timestamp(),retry_after=clock_timestamp()
+            where bundle_ref=? and state='READY' and reason='CSV_SERVICE_WAIT' and retry_since is not null
+            """,csv.ref));
+        runtime.worker.versions=right;
+      }
+      var claim=Objects.requireNonNull(runtime.worker.claim());
+      var prepared=runtime.worker.prepare(claim);
+      if(sequence==1 && count<10000){
+        tx.executeWithoutResult(status->{runtime.worker.publish(claim,prepared);status.setRollbackOnly();});
+        assertEquals("BOUND",exchange.apply("lookup",lookup).path("state").asText());
+        assertEquals(0,db.queryForObject("select count(*) from ouf_udp.csv_identity",Integer.class));
+      }
+      bounded(count,()->{runtime.worker.publish(claim,prepared);return null;});
+      tx.executeWithoutResult(status->runtime.worker.publish(claim,prepared));
+      var applied=exchange.apply("lookup",lookup);
+      assertEquals("APPLIED",applied.path("state").asText());
+      var pinned=lots.generation(csv.search,LotRuntimeTest.TENANT);
+      assertEquals(count-held,pinned.represented());
+      assertEquals(held,pinned.kept());
+      assertEquals(held,pinned.heldRows());
+      assertEquals(count,lots.csvReceipt(csv.search,LotVisible.READER).count());
+      var query=csv.search.deepCopy().put("contract","ouf.published-data.v1").put("pageSize",4);
+      query.remove("limit");
+      var page=lots.published(query,LotVisible.READER);
+      assertEquals(count,page.count());
+      var members=new HashSet<>(db.queryForList("""
+          select m.object_id from ouf_udp.csv_member m join ouf_udp.lot_object o on o.urban_object_id=m.object_id
+          where m.generation=? and o.visible_hash=?
+          """,UUID.class,UUID.fromString(str(applied,"generationRef")),pinned.visibleHash()));
+      if(references){
+        assertEquals(count,members.size());
+        int linked=sequence%2==0?count-1:0;
+        assertEquals(linked,db.queryForObject("select count(*) from ouf_udp.lot_edge where visible_hash=?",Integer.class,pinned.visibleHash()));
+        assertEquals(count-linked,db.queryForObject("select count(*) from ouf_udp.lot_open_link where visible_hash=?",Integer.class,pinned.visibleHash()));
+        previous=new LotCsvVersionWireTest.Base(csv,start,applied,claim.event());
+        continue;
+      }
+      int width=1+csv.mapping.get("nodes").size();
+      assertEquals(count*width,members.size());
+      assertEquals(count*(width-1),db.queryForObject("select count(*) from ouf_udp.lot_edge where visible_hash=?",Integer.class,pinned.visibleHash()));
+      if(count<10000 && sequence<=2)openData(runtime,lots,claim,csv,members);
+      if(count<10000 && sequence==2){
+        var before=Visibility.approved(previous.csv().mapping);
+        assertTrue(before.links().contains("urn:related"));
+        var close=JSON.createObjectNode().put("eventId",UUID.randomUUID().toString()).put("tenant",LotRuntimeTest.TENANT)
+            .put("sourceId",source).put("bundleRef",previous.csv().ref).put("number",1).put("baseNumber",0)
+            .put("baseHash",before.hash(false)).put("action","CLOSE").put("decisionRef",UUID.randomUUID().toString())
+            .put("effectiveAt",OffsetDateTime.now().toString());
+        close.set("opened",Visibility.Open.NOTHING.json());
+        before.links().clear();
+        close.set("open",before.json());
+        var visibility=new Visibility(owner.db);
+        for(boolean duplicate:List.of(false,true)){
+          var receipt=tx.execute(status->visibility.receive(close,hash(close)));
+          assertTrue(receipt.get("applied").asBoolean());
+          assertEquals(duplicate,receipt.get("duplicate").asBoolean());
+        }
+      }
+      if(count<10000 && sequence>=2)tx.executeWithoutResult(status->{
+        var visibility=new Visibility(owner.db);
+        assertTrue(visibility.state(visibility.dataSet(LotRuntimeTest.TENANT,source,csv.ref)).open().links().isEmpty());
+      });
+      if(sequence==1)original=members;
+      else if(sequence==2){
+        members.retainAll(original);
+        assertEquals((count-1)*width,members.size());
+      }else assertEquals(original,members);
+      if(count>10000)System.out.printf("CHECK to reads including comparison, version %d: %d ms%n",
+          sequence,(System.nanoTime()-began)/1000000);
+      previous=new LotCsvVersionWireTest.Base(csv,start,applied,claim.event());
+      csv.deliveries.clear();
+    }
+  }
+
+  private void openData(LotRuntimeTest runtime,LotServing lots,LotPromotion.Claim claim,CsvLotFixture csv,Set<UUID> members){
+    var config=OpenDataFixture.config(Map.of("tenant",LotRuntimeTest.TENANT));
+    var rows=new OpenDataRows(tx,new OpenDataState(lots,config),runtime.contract,runtime.catalog,runtime.nativeIntake);
+    var draft=OpenDataFixture.draft();
+    for(var leaf:csv.mapping.get("include")){
+      var target=leaf.get("target");
+      draft.withArray("columns").addObject().put("node",str(target,"node")).put("iri",str(target,"propertyIri"))
+          .put("header",str(leaf,"field"));
+    }
+    rows.snapshot.executeWithoutResult(status->{
+      var source=OpenDataSource.current(lots,claim.scope().partition(),LotRuntimeTest.TENANT);
+      var files=new OpenDataFiles(config,OpenDataFixture.rule(draft),rows.table(source));
+      var outputs=new EnumMap<OpenDataFiles.Format,java.io.OutputStream>(OpenDataFiles.Format.class);
+      for(var format:OpenDataFiles.Format.values())outputs.put(format,new java.io.ByteArrayOutputStream());
+      assertDoesNotThrow(()->files.write(rows.rows(source,files.selection),source.generation().roots(),
+          source.generation().heldRows(),outputs));
+      for(var format:List.of(OpenDataFiles.Format.ttl,OpenDataFiles.Format.jsonld)){
+        String content=outputs.get(format).toString();
+        assertTrue(content.contains("urn:related"));
+        for(var id:members)assertTrue(content.contains(OpenDataFixture.BASE+"/items#"+id),format+" "+id);
+      }
+    });
   }
 
   @Test void heldForThreeGenerations(){

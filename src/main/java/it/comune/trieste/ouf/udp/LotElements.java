@@ -22,6 +22,17 @@ final class LotElements {
   private final LotContract contract;
   private final CanonicalMaterializer types;
   private final LotPins pins;
+  CsvApplication version;
+
+  LotGraph graph(LotIndex index){
+    var graph=new LotGraph(bundle,event,JSON.createObjectNode(),columns,index);
+    graph.versioned=version!=null;
+    return graph;
+  }
+
+  LotGraph.Contribution resolve(LotGraph.Contribution c){
+    return version==null?c:version.apply(c);
+  }
   private volatile LotOccurrence.Rows rows;
   private final FrozenContractValidator validator=new FrozenContractValidator(JSON);
 
@@ -85,7 +96,7 @@ final class LotElements {
     }
     LotOccurrence.rowPin(pins,proof.row().equals(row.get("row_ref")) && proof.key().equals(row.get("occurrence_key"))
         && proof.root().equals(row.get("root_id")) && Objects.equals(proof.clock(),row.get("source_clock")));
-    return new LotGraph.Contribution((UUID)row.get("urban_id"),p,proof.properties());
+    return resolve(new LotGraph.Contribution((UUID)row.get("urban_id"),p,proof.properties()));
   }
 
   void properties(JsonNode object){

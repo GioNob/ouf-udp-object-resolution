@@ -176,6 +176,7 @@ final class LotGraph {
   private final List<Object> suspendedEdges=new ArrayList<>();
   // An unmatched recordGroup is a reference, never a new object or a traversable edge.
   private final boolean hasCodes;
+  boolean versioned;
   private final Set<String> openAliases=new HashSet<>();
   private final com.fasterxml.jackson.databind.node.ArrayNode openLinks=JSON.createArrayNode();
   private boolean partHasOpenLinks;
@@ -233,6 +234,12 @@ final class LotGraph {
       var v=raw(row,field.asText(),indices);
       if(LotValues.missing(v))continue;
       String reader=str(fields.get(field.asText()),"reader");
+      if(versioned){
+        var part=LotValues.keyPart(reader,v);
+        check(part!=null);
+        values.add(part);
+        continue;
+      }
       JsonNode typed=reader.startsWith("VALUE_MAP_")?v:LotValues.lotScalar(reader,v);
       check(typed!=null);
       values.add(csv?LotValues.typedPart(reader,typed):JSON.valueToTree(List.of(reader,typed)));
@@ -250,6 +257,7 @@ final class LotGraph {
   /** Two rows of a file name the same object where these are equal. Empty when the row names none. */
   List<JsonNode> names(JsonNode key,JsonNode row){return parts(row,key,true,List.of());}
   private Key groupKey(JsonNode g,List<JsonNode> values){
+    if(versioned)return new Key(terminal("record"),"","LOT",values);
     return new Key(terminal("record"),str(g,"classIri"),hash(List.of(g.get("id"),g.get("scope"))),values);
   }
 
@@ -321,7 +329,7 @@ final class LotGraph {
     var step=nodes.get(str(p,"node")).get("path").get(p.get("step").intValue()-1);
     var k=key(p,step,c.record(),c.position().indices());
     if(step.has("recordGroup")){
-      if(hasCodes && k!=null && !recordTargets.containsKey(k)){
+      if((hasCodes || versioned) && k!=null && !recordTargets.containsKey(k)){
         openAliases.add(c.handoff());
         return c;
       }
@@ -674,13 +682,17 @@ final class LotGraph {
       if(local!=null)CsvLocalKey.require(allowed.contains(k),CsvLocalKey.MATERIALIZED);
       else check(allowed.contains(k));
     });
-    if(open)return;
+    if(open){
+      if(versioned)aliases.add(c.binding());
+      return;
+    }
     var classIri=lot==null?null:classIri(c);
     if(lot!=null){
       // The labels sent are compared, those of the earlier periods are only added to the object.
       var labels=c.payload().get("dataAccessLabels");
       if(bindingKind==LotIndex.Kind.GROUP){
         lot.reference(c.urban(),classIri,labels,accepted);
+        if(versioned)aliases.add(c.binding());
         return;
       }
       if(!states.isEmpty())conceptStates.put(id,states);
@@ -707,6 +719,7 @@ final class LotGraph {
       var hop=nodes.get(str(projection,"node")).get("path").get(c.position().step()-1);
       check(hop.has("recordGroup") && existing.get("classIri").equals(hop.get("classIri"))
           && sent.getOrDefault(id,existing.get("labels")).equals(c.payload().get("dataAccessLabels")));
+      if(versioned)aliases.add(c.binding());
       accepted.fields().forEachRemaining(e->check(e.getValue().equals(existing.get("properties").get(e.getKey()))));
       return;
     }
@@ -760,8 +773,10 @@ final class LotGraph {
     var k=key(p,step,parent.record(),indices);
     UUID target=child==null?null:child.urban();
     if(k!=null){
-      if(hasCodes && step.has("recordGroup") && !known(k)){
+      if((hasCodes || versioned) && step.has("recordGroup") && !known(k)){
         check(child==null || openAlias(child));
+        // The registry can also resolve this reference to a kept root, after both delivery paths meet.
+        if(versioned)return;
         openLinks.addObject().put("origin",parent.urban().toString()).put("relation",str(step,"propertyIri"))
             .put("direction",str(step,"direction")).put("fingerprint",digest(k));
         return;
