@@ -248,13 +248,21 @@ class LotHeadPostgresTest extends LotPostgresContext {
     assertThat(ack.duplicate()).isFalse();
     assertThat(fixture.intake.accept(deletion,true,key)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
     assertThat(db.sql("select handoff_id from ouf_udp.lot_tombstone").query(String.class).single()).isEqualTo(key);
-    assertThat(db.sql("select denied from ouf_udp.lot_partition").query(Boolean.class).single()).isTrue();
-    assertThat(current()).isZero();
+    assertThat(current()).isOne();
+    assertHidden(deletion);
     head.partitionKey=str(query,"partitionKey");
     assertThatThrownBy(()->fixture.intake.accept(next,false,null)).isInstanceOf(ResponseStatusException.class);
     assertThat(fixture.worker.claim()).isNull();
     head.enabled=true;
-    assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+    assertThat(proof(readHead("INGESTION",query)).path("visibleHash").asText()).isEqualTo(visible(first));
+  }
+  /** Its object alone: the version in place, and the others, stay. */
+  private void assertHidden(JsonNode deletion){
+    assertThat(db.sql("""
+        select count(*) filter(where d.root_id=:r)=0 and count(*)>0 from ouf_udp.lot_visible_object o
+        join ouf_udp.lot_generation g using(visible_hash) join ouf_udp.lot_final f on f.candidate_id=g.candidate_id and f.urban_object_id=o.urban_object_id
+        join ouf_udp.lot_delivery d on d.candidate_id=f.candidate_id and d.handoff_id=f.handoff_id
+        """).param("r",deletion.at("/item/sourceObjectId").asText()).query(Boolean.class).single()).isTrue();
   }
 
   @Test void firstTombstoneWhileDrainingRetiresButCannotOpenAPromotableLot() throws Exception {
@@ -276,8 +284,9 @@ class LotHeadPostgresTest extends LotPostgresContext {
     var ack=fixture.intake.accept(deletion,true,key);
     assertThat(ack.duplicate()).isFalse();
     assertThat(fixture.intake.accept(deletion,true,key)).isEqualTo(new LotIntake.Ack(ack.ref(),true));
-    assertThat(current()).isZero();
-    // The data stay hidden. The place of the stopped lot is free, and the next one must know from where to carry the withdrawal.
+    assertThat(current()).isOne();
+    assertHidden(deletion);
+    // The object stays hidden. The place of the stopped lot is free, and the next one must know from where to carry the withdrawal.
     assertThat(status(readHead("INGESTION",query))).isEqualTo(200);
     for(boolean draining:List.of(true,false)){
       fixture.intake.draining=draining;
@@ -396,7 +405,7 @@ class LotHeadPostgresTest extends LotPostgresContext {
   }
 
   @Test void blockedWithoutBaseLeavesTheOriginToTheNextLot() throws Exception {
-    var blocked=LotContractTest.vector("esempi/esito-bloccato");
+    var blocked=LotContractTest.outcome("esito-bloccato");
     blocked.set("lot",outcome(1,null).get("lot"));
     blocked.put("outcomeHash",unsigned(blocked,"outcomeHash"));
     assertThat(fixture.intake.accept(blocked,false,null)).isNotNull();
@@ -515,12 +524,12 @@ class LotHeadPostgresTest extends LotPostgresContext {
     var stopped=outcome(2,visible(first));
     var deletion=fixture.tombstone(stopped);
     assertThat(fixture.intake.accept(deletion,true,str(deletion.get("item"),"handoffId"))).isNotNull();
-    assertThat(status(readHead("INGESTION",query))).isEqualTo(403);
+    assertThat(proof(readHead("INGESTION",query)).path("visibleHash").asText()).isEqualTo(visible(first));
     stop(stopped,"UDP_LOT_INVALID");
     var base=proof(readHead("INGESTION",query));
     assertThat(base.path("sequenceNo").asLong()).isOne();
     assertThat(base.path("visibleHash").asText()).isEqualTo(visible(first));
-    assertThat(current()).isZero(); // What has been withdrawn stays hidden until the next publication.
+    assertHidden(deletion); // What has been withdrawn stays hidden until the next publication.
     var next=emptyLot(2,visible(first));
     assertThat(fixture.intake.accept(next,false,null)).isNotNull();
     fixture.worker.tick();

@@ -206,11 +206,8 @@ final class LotIntake {
           && hash(body).equals(previous.get().get("refused_hash")))return null;
       if(previous.isPresent()){
         var row=previous.get();
-        if(!delivery && row.get("receipt")!=null){
-          if(db.sql("select denied from ouf_udp.lot_partition where id=:p")
-              .param("p",key.partition()).query(Boolean.class).single())throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        if(!delivery && row.get("receipt")!=null)
           return body.equals(closing)?new Ack(row.get("receipt").toString(),true):conflict(key,body);
-        }
       }
       if(delivery){
         var prior=db.sql("""
@@ -373,7 +370,7 @@ final class LotIntake {
             where p.tenant_id=:t and p.source_id=:s and c.lot->>'ingestionRunId'=:run)
           """).param("t",key.tenant()).param("s",key.source()).param("run",run).query(Boolean.class).single())
         throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_RUN_REUSED");
-      var current=db.sql("select seq,visible_hash,denied from ouf_udp.lot_partition where id=:p for update")
+      var current=db.sql("select seq,visible_hash from ouf_udp.lot_partition where id=:p for update")
           .param("p",key.partition()).query().listOfRows();
       if(current.isEmpty() && periodic && head.hasHistory(lot.get("scope")))throw LotHead.denied();
       long previousSequence=0;
@@ -385,7 +382,7 @@ final class LotIntake {
         // Nothing published yet: the partition is there because of a lot that has been stopped.
         boolean unpublished=previousSequence==0 && previousHash==null && LotPlace.released(db,key.partition());
         if(previousSequence<=0 && !unpublished
-            || csv && (previousHash==null && !unpublished || Boolean.TRUE.equals(pointer.get("denied"))))
+            || csv && previousHash==null && !unpublished)
           throw LotHead.denied();
       }
       // The predecessor can still be promoted. Anything else never fits this sequence again.
@@ -518,7 +515,8 @@ final class LotIntake {
         && (epoch==null || epoch.equals(obs.epoch())));
   }
 
-  // Register each binding once per group. Final ordering requires all groups, including the positive ones.
+  // Register each binding once per group. Final ordering requires all groups, including the positive ones. The objects
+  // are hidden now, whatever becomes of this lot: the states are in V85.
   void withdraw(Scope key,JsonNode lot,List<String> handoffs){
     long sequence=lot.get("sequenceNo").longValue();
     if(sequence<=db.sql("select seq from ouf_udp.lot_partition where id=:p for update")
@@ -546,6 +544,10 @@ final class LotIntake {
         where ouf_udp.lot_tombstone.origin='SOURCE' and (excluded.seq>ouf_udp.lot_tombstone.seq
           or excluded.seq=ouf_udp.lot_tombstone.seq and excluded.candidate_id<>ouf_udp.lot_tombstone.candidate_id)
         """).param("p",key.partition()).param("seq",sequence).param("id",key.id()).param("h",handoffs.toArray(String[]::new)).update();
-    if(changed>0)db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",key.partition()).update();
+    if(changed==0)return;
+    db.sql("""
+        select ouf_udp.hide_withdrawn(:p,array(select root_id from ouf_udp.lot_delivery where candidate_id=:id and handoff_id=any(:h)))
+        """).param("p",key.partition()).param("id",key.id()).param("h",handoffs.toArray(String[]::new)).query(rs->{});
+    db.sql("update ouf_udp.lot_partition set read_number=read_number+1 where id=:p").param("p",key.partition()).update();
   }
 }

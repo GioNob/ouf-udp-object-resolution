@@ -137,7 +137,7 @@ class VisibilityTest {
    * and the place of an object and takes the history from its view, LotOverview takes the access from lot_visible_object,
    * ConceptLabels goes through original_label, Visibility starts from the approved labels. LotLifecycle copies an object
    * whole into the next version of an interface, before the publication: it answers nobody, and the views judge the copy
-   * as they judge the original.
+   * as they judge the original. Its other statement compares only which delivery two copies come from.
    * A number that grows is a new reading: it must start from lot_visible_object or codelist_visible_object.
    */
   private static final Map<String,Integer> STORED=new TreeMap<>(Map.ofEntries(
@@ -149,7 +149,7 @@ class VisibilityTest {
       Map.entry("LotContract.java",1),
       Map.entry("LotElements.java",1),
       Map.entry("LotGroupIntake.java",1),
-      Map.entry("LotLifecycle.java",1),
+      Map.entry("LotLifecycle.java",2),
       Map.entry("LotOverview.java",3),
       Map.entry("LotPromotion.java",1),
       Map.entry("LotServing.java",3),

@@ -81,10 +81,13 @@ final class LotServing {
   List<Map<String,Object>> rows(String filter,ServingAuthorizationContext auth,boolean conceptNode,
                                 UnaryOperator<JdbcClient.StatementSpec> values){
     String select=SELECT.formatted(!conceptNode?"":"""
-        ,case when jsonb_exists(v.body,'conceptStatus') then
+        ,case when jsonb_exists(v.body,'conceptStatus') then coalesce(
           (select d.payload#>>'{lotOccurrence,node}' from ouf_udp.lot_delivery d
            where d.candidate_id=(select g.candidate_id from ouf_udp.lot_generation g where g.visible_hash=v.visible_hash)
-             and d.handoff_id=v.body->>'handoffId') end as concept_node
+             and d.handoff_id=v.body->>'handoffId'),
+          -- An object kept from an earlier lot of an interface.
+          (select d.payload#>>'{lotOccurrence,node}' from ouf_udp.lot_delivery d
+           where d.handoff_id=v.body->>'handoffId' and d.handoff_id like 'api:%')) end as concept_node
         """);
     var rows=values.apply(db.sql(select+filter).param("tenant",auth.tenantId())).query().listOfRows();
     if(rows.stream().noneMatch(LotServing::ownerRow) || csvRule(auth.tenantId()))return rows;
@@ -434,6 +437,7 @@ final class LotServing {
   /** The first objects of a type, with the generations in place that hold them.
    * One look in each generation in place gives its first object. As many different objects as the page holds are enough
    * to know where the page ends at the latest: only the generations that begin before that place are read further.
+   * The hidden ones are passed over, each found by its key.
    */
   List<Map.Entry<UUID,String[]>> places(String type,UUID after,int size,String publication){
     return db.sql("""
@@ -441,6 +445,7 @@ final class LotServing {
           select s.visible_hash,o.urban_object_id as id from ouf_udp.lot_partition s
           cross join lateral (select x.urban_object_id from ouf_udp.lot_object x
             where x.visible_hash=s.visible_hash and x.canonical_type=:type and (cast(:after as uuid) is null or x.urban_object_id>:after)
+              and not ouf_udp.hidden(x.visible_hash,x.urban_object_id)
             order by x.urban_object_id limit 1) o
           where cast(:publication as text) is null or exists(select from ouf_udp.lot_generation g
             join ouf_udp.lot_candidate c on c.id=g.candidate_id where g.visible_hash=s.visible_hash and c.bundle_ref=:publication offset 0)),
@@ -450,6 +455,7 @@ final class LotServing {
         cross join lateral (select x.urban_object_id from ouf_udp.lot_object x
           where x.visible_hash=f.visible_hash and x.canonical_type=:type and x.urban_object_id>=f.id
             and x.urban_object_id<=(select id from bound)
+            and not ouf_udp.hidden(x.visible_hash,x.urban_object_id)
           order by x.urban_object_id limit :size) o
         where f.id<=(select id from bound)
         group by o.urban_object_id order by o.urban_object_id limit :size
@@ -773,21 +779,24 @@ final class LotServing {
     }else if(!permits(origin,auth,"urban.object.read","object",id,Map.of()))throw new SecurityException("UDP_AUTHORIZATION_DENIED");
     String anchor=inbound?"target_object_id":"source_object_id";
     var edges=db.sql("""
-        select e.relationship_id,e.source_object_id,e.relation_iri,e.target_object_id
-        from (
-          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_edge where visible_hash=:h
+        select e.relationship_id,e.source_object_id,e.relation_iri,e.target_object_id from (
+        select e.* from (
+          select relationship_id,source_object_id,relation_iri,target_object_id,visible_hash as other from ouf_udp.lot_edge where visible_hash=:h
           union all
-          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.codelist_visible_edge where visible_hash=:h
+          select relationship_id,source_object_id,relation_iri,target_object_id,visible_hash from ouf_udp.codelist_visible_edge where visible_hash=:h
           union all
-          select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_link where visible_hash=:h
+          select relationship_id,source_object_id,relation_iri,target_object_id,dependency_hash from ouf_udp.lot_link where visible_hash=:h
           union all
-          select r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id from ouf_udp.lot_link r
+          select r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id,r.visible_hash from ouf_udp.lot_link r
           where r.dependency_hash=:h and r.%1$s=:id
             and exists(select from ouf_udp.lot_current live where live.visible_hash=r.visible_hash offset 0)
         ) e where e.%1$s=:id and exists(select from ouf_udp.lot_current g where g.visible_hash=:h and g.tenant_id=:tenant)
           and (cast(:after as uuid) is null or e.relationship_id>:after)
+        order by e.relationship_id offset 0) e
+        -- A link with a hidden object is not there: a page that lost it would look incomplete. In order, until the page is full.
+        where not ouf_udp.hidden(:h,e.%2$s) and not ouf_udp.hidden(e.other,e.%2$s)
         order by e.relationship_id limit :lim
-        """.formatted(anchor)).param("h",origin.get("visible_hash")).param("tenant",auth.tenantId())
+        """.formatted(anchor,inbound?"source_object_id":"target_object_id")).param("h",origin.get("visible_hash")).param("tenant",auth.tenantId())
         .param("id",id).param("after",after,Types.OTHER).param("lim",size+1).query().listOfRows();
     boolean more=edges.size()>size;
     var visible=new ArrayList<Map<String,Object>>();

@@ -26,6 +26,21 @@ class LotContractTest {
     assertThat(hash(result)).isEqualTo(load("/deferred/impronte.json").get(f).asText());
     return (ObjectNode)result;
   }
+  /** An outcome of an interface, with what Ingestion says of the held rows. The vectors are older. */
+  static ObjectNode outcome(String name){
+    var event=vector("esempi/"+name);
+    boolean signed=unsigned(event,"outcomeHash").equals(event.path("outcomeHash").asText());
+    event.set(HELD_ROWS,heldRows(0,0,true,List.of(),List.of()));
+    if(signed)event.put("outcomeHash",unsigned(event,"outcomeHash"));
+    return event;
+  }
+  static ObjectNode heldRows(int rows,int withoutId,boolean complete,List<String> ids,List<String> excluded){
+    var held=JSON.createObjectNode().put("contract","ouf.held-rows.v1").put("rows",rows).put("withoutId",withoutId).put("complete",complete);
+    ids.forEach(held.putArray("ids")::add);
+    excluded.forEach(held.putArray("excludedIds")::add);
+    return held;
+  }
+
   @BeforeAll static void verifyFixtures() throws Exception {
     contract=new LotContract(new FrozenContractValidator(JSON));
     for(String name:List.of("mapping-bundle","lot-outcome")){
@@ -43,14 +58,14 @@ class LotContractTest {
   @Test void exactVectorsAndNonInterchangeableBranches(){
     var b=vector("esempi/bundle-attesa");
     for(String name:List.of("esito","esito-bloccato","esito-list_changed","esito-list_missing")){
-      var event=vector("esempi/"+name);
+      var event=outcome(name);
       contract.envelope(event,false);
       contract.binding(b,event.get("lot"));
       report(b,event);
       assertThatThrownBy(()->contract.envelope(event,true)).isInstanceOf(RuntimeException.class);
     }
     for(String name:List.of("esito","esito-bloccato")){
-      var event=vector("esempi/"+name);
+      var event=outcome(name);
       var lot=vector(name.equals("esito")?"lotto-sintetico":"lotto-duplicato");
       assertThat(hash(lot.get("manifest"))).isEqualTo(str(event,"handoffsHash"));
       var expected=new ArrayList<String>();
@@ -73,7 +88,7 @@ class LotContractTest {
   @Test void rejectDriftAndFalsePositiveReports(){
     var b=vector("esempi/bundle-attesa");
     for(String name:List.of("no-lotto","no-incompleto","no-falso-ok","no-distribuzione","no-originale")){
-      var event=vector("esempi/"+name);
+      var event=outcome(name);
       assertThatThrownBy(()->{
         contract.envelope(event,false);
         contract.binding(b,event.get("lot"));
@@ -87,6 +102,49 @@ class LotContractTest {
     }
     for(String bad:List.of("{\"x\":1,\"x\":2}","1.5","9007199254740992","\"\\ud800\"","{} {}"))
       assertThatThrownBy(()->read(bad)).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  /** The identifiers as Ingestion computes them, and the same schema in the three modules. */
+  @Test void theHeldRowsAreNamedInTheAgreedWay() throws Exception {
+    Map.of("A-1","d88d9b428ed26c47b6c92883b5488bcae830b9f824bb1cc79c7c29f6c71503d9",
+        "A-2","5444a9802322e6323e881241383f7db1232b6fd7abb8d5a675ad135ab67120e9",
+        "A-3","fdfd2714f33cb687f3c06bbef3e49185a3d315e4860d80c9b686c0207d86f443",
+        "Perch\u00e9/7","187682144bd368c56dae41dd341409e559ca5ce899e9c2d5f1506ee8d303d446").forEach((id,expected)->
+          assertThat(hash(List.of("comune-prova","fonte-prova","PraticaProva",id))).isEqualTo("sha256:"+expected));
+    try(var in=LotContractTest.class.getResourceAsStream("/contracts/deferred/ouf.held-rows.v1.schema.json")){
+      assertThat(RuntimeLakeApi.hash(in.readAllBytes())).isEqualTo("sha256:0fd44cd1a7a5633f87b24b60a69702cfb195ad6dfc9e95578a18d3f5c6eb9fab");
+    }
+  }
+
+  @Test void theHeldRowsMustAgreeWithTheExcludedOnes(){
+    var b=vector("esempi/bundle-attesa");
+    String one="sha256:"+"1".repeat(64),two="sha256:"+"2".repeat(64);
+    // Rows, without identifier, complete, held, excluded: all of these leave no doubt.
+    for(var good:List.of(heldRows(0,0,true,List.of(),List.of()),heldRows(2,0,true,List.of(one,two),List.of()),heldRows(2,0,true,List.of(),List.of()),
+        heldRows(2,1,true,List.of(one),List.of(two)),heldRows(2,0,false,List.of(one),List.of(two))))
+      held(b,good,good.get("rows").intValue());
+    for(var wrong:List.of(heldRows(1,0,true,List.of(one),List.of()),heldRows(2,3,true,List.of(),List.of()),heldRows(2,1,true,List.of(one,two),List.of()),
+        heldRows(2,0,true,List.of(two,one),List.of()),heldRows(2,0,true,List.of(one),List.of(two)),heldRows(2,1,true,List.of(one),List.of(one)),
+        heldRows(2,0,true,List.of("A-1"),List.of()),heldRows(2,0,true,List.of(one,one),List.of()),
+        heldRows(2,0,true,List.of(one),List.of()).put("other",1),heldRows(2,0,true,List.of(one),List.of()).put("contract","ouf.held-rows.v2")))
+      assertThatThrownBy(()->held(b,wrong,2)).as(wrong.toString()).isInstanceOf(RuntimeException.class);
+    var many=java.util.stream.IntStream.range(0,10_001).mapToObj("sha256:%064x"::formatted).toList();
+    held(b,heldRows(10_001,0,false,many.subList(0,10_000),List.of()),10_001);
+    assertThatThrownBy(()->held(b,heldRows(10_001,1,true,many.subList(0,10_000),List.of(two)),10_001)).isInstanceOf(RuntimeException.class);
+    var silent=vector("esempi/esito");
+    assertThatThrownBy(()->report(b,silent)).isInstanceOf(RuntimeException.class);
+  }
+  private static void held(JsonNode bundle,ObjectNode held,int excluded){
+    var event=outcome("esito");
+    event.put("rows",2+excluded+1);
+    var list=event.putArray("excluded");
+    if(excluded>0)list.addObject().put("reason","QUARANTINE_SCHEMA").put("count",excluded);
+    // Its object is in the lot with another row.
+    list.addObject().put("reason","QUARANTINE_OLDER_OBJECT").put("count",1);
+    event.set(HELD_ROWS,held);
+    event.put("outcomeHash",unsigned(event,"outcomeHash"));
+    contract.envelope(event,false);
+    report(bundle,event);
   }
 
   @Test void onlyKnownCodesCanOccupyAnAttestedPosition() throws Exception {
@@ -187,7 +245,7 @@ class LotContractTest {
   @Test void workloadScopeAndTenantBeforeStorage() throws Exception {
     var store=mock(LotIntake.class);
     var api=new LotApi(new RuntimeIntakeAuthorization("tenant-a","ingestion"),store,contract);
-    byte[] body=JSON.writeValueAsBytes(vector("esempi/esito"));
+    byte[] body=JSON.writeValueAsBytes(outcome("esito"));
     for(String client:List.of("other","ingestion")){
       for(String scope:List.of("udp.candidate.write",LotApi.WRITE)){
         var request=new MockHttpServletRequest();

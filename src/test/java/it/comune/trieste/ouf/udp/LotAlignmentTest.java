@@ -217,7 +217,7 @@ class LotAlignmentTest {
     return new LotGraph.Contribution(UUID.randomUUID(),p,raw);
   }
   private static ObjectNode event(int size){
-    var e=vector("esempi/esito").put("rows",1).put("represented",1).put("handoffCount",size);
+    var e=LotContractTest.outcome("esito").put("rows",1).put("represented",1).put("handoffCount",size);
     e.putArray("reviews");
     e.putArray("measures");
     return e;

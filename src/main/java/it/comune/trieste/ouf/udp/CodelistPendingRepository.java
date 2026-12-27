@@ -95,6 +95,9 @@ final class CodelistPendingRepository {
     if(!ids.isEmpty()){
       lock(b);
       questions(b,"s.id=any(cast(cast(:key as text[]) as uuid[]))",ids.toArray(String[]::new));
+      // A row may have been withdrawn while the questions of its version were still being written.
+      db.sql("select ouf_udp.hide_withdrawn(:p,null) where exists(select from ouf_udp.lot_hidden where visible_hash=:h)")
+          .param("p",at.get("partition_id")).param("h",visible).query(rs->{});
     }
     if(ids.size()<left){
       db.sql("delete from ouf_udp.lot_question_work where visible_hash=:h").param("h",visible).update();

@@ -261,7 +261,7 @@ final class LotHead {
       if(csv && !auth.periodicTenant(tenant))throw denied();
       var pinned=csv?proof(tenant,source,ref,null,null,true,scope,false):installed(tenant,source,ref,null,null);
       if(!scope.equals(pinned.get("scope")))throw denied();
-      var pointer=db.sql("select seq,visible_hash,denied from ouf_udp.lot_partition where id=:p for update")
+      var pointer=db.sql("select seq,visible_hash from ouf_udp.lot_partition where id=:p for update")
           .param("p",partition).query().listOfRows();
       ObjectNode proof=query.deepCopy();
       if(pointer.isEmpty()){
@@ -273,12 +273,6 @@ final class LotHead {
       var state=pointer.getFirst();
       long sequence=(Long)state.get("seq");
       String visible=(String)state.get("visible_hash");
-      boolean released=LotPlace.released(db,partition);
-      // A withdrawal hides everything until the next publication. Once its lot is stopped another one brings it: the lot
-      // that follows must know from where.
-      boolean withdrawn=Boolean.TRUE.equals(state.get("denied"));
-      if(withdrawn && !(released && db.sql("select exists(select from ouf_udp.lot_tombstone where partition_id=:p and seq=:n)")
-          .param("p",partition).param("n",sequence+1).query(Boolean.class).single()))throw denied();
       if(sequence==0 && visible==null){
         boolean unpublished=db.sql("""
             select exists(select from ouf_udp.lot_candidate where partition_id=:p and lot->>'sequenceNo'='1')
@@ -287,7 +281,7 @@ final class LotHead {
             """).param("p",partition).query(Boolean.class).single();
         if(!unpublished)throw denied();
         // CSV owners recheck the promoted base before each remaining handoff. A stopped lot leaves the origin free.
-        if(csv || released)return origin(proof);
+        if(csv || LotPlace.released(db,partition))return origin(proof);
         throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
       }
       if(sequence<=0 || visible==null)throw denied();
@@ -297,9 +291,8 @@ final class LotHead {
           join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
           where g.partition_id=:p and p.tenant_id=:t and p.source_id=:s and g.seq=:n and g.visible_hash=:h
             and c.state='PROMOTED' and c.receipt is not null and c.refused_hash is null
-            and case when :withdrawn then exists(select from ouf_udp.lot_authorized a where a.bundle_ref=c.bundle_ref)
-              else exists(select from ouf_udp.lot_current x where x.visible_hash=g.visible_hash) end
-          """).param("withdrawn",withdrawn).param("p",partition).param("t",tenant).param("s",source).param("n",sequence).param("h",visible)
+            and exists(select from ouf_udp.lot_current x where x.visible_hash=g.visible_hash)
+          """).param("p",partition).param("t",tenant).param("s",source).param("n",sequence).param("h",visible)
           .query().listOfRows();
       if(current.size()!=1)throw denied();
       var row=current.getFirst();

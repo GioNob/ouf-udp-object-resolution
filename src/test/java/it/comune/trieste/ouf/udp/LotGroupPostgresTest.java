@@ -519,7 +519,7 @@ class LotGroupPostgresTest extends LotPostgresContext {
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
-  void aWithdrawalHidesTheSourceAtOnceEvenOnAStoppedLot(boolean stopped){
+  void aWithdrawalIsWrittenAtOnceEvenOnAStoppedLot(boolean stopped){
     var outcome=runtime.event.deepCopy();
     if(stopped){
       outcome.put("status","BLOCKED").putArray("blocks").addObject().put("code","QUALITY_FAILED").put("evidenceRef","trace");
@@ -537,8 +537,6 @@ class LotGroupPostgresTest extends LotPostgresContext {
     var answer=lot.announce(api,lot.manifest(false,stopped?List.of(gone):List.of(gone,live)));
     assertThat(answer.status()).as(answer.toString()).isEqualTo(200);
     accepted(lot,gone);
-    assertThat(db.sql("select denied from ouf_udp.lot_partition where id=:p").param("p",LotIntake.Scope.of(lot.lot()).partition())
-        .query(Boolean.class).single()).isTrue();
     assertThat(db.sql("select count(*) from ouf_udp.lot_tombstone where handoff_id=:h")
         .param("h",str(lot.messages.getLast().get("item"),"handoffId")).query(Integer.class).single()).isOne();
     if(stopped){

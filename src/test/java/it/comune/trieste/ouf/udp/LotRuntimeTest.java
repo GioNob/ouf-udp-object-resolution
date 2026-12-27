@@ -61,7 +61,7 @@ class LotRuntimeTest {
   final ObjectNode event=outcome("esito");
 
   private static ObjectNode outcome(String name){
-    var event=vector("esempi/"+name);
+    var event=LotContractTest.outcome(name);
     var lot=(ObjectNode)event.get("lot");
     lot.set("scope",BUNDLE.get("scope").deepCopy());
     lot.set("bundleHash",BUNDLE.get("bundleHash"));
@@ -977,10 +977,13 @@ class LotRuntimeTest {
     accept(blocked,false);
     assertThat(worker.claim()).isNull();
     assertThat(current()).isOne();
-    accept(tombstone(blocked),true);
-    assertThat(current()).isZero();
-    assertThatThrownBy(()->accept(event,false)).isInstanceOf(ResponseStatusException.class);
-    assertThat(current()).isZero();
+    var gone=tombstone(blocked);
+    accept(gone,true);
+    assertThat(current()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_visible_object").query(Long.class).single()).isPositive();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_readable_delivery where root_id=:r and candidate_id<>:id")
+        .param("r",gone.at("/item/sourceObjectId").asText()).param("id",LotIntake.Scope.of(blocked.get("lot")).id()).query(Long.class).single()).isZero();
+    assertThat(accept(event,false).duplicate()).isTrue();
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
   }
 
@@ -1773,7 +1776,9 @@ class LotRuntimeTest {
     stage();
     var lossy=new TransactionTemplate(Objects.requireNonNull(tx.getTransactionManager())){
       @Override public <T> T execute(org.springframework.transaction.support.TransactionCallback<T> action){
-        super.execute(action);
+        var result=super.execute(action);
+        // The answer that is lost is that of the publication.
+        if(current()==0)return result;
         throw new org.springframework.dao.DataAccessResourceFailureException("commit",new java.sql.SQLException("fixture","08006"));
       }
     };

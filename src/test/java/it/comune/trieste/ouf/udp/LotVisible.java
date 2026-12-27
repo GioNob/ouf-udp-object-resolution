@@ -36,6 +36,11 @@ final class LotVisible {
           // An occurrence is named after its lot, which names the version it replaces.
           if(rs.getString(3).startsWith("sha256:"))names.put(rs.getString(3),"occurrence:"+rs.getString(1));
         });
+    // A row of an interface keeps the identity its object already had.
+    db.sql("""
+        select f.handoff_id,f.urban_object_id::text from ouf_udp.lot_result f join ouf_udp.lot_delivery d using(candidate_id,handoff_id)
+        where f.candidate_id=:c and f.urban_object_id is not null and d.source_clock is not null order by f.handoff_id
+        """).param("c",candidate).query(rs->{names.putIfAbsent(rs.getString(2),"object:"+rs.getString(1));});
     db.sql("select revision_id::text,urban_object_id::text from ouf_udp.lot_object where visible_hash=:v").param("v",visible)
         .query(rs->{names.put(rs.getString(1),"revision of "+names.getOrDefault(rs.getString(2),rs.getString(2)));});
   }
@@ -148,7 +153,7 @@ final class LotVisible {
       for(String table:db.sql("""
           select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='ouf_udp' and c.relkind='r'
             and (c.relname in ('lot_partition','lot_candidate','lot_delivery','lot_generation','lot_object','lot_edge','lot_reference',
-                'lot_final','lot_tombstone','lot_source_event','lot_group','lot_row','lot_original','lot_rejection','lot_stable_key','lot_local_concept','lot_dependency','lot_open_link','lot_suspended_edge','lot_external_edge','lot_availability','lot_csv_manifest','codelist_property_state','codelist_pending',
+                'lot_final','lot_tombstone','lot_hidden','lot_source_event','lot_group','lot_row','lot_original','lot_rejection','lot_stable_key','lot_local_concept','lot_dependency','lot_open_link','lot_suspended_edge','lot_external_edge','lot_availability','lot_csv_manifest','codelist_property_state','codelist_pending',
                 'codelist_pending_occurrence','lot_question_work','lot_class','lot_presence','lot_link_class','lot_waiting','lot_ahead','publication_visibility') or c.relname like 'lot\\_build%')
           """).query(String.class).list())db.sql("delete from ouf_udp."+table).update();
     });

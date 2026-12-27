@@ -200,7 +200,7 @@ final class LotBuild {
     var event=elements.event;
     boolean controlled=CodelistValueVerifier.present(bundle);
     check(!controlled || pending!=null);
-    var lifecycle=LotLifecycle.plan(db,key,elements.csv);
+    var lifecycle=tx.execute(status->LotLifecycle.plan(db,key,event,elements.csv));
     // An element that depends on another row needs the whole lot before its own turn.
     boolean crossing=LotGraph.crossing(bundle);
     check(arrivals==null || !crossing);
@@ -467,7 +467,9 @@ final class LotBuild {
         where d.candidate_id=:id and d.handoff_id=any(:h) order by d.handoff_id
         """).param("id",key.id()).param("h",part.handoffs().all()).query().listOfRows()){
       var record=records.computeIfAbsent((String)row.get("record_hash"),k->LotRow.read((String)row.get("record"),k));
-      use.accept(new LotGraph.Contribution((UUID)row.get("urban_id"),LotContract.read((String)row.get("payload")),record));
+      // The values of an interface are inside the message of the source, as for the second pass.
+      use.accept(new LotGraph.Contribution((UUID)row.get("urban_id"),LotContract.read((String)row.get("payload")),
+          elements.csv?record:record.path("properties")));
     }
   }
 
@@ -593,7 +595,7 @@ final class LotBuild {
           insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document,held_rows)
           values(:h,:id,:p,:seq,jsonb_build_object('format',cast(:format as text)),:held) on conflict do nothing
           """).param("h",visible).param("id",key.id()).param("p",key.partition())
-          .param("held",elements.csv?LotOccurrence.heldRows(elements.event):0)
+          .param("held",LotOccurrence.heldRows(elements.event))
           .param("seq",elements.event.at("/lot/sequenceNo").longValue()).param("format",VERSION).update();
       // Under the lock of the source nothing is being published: all its results up to this position are committed.
       ApiQuarantineService.shareSource(db,key.tenant(),key.source());
