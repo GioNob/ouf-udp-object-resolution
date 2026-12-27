@@ -47,6 +47,8 @@ class OpenDataPostgresTest extends LotPostgresContext {
   @BeforeEach void setup() throws Exception {
     beans.autowireBean(base);
     base.setup();
+    // Issue history has no FK to the partitions truncated by the shared fixture.
+    db.sql("truncate ouf_udp.open_data_issue").update();
     csv=base.published();
     var config=OpenDataFixture.config(Map.of("tenant",TENANT,"min-interval","0s","max-downloads","1"));
     state=new OpenDataState(base.lots(),config);
@@ -213,6 +215,13 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(current().get("published").isNull()).isTrue();
   }
 
+  private void assertEditionIssue(String edition,boolean resolved){
+    var issue=db.sql("select scope,reason,resolved_at is not null as resolved from ouf_udp.open_data_issue")
+        .query().singleRow();
+    assertThat(issue).containsEntry("scope",edition).containsEntry("reason","PUBLICATION_UNAVAILABLE")
+        .containsEntry("resolved",resolved);
+  }
+
   @Test void aDayOpensOnceEvenBeforeTheServerAllowsAnotherAttempt() throws Exception {
     approve();
     changed();
@@ -222,20 +231,24 @@ class OpenDataPostgresTest extends LotPostgresContext {
         update ouf_udp.open_data_job set retry_since=clock_timestamp()-interval '24 hours',
           renew_at=clock_timestamp()+interval '2 days'
         """).update();
+    var edition=db.sql("select edition_id::text from ouf_udp.open_data_job").query(String.class).single();
     restart().expire();
     restart().expire();
     assertThat(restart().claim()).isNull();
-    assertThat(db.sql("select count(*) from ouf_udp.open_data_issue where resolved_at is null")
-        .query(Integer.class).single()).isOne();
+    assertEditionIssue(edition,false);
     db.sql("update ouf_udp.open_data_job set renew_at=clock_timestamp()").update();
+    duringPut.set(()->{throw PublicationAccessFailure.clock();});
     run();
+    assertThat(db.sql("select reason from ouf_udp.open_data_job").query(String.class).single())
+        .isEqualTo("UDP_PUBLICATION_CLOCK_SKEW");
+    assertEditionIssue(edition,false);
     assertThat(db.sql("select renew_at>clock_timestamp()+interval '14 minutes' from ouf_udp.open_data_job")
         .query(Boolean.class).single()).isTrue();
     unavailable.set(false);
     db.sql("update ouf_udp.open_data_job set renew_at=clock_timestamp()").update();
     worker=restart();
     run();
-    assertThat(db.sql("select resolved_at is not null from ouf_udp.open_data_issue").query(Boolean.class).single()).isTrue();
+    assertEditionIssue(edition,true);
     assertThat(current().get("waiting").isNull()).isTrue();
     assertThat(readFile().getStatus()).isEqualTo(200);
   }
