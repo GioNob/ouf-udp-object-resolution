@@ -156,6 +156,10 @@ class OpenDataCatalogTest extends OpenDataFixture {
     var validator=ShaclValidator.get();
     var report=validator.validate(rules,g.getGraph());
     assertThat(report.conforms()).as("%s",report.getEntries()).isTrue();
+    var active=sample(hvd);
+    var withdrawn=graph(new OpenDataCatalog(CONFIG).render(List.of(new Table(active.rule(),DATE1,DATE1.plusDays(3),null)),DATE1).turtle(),Lang.TURTLE);
+    report=validator.validate(rules,withdrawn.getGraph());
+    assertThat(report.conforms()).as("%s",report.getEntries()).isTrue();
     g.removeAll(g.getResource(DATASET),g.getProperty(hvd?AP+"hvdCategory":DCT+"title"),null);
     assertThat(validator.validate(rules,g.getGraph()).conforms()).isFalse();
   }

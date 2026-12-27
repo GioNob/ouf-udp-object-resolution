@@ -124,6 +124,7 @@ final class OpenDataCatalog {
     if(t.removed()){
       String withdrawn=OpenDataConfig.EU+"dataset-status/WITHDRAWN";
       g.type(withdrawn,SKOS+"Concept");
+      g.italian(withdrawn,SKOS+"prefLabel","ritirato");
       g.link(dataset,ADMS+"status",withdrawn);
       return;
     }
