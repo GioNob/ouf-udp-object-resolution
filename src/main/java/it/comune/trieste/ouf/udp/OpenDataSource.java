@@ -22,6 +22,8 @@ record OpenDataSource(Visibility.DataSet data,Visibility.State visibility,JsonNo
         """).param("p",partition).param("tenant",tenant).query().listOfRows().stream().findFirst().orElseThrow(LotServing::invisible);
     var ref=(String)row.get("bundle_ref");
     var mapping=read((String)row.get("bundle"));
+    // The Internet grant and the exporter are CSV-only. An interface has no such grant, even for retained values.
+    if(!"CSV".equals(mapping.at("/source/mode").textValue()))throw LotServing.invisible();
     var data=new Visibility.DataSet(partition,ref,mapping);
     var selector=JSON.createObjectNode().put("publicationRef",ref).put("sourceId",(String)row.get("source_id"))
         .put("canonicalType",str(mapping.get("scope"),"typeCode")).put("practiceRef",str(mapping,"onboardingVersionId"));

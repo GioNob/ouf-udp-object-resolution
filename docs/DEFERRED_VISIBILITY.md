@@ -339,6 +339,38 @@ resta finché ne resta una. Un record che altri soltanto nominano segue la propr
 leggono più, le sue domande aperte si chiudono e i collegamenti verso l'oggetto non compaiono.
 `lot_hidden` contiene solo gli oggetti nascosti della versione in vigore al momento della cancellazione.
 
+### Contratto minimo per il cambio di modello di un gestionale (D-212)
+
+La via periodica resta disabilitata. Per attivarla, Onboarding deve completare
+l'approvazione con l'ACK di `ONBOARDING/install` da UDP prima di dichiarare
+efficace il modello. In caso di esito incerto usa il lookup e ripete lo stesso
+evento. Il solo CHECK e la sola decisione THS locale non comunicano la chiusura
+a UDP. La chiusura di una colonna si esprime togliendola da `include` nel
+modello approvato. Le etichette ammesse per le consegne API restano quelle
+del contratto vigente. Un modello respinto non produce un ACK di installazione.
+
+Per ogni coppia tenant e fonte serve una sola successione di modelli periodici,
+con `configRevision` strettamente crescente, in ordine e senza saltare
+approvazioni intermedie. Ingestion e Onboarding devono garantire che un'identità
+invariata nel profilo di risoluzione e nelle chiavi corrisponda alla stessa
+regola per `sourceObjectId`. Devono dichiarare ogni dipendenza del valore,
+cambiare il riferimento dell'adattatore se cambia la regola di identificazione
+esterna e cambiare il percorso o la proprietà se cambia il significato di
+un campo. UDP non può dedurre un cambio invisibile nei contratti attestati.
+
+UDP applica le restrizioni nella transazione di INSTALL e conserva
+l'intersezione anche se più approvazioni precedono la prima lettura utile.
+Le copie espongono `warning` e `lastValidAt` (il valore di `acquiredAt`
+dell'ultima consegna valida). Nel caso C8 una riga ferma priva di una presenza
+valida non annulla un ritiro certo. Un conflitto fra eventi verificati segue
+invece l'ordine della fonte.
+
+Al primo esito con almeno metà delle righe ferme prima della promozione di un
+nuovo modello, UDP registra un solo avviso per modello in `lot_model_warning`.
+Il destinatario deve ricevere soltanto i conteggi nell'ambito autorizzato.
+La pubblicazione Internet delle fonti periodiche richiede un'autorizzazione
+separata secondo D-215 e rimane esclusa dal percorso open data dei CSV.
+
 Limiti interni di un lotto della strada singola: 10.000 consegne, 64 MiB di documenti e
 64 MiB di letture RAW. L'ammissione di nuovi lotti ordinari si ferma a 128
 lotti pendenti o 1 GiB pendente per fonte. Le cancellazioni conservano priorità.

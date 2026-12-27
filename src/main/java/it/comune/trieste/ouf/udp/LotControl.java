@@ -435,6 +435,7 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
       boolean expired=insert.param("ingestion",OffsetDateTime.parse(str(pair.get("INGESTION_RUNTIME"),"expiresAt")))
           .query(Boolean.class).optional().orElseThrow(LotContract::invalid);
       if(expired)throw new ExpiredCheck(); // Roll back the request and its scheduled job together.
+      LotModel.approve(db,id,b,candidate.get("publication"));
     }else check(insert.update()==1);
     if("CSV".equals(b.at("/source/mode").asText())){
       var asset=e.body().get("asset");

@@ -63,6 +63,12 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
     var auth=LotVisible.READER;
     var pinned=lots.generation(csv.search,auth.tenantId());
     assertThat(pinned.heldRows()).isEqualTo(held);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_model where bundle_ref=:r")
+        .param("r",csv.ref).query(Integer.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_kept").query(Integer.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_model_warning").query(Integer.class).single()).isZero();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_visible_object where jsonb_exists(body,'lastValidAt')")
+        .query(Integer.class).single()).isZero();
     var overview=LotOverview.of(lots,csv.search,pinned,auth);
     assertThat(overview).isNotNull();
     assertThat(overview.rows("urban.object.search")).isEqualTo(rows);

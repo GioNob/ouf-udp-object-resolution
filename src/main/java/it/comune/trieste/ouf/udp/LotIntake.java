@@ -307,6 +307,7 @@ final class LotIntake {
           .param("verified",csv && delivery).param("outcome",delivery?null:body.toString(),java.sql.Types.VARCHAR)
           .param("receipt",delivery?null:receipt.toString(),java.sql.Types.VARCHAR).param("id",key.id())
           .query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.INSUFFICIENT_STORAGE));
+      if(periodic && !delivery)LotModel.observe(db,key,body);
       if(bulk){
         // LotClosure counts the groups once, after the last one.
         if("BLOCKED".equals(str(body,"status")))hold(db,key.id(),"BLOCKED");

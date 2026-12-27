@@ -35,6 +35,8 @@ final class LotResults {
           select f.candidate_id,f.handoff_id,f.urban_object_id from ouf_udp.lot_result f join ouf_udp.lot_delivery e using(candidate_id,handoff_id)
           where f.tenant_id=:tenant and f.source_id=:source and f.source_object_id=x.o and e.item->>'typeCode'=x.t
             and f.urban_object_id is not null
+            and not exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_model m using(bundle_ref)
+              where c.id=f.candidate_id and not m.same_identity)
           order by f.position desc limit 1) f
         join ouf_udp.lot_delivery d using(candidate_id,handoff_id)
         """).param("o",items.stream().map(c->c.decision()==null?c.sourceObject():null).toArray(String[]::new))

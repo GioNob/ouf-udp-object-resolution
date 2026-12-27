@@ -190,7 +190,7 @@ class LotHeldRowsTest extends LotPostgresContext {
   Map<String,Seen> visible(){
     var out=new TreeMap<String,Seen>();
     db.sql("""
-        select coalesce(d.root_id,k.root_id) code,o.urban_object_id id,(o.body-'columnAccess'-'datatypes')::text body,(
+        select coalesce(d.root_id,k.root_id) code,o.urban_object_id id,(o.body-'columnAccess'-'datatypes'-'lastValidAt')::text body,(
           select coalesce(array_agg(e.relation_iri||' '||e.target_object_id||' '||(t.body->'properties')::text order by e.target_object_id),'{}')
           from ouf_udp.lot_edge e join ouf_udp.lot_object t on t.visible_hash=e.visible_hash and t.urban_object_id=e.target_object_id
           where e.visible_hash=o.visible_hash and e.source_object_id=o.urban_object_id) links
@@ -271,8 +271,8 @@ class LotHeldRowsTest extends LotPostgresContext {
     assertNew(before,visible(),"A-1","A-3");
   }
 
-  /** C5 to C9, C11 and C12. */
-  @ParameterizedTest @CsvSource({"C5,false","C5,true","C6,false","C6,true","C7,false","C7,true","C8,false","C8,true","C9,false","C9,true",
+  /** C5 to C7, C9, C11 and C12. */
+  @ParameterizedTest @CsvSource({"C5,false","C5,true","C6,false","C6,true","C7,false","C7,true","C9,false","C9,true",
       "C11,false","C11,true","C12,false","C12,true"})
   void eachObjectOfTheVersionInPlaceFollowsItsRule(String name,boolean grouped) throws Exception {
     first(grouped);
@@ -284,7 +284,6 @@ class LotHeldRowsTest extends LotPostgresContext {
       case "C5" -> new Case(Held.unnamed(),List.of(row("A-1",5)),unnamed,Set.of("A-1"));
       case "C6" -> new Case(Held.unnamed("A-2"),List.of(row("A-1",5)),Map.of("A-3","UNCONFIRMED"),Set.of("A-1"));
       case "C7" -> new Case(Held.unnamed(),List.of(row("A-1",5),gone("A-2",6)),Map.of("A-3","UNCONFIRMED"),Set.of("A-1"));
-      case "C8" -> new Case(Held.of("A-3"),both(good,gone("A-3",6)),Map.of("A-3","ORDER"),Set.of("A-1","A-2"));
       case "C9" -> new Case(new Held(1,0,true,List.of(),List.of()),both(good,gone("A-3",6)),Map.of(),Set.of("A-1","A-2"));
       case "C11" -> new Case(Held.of("A-4"),both(good,row("A-3",5)),Map.of(),Set.of("A-1","A-2","A-3"));
       default -> new Case(new Held(10_001,0,false,List.of(),List.of()),List.of(row("A-1",5)),unnamed,Set.of("A-1"));
@@ -295,17 +294,25 @@ class LotHeldRowsTest extends LotPostgresContext {
     assertNew(before,after,test.renewed().toArray(String[]::new));
     test.kept().forEach((id,cause)->{
       assertThat(cause(id)).isEqualTo(cause);
-      if(cause.equals("ORDER"))assertThat(after.get(id).office()).isEqualTo(before.get(id).office());
       assertThat(after.get(id)).isEqualTo(before.get(id));
     });
     assertThat(objects()).isEqualTo(2*after.size());
     lots.understood(lot.outcome());
-    if(name.equals("C8"))assertThat(db.sql("select outcome||' '||reason from ouf_udp.lot_source_event").query(String.class).list())
-        .containsExactly("CONFLICT SOURCE_ORDER_UNDECIDABLE");
-    if(!name.equals("C8"))return;
-    // The day after the row is still held, then it is good: the withdrawal that could not be placed does not count.
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void c8HeldWithoutAnUpsertCannotUndoACertainWithdrawal(boolean grouped) throws Exception {
+    first(grouped);
+    var before=visible();
+    publish(2,grouped,Held.of("A-3"),row("A-1",5),row("A-2",5),gone("A-3",6));
+    assertThat(names()).containsExactly("A-1","A-2");
+    assertThat(objects()).isEqualTo(4);
+    assertThat(cause("A-3")).isNull();
+    assertThat(db.sql("select outcome from ouf_udp.lot_source_event").query(String.class).list()).containsExactly("RETIRED");
     publish(3,!grouped,Held.of("A-3"),row("A-1",6),row("A-2",6));
-    assertThat(visible().get("A-3")).isEqualTo(before.get("A-3"));
+    assertThat(names()).containsExactly("A-1","A-2");
+    assertThat(cause("A-3")).isNull();
+    assertThat(objects()).isEqualTo(4);
     publish(4,grouped,Held.NONE,row("A-1",7),row("A-2",7),row("A-3",7));
     assertNew(before,visible(),"A-3");
   }
@@ -396,9 +403,9 @@ class LotHeldRowsTest extends LotPostgresContext {
     return lines.list.stream().map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage).toList();
   }
 
-  /** Until the person decides otherwise, another mapping never shows an object with the fields and permissions of the old one. */
+  /** A different reference with no authenticated comparison is insufficient even for reuse of an identifier. */
   @ParameterizedTest @ValueSource(booleans={false,true})
-  void anotherMappingDoesNotKeepTheObjectsButTheirIdentity(boolean grouped) throws Exception {
+  void anotherMappingWithoutProofCannotReuseTheObjectsOrTheirIdentity(boolean grouped) throws Exception {
     first(grouped);
     var before=visible();
     var lot=lot(2,Held.of("A-3"),row("A-1",2),row("A-2",2));
@@ -417,13 +424,108 @@ class LotHeldRowsTest extends LotPostgresContext {
     });
     for(var d:lot.deliveries())if(d.at("/payload/lotOccurrence/step").asInt()==0){
       var c=plan.apply(new LotGraph.Contribution(UUID.randomUUID(),d.get("payload"),JSON.createObjectNode()));
-      assertThat(c.urban()).isEqualTo(before.get(c.sourceObject()).id());
+      assertThat(c.urban()).isNotEqualTo(before.get(c.sourceObject()).id());
     }
     var log=logged(()->tx.executeWithoutResult(status->{
       plan.publish(db,LotIntake.Scope.of(lot.outcome().get("lot")),"none");
       status.setRollbackOnly();
     }));
     assertThat(log).anyMatch(line->line.startsWith("UDP_LOT_NOT_KEPT") && line.contains("otherMapping=1"));
+  }
+
+  /** Model transitions in isolation. Keep the real first installation and supply just the checked pins
+   * of its successors. No network, authority or publication is simulated by the production code. */
+  private void approve(ObjectNode next){
+    var id=UUID.randomUUID();
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("""
+          insert into ouf_udp.lot_install_request(attestation_ref,candidate_hash,mapping,attestations)
+          values(:id,'fixture',cast(:mapping as jsonb),'[]')
+          """).param("id",id).param("mapping",next.toString()).update();
+      db.sql("set local session_replication_role=origin").update();
+      db.sql("""
+          insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,outcome_contract)
+          values(:r,:t,:s,cast(:b as jsonb),'ouf.lot-outcome.v1')
+          """).param("r",str(next.get("scope"),"bundleRef")).param("t",TENANT).param("s",SOURCE)
+          .param("b",next.toString()).update();
+      ApiQuarantineService.lockSource(db,TENANT,SOURCE);
+      LotModel.approve(db,id,next,runtime.checkedCandidate.get("publication"));
+    });
+  }
+  private ObjectNode successor(int revision){
+    var next=mapping.deepCopy().put("configRevision",revision);
+    ((ObjectNode)next.get("scope")).put("bundleRef","model-"+revision);
+    return next;
+  }
+  private void trackOriginal(){
+    var attestation=db.sql("select attestation_ref from ouf_udp.lot_install_request").query(UUID.class).single();
+    tx.executeWithoutResult(status->LotModel.approve(db,attestation,mapping,runtime.checkedCandidate.get("publication")));
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void approvalClosesImmediatelyAndAnotherApprovalCannotReopenTheRetainedValue(boolean grouped) throws Exception {
+    first(grouped);
+    trackOriginal();
+    var serving=new LotServing(db);
+    var reader=LotVisible.READER;
+    var id=visible().get("A-3").id();
+    var stale=serving.current(id,reader).orElseThrow();
+    var lot=lot(2,Held.of("A-2","A-3"),row("A-1",2));
+    lots.receive(lot.outcome(),lot.deliveries(),grouped);
+    var key=LotIntake.Scope.of(lot.outcome().get("lot"));
+    var restricted=successor(4);
+    ((com.fasterxml.jackson.databind.node.ArrayNode)restricted.get("include")).remove(1);
+    approve(restricted);
+    String color="urn:fixture:prisma:tono",title="urn:fixture:prisma:sigla";
+    assertThat(serving.project(stale,"urban.object.read",reader)).isNull();
+    for(int revision:List.of(4,5,6)){
+      if(revision>4)approve(successor(revision));
+      var current=new LotServing(db).current(id,reader).orElseThrow();
+      var view=serving.project(current,"urban.object.read",reader);
+      assertThat(JSON.valueToTree(view.get("properties")).has(title)).isTrue();
+      assertThat(view.toString()).doesNotContain(color,"urn:fixture:toni:blu");
+      assertThat(serving.history(current,Long.MAX_VALUE,null,10,reader).items().toString()).doesNotContain(color);
+      assertThat(serving.lineage(current,color,reader)).isEmpty();
+      assertThatThrownBy(()->OpenDataSource.current(serving,key.partition(),TENANT))
+          .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+    }
+    // Exercise the real decision and set copy before commit. No forged grant is needed to read the private result.
+    var next=new LotIntake.Scope(TENANT,SOURCE,key.partition(),key.id(),"model-6");
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      LotModel.observe(db,next,lot.outcome());
+      LotModel.observe(db,next,lot.outcome());
+      assertThat(db.sql("select held from ouf_udp.lot_model_warning").query(Long.class).list()).containsExactly(2L);
+      var plan=LotLifecycle.plan(db,next,lot.outcome(),false);
+      db.sql("set local session_replication_role=replica").update();
+      plan.publish(db,next,"fixture");
+      var body=read(db.sql("select body::text from ouf_udp.lot_object where visible_hash='fixture' and urban_object_id=:id")
+          .param("id",id).query(String.class).single());
+      assertThat(body.get("properties").has(title)).isTrue();
+      assertThat(body.toString()).doesNotContain(color,"urn:fixture:toni:blu");
+      assertThat(str(body,"lastValidAt")).isEqualTo("2026-01-03T00:00:00Z");
+    });
+    var different=successor(7);
+    ((ObjectNode)different.at("/groups/0")).putArray("key").add("/nome");
+    approve(different);
+    assertThat(serving.current(id,reader)).isEmpty();
+    assertThat(objects()).isZero();
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void consecutiveCopiesKeepTheDateOfTheLastGoodDelivery(boolean grouped) throws Exception {
+    first(grouped);
+    var id=visible().get("A-3").id();
+    var serving=new LotServing(db);
+    for(int seq=2;seq<=3;seq++){
+      publish(seq,seq==2?grouped:!grouped,Held.of("A-3"),row("A-1",seq));
+      var view=serving.project(serving.current(id,LotVisible.READER).orElseThrow(),"urban.object.read",LotVisible.READER);
+      assertThat(view).containsEntry("warning","Oggetto non aggiornato").containsEntry("lastValidAt","2026-01-03T00:00:00Z");
+    }
+    publish(4,grouped,Held.NONE,row("A-3",4));
+    assertThat(serving.project(serving.current(id,LotVisible.READER).orElseThrow(),"urban.object.read",LotVisible.READER))
+        .doesNotContainKeys("warning","lastValidAt");
   }
 
   // --- What the row describes with its object ---

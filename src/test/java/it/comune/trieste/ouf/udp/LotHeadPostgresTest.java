@@ -85,6 +85,8 @@ class LotHeadPostgresTest extends LotPostgresContext {
   }
 
   @Test void continuityBeforeGrantAcrossTwoExpiriesAndRestart() throws Exception {
+    assertThat(db.sql("select bundle_ref from ouf_udp.lot_model where successor is null").query(String.class).list())
+        .containsExactly(str(BUNDLE.get("scope"),"bundleRef"));
     var vectors=LotHeadTest.continuity();
     var previous=promoteEmpty();
     for(String day:List.of("second","third")){

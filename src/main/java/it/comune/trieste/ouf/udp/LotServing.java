@@ -63,8 +63,11 @@ final class LotServing {
   private static final String SELECT="""
       select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
         'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
-        body::text as lot_body,visible_hash,recorded_at,bundle_ref,binding.owned as _csv_owner%s
+        body::text as lot_body,visible_hash,recorded_at,bundle_ref,binding.owned as _csv_owner,
+        model.successor as _model,model.inputs as _inputs%s
       from ouf_udp.codelist_visible_object v
+      left join lateral (select coalesce(m.successor,'') successor,(m.pins->'inputs')::text inputs
+        from ouf_udp.lot_model m where m.bundle_ref=v.bundle_ref) model on true
       cross join lateral (select exists(select from ouf_udp.lot_attestation a where a.tenant_id=v.tenant_id
         and a.source_id=v.source_id and a.bundle_ref=v.bundle_ref and a.capabilities->>'sourceBinding'='OWNER') as owned) binding
       where tenant_id=:tenant
@@ -486,7 +489,31 @@ final class LotServing {
   private boolean permits(Map<String,Object> row,ServingAuthorizationContext auth,String capability,
                                  String kind,Object id,Map<String,String> scope){
     if(!live(row,auth))return false;
-    return allowed(row,stored((String)row.get("lot_body")).path("labels"),auth,capability,kind,id,scope);
+    var labels=stored((String)row.get("lot_body")).path("labels");
+    if(!allowed(row,labels,auth,capability,kind,id,scope))return false;
+    if(row.get("_inputs")==null || !scope.containsKey("propertyIri"))return true;
+    return inputsAllowed(row,labels,auth,capability,id,scope);
+  }
+
+  static boolean inputsAllowed(Map<String,Object> row,JsonNode labels,ServingAuthorizationContext auth,
+                               String capability,Object id,Map<String,String> scope){
+    var inputs=stored((String)row.get("_inputs"));
+    var pending=new ArrayDeque<String>();
+    pending.add(scope.get("propertyIri"));
+    var checked=new HashSet<String>();
+    while(!pending.isEmpty()){
+      String property=pending.remove();
+      if(!checked.add(property))continue;
+      if(!inputs.path(property).isArray())return false;
+      for(var input:inputs.get(property)){
+        String iri=input.asText();
+        if(iri.isEmpty() || !allowed(row,labels,auth,capability,"object",id,
+            Map.of("propertyIri",iri,"revisionRef",row.get("current_revision_id").toString(),
+                "canonicalType",row.get("canonical_type").toString())))return false;
+        pending.add(iri);
+      }
+    }
+    return true;
   }
 
   boolean live(Map<String,Object> row,ServingAuthorizationContext auth){
@@ -496,7 +523,10 @@ final class LotServing {
           where c.id=g.candidate_id and a.tenant_id=g.tenant_id and a.source_id=g.source_id
             and a.capabilities->>'sourceBinding'='OWNER')
         from ouf_udp.lot_current g where tenant_id=:t and visible_hash=:h
-        """).param("t",auth.tenantId()).param("h",row.get("visible_hash")).query(Boolean.class).optional();
+          and (cast(:model as text) is null or exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_model m using(bundle_ref)
+            where c.id=g.candidate_id and coalesce(m.successor,'')=:model))
+        """).param("t",auth.tenantId()).param("h",row.get("visible_hash"))
+        .param("model",row.get("_model"),Types.VARCHAR).query(Boolean.class).optional();
     return owner.isPresent() && (!owner.get() || csvRule(auth.tenantId()));
   }
 
@@ -650,6 +680,12 @@ final class LotServing {
     if(!capability.equals("urban.object.search"))out.put("revisionId",revision);
     out.put("properties",properties);
     out.put("propertyDatatypes",datatypes);
+    if(row.get("_model") instanceof String successor && !successor.isEmpty() && properties.isEmpty())return null;
+    if(body.hasNonNull("lastValidAt")){
+      if(properties.isEmpty())return null;
+      out.put("warning","Oggetto non aggiornato");
+      out.put("lastValidAt",str(body,"lastValidAt"));
+    }
     if(concepts!=null && body.has("conceptStatus") && !"urban.object.history.read".equals(capability)){
       var labels=new LinkedHashMap<String,Object>();
       String node=(String)row.get("concept_node");
@@ -724,6 +760,8 @@ final class LotServing {
         .param("limit",size+1).query().listOfRows();
     var items=new ArrayList<Map<String,Object>>();
     for(var row:rows.subList(0,Math.min(size,rows.size()))){
+      // History is already restricted to the current bundle.
+      if(current.get("_inputs")!=null)row.put("_inputs",current.get("_inputs"));
       if(!body.has("columnAccess") && !allowed(row,body.path("labels"),auth,"urban.object.history.read","object",
           row.get("urban_object_id"),Map.of("canonicalType",row.get("canonical_type").toString())))continue;
       var view=project(row,"urban.object.history.read",auth);
@@ -756,12 +794,13 @@ final class LotServing {
     }
     if(concepts!=null && concepts.v2() && object.has("conceptStatus")){
       concepts.pending(result,(UUID)id,property,auth,(String)origin.get("visible_hash"),iri->{
+        if(origin.get("_model")!=null && !object.path("conceptStatus").has(iri))return false;
         if(columns)return readable(origin,object,auth,cap,iri) && readable(origin,object,auth,"lineage.raw.read",iri);
         var scope=Map.of("propertyIri",iri,"revisionRef",origin.get("current_revision_id").toString());
         return permits(origin,auth,cap,"object",id,scope) && permits(origin,auth,"lineage.raw.read","object",id,scope);
       });
     }
-    if((ownerRow(origin) || columns) && !live(origin,auth))throw invisible();
+    if((ownerRow(origin) || columns || origin.get("_model")!=null) && !live(origin,auth))throw invisible();
     return result;
   }
 
@@ -795,6 +834,9 @@ final class LotServing {
         order by e.relationship_id offset 0) e
         -- A link with a hidden object is not there: a page that lost it would look incomplete. In order, until the page is full.
         where not ouf_udp.hidden(:h,e.%2$s) and not ouf_udp.hidden(e.other,e.%2$s)
+          and not exists(select from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+            join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref where g.visible_hash in (:h,e.other)
+              and m.links is not null and not jsonb_exists(m.links,e.relation_iri))
         order by e.relationship_id limit :lim
         """.formatted(anchor,inbound?"source_object_id":"target_object_id")).param("h",origin.get("visible_hash")).param("tenant",auth.tenantId())
         .param("id",id).param("after",after,Types.OTHER).param("lim",size+1).query().listOfRows();
@@ -820,7 +862,7 @@ final class LotServing {
     }
     boolean partial=visible.size()!=Math.min(size,edges.size());
     String next=more&&!partial?cursor(visible.getLast().get("relationship_id")):null;
-    if((ownerRow(origin) || columns) && !live(origin,auth))throw invisible();
+    if((ownerRow(origin) || columns || origin.get("_model")!=null) && !live(origin,auth))throw invisible();
     return new GovernedServingService.Page<>(visible,next,partial);
   }
 

@@ -498,6 +498,12 @@ final class LotPromotion {
     var state=locked.getFirst();
     boolean periodic=LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref());
     boolean csv="CSV".equals(claim.bundle().at("/source/mode").asText());
+    // INSTALL and publication serialize on the source. Never publish a build prepared before its model was superseded.
+    if(periodic && db.sql("select exists(select from ouf_udp.lot_model where bundle_ref=:r and successor is not null)")
+        .param("r",key.ref()).query(Boolean.class).single()){
+      hold(db,key.id(),"STALE_BASE");
+      return;
+    }
     if(periodic || csv){
       if(head==null || !Boolean.TRUE.equals(state.get("complete_receipt")))return;
       if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);

@@ -13,9 +13,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
  * <pre>
  * closed by a person, revoked, withdrawn by a stopped lot    not shown
  * in the lot                                                 its new contents, with the same public identity
- * withdrawn by the lot                                       retired, unless its row is also held: then kept, ORDER
- * absent, its row is held                                    kept as it was, HELD
- * absent, and nobody can tell whether its row is held        kept as it was, UNCONFIRMED
+ * withdrawn by the lot                                       retired, even if another row is held
+ * absent, its row is held                                    compatible values only, HELD
+ * absent, and nobody can tell whether its row is held        compatible values only, UNCONFIRMED
  * absent, excluded by a rule, or for no reason at all        ceases
  * </pre>
  *
@@ -33,8 +33,8 @@ final class LotLifecycle {
   /** @param labels those to add to the ones it has, null when nothing was said about them */
   private record Kept(UUID urban,String object,Cause cause,JsonNode labels){}
   private final List<Kept> kept=new ArrayList<>();
-  /** @param same whether it was published with the very mapping of this lot */
-  private record Base(String visible,String candidate,boolean same){}
+  /** Null columns mean the same bundle. A change requires positive proof from INSTALL. */
+  private record Base(String visible,String candidate,boolean identity,String columns,Set<String> links){}
   private Base base;
   // What the version in place shows, by source identifier. Then the public identity of the rows of this lot.
   private final Map<String,UUID> before=new HashMap<>(),identities=new HashMap<>();
@@ -60,7 +60,6 @@ final class LotLifecycle {
       String id=id(object);
       return excluded.contains(id)?null:ids.contains(id)?Cause.HELD:all?Cause.UNCONFIRMED:null;
     }
-    boolean contains(String object){return !ids.isEmpty() && ids.contains(id(object));}
     private String id(String object){return hash(List.of(str(scope,"tenant"),str(scope,"sourceId"),str(scope,"typeCode"),object));}
   }
 
@@ -115,7 +114,7 @@ final class LotLifecycle {
     var held=Held.of(event);
     var absent=new ArrayList<String>();
     var repeated=plan.roots(db,scope,event.at("/lot/baseVisibleHash").textValue(),absent);
-    plan.changes(db,scope,held,repeated);
+    plan.changes(db,scope,repeated);
     plan.absent(db,scope,held,absent);
     return plan;
   }
@@ -134,10 +133,16 @@ final class LotLifecycle {
    */
   private List<String> roots(JdbcClient db,LotIntake.Scope scope,String visible,List<String> absent){
     base=visible==null?null:db.sql("""
-        select g.candidate_id,c.bundle_ref=:ref from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        select g.candidate_id,c.bundle_ref=:ref or (m.successor=:ref and m.same_identity),
+          m.columns::text,m.links::text from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+        left join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref
         where g.visible_hash=:h and g.partition_id=:p and c.state='PROMOTED'
         """).param("ref",scope.ref()).param("h",visible).param("p",scope.partition())
-        .query((rs,i)->new Base(visible,rs.getString(1),rs.getBoolean(2))).optional().orElse(null);
+        .query((rs,i)->{
+          var links=new TreeSet<String>();
+          if(rs.getString(4)!=null)read(rs.getString(4)).forEach(x->links.add(x.asText()));
+          return new Base(visible,rs.getString(1),rs.getBoolean(2),rs.getString(3),links);
+        }).optional().orElse(null);
     var repeated=new ArrayList<String>();
     var fresh=new ArrayList<String>();
     LotSets.join(db,()->db.sql("""
@@ -155,12 +160,12 @@ final class LotLifecycle {
           var urban=rs.getObject(3,UUID.class);
           if(urban!=null)before.put(object,urban);
           if(times==0)absent.add(object);
-          else if(urban!=null)identities.put(object,urban);
+          else if(urban!=null && base.identity())identities.put(object,urban);
           else fresh.add(object);
           if(times>1)repeated.add(object);
         }));
     // An object that ceased, and comes back, is still itself. The first lot has nothing behind it.
-    if(base!=null && !fresh.isEmpty())LotSets.look(db,()->db.sql("""
+    if(base!=null && base.identity() && !fresh.isEmpty())LotSets.look(db,()->db.sql("""
         select i.root_id,last.urban from unnest(cast(:roots as text[])) i(root_id) cross join lateral (
           select coalesce(e.urban_id,f.urban_object_id,r.urban_object_id) as urban
           from ouf_udp.lot_delivery d join ouf_udp.lot_candidate c on c.id=d.candidate_id and c.partition_id=:p and c.state='PROMOTED'
@@ -169,6 +174,7 @@ final class LotLifecycle {
           left join ouf_udp.lot_final f on f.candidate_id=d.candidate_id and f.handoff_id=d.handoff_id
           left join ouf_udp.lot_build_result r on r.visible_hash=g.visible_hash and r.handoff_id=d.handoff_id
           where d.root_id=i.root_id and d.source_clock is not null
+            and not exists(select from ouf_udp.lot_model m where m.bundle_ref=c.bundle_ref and not m.same_identity)
             and coalesce(e.urban_id,f.urban_object_id,r.urban_object_id) is not null
           order by g.seq desc,d.handoff_id limit 1) last
         """).param("roots",fresh.toArray(String[]::new)).param("p",scope.partition())
@@ -193,14 +199,13 @@ final class LotLifecycle {
     before.clear();
   }
 
-  /** Another mapping has its own fields and permissions: what the old one showed is not carried over. */
   private void keep(UUID urban,String object,Cause cause,JsonNode labels){
-    if(base.same())kept.add(new Kept(urban,object,cause,labels));
+    if(base.identity())kept.add(new Kept(urban,object,cause,labels));
     else otherMapping++;
   }
 
   /** The rows touched by a withdrawal or by a decision, and those that come more than once. */
-  private void changes(JdbcClient db,LotIntake.Scope scope,Held held,List<String> repeated){
+  private void changes(JdbcClient db,LotIntake.Scope scope,List<String> repeated){
     if(fence.isEmpty() && repeated.isEmpty() && !db.sql("""
         select exists(select from ouf_udp.lot_delivery where candidate_id=:id and source_clock is not null
           and payload->>'operation'='TOMBSTONE')
@@ -244,6 +249,7 @@ final class LotLifecycle {
             join ouf_udp.lot_candidate c on c.id=d.candidate_id and c.partition_id=:p and c.state='PROMOTED'
             left join ouf_udp.lot_source_event e on e.candidate_id=d.candidate_id and e.handoff_id=d.handoff_id
             where d.root_id=a.root_id and d.source_clock is not null and d.item->>'typeCode'=a.type and d.candidate_id<>:id
+              and not exists(select from ouf_udp.lot_model m where m.bundle_ref=c.bundle_ref and not m.same_identity)
               and (e.outcome is null or e.outcome not in ('SUPERSEDED','CONFLICT'))
             order by (c.lot->>'sequenceNo')::bigint desc,(d.payload#>>'{sourceIdentity,sourceRevision}')::bigint desc,d.handoff_id
             limit 1) last)
@@ -263,12 +269,11 @@ final class LotLifecycle {
           if(rs.getBoolean(4))incoming.computeIfAbsent(key,k->new ArrayList<>()).add(event);
           else prior.put(key,event);
         });
-    incoming.forEach((key,events)->resolve(key,prior.get(key),events,closed.get(key),
-        held.contains(key.object()) && events.stream().allMatch(Event::deleted)));
+    incoming.forEach((key,events)->resolve(key,prior.get(key),events,closed.get(key)));
   }
 
-  /** @param held the row is also held, perhaps with a later change: nobody can tell which one is the last */
-  private void resolve(Key key,Event previous,List<Event> events,String closed,boolean held){
+  // A held row has no verified operation or clock. Only actual events participate in ordering (C8).
+  private void resolve(Key key,Event previous,List<Event> events,String closed){
     // A changedAt-only source supplies its verified microseconds as sourceRevision. Never mix the two clocks.
     events.sort(Comparator.comparingLong((Event e)->e.observation().revision()).thenComparing(Event::handoff));
     var first=previous==null?events.getFirst():previous;
@@ -277,7 +282,7 @@ final class LotLifecycle {
     first.labels().forEach(labels::add);
     var revisions=new HashMap<Long,ApiObservation>();
     if(previous!=null)revisions.put(previous.observation().revision(),previous.observation());
-    boolean ambiguous=held;
+    boolean ambiguous=false;
     for(var e:events){
       var obs=e.observation();
       var same=revisions.putIfAbsent(obs.revision(),obs);
@@ -325,6 +330,7 @@ final class LotLifecycle {
   boolean missing(){return heldRows>0 || rows.values().stream().anyMatch(d->!d.show());}
 
   String digest(){
+    if(base!=null && base.columns()!=null)return hash(List.of(fence,base,rows.values(),kept,identities));
     return rows.isEmpty() && kept.isEmpty() && identities.isEmpty()?fence:hash(List.of(fence,rows.values(),kept,identities));
   }
 
@@ -388,6 +394,7 @@ final class LotLifecycle {
   // Not when the original of the row can no longer be read, nor on a version that depends on another already replaced.
   private void keep(JdbcClient db,LotIntake.Scope scope,String visible){
     var hops=hops(db,scope.ref());
+    if(base.columns()!=null)hops.removeIf(hop->!base.links().contains(hop.iri()));
     java.util.function.UnaryOperator<JdbcClient.StatementSpec> versions=q->q.param("v",visible).param("h",base.visible());
     java.util.function.UnaryOperator<JdbcClient.StatementSpec> links=q->versions.apply(q)
         .param("child",hops.stream().map(Hop::child).toArray(String[]::new)).param("parent",hops.stream().map(Hop::parent).toArray(String[]::new))
@@ -408,27 +415,37 @@ final class LotLifecycle {
           select m.root,m.urban_object_id,m.type_code,m.reference,m.raw_id from wanted w
           join ouf_udp.lot_kept_object m on m.visible_hash=:h and m.root=w.id),
         good as materialized (
-          select w.* from wanted w join ouf_udp.lot_object o on o.visible_hash=:h and o.urban_object_id=w.id
-          where w.id not in (select m.root from member m where exists(select from ouf_udp.lake_object l
+          select w.* from wanted w join ouf_udp.lot_model_object o on o.visible_hash=:h and o.urban_object_id=w.id
+          -- Actual contradictory events can disprove a provisional withdrawal. A held row alone never can.
+          where (w.cause='ORDER' or not ouf_udp.hidden(:h,w.id))
+            and w.id not in (select m.root from member m where exists(select from ouf_udp.lake_object l
             where l.lake_object_id=m.raw_id and l.state not in ('VERIFIED','COMPACTED') offset 0))),
         described as (
           insert into ouf_udp.lot_kept_object(visible_hash,root,urban_object_id,type_code,reference,raw_id)
-          select :v,m.root,m.id,m.type,m.reference,m.raw_id from member m join good g on g.id=m.root)
+          select :v,m.root,m.id,m.type,m.reference,m.raw_id from member m join good g on g.id=m.root
+          where m.id=m.root or (:children and (g.cause='ORDER' or not ouf_udp.hidden(:h,m.id))
+            and (m.reference or exists(select from ouf_udp.lot_model_object child
+              where child.visible_hash=:h and child.urban_object_id=m.id))))
         insert into ouf_udp.lot_kept(visible_hash,root_id,urban_object_id,candidate_id,cause,since_candidate,since)
         select :v,object,id,coalesce(candidate_id,:base),cause,coalesce(since_candidate,:id),coalesce(since,transaction_timestamp()) from good
         """.formatted(RESULT))).param("ids",ids).param("objects",kept.stream().map(Kept::object).toArray(String[]::new))
         .param("causes",kept.stream().map(k->k.cause().name()).toArray(String[]::new))
         .param("references",hops.stream().filter(Hop::reference).map(Hop::child).toArray(String[]::new))
+        .param("children",base.columns()==null || !base.links().isEmpty())
         .param("base",base.candidate()).param("id",scope.id()).update();
     versions.apply(db.sql("""
         insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
-        select :v,o.urban_object_id,o.canonical_type,o.body||coalesce((select shared from ouf_udp.lot_build where visible_hash=:h),'{}')
+        select :v,o.urban_object_id,o.canonical_type,
+          ouf_udp.model_body(o.body||coalesce((select shared from ouf_udp.lot_build where visible_hash=:h),'{}'),cast(:cols as jsonb))
+          ||jsonb_build_object('lastValidAt',coalesce(o.body->>'lastValidAt',d.payload->>'acquiredAt'))
           ||case when x.labels is null then '{}' else jsonb_build_object('labels',x.labels::jsonb) end
         from (select distinct urban_object_id as id from ouf_udp.lot_kept_object where visible_hash=:v and not reference) m
         join ouf_udp.lot_object o on o.visible_hash=:h and o.urban_object_id=m.id
+        join ouf_udp.lot_delivery d on d.handoff_id=o.body->>'handoffId' and d.handoff_id like 'api:%'
         left join unnest(cast(:ids as text[]),cast(:labels as text[])) x(id,labels) on x.id::uuid=m.id
         on conflict do nothing
-        """)).param("ids",ids).param("labels",kept.stream().map(k->k.labels()==null?null:k.labels().toString()).toArray(String[]::new)).update();
+        """)).param("cols",base.columns(),java.sql.Types.VARCHAR)
+        .param("ids",ids).param("labels",kept.stream().map(k->k.labels()==null?null:k.labels().toString()).toArray(String[]::new)).update();
     links.apply(db.sql("""
         with old as materialized (
           select row_number() over () as id,source_object_id as source,relation_iri as iri,target_object_id as target
@@ -457,14 +474,15 @@ final class LotLifecycle {
         join ouf_udp.lot_object y on y.visible_hash=:v and y.urban_object_id=e.target
         on conflict do nothing
         """.formatted(STATED))).update();
-    versions.apply(db.sql("""
+    // Cross-bundle lookup keys are not evidence of an equivalent binding.
+    if(base.columns()==null)versions.apply(db.sql("""
         insert into ouf_udp.lot_open_link(visible_hash,origin,relation_iri,direction,key_hash,link_hash)
         select :v,l.origin,l.relation_iri,l.direction,l.key_hash,l.link_hash from ouf_udp.lot_open_link l
         where l.visible_hash=:h and l.origin in (
           select urban_object_id from ouf_udp.lot_kept_object where visible_hash=:v and not reference)
         on conflict do nothing
         """)).update();
-    versions.apply(db.sql("""
+    if(base.columns()==null)versions.apply(db.sql("""
         insert into ouf_udp.lot_stable_key(visible_hash,key_digest,binding,urban_object_id)
         select :v,k.key_digest,k.binding,k.urban_object_id from ouf_udp.lot_known_key k
         left join ouf_udp.lot_known_key n on n.visible_hash=:v and n.key_digest=k.key_digest
@@ -479,9 +497,10 @@ final class LotLifecycle {
         from ouf_udp.codelist_projection p
         join ouf_udp.lot_object o on o.visible_hash=:h and o.urban_object_id=p.urban_object_id
         join ouf_udp.lot_object n on n.visible_hash=:v and n.urban_object_id=p.urban_object_id and n.body->'handoffId'=o.body->'handoffId'
-        where p.visible_hash=:h and p.urban_object_id in (
+        where p.visible_hash=:h and (cast(:cols as jsonb) is null or jsonb_exists(cast(:cols as jsonb),p.iri))
+          and p.urban_object_id in (
           select urban_object_id from ouf_udp.lot_kept_object where visible_hash=:v and not reference)
         order by p.position on conflict do nothing
-        """)).update();
+        """)).param("cols",base.columns(),java.sql.Types.VARCHAR).update();
   }
 }
