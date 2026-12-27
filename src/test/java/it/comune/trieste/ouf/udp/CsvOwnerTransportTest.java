@@ -91,4 +91,22 @@ class CsvOwnerTransportTest {
     assertThatThrownBy(()->gateway.ownerRead("lot-runs",query)).as(why).isInstanceOfSatisfying(PublicationAccessFailure.class,
         e->assertThat(e.retryable()).as(why).isEqualTo(wait));
   }
+  @Test void gatewayRotationWaitsAndReadsReplacementToken(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+    var file=dir.resolve("synthetic");
+    java.nio.file.Files.writeString(file,"first");
+    var gateway=new PublishedRuntimeConfiguration(new ObjectMapper(),"https://gateway.invalid",file.toString(),
+        "tenant",new ReferenceBatchSettings(100,10,10,100,1,1,1));
+    var http=mock(HttpClient.class);
+    ReflectionTestUtils.setField(gateway,"http",http);
+    var reply=mock(HttpResponse.class);
+    when(reply.headers()).thenReturn(HttpHeaders.of(Map.of(),(a,b)->true));
+    when(reply.statusCode()).thenReturn(200);
+    doReturn(CompletableFuture.failedFuture(new javax.net.ssl.SSLHandshakeException("rotation")),
+        CompletableFuture.completedFuture(reply)).when(http).sendAsync(any(),any());
+    assertThatThrownBy(()->gateway.exchange("/read",null))
+        .isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isTrue());
+    java.nio.file.Files.writeString(file,"second");
+    assertThat(gateway.exchange("/read",null)).isSameAs(reply);
+    verify(http).sendAsync(argThat(r->r.headers().firstValue("Authorization").orElseThrow().equals("Bearer second")),any());
+  }
 }

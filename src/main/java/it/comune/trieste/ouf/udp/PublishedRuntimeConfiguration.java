@@ -505,7 +505,7 @@ public class PublishedRuntimeConfiguration {
     catch(ExecutionException failure){
       pending.cancel(true);Throwable cause=failure.getCause();
       for(Throwable item=cause;item!=null;item=item.getCause()){
-        if(!csv && item instanceof javax.net.ssl.SSLException)throw PublicationAccessFailure.invalid();
+        if(item instanceof javax.net.ssl.SSLException)throw PublicationAccessFailure.network();
         if(item instanceof CodelistV2.Limit limit)throw limit;
         if(item instanceof PublicationAccessFailure classified)throw classified;
       }
@@ -515,10 +515,10 @@ public class PublishedRuntimeConfiguration {
     }
     if(csv || Boolean.TRUE.equals(lotTransport.get())){
       // Our own certificate is missing or expired: the answer is not used, neither as a permission nor as a refusal.
-      java.util.function.Supplier<PublicationAccessFailure> unproven=csv?PublicationAccessFailure::network:PublicationAccessFailure::invalid;
-      var certs=response.sslSession().orElseThrow(unproven).getLocalCertificates();
-      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))throw unproven.get();
-      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw unproven.get();}
+      var certs=response.sslSession().orElseThrow(PublicationAccessFailure::network).getLocalCertificates();
+      if(certs==null || certs.length==0 || !(certs[0] instanceof java.security.cert.X509Certificate client))
+        throw PublicationAccessFailure.network();
+      try{client.checkValidity();}catch(java.security.cert.CertificateException expired){throw PublicationAccessFailure.network();}
     }
     var now=GatewayReadPacing.now();
     if(codes!=null){

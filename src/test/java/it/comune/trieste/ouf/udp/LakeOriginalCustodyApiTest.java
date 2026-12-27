@@ -125,9 +125,7 @@ class LakeOriginalCustodyApiTest {
     TestAuthorization.bind(request,client,"SERVICE",Set.of(CAPABILITY));
     request.setUserPrincipal(new TrustedPrincipal(new PrincipalContext(client,"tenant-a",PrincipalContext.ActorType.SERVICE,
         client,"synthetic",auth.issuer,auth.audience,Set.of(CAPABILITY))));
-    var certificate=mock(X509Certificate.class);
-    when(certificate.getEncoded()).thenReturn(new byte[]{1,2});
-    when(certificate.getExtendedKeyUsage()).thenReturn(null);
+    var certificate=RuntimeIntakeAuthorizationTest.leaf("primo");
     request.setSecure(true);
     request.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{certificate});
     String pin=RuntimeIntakeAuthorization.fingerprint(certificate);
@@ -143,7 +141,13 @@ class LakeOriginalCustodyApiTest {
     SecurityContextHolder.getContext().setAuthentication(new UdpIamSecurityConfiguration.TrustedJwtToken(
         jwt,(TrustedPrincipal)request.getUserPrincipal(),List.of()));
     auth.admitPeriodic(request,"ONBOARDING",CAPABILITY);
-    return auth.requireGranted(request,CAPABILITY,"roads");
+    String before=auth.requireGranted(request,CAPABILITY,"roads");
+    // Same installed grant and configured pin, new TLS leaf and key.
+    request.setAttribute("jakarta.servlet.request.X509Certificate",
+        new X509Certificate[]{RuntimeIntakeAuthorizationTest.leaf("rinnovato")});
+    auth.admitPeriodic(request,"ONBOARDING",CAPABILITY);
+    assertThat(auth.requireGranted(request,CAPABILITY,"roads")).isEqualTo(before);
+    return before;
   }
 
   @Test void absentUntilBothSwitchesAreOn(){

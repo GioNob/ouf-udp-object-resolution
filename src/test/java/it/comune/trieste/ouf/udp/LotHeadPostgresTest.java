@@ -84,6 +84,19 @@ class LotHeadPostgresTest extends LotPostgresContext {
     return proof(fixture.gate.checkMapping(JSON.writeValueAsBytes(fixture.checkedCandidate),new MockHttpServletRequest()));
   }
 
+  @Test void renewedIngestionReadsTheSamePersistedHead() throws Exception {
+    var promoted=promoteEmpty();
+    auth.ingestionCertificate=RuntimeIntakeAuthorization.fingerprint(RuntimeIntakeAuthorizationTest.leaf("primo"));
+    for(String name:List.of("primo","altro-ruolo","altra-installazione","rinnovato")){
+      var r=request("INGESTION",scope("INGESTION","head"),query);
+      r.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{RuntimeIntakeAuthorizationTest.leaf(name)});
+      var result=api.read("INGESTION",r);
+      if(name.equals("primo") || name.equals("rinnovato"))
+        assertThat(str(proof(result),"visibleHash")).isEqualTo(visible(promoted));
+      else assertThat(status(result)).isEqualTo(403);
+    }
+  }
+
   @Test void continuityBeforeGrantAcrossTwoExpiriesAndRestart() throws Exception {
     assertThat(db.sql("select bundle_ref from ouf_udp.lot_model where successor is null").query(String.class).list())
         .containsExactly(str(BUNDLE.get("scope"),"bundleRef"));

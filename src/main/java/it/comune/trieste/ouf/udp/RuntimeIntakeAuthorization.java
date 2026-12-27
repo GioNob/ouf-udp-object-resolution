@@ -4,7 +4,8 @@ import it.comune.trieste.ouf.authorization.*;
 import jakarta.servlet.http.HttpServletRequest;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.security.cert.CertificateEncodingException;
+import java.security.cert.CertificateException;
+import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
@@ -78,10 +79,21 @@ public class RuntimeIntakeAuthorization {
     return values.stream().noneMatch(String::isBlank) && new HashSet<>(values).size()==values.size();
   }
 
+  // ouf.tls-identity.v1 on the TLS-authenticated leaf. Keep the existing pin prefix.
   static String fingerprint(X509Certificate certificate){
     try{
-      return "sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded()));
-    }catch(CertificateEncodingException invalid){
+      String identity=null;
+      var names=certificate.getSubjectAlternativeNames();
+      if(names!=null)for(var name:names){
+        if(!Integer.valueOf(6).equals(name.get(0)) || !(name.get(1) instanceof String uri)
+            || !uri.startsWith("spiffe://"))continue;
+        if(identity!=null || !uri.matches("spiffe://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?/ouf/[a-z0-9][a-z0-9-]{0,62}"))
+          throw denied();
+        identity=uri;
+      }
+      byte[] bytes=identity==null?certificate.getEncoded():identity.getBytes(StandardCharsets.US_ASCII);
+      return "sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    }catch(CertificateException invalid){
       throw denied();
     }catch(NoSuchAlgorithmException unavailable){
       throw new IllegalStateException(unavailable);
