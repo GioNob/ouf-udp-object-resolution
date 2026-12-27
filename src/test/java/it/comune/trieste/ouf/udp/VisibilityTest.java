@@ -137,10 +137,13 @@ class VisibilityTest {
    * and the place of an object and takes the history from its view, LotOverview takes the access from lot_visible_object,
    * ConceptLabels goes through original_label, Visibility starts from the approved labels. LotLifecycle filters the
    * copied body with model_body before publication. Its other statement compares which delivery two copies come from.
+   * CsvApplication carries the kept objects into the next version before its publication. OpenDataRows takes from a body
+   * only the delivery that an object comes from, to find its row: values and labels still come from the views.
    * A number that grows is a new reading: it must start from lot_visible_object or codelist_visible_object.
    */
   private static final Map<String,Integer> STORED=new TreeMap<>(Map.ofEntries(
       Map.entry("ConceptLabels.java",1),
+      Map.entry("CsvApplication.java",1),
       Map.entry("CsvLocalKey.java",1),
       Map.entry("LotBuild.java",3),
       Map.entry("LotClasses.java",2),
@@ -152,6 +155,7 @@ class VisibilityTest {
       Map.entry("LotOverview.java",3),
       Map.entry("LotPromotion.java",1),
       Map.entry("LotServing.java",3),
+      Map.entry("OpenDataRows.java",1),
       Map.entry("Visibility.java",2)));
 
   /** A new reading that takes labels or bodies from the tables instead of the views would ignore every closure. */
