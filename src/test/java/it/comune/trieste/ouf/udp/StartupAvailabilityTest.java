@@ -102,4 +102,25 @@ class StartupAvailabilityTest {
       assertThat(response.getStatus()).isEqualTo(open?200:503);
     }
   }
+
+  @org.junit.jupiter.api.Test void eachChangeIsSaidOnceWithoutMessages() {
+    var log = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(StartupCheck.class);
+    var lines = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+    lines.start();
+    log.addAppender(lines);
+    try {
+      var now = new java.util.concurrent.atomic.AtomicReference<>(java.time.Instant.EPOCH);
+      var clock = org.mockito.Mockito.mock(java.time.Clock.class);
+      org.mockito.Mockito.when(clock.instant()).thenAnswer(x -> now.get());
+      var failure = new java.util.concurrent.atomic.AtomicReference<RuntimeException>(
+          new StartupCheck.Waiting(new java.io.IOException("private.example", new java.net.ConnectException("10.0.0.1"))));
+      var check = new StartupCheck("IAM", clock, 10, () -> { if (failure.get() != null) throw failure.get(); });
+      for (int i = 0; i < 3; i++) { check.poll(); now.updateAndGet(x -> x.plusSeconds(400)); }
+      failure.set(null);
+      for (int i = 0; i < 2; i++) { check.poll(); now.updateAndGet(x -> x.plusSeconds(400)); }
+      org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of(
+          "STARTUP_CHECK name=IAM state=WAITING cause=ConnectException", "STARTUP_CHECK name=IAM state=READY"),
+          lines.list.stream().map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage).toList());
+    } finally { log.detachAppender(lines); }
+  }
 }

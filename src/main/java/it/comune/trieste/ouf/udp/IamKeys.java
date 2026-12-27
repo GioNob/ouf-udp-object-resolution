@@ -41,7 +41,7 @@ final class IamKeys implements JwtDecoder {
     if (issuer.contains("?")) throw new IllegalStateException("Invalid IAM issuer");
     this.audience = audience;
     this.fetch = fetch;
-    check = new StartupCheck(clock, (int)Math.clamp(maxAge.toSeconds()/2, 1, 60), this::refresh);
+    check = new StartupCheck("IAM", clock, (int)Math.clamp(maxAge.toSeconds()/2, 1, 60), this::refresh);
   }
 
 
@@ -68,7 +68,7 @@ final class IamKeys implements JwtDecoder {
     } catch (RuntimeException invalid) {
       // Verified keys keep their own expiry: whoever can falsify an answer can also block it, so closing early protects nobody.
       if (invalid instanceof StartupCheck.Invalid response) throw response;
-      throw new StartupCheck.Invalid();
+      throw new StartupCheck.Invalid(invalid);
     }
   }
 
@@ -180,7 +180,7 @@ final class IamKeys implements JwtDecoder {
         Thread.currentThread().interrupt();
         throw new StartupCheck.Waiting();
       } catch (IOException | ExecutionException | TimeoutException unavailable) {
-        throw new StartupCheck.Waiting();
+        throw new StartupCheck.Waiting(unavailable);
       } finally {
         pending.cancel(true);
       }

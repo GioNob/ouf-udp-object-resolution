@@ -29,7 +29,7 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
   StartupAvailability(DataSource source, ObjectProvider<Flyway> migrations,
       ObjectProvider<JwtDecoder> decoder, Clock startupClock) {
     iam = decoder.getIfAvailable() instanceof IamKeys keys ? keys : null;
-    database = new StartupCheck(startupClock, 10, () -> {
+    database = new StartupCheck("DATABASE", startupClock, 10, () -> {
       try {
         try (var connection = source.getConnection()) {
           if (connection == null || !connection.isValid(2)) throw new StartupCheck.Waiting();
@@ -39,7 +39,7 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
           initialized = true;
         }
       } catch (SQLException failure) {
-        throw new StartupCheck.Waiting();
+        throw new StartupCheck.Waiting(failure);
       }
     });
   }
