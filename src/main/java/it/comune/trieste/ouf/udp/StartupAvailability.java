@@ -109,14 +109,20 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
   // All module workers use fixed delay. Keep their cadence, without touching an unmigrated database.
   @Bean ThreadPoolTaskScheduler taskScheduler(org.springframework.boot.task.ThreadPoolTaskSchedulerBuilder builder) {
     return builder.configure(new ThreadPoolTaskScheduler() {
-      private Runnable guarded(Runnable task) {
-        return () -> { if (databaseReady(database.result())) task.run(); };
+      // A turn met before the database is ready is only postponed, never lost until the next period.
+      private ScheduledFuture<?> cadence(Runnable task, Instant start, Duration delay) {
+        var ran = new java.util.concurrent.atomic.AtomicBoolean();
+        var retry = delay.compareTo(Duration.ofSeconds(1)) < 0 ? delay : Duration.ofSeconds(1);
+        return super.schedule(() -> {
+          ran.set(databaseReady(database.result()));
+          if (ran.get()) task.run();
+        }, turn -> turn.lastCompletion() == null ? start : turn.lastCompletion().plus(ran.get() ? delay : retry));
       }
       @Override public ScheduledFuture<?> scheduleWithFixedDelay(Runnable task, Instant start, Duration delay) {
-        return super.scheduleWithFixedDelay(guarded(task), start, delay);
+        return cadence(task, start, delay);
       }
       @Override public ScheduledFuture<?> scheduleWithFixedDelay(Runnable task, Duration delay) {
-        return super.scheduleWithFixedDelay(guarded(task), delay);
+        return cadence(task, getClock().instant(), delay);
       }
     });
   }

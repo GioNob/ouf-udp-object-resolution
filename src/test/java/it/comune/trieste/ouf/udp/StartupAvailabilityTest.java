@@ -41,6 +41,32 @@ class StartupAvailabilityTest {
         });
   }
 
+  @Test void aLongPeriodJobMetBeforeTheDatabaseIsPostponedNotSkipped() throws Exception {
+    var source=mock(DataSource.class);
+    var connection=mock(java.sql.Connection.class);
+    when(source.getConnection()).thenThrow(new java.sql.SQLException("offline","08001")).thenReturn(connection);
+    when(connection.isValid(2)).thenReturn(true);
+    var startup=new StartupAvailability(source,mock(),mock(),clock);
+    at(0);
+    startup.database.poll();
+    var scheduler=startup.taskScheduler(new org.springframework.boot.task.ThreadPoolTaskSchedulerBuilder());
+    scheduler.initialize();
+    try{
+      var ran=new java.util.concurrent.CountDownLatch(1);
+      var job=scheduler.scheduleWithFixedDelay(ran::countDown,Instant.now(),Duration.ofHours(1));
+      assertThat(ran.await(200,java.util.concurrent.TimeUnit.MILLISECONDS)).isFalse();
+      at(6);
+      startup.database.poll();
+      assertThat(ran.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+      await(()->job.getDelay(java.util.concurrent.TimeUnit.MINUTES)>50);
+    }finally{scheduler.shutdown();}
+  }
+
+  private static void await(java.util.function.BooleanSupplier reached) throws Exception {
+    for(int i=0;i<100 && !reached.getAsBoolean();i++)Thread.sleep(20);
+    assertThat(reached.getAsBoolean()).isTrue();
+  }
+
   @Test void failedMigrationIsRetriedBeforeOpeningAndNeverRepeatedOnASingleMiss() throws Exception {
     var source=mock(DataSource.class);
     var connection=mock(java.sql.Connection.class);
