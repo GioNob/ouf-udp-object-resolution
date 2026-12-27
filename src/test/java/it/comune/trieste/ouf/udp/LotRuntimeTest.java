@@ -589,6 +589,21 @@ class LotRuntimeTest {
     }
     verifyNoInteractions(owner);
   }
+  @Test void simultaneousDeliveryAndOutcomeReplayTheirCommittedReceipts() throws Exception {
+    for(var body:List.of(event,messages.getFirst())){
+      boolean delivery=body!=event;
+      var start=new java.util.concurrent.CyclicBarrier(2);
+      java.util.concurrent.Callable<LotIntake.Ack> retry=()->{start.await();return accept(body,delivery);};
+      try(var pool=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()){
+        var a=pool.submit(retry);
+        var b=pool.submit(retry);
+        assertThat(a.get().ref()).isEqualTo(b.get().ref()).isEqualTo(accept(body,delivery).ref());
+        assertThat(a.get().duplicate()).isNotEqualTo(b.get().duplicate());
+      }
+    }
+    assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single()).isOne();
+  }
+
   @Test void concurrentReaderCannotSeeAnUncommittedGraphOrFinals() throws Exception {
     stage();
     var claim=worker.claim();
@@ -1099,7 +1114,7 @@ class LotRuntimeTest {
     verify(auth).require(request,LotApi.WRITE,SOURCE,str(event.get("lot"),"ingestionRunId"));
     verify(auth,times(3)).require(request,"udp.candidate.write",SOURCE,str(event.get("lot"),"ingestionRunId"));
     assertThatThrownBy(()->intake.accept(messages.getFirst(),true,"another-key")).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(()->intake.accept(messages.getLast(),true,key)).isInstanceOf(IllegalArgumentException.class);
+    assertThat(api.handoff(JSON.writeValueAsBytes(messages.getLast()),request).getStatusCode().value()).isEqualTo(409);
     assertThat(current()).isZero();
     assertThat(db.sql("select count(*) from ouf_udp.lot_final").query(Long.class).single()).isZero();
   }
@@ -1131,6 +1146,9 @@ class LotRuntimeTest {
     try{
       assertThatThrownBy(()->approve(decision)).isInstanceOf(ResponseStatusException.class);
       report(decision);
+      report(decision);
+      assertThatThrownBy(()->report(decision.deepCopy().put("itemSha256","0".repeat(64))))
+          .isInstanceOfSatisfying(ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
       assertThatThrownBy(()->send("AUTHORIZATION","decision",decision)).isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(()->approve(decision.deepCopy().put("occurrenceRef","api-page:"+str(p,"ingestionRunId")+"/2/0")))
           .isInstanceOf(ResponseStatusException.class);

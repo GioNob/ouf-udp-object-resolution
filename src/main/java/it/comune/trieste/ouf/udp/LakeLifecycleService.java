@@ -33,9 +33,44 @@ public class LakeLifecycleService {
     }
     if("VERIFIED".equals(object.state()))return object;
     if(!recoverInPlace)return storeCopy(object,content,correlation);
-    return storeWithLease(object,content,id.toString(),correlation);
+    return storeWithLease(object,content,id.toString(),correlation,false);
   }
 
+  LakeCatalogRepository.LakeObject receive(String key,String fingerprint,byte[] content,String tenant,String source,
+      String type,String tier,String retention,String label,OffsetDateTime until,String correlation){
+    validate(tier,retention,until);
+    var digest=hash(content);
+    var object=catalog.reserve(key,fingerprint,correlation,()->{
+      UUID id=UUID.randomUUID();
+      String locator="lake/"+tenant+"/"+tier.toLowerCase(Locale.ROOT)+"/"+digest.substring(7)+("RAW".equals(tier)?"/"+id:"");
+      return catalog.stage(id,tenant,source,type,tier,digest,"application/json",content.length,locator,
+          retention,label,until,correlation);
+    });
+    if(!object.accessLabel().equals(label) || !object.retentionClass().equals(retention))
+      throw new StoreRejected(HttpStatus.CONFLICT,"UDP_RAW_PIN_DRIFT");
+    if(Set.of("VERIFIED","COMPACTED").contains(object.state()))return object;
+    if(!"RAW".equals(tier))return storeWithLease(object,content,UUID.randomUUID().toString(),correlation,true);
+    if(!Set.of("STAGED","DURABLE").contains(object.state()))throw new StoreRejected(HttpStatus.CONFLICT,"UDP_RAW_REFERENCE_CHANGED");
+    var port=storage();
+    if("STAGED".equals(object.state()))putOnce(port,object,content);
+    if(invalidProof(port,object,content)!=null)
+      throw new StoreRejected(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LAKE_DURABILITY_PROOF_INVALID");
+    if("STAGED".equals(object.state()))object=advanceCopy(object,"DURABLE",correlation);
+    return "VERIFIED".equals(object.state())?object:advanceCopy(object,"VERIFIED",correlation);
+  }
+
+  private static void putOnce(LakeObjectStoragePort port,LakeCatalogRepository.LakeObject object,byte[] content){
+    if(port.head(object.locator()).isPresent())return;
+    try{
+      port.prepareRaw(object.locator(),content,object.mediaType(),object.hash()).start().get(16,TimeUnit.SECONDS);
+    }catch(InterruptedException stopped){
+      Thread.currentThread().interrupt();
+      throw PublicationAccessFailure.network();
+    }catch(ExecutionException | TimeoutException lost){
+      if(lost.getCause() instanceof PublicationAccessFailure failure)throw failure;
+      throw PublicationAccessFailure.network();
+    }
+  }
   // OWNER only. Commit the locator before dispatch so a crash can be reconciled against
   // the same copy. No HTTP wait, backoff or verification read runs under the source lock.
   LakeCatalogRepository.LakeObject store(CsvOwnerClient.Proof proof,RuntimeLakeApi.Write body,String fingerprint,
@@ -129,7 +164,7 @@ public class LakeLifecycleService {
   }
 
   private LakeCatalogRepository.LakeObject storeWithLease(LakeCatalogRepository.LakeObject object,byte[] content,
-      String owner,String correlation){
+      String owner,String correlation,boolean keyed){
     requireWritable(object);
     var storage=storage();
     var claim=catalog.claimWrite(object,owner,correlation);
@@ -137,7 +172,8 @@ public class LakeLifecycleService {
     object=claim.get();
     if("STAGED".equals(object.state())){
       try{
-        put(storage,object,content);
+        if(keyed)putOnce(storage,object,content);
+        else put(storage,object,content);
       }catch(RuntimeException failure){
         if(catalog.advanceWrite(object,"FAILED",correlation,Map.of("safeErrorCode","UDP_LAKE_WRITE_FAILED")).isEmpty())
           return currentOrRetry(object.id());

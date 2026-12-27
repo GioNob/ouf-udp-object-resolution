@@ -65,7 +65,18 @@ public class RuntimeLakeApi implements CsvOwnerFailures.DatabaseHandler {
           retentionClass,label,OffsetDateTime.now().plusDays(retentionDays)));
       object=S3LakeObjectStorageAdapter.ownerStorage(()->lake.finishRaw(staged,content,runs,proof,authorize));
     }else{
-      object=lake.store(content,tenant,body.sourceId(),body.typeCode(),body.zone(),"application/json",
+      var headers=Collections.list(request.getHeaders("Idempotency-Key"));
+      String token=body.idempotencyKey();
+      if(token==null && headers.size()==1)token=headers.getFirst();
+      if(!headers.isEmpty() && (headers.size()!=1 || !headers.getFirst().equals(token)))
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_RAW_KEY_CONFLICT");
+      if(token!=null && !token.matches("[!-~]{1,512}"))
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_RAW_KEY_INVALID");
+      if(token!=null){
+        String key=LotContract.hash(List.of("lake",tenant,UUID.fromString(body.runId()).toString(),token));
+        object=lake.receive(key,LotContract.hash(body),content,tenant,body.sourceId(),body.typeCode(),body.zone(),
+            retentionClass,accessLabel,OffsetDateTime.now().plusDays(retentionDays),body.runId());
+      }else object=lake.store(content,tenant,body.sourceId(),body.typeCode(),body.zone(),"application/json",
           retentionClass,accessLabel,OffsetDateTime.now().plusDays(retentionDays),body.runId());
       if("RAW".equals(body.zone()))object=lake.proveRaw(object.id(),tenant,body.sourceId(),body.typeCode(),body.contentHash());
     }
@@ -76,7 +87,7 @@ public class RuntimeLakeApi implements CsvOwnerFailures.DatabaseHandler {
           .body(Map.of("objectRef",ref,"contentHash",proof.hash(),"durable",true,
               "typeCode",proof.type(),"state",proof.state()));
     }
-    if(!"VERIFIED".equals(object.state()) && !(owner && "COMPACTED".equals(object.state())))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LAKE_NOT_DURABLE");
+    if(!"VERIFIED".equals(object.state()) && !("RAW".equals(body.zone()) && "COMPACTED".equals(object.state())))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LAKE_NOT_DURABLE");
     String ref="lake://"+object.id();return ResponseEntity.created(URI.create(ref)).body(Map.of("objectRef",ref,"contentHash",object.hash(),"durable",true));
   }
   @ExceptionHandler(LakeLifecycleService.StoreRejected.class)

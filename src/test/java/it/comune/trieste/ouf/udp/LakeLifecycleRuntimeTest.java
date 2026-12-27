@@ -276,6 +276,34 @@ class LakeLifecycleRuntimeTest {
     assertThatThrownBy(()->lake.verifyCompacted(catalog.get(b.id()))).hasMessage("UDP_LAKE_CHECKSUM_MISMATCH");
   }
 
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void keyedLakeWriteSurvivesLostReplyAndConflictsOnChangedContent(boolean crash) throws Exception {
+    var auth=mock(RuntimeIntakeAuthorization.class);
+    when(auth.require(any(),any(),any(),any())).thenReturn("default");
+    String run=UUID.randomUUID().toString();
+    var body=new RuntimeLakeApi.Write(run,"source","TYPE","row","RAW","AQ==",RuntimeLakeApi.hash(new byte[]{1}),"raw:first");
+    var changed=new RuntimeLakeApi.Write(run,"source","TYPE","row","RAW","Ag==",RuntimeLakeApi.hash(new byte[]{2}),"raw:first");
+    java.util.function.Function<RuntimeLakeApi.Write,Object> post=write->
+        new RuntimeLakeApi(auth,lake,1,"AUDIT","OPEN").store(write,new org.springframework.mock.web.MockHttpServletRequest()).getBody();
+    if(crash){
+      storage.afterConditionalPut=()->{throw new AssertionError("lost after PUT");};
+      assertThatThrownBy(()->post.apply(body)).hasMessage("lost after PUT");
+      storage.afterConditionalPut=()->{throw new AssertionError("unexpected second PUT");};
+      assertThatThrownBy(()->post.apply(changed)).isInstanceOfSatisfying(
+          org.springframework.web.server.ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+    }
+    var start=new CyclicBarrier(2);
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      Callable<Object> request=()->{start.await();return post.apply(body);};
+      var a=pool.submit(request);
+      var b=pool.submit(request);
+      assertThat(a.get()).isEqualTo(b.get()).isEqualTo(post.apply(body));
+    }
+    assertThatThrownBy(()->post.apply(changed)).isInstanceOfSatisfying(
+        org.springframework.web.server.ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(409));
+    assertThat(storage.puts.get()).isOne();
+  }
+
   @Test void negotiatedReceiptComesFromTheVerifiedCopyAndV1StaysClosed() throws Exception {
     var auth=mock(RuntimeIntakeAuthorization.class);
     when(auth.require(any(),eq("datalake.write"),eq("source"),anyString())).thenReturn("default");
@@ -421,12 +449,20 @@ class LakeLifecycleRuntimeTest {
     volatile Runnable beforePut=()->{};
     volatile Runnable listed=()->{};
     final Set<String> hidden=ConcurrentHashMap.newKeySet();
+    volatile Runnable afterConditionalPut=()->{};
+    public RawPut prepareRaw(String key,byte[] content,String media,String expected){
+      return ()->{
+        if(data.putIfAbsent(key,content.clone())==null)puts.incrementAndGet();
+        afterConditionalPut.run();
+        return CompletableFuture.completedFuture(null);
+      };
+    }
     public StoredObject put(String key,byte[] content,String media,String expected){puts.incrementAndGet();beforePut.run();data.put(key,content.clone());return new StoredObject(key,expected,content.length,!failDurability);}
     public Optional<StoredObject> head(String locator){if(headFailure!=null)throw headFailure;byte[] value=data.get(locator);return value==null?Optional.empty():Optional.of(new StoredObject(locator,hash(value),value.length,true));}
     public byte[] read(String locator){return data.get(locator).clone();}
     public Collection<StoredObject> inventory(){var found=data.entrySet().stream().filter(e->!hidden.contains(e.getKey())).map(e->new StoredObject(e.getKey(),hash(e.getValue()),e.getValue().length,true)).toList();listed.run();return found;}
     public void delete(String locator){data.remove(locator);}
-    void corrupt(String locator){data.put(locator,"tampered".getBytes(StandardCharsets.UTF_8));}void orphan(String locator){data.put(locator,"orphan".getBytes(StandardCharsets.UTF_8));}void clear(){data.clear();puts.set(0);failDurability=false;headFailure=null;beforePut=()->{};listed=()->{};hidden.clear();}
+    void corrupt(String locator){data.put(locator,"tampered".getBytes(StandardCharsets.UTF_8));}void orphan(String locator){data.put(locator,"orphan".getBytes(StandardCharsets.UTF_8));}void clear(){afterConditionalPut=()->{};data.clear();puts.set(0);failDurability=false;headFailure=null;beforePut=()->{};listed=()->{};hidden.clear();}
     private static String hash(byte[] bytes){try{return "sha256:"+HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));}catch(Exception e){throw new IllegalStateException(e);}}
   }
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}

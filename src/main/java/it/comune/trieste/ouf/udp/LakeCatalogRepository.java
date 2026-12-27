@@ -44,6 +44,32 @@ public class LakeCatalogRepository {
     return new ResponseStatusException(HttpStatus.CONFLICT,"UDP_RAW_KEY_CONFLICT");
   }
 
+  // Bind the logical write and its staged locator in the same commit, before any storage I/O.
+  // The event PK indexes the digest prefix. Verify both full digests before reusing a copy.
+  @Transactional
+  public LakeObject reserve(String key,String request,String correlation,Supplier<LakeObject> stage){
+    var prefix=java.nio.ByteBuffer.wrap(HexFormat.of().parseHex(key.substring(7,39)));
+    var event=new UUID(prefix.getLong(),prefix.getLong());
+    db.sql("select pg_advisory_xact_lock(:key)").param("key",event.getMostSignificantBits()).query().singleRow();
+    var prior=db.sql("""
+        select lake_object_id,event_type,safe_detail->>'key' as token,safe_detail->>'request' as fingerprint
+        from ouf_udp.lake_object_event where event_id=:event
+        """).param("event",event).query().listOfRows();
+    if(!prior.isEmpty()){
+      var row=prior.getFirst();
+      if(!"LAKE_WRITE_RESERVED".equals(row.get("event_type")) || !key.equals(row.get("token"))
+          || !request.equals(row.get("fingerprint")))throw rawConflict();
+      return get((UUID)row.get("lake_object_id"));
+    }
+    var object=stage.get();
+    db.sql("""
+        insert into ouf_udp.lake_object_event(event_id,lake_object_id,event_type,actor_subject,correlation_id,safe_detail)
+        values(:event,:id,'LAKE_WRITE_RESERVED','SYSTEM',:correlation,cast(:detail as jsonb))
+        """).param("event",event).param("id",object.id()).param("correlation",correlation)
+        .param("detail",write(Map.of("key",key,"request",request))).update();
+    return object;
+  }
+
   @Transactional public LakeObject stage(UUID id,String tenant,String source,String type,String tier,String hash,
       String mediaType,long size,String locator,String retentionClass,String label,OffsetDateTime retentionUntil,String correlation){
     db.sql("select pg_advisory_xact_lock(hashtextextended(:key,0))")

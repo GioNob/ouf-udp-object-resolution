@@ -63,6 +63,7 @@ ouf.udp.codelist-recovery-enabled: ${OUF_UDP_CODELIST_RECOVERY_ENABLED:false}
 ouf.udp.iam:
   enabled: ${OUF_UDP_IAM_ENABLED:false}
   issuer: ${OUF_UDP_IAM_ISSUER:}
+  key-max-age: ${OUF_UDP_IAM_KEY_MAX_AGE:15m}
   audience: ${OUF_UDP_IAM_AUDIENCE:}
 ouf.udp.lake:
   required: ${OUF_UDP_LAKE_REQUIRED:true}

@@ -178,6 +178,29 @@ class LotGroupPostgresTest extends LotPostgresContext {
 
   // --- 3 ---
 
+  @Test void simultaneousManifestsAndGroupsHaveOneReceipt() throws Exception {
+    var lot=csv(4);
+    var groups=lot.groups(4);
+    var manifest=lot.manifest(true,groups);
+    for(boolean announce:List.of(true,false)){
+      var start=new CyclicBarrier(2);
+      Callable<JsonNode> request=()->{
+        start.await();
+        return (announce?lot.announce(api,manifest):lot.send(api,groups.getFirst())).body();
+      };
+      try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+        var a=pool.submit(request);
+        var b=pool.submit(request);
+        var first=(ObjectNode)a.get();
+        var second=(ObjectNode)b.get();
+        assertThat(first.get("duplicate")).isNotEqualTo(second.get("duplicate"));
+        assertThat(first.put("duplicate",true)).isEqualTo(second.put("duplicate",true));
+      }
+    }
+    assertThat(received(lot)).isOne();
+    assertThat(count("lot_delivery",lot)).isEqualTo(4);
+  }
+
   @Test void aLostResponseGivesTheSameReceipt() throws Exception {
     var lot=csv(4,l->spoil(l,1));
     var groups=lot.groups(4);
@@ -186,6 +209,14 @@ class LotGroupPostgresTest extends LotPostgresContext {
     assertThat(lot.announce(api,manifest).body().get("duplicate").booleanValue()).isTrue();
     var first=(ObjectNode)read(lot.send(api,groups.getFirst()).body().toString());
     assertThat(first.get("received").intValue()).isEqualTo(3);
+    var restarted=service(db);
+    var changed=groups.getFirst().deepCopy();
+    ((ObjectNode)changed.at("/elements/0")).put("idempotencyKey","other");
+    assertThat(lot.send(restarted,changed).status()).isEqualTo(409);
+    var other=lot.request(LotBulk.GROUPS,lot.groups(2).getFirst());
+    other.removeHeader("Idempotency-Key");
+    other.addHeader("Idempotency-Key","group:"+groups.getFirst().get("itemsHash").asText());
+    assertThat(BulkLot.send(()->restarted.group(other)).status()).isEqualTo(409);
     for(boolean closed:List.of(false,true)){
       if(closed)closure.run();
       var again=lot.send(api,groups.getFirst()).body();

@@ -38,7 +38,7 @@ final class LotGroupApi implements CsvOwnerFailures.DatabaseHandler {
   ResponseEntity<?> group(HttpServletRequest request){
     return admitted(request,LotBulk.GROUP_BYTES,(body,headers)->{
       String tenant=tenant(request,headers);
-      var g=intake.bulk.group(body,headers);
+      var g=intake.bulk.group(body,headers,lot->intake.issued(lot,headers,tenant));
       return intake.receive(g,headers,body.length,tenant,auth.ownerBound(request),()->tenant(request,headers));
     });
   }

@@ -111,7 +111,10 @@ final class LotBulk {
   }
 
   Manifest manifest(byte[] body,Headers headers){
-    if(!headers.key().equals("manifest:"+headers.hash()))throw new Refused(400,HEADER);
+    if(!headers.key().equals("manifest:"+headers.hash())){
+      if(headers.key().matches("manifest:sha256:[0-9a-f]{64}"))throw new Refused(409,CONFLICT);
+      throw new Refused(400,HEADER);
+    }
     var m=decoded(body,manifest);
     var lot=m.get("lot");
     belongs(lot,headers);
@@ -146,10 +149,15 @@ final class LotBulk {
     need(m.groups().stream().mapToLong(Declared::elements).sum()==outcome.get("handoffCount").longValue(),INVALID);
   }
 
-  Group group(byte[] body,Headers headers){
+  Group group(byte[] body,Headers headers){return group(body,headers,lot->false);}
+
+  Group group(byte[] body,Headers headers,java.util.function.Predicate<String> issued){
     var g=decoded(body,group);
     String digest=str(g,"itemsHash");
-    if(!headers.key().equals("group:"+digest))throw new Refused(400,HEADER);
+    if(!headers.key().equals("group:"+digest)){
+      if(headers.key().matches("group:sha256:[0-9a-f]{64}") && issued.test(str(g,"lotId")))throw new Refused(409,CONFLICT);
+      throw new Refused(400,HEADER);
+    }
     var items=new TreeMap<String,String>();
     var elements=new ArrayList<JsonNode>();
     for(var e:g.get("elements")){

@@ -117,8 +117,10 @@ public class HandoffIntakeService {
   private UUID storeRaw(Map<String,Object> payload,Map<String,Object> identity,String encoded,String id){
     if(rawRetentionDays<=0||rawRetentionClass.isBlank()||rawAccessLabel.isBlank()||tenantId.isBlank())
       throw new IllegalStateException("UDP_LAKE_RETENTION_POLICY_REQUIRED");
-    var raw=lake.store(encoded.getBytes(StandardCharsets.UTF_8),tenantId,text(identity,"sourceId"),
-        text(identity,"typeCode"),"RAW","application/json",rawRetentionClass,rawAccessLabel,
+    byte[] content=encoded.getBytes(StandardCharsets.UTF_8);
+    var raw=lake.receive(LotContract.hash(List.of("handoff",tenantId,id)),RuntimeLakeApi.hash(content),
+        content,tenantId,text(identity,"sourceId"),
+        text(identity,"typeCode"),"RAW",rawRetentionClass,rawAccessLabel,
         OffsetDateTime.now().plusDays(rawRetentionDays),String.valueOf(payload.getOrDefault("correlationId",id)));
     if(!"VERIFIED".equals(raw.state()))throw new IllegalStateException("UDP_LAKE_RAW_NOT_VERIFIED");
     return raw.id();
@@ -153,11 +155,18 @@ public class HandoffIntakeService {
     var payload=db.sql("""
         select payload::text from ouf_udp.lot_readable_delivery where candidate_id=:id and handoff_id=:h
           and tenant_id=:t and source_id=:s
-          and payload->>'ingestionRunId'=:run and payload#>>'{apiObservation,itemSha256}'=:sha
+          and payload->>'ingestionRunId'=:run
         """).param("id",lot.get()).param("h",report.handoffId()).param("t",tenant).param("s",report.sourceId())
-        .param("run",report.ingestionRunId()).param("sha",report.itemSha256()).query(String.class)
+        .param("run",report.ingestionRunId()).query(String.class)
         .optional().orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
-    if(report.envelope()!=null && !LotContract.hash(report.envelope()).equals(LotContract.hash(LotContract.read(payload))))
+    var stored=LotContract.read(payload);
+    if(!report.itemSha256().equals(stored.at("/apiObservation/itemSha256").textValue())){
+      boolean known=db.sql("""
+          select exists(select from ouf_udp.lot_page_evidence where candidate_id=:id and handoff_id=:h and occurrence_ref=:o)
+          """).param("id",lot.get()).param("h",report.handoffId()).param("o",ref).query(Boolean.class).single();
+      throw new ResponseStatusException(known?HttpStatus.CONFLICT:HttpStatus.FORBIDDEN);
+    }
+    if(report.envelope()!=null && !LotContract.hash(report.envelope()).equals(LotContract.hash(stored)))
       throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_HANDOFF_EVIDENCE_CONFLICT");
     db.sql("""
         insert into ouf_udp.lot_page_evidence(candidate_id,handoff_id,occurrence_ref,item_sha256)

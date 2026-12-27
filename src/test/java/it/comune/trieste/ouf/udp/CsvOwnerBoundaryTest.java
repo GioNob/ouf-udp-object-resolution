@@ -261,6 +261,13 @@ class CsvOwnerBoundaryTest {
     var stop=new IllegalStateException("entered legacy store");
     when(lake.store(any(),eq("tenant-a"),eq("roads"),eq("record"),eq("RAW"),any(),any(),any(),any(),eq(raw.runId())))
         .thenThrow(stop);
-    assertThatThrownBy(()->api.store(raw,request())).isSameAs(stop);
+    var unkeyed=new RuntimeLakeApi.Write(raw.runId(),raw.sourceId(),raw.typeCode(),raw.sourceObjectId(),
+        raw.zone(),raw.contentBase64(),raw.contentHash(),null);
+    assertThatThrownBy(()->api.store(unkeyed,request())).isSameAs(stop);
+    var keyed=new IllegalStateException("entered keyed store");
+    when(lake.receive(eq(LotContract.hash(List.of("lake","tenant-a",raw.runId(),raw.idempotencyKey()))),
+        eq(LotContract.hash(raw)),any(),eq("tenant-a"),eq("roads"),eq("record"),eq("RAW"),any(),any(),any(),eq(raw.runId())))
+        .thenThrow(keyed);
+    assertThatThrownBy(()->api.store(raw,request())).isSameAs(keyed);
   }
 }

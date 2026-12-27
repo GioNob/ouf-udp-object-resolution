@@ -132,8 +132,7 @@ final class LotIntake {
           check(projection.isObject() && projection.size()==pin.path("include").size());
           LotGraph.verifyProjection(pin,lot,p,original,projection,contract.readers(pin));
         }
-        check(idempotencyKey.equals("handoff:"+evidence.key().substring(7)));
-      }else check(idempotencyKey.equals(handoff));
+      }
     }
     final var proof=evidence;
     final var verifiedRaw=stored;
@@ -192,6 +191,15 @@ final class LotIntake {
         authorize.run();
         if(!csv)throw LotHead.denied();
         runs.client.checkCurrent(owner);
+      }
+      if(delivery && !idempotencyKey.equals(csv?"handoff:"+proof.key().substring(7):handoff)){
+        // A malformed first key is invalid. A receipt already issued for it belongs to another delivery.
+        if(db.sql("""
+            select exists(select from ouf_udp.lot_delivery where candidate_id=:id and idempotency_key=:token
+              and (handoff_id=:token or occurrence_key=:occ))
+            """).param("id",key.id()).param("token",idempotencyKey)
+            .param("occ",idempotencyKey.replaceFirst("^handoff:","sha256:")).query(Boolean.class).single())return null;
+        throw invalid();
       }
       if(previous.isPresent() && !lot.equals(read((String)previous.get().get("lot"))))
         return csv && delivery?null:conflict(key,body);

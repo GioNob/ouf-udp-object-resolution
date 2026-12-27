@@ -24,15 +24,12 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.security.oauth2.core.OAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
-import org.springframework.security.oauth2.jwt.JwtValidators;
-import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.servletapi.SecurityContextHolderAwareRequestFilter;
@@ -47,14 +44,17 @@ public class UdpIamSecurityConfiguration {
   }
 
   @Bean JwtDecoder udpJwtDecoder(@Value("${ouf.udp.iam.issuer}") String issuer,
-                                 @Value("${ouf.udp.iam.audience}") String audience) {
+                                 @Value("${ouf.udp.iam.audience}") String audience,
+                                 java.time.Clock startupClock,
+                                 @Value("${ouf.udp.iam.key-max-age:15m}") java.time.Duration maxAge) {
     if (issuer.isBlank() || audience.isBlank()) throw new IllegalStateException("UDP_IAM_BINDING_REQUIRED");
-    var decoder = NimbusJwtDecoder.withIssuerLocation(issuer).build();
-    OAuth2TokenValidator<Jwt> aud = jwt -> jwt.getAudience().contains(audience)
+    return new IamKeys(issuer, audience, startupClock, maxAge);
+  }
+
+  static OAuth2TokenValidator<Jwt> requiredAudienceValidator(String audience) {
+    return jwt -> jwt.getAudience() != null && jwt.getAudience().contains(audience)
         ? OAuth2TokenValidatorResult.success()
         : OAuth2TokenValidatorResult.failure(new OAuth2Error("invalid_token", "UDP audience missing", null));
-    decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(JwtValidators.createDefaultWithIssuer(issuer), aud));
-    return decoder;
   }
 
   @Bean Converter<Jwt, ? extends AbstractAuthenticationToken> udpTrustedJwtConverter(

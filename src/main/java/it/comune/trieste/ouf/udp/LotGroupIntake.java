@@ -310,6 +310,16 @@ final class LotGroupIntake {
     }
   }
 
+  boolean issued(String lot,Headers headers,String tenant){
+    return db.sql("""
+        select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+          join ouf_udp.lot_group g on g.candidate_id=c.id
+          where c.lot->>'lotId'=:lot and c.lot->>'ingestionRunId'=:run and p.tenant_id=:t and p.source_id=:s
+            and g.items_hash=:hash and g.state='RECEIVED')
+        """).param("lot",lot).param("run",headers.run()).param("t",tenant).param("s",headers.source())
+        .param("hash",headers.key().substring(6)).query(Boolean.class).single();
+  }
+
   JsonNode receive(Group g,Headers headers,long bytes,String tenant,boolean owner,Runnable authorize){
     var found=db.sql("""
         select c.id from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
@@ -334,7 +344,7 @@ final class LotGroupIntake {
       if(!csv || single.runs==null)throw LotHead.denied();
       proof=single.runs.confirmGroup(lot.lot(),authorize);
     }else if(csv && CsvRunAuthority.ownerProfile(db,key.tenant(),key.source(),key.ref()))throw LotHead.denied();
-    var known=receipt(key,g,"");
+    var known=receipt(key,g,headers.hash(),"");
     if(known.response()!=null)return known.response();
     var declared=known.declared();
     if(!lot.admits(declared.exclusive()))throw closed(lot);
@@ -343,7 +353,7 @@ final class LotGroupIntake {
     verify(g,declared,lot,pin,csv,accepted,rejected);
     final var grant=proof;
     try{
-      return write(status->store(status,g,declared,lot,pin,csv,grant,authorize,accepted,rejected,bytes));
+      return write(status->store(status,g,declared,lot,pin,csv,grant,authorize,accepted,rejected,bytes,headers.hash()));
     }catch(Refused refused){
       // The evidence of a conflict needs the exclusive lock, hence a new transaction from the start.
       if(!csv && CONFLICT.equals(refused.code))write(()->{
@@ -355,11 +365,12 @@ final class LotGroupIntake {
     }
   }
 
-  private Receipt receipt(LotIntake.Scope key,Group g,String lock){
+  private Receipt receipt(LotIntake.Scope key,Group g,String requestHash,String lock){
     return db.sql("""
-        select elements,first_row,last_row,mode,response::text from ouf_udp.lot_group where candidate_id=:id and items_hash=:h\s"""+lock)
+        select elements,first_row,last_row,mode,response::text,request_hash from ouf_udp.lot_group where candidate_id=:id and items_hash=:h\s"""+lock)
         .param("id",key.id()).param("h",g.itemsHash()).query((rs,n)->{
           String response=rs.getString(5);
+          if(response!=null && rs.getString(6)!=null && !requestHash.equals(rs.getString(6)))throw conflict();
           return new Receipt(new Declared(g.itemsHash(),rs.getInt(1),rs.getLong(2),rs.getLong(3),"EXCLUSIVE".equals(rs.getString(4))),
               response==null?null:((ObjectNode)read(response)).put("duplicate",true));
         }).optional().orElseThrow(()->new Refused(409,"UDP_LOT_GROUP_UNKNOWN"));
@@ -458,7 +469,7 @@ final class LotGroupIntake {
   }
 
   private JsonNode store(TransactionStatus status,Group g,Declared declared,Stored read,JsonNode pin,boolean csv,CsvOwnerClient.Proof proof,Runnable authorize,
-                         List<Accepted> verified,List<Rejected> refused,long bytes){
+                         List<Accepted> verified,List<Rejected> refused,long bytes,String requestHash){
     var key=read.key();
     if(declared.exclusive())ApiQuarantineService.lockSource(db,key.tenant(),key.source());
     else ApiQuarantineService.shareSource(db,key.tenant(),key.source());
@@ -470,7 +481,7 @@ final class LotGroupIntake {
       single.head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
       if(proof!=null)single.runs.verifyGroup(proof,lot.lot());
     }else if(!declared.exclusive() && LotHead.isPeriodic(db,key.tenant(),key.source(),key.ref()))single.periodicHead(key,lot.lot());
-    var known=receipt(key,g,"for update");
+    var known=receipt(key,g,requestHash,"for update");
     if(known.response()!=null)return known.response();
     if(!known.declared().equals(declared) || !read.common().equals(lot.common()))throw conflict();
     if(!lot.admits(declared.exclusive()))throw closed(lot);
@@ -498,9 +509,9 @@ final class LotGroupIntake {
     var list=response.putArray("rejected");
     rejected.forEach(r->list.addObject().put("handoffId",r.handoff()).put("row",r.ordinal()).put("code",r.code()));
     db.sql("""
-        update ouf_udp.lot_group set state='RECEIVED',receipt=:receipt,received=:n,bytes=:bytes,rules=:rules,response=cast(:response as jsonb)
+        update ouf_udp.lot_group set state='RECEIVED',request_hash=:requestHash,receipt=:receipt,received=:n,bytes=:bytes,rules=:rules,response=cast(:response as jsonb)
         where candidate_id=:id and items_hash=:h
-        """).param("receipt",receipt).param("n",accepted.size()).param("bytes",bytes).param("rules",RULES)
+        """).param("requestHash",requestHash).param("receipt",receipt).param("n",accepted.size()).param("bytes",bytes).param("rules",RULES)
         .param("response",response.toString()).param("id",key.id()).param("h",g.itemsHash()).update();
     return response;
   }
