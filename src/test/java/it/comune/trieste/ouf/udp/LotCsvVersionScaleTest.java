@@ -227,7 +227,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       var request=new org.springframework.mock.web.MockHttpServletRequest();
       request.setContent(body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
       var response=api.receive(op,request);
-      assertEquals(200,response.getStatusCode().value(),op);
+      assertEquals(200,response.getStatusCode().value(),op+" "+response.getBody());
       return (JsonNode)response.getBody();
     };
     var lots=LotHeadPostgresTest.serving(owner.db);
