@@ -314,8 +314,8 @@ public class PublishedRuntimeConfiguration {
     var scope=pinned.get("scope");
     String ref=LotContract.str(scope,"bundleRef"),type=LotContract.str(scope,"typeCode");
     String source=LotContract.str(scope,"sourceId");
-    var historical=verifiedPublication(ref,type,read(configuration(
-        "/api/onboarding/v1/runtime/publications/resolve?bundleRef="+escape(ref),csv)));
+    var exact=read(configuration("/api/onboarding/v1/runtime/publications/resolve?bundleRef="+escape(ref),csv));
+    var historical=verifiedPublication(ref,type,exact);
     var answer=configuration("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+escape(ref),csv).body();
     JsonNode mapping;
     // An unreadable answer says nothing about the mapping. A readable but different one is definitive.
@@ -323,7 +323,9 @@ public class PublishedRuntimeConfiguration {
     catch(IllegalArgumentException unreadable){throw PublicationAccessFailure.invalid();}
     if(!pinned.equals(mapping) || !scope.get("bundleVersion").asText().equals(text(historical,"bundleVersion")))
       throw invalid();
-    var activeEnvelope=read(configuration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active",csv));
+    // The exact read of a list is granted only to its active version or to the approved one that will replace it.
+    // Until UDP has loaded the new version the active one is the old: waiting for it would never end.
+    var activeEnvelope=csv?exact:read(configuration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active",false));
     if(!source.equals(activeEnvelope.get("sourceId")))throw invalid();
     var active=resolve(ref,type,activeEnvelope,null,pinned);
     if(!historical.equals(active.bundle()))throw invalid();
