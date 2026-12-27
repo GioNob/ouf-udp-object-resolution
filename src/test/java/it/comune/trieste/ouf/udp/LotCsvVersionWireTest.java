@@ -120,7 +120,7 @@ class LotCsvVersionWireTest {
       }
       group.put("itemsHash",hash(items));
       call.apply("group",group);
-      pairs.addObject().put("groupNo",pairs.size()+1).set("itemsHash",group.get("itemsHash"));
+      pairs.addObject().put("groupNo",group.get("groupNo").intValue()).set("itemsHash",group.get("itemsHash"));
     }
     var finish=JSON.createObjectNode().put("comparisonRef",ref).put("groupCount",pairs.size()).put("groupsHash",hash(pairs));
     var result=call.apply("finish",finish);
@@ -134,7 +134,9 @@ class LotCsvVersionWireTest {
     for(String k:List.of("identityPlan","identityPlanHash","confirmUncertainCessations"))v.set(k,start.get(k));
     if(previous!=null){
       for(String k:List.of("baseSequenceNo","baseGenerationRef","baseOutcomeHash"))v.set(k,start.get(k));
-      v.put("confirmReplacement",false).set("visibilityBase",result.get("visibilityBase"));
+      var counts=result.required("counts");
+      v.put("confirmReplacement",counts.required("recognized").intValue()==0 && counts.required("ceased").intValue()>0)
+          .set("visibilityBase",result.get("visibilityBase"));
     }
     var counts=v.putObject("confirmedCounts");
     for(String k:List.of("new","recognized","returned","kept","heldRows","ceased"))counts.set(k,result.get("counts").get(k));
@@ -161,8 +163,11 @@ class LotCsvVersionWireTest {
       var pages=new ArrayList<CsvComparison.Resolved>();
       var plan=new CsvIdentities[1];
       var prior=previous;
+      var manifest=JSON.createArrayNode();
       var start=compact(csv,prior,(op,body)->{
         validator.validateFragment(schema,op,body);
+        if("group".equals(op))manifest.add(((ObjectNode)body).deepCopy().retain("groupNo","itemsHash"));
+        if("finish".equals(op))assertEquals(hash(manifest),str(body,"groupsHash"));
         if("start".equals(op)){
           plan[0]=new CsvIdentities(body);
           plan[0].continuity(prior==null?null:prior.start());

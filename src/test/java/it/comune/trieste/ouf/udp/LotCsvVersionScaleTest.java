@@ -234,7 +234,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     lots.linksChoice=true;
     lots.csvMaxRows=146800;
     LotCsvVersionWireTest.Base previous=null;
-    Set<UUID> original=null;
+    Set<UUID> original=null,withTarget=null;
     for(int sequence=1;sequence<=(count>10000?2:4);sequence++){
       long began=System.nanoTime();
       int step=sequence;
@@ -251,6 +251,14 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       for(int i=0;i<held;i++)csv.asset.withArray("rowGroups").set(i,JSON.getNodeFactory().textNode("!NODE_KEY_MISSING"));
       var labels=csv.asset.get("rowGroups");
       var start=LotCsvVersionWireTest.compact(csv,previous,exchange);
+      var counts=csv.asset.at("/version/confirmedCounts");
+      int added=sequence==1?count:sequence==2?1:0;
+      assertEquals(added,counts.required("new").intValue());
+      assertEquals(count-held-added,counts.required("recognized").intValue());
+      boolean returning=sequence==3 || references && sequence==4;
+      assertEquals(returning?1:0,counts.required("returned").intValue());
+      assertEquals(sequence==2 || returning?1:0,counts.required("ceased").intValue());
+      if(sequence>1)assertEquals(references && sequence==2,csv.asset.at("/version/confirmReplacement").booleanValue());
       var lookup=JSON.createObjectNode().set("comparisonRef",csv.asset.at("/version/comparisonRef"));
       // checkAndGrant sends the actual CHECK bytes, archives both attestations and creates the independent asset copy.
       csv.checkAndGrant();
@@ -304,6 +312,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       var applied=exchange.apply("lookup",lookup);
       assertEquals("APPLIED",applied.path("state").asText());
       var pinned=lots.generation(csv.search,LotRuntimeTest.TENANT);
+      assertEquals(sequence,pinned.sequence());
       assertEquals(count-held,pinned.represented());
       assertEquals(held,pinned.kept());
       assertEquals(held,pinned.heldRows());
@@ -318,6 +327,9 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
           """,UUID.class,UUID.fromString(str(applied,"generationRef")),pinned.visibleHash()));
       if(references){
         assertEquals(count,members.size());
+        if(sequence==1)original=members;
+        else if(sequence==2)withTarget=members;
+        else assertEquals(sequence==3?original:withTarget,members);
         int linked=sequence%2==0?count-1:0;
         assertEquals(linked,db.queryForObject("select count(*) from ouf_udp.lot_edge where visible_hash=?",Integer.class,pinned.visibleHash()));
         assertEquals(count-linked,db.queryForObject("select count(*) from ouf_udp.lot_open_link where visible_hash=?",Integer.class,pinned.visibleHash()));

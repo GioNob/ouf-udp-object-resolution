@@ -551,25 +551,35 @@ class VisibilityPostgresTest extends LotPostgresContext {
   @Test void theLabelsOfANewVersionCountOnlyFromTheStateInForce() throws Exception {
     var csv=published();
     String partition=db.sql("select id from ouf_udp.lot_partition where visible_hash is not null").query(String.class).single();
-    String other=csv.ref+"-next";
+    var other=CsvLotFixture.manyCoded(runtime,base.head.partitionKey,9,1);
     db.sql("""
         insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,outcome_contract)
-        select :n,tenant_id,source_id,jsonb_set(bundle,'{scope,bundleRef}',to_jsonb(cast(:n as text))),outcome_contract
+        select :n,tenant_id,source_id,cast(:bundle as jsonb),outcome_contract
         from ouf_udp.lot_profile where bundle_ref=:r
-        """).param("n",other).param("r",csv.ref).update();
+        """).param("n",other.ref).param("bundle",other.mapping.toString()).param("r",csv.ref).update();
     var approved=Visibility.approved(csv.mapping);
     var now=applied(closing(csv,state(csv)));
-    record Case(Visibility.Base base,boolean enabled,boolean opens){}
-    for(var one:List.of(new Case(new Visibility.Base(1,str(now,"stateHash")),true,true),new Case(new Visibility.Base(1,str(now,"stateHash")),false,true),
-        new Case(new Visibility.Base(0,str(now,"stateHash")),true,false),new Case(new Visibility.Base(1,approved.hash(false)),true,false),
-        new Case(null,true,false),new Case(null,false,false)))
+    String added="urn:fixture:prisma:collaudo";
+    assertThat(approved.columns()).doesNotContain(added);
+    var labels=Visibility.approved(other.mapping);
+    assertThat(labels.columns()).contains(TITLE,added);
+    assertThat(labels.links()).contains(LINK);
+    var current=new Visibility.Base(1,str(now,"stateHash"));
+    var older=new Visibility.Base(0,approved.hash(false));
+    for(var from:Arrays.asList(current,older,null))for(boolean enabled:List.of(true,false))
       tx.executeWithoutResult(status->{
         status.setRollbackOnly();
-        new Visibility(db).follow(partition,csv.ref,other,csv.mapping,one.base(),one.enabled());
+        new Visibility(db).follow(partition,csv.ref,other.ref,other.mapping,from,enabled);
         var after=state(csv);
-        assertThat(after.get("number").longValue()).as(one.toString()).isEqualTo(2);
-        assertThat(after.get("open")).as(one.toString()).isEqualTo(one.opens()?approved.json():now.get("open"));
+        var columns=new TreeSet<>(texts(now.at("/open/columns")));
+        if(from!=null)columns.add(added);
+        assertThat(after.get("number").longValue()).isEqualTo(2);
+        assertThat(after.get("open")).as("base=%s enabled=%s",from,enabled).isEqualTo(lists(columns,List.of()));
       });
+    for(var mismatched:List.of(new Visibility.Base(0,current.stateHash()),new Visibility.Base(1,older.stateHash())))
+      assertThatThrownBy(()->tx.executeWithoutResult(status->
+          new Visibility(db).follow(partition,csv.ref,other.ref,other.mapping,mismatched,true)))
+          .isInstanceOf(CsvComparison.Refusal.class).hasMessage("CSV_VISIBILITY");
   }
 
   /** Nobody can change the visibility yet: the versions follow each other as before. */
