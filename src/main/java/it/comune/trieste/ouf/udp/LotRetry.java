@@ -94,4 +94,18 @@ final class LotRetry {
         && after.isBefore(remote.retryNotBefore()))after=remote.retryNotBefore();
     return after.atOffset(ZoneOffset.UTC);
   }
+
+  // Open data uses the database clock. Spread even a common server deadline across the fleet.
+  static OffsetDateTime publication(int previousFailures,Instant since,RuntimeException failure,Instant now,
+                                    java.util.random.RandomGenerator random){
+    long base=since!=null && !since.isAfter(now.minus(Duration.ofDays(1)))?DELAYS[DELAYS.length-1]:
+        DELAYS[Math.clamp(previousFailures,0,DELAYS.length-1)];
+    Instant floor=null;
+    if(failure instanceof PublicationAccessFailure remote)floor=remote.retryNotBefore();
+    if(failure instanceof ResponseStatusException http)
+      floor=PublicationAccessFailure.readable(http.getHeaders().getFirst("Retry-After"),now);
+    var due=now.plusSeconds(base);
+    if(floor!=null && floor.isAfter(due))due=floor;
+    return due.plusMillis(random.nextLong(base*200+1)).atOffset(ZoneOffset.UTC);
+  }
 }

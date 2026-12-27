@@ -3,10 +3,56 @@ package it.comune.trieste.ouf.udp;
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import static org.assertj.core.api.Assertions.*;
 import java.nio.file.*;
+import java.time.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class OpenDataStateTest {
+  @Test void tooEarlyHonoursTheServerFloor(){
+    var now=Instant.parse("2026-01-01T00:00:00Z");
+    var failure=PublicationAccessFailure.status(425,"3600",now);
+    assertThat(LotRetry.next(1,failure,now).toInstant()).isAfterOrEqualTo(now.plusSeconds(3600));
+  }
+
+  @Test void unavailableIsNeverARefusalAndMalformedDelaysFallBackToTheSchedule(){
+    var now=Instant.EPOCH;
+    var random=new Random(700);
+    for(int status:new int[]{401,403,408,425,429,500,503,599}){
+      for(String after:List.of("bad","99999999999999")){
+        var failure=PublicationAccessFailure.status(status,after,now);
+        assertThat(LotRetry.of(failure).temporary()).isTrue();
+        assertThat(LotRetry.publication(0,null,failure,now,random).toInstant())
+            .isBetween(now.plusSeconds(5),now.plusSeconds(6));
+      }
+    }
+    for(var failure:List.of(PublicationAccessFailure.network(),PublicationAccessFailure.credential(),
+        new java.io.UncheckedIOException(new java.io.IOException()),new IllegalStateException()))
+      assertThat(LotRetry.of(failure).temporary()).isTrue();
+    assertThat(LotRetry.of(new IllegalArgumentException("INVALID_OPEN_DATA_RULE")).temporary()).isFalse();
+  }
+
+  @Test void backoffContinuesForWeeksAndSpreadsThreeThousandIdenticalDeadlines(){
+    var random=new Random(700);
+    var now=Instant.EPOCH;
+    int[] seconds={5,15,60,300,900};
+    for(int failures=0;failures<3000;failures++){
+      var due=LotRetry.publication(failures,Instant.EPOCH,PublicationAccessFailure.network(),now,random).toInstant();
+      int base=seconds[Math.min(failures,4)];
+      assertThat(due).isBetween(now.plusSeconds(base),now.plusMillis(base*1200L));
+      now=due;
+    }
+    assertThat(now).isAfter(Instant.EPOCH.plus(Duration.ofDays(28)));
+    var floor=now.plusSeconds(7200);
+    var ticks=new HashMap<Long,Integer>();
+    for(int i=0;i<3000;i++){
+      var due=LotRetry.publication(1,Instant.EPOCH,PublicationAccessFailure.deferred(floor),now,random).toInstant();
+      assertThat(due).isBetween(floor,floor.plusSeconds(180));
+      ticks.merge(Duration.between(floor,due).toSeconds()/2,1,Integer::sum);
+    }
+    assertThat(ticks.size()).isGreaterThanOrEqualTo(90);
+    assertThat(Collections.max(ticks.values())).isLessThan(80);
+  }
+
   @Test void contractExamples() throws Exception {
     try(var input=getClass().getResourceAsStream("/open-data/open-data.json")){
       var contract=decode(input.readAllBytes());

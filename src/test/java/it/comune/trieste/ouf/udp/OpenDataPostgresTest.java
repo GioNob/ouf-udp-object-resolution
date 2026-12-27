@@ -142,6 +142,124 @@ class OpenDataPostgresTest extends LotPostgresContext {
   }
   private MockHttpServletResponse readFile() throws IOException {return get("items",file);}
   private void closeColumn(){base.applied(base.closing(csv,base.state(csv)));}
+
+  @Test void onlyOneReplicaCanClaimAndAnExpiredOwnerCannotPublish() throws Exception {
+    approve();
+    changed();
+    var before=current().get("published");
+    var start=new CyclicBarrier(2);
+    OpenDataWorker.Job old;
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      Callable<OpenDataWorker.Job> contender=()->{
+        var replica=restart();
+        start.await(10,TimeUnit.SECONDS);
+        return replica.claim();
+      };
+      var first=pool.submit(contender);
+      var second=pool.submit(contender);
+      var winners=java.util.stream.Stream.of(first.get(15,TimeUnit.SECONDS),second.get(15,TimeUnit.SECONDS))
+          .filter(Objects::nonNull).toList();
+      assertThat(winners).hasSize(1);
+      old=winners.getFirst();
+    }
+    worker.prepare(old);
+    db.sql("update ouf_udp.open_data_job set renew_at=clock_timestamp()").update();
+    var replica=restart();
+    var fresh=replica.claim();
+    assertThat(fresh.id()).isEqualTo(old.id());
+    assertThat(fresh.fence()).isGreaterThan(old.fence());
+    clearInvocations(lake);
+    worker.execute(old);
+    verifyNoInteractions(lake);
+    assertThat(current().get("published")).isEqualTo(before);
+    replica.execute(fresh);
+    assertThat(current().get("published")).isNotEqualTo(before);
+    assertThat(restart().claim()).isNull();
+  }
+
+  @Test void newWorkOvertakesThreeThousandDueRetries(){
+    db.sql("insert into ouf_udp.lot_partition(id) select 'retry-'||i from generate_series(1,3000) i").update();
+    db.sql("""
+        insert into ouf_udp.open_data(partition_id,tenant_id,status)
+        select id,:t,'ACTIVE' from ouf_udp.lot_partition where id like 'retry-%'
+        """).param("t",TENANT).update();
+    db.sql("""
+        insert into ouf_udp.open_data_name(tenant_id,name,partition_id)
+        select tenant_id,partition_id,partition_id from ouf_udp.open_data where partition_id like 'retry-%'
+        """).update();
+    db.sql("""
+        with editions as (
+          insert into ouf_udp.open_data_edition(id,partition_id,number,name,rule,draft,state)
+          select gen_random_uuid(),partition_id,1,name,'{}',false,'COMPUTING'
+          from ouf_udp.open_data_name where partition_id like 'retry-%' returning id,partition_id)
+        insert into ouf_udp.open_data_job(edition_id,partition_id,attempts,renew_at)
+        select id,partition_id,128,statement_timestamp()-interval '1 hour' from editions
+        """).update();
+    draft();
+    assertThat(worker.claim().attempts()).isEqualTo(128);
+  }
+
+  @Test void aRevokedPermitStopsEvenWhileAsleep() throws Exception {
+    approve();
+    changed();
+    unavailable.set(true);
+    run();
+    db.sql("update ouf_udp.open_data_job set renew_at=clock_timestamp()+interval '2 days'").update();
+    db.sql("update ouf_udp.lot_profile set revoked=true where tenant_id=:t and source_id=:s")
+        .param("t",TENANT).param("s",SOURCE).update();
+    restart().expire();
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("PERMISSION_REVOKED");
+    assertThat(restart().claim()).isNull();
+    assertThat(current().get("published").isNull()).isTrue();
+  }
+
+  @Test void aDayOpensOnceEvenBeforeTheServerAllowsAnotherAttempt() throws Exception {
+    approve();
+    changed();
+    unavailable.set(true);
+    run();
+    db.sql("""
+        update ouf_udp.open_data_job set retry_since=clock_timestamp()-interval '24 hours',
+          renew_at=clock_timestamp()+interval '2 days'
+        """).update();
+    restart().expire();
+    restart().expire();
+    assertThat(restart().claim()).isNull();
+    assertThat(db.sql("select count(*) from ouf_udp.open_data_issue where resolved_at is null")
+        .query(Integer.class).single()).isOne();
+    db.sql("update ouf_udp.open_data_job set renew_at=clock_timestamp()").update();
+    run();
+    assertThat(db.sql("select renew_at>clock_timestamp()+interval '14 minutes' from ouf_udp.open_data_job")
+        .query(Boolean.class).single()).isTrue();
+    unavailable.set(false);
+    db.sql("update ouf_udp.open_data_job set renew_at=clock_timestamp()").update();
+    worker=restart();
+    run();
+    assertThat(db.sql("select resolved_at is not null from ouf_udp.open_data_issue").query(Boolean.class).single()).isTrue();
+    assertThat(current().get("waiting").isNull()).isTrue();
+    assertThat(readFile().getStatus()).isEqualTo(200);
+  }
+
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void closureOvertakesALongPauseAndFencesTheOldWorker(boolean withdraw) throws Exception {
+    approve();
+    changed();
+    var old=worker.claim();
+    assertThat(restart().claim()).isNull();
+    unavailable.set(true);
+    worker.execute(old);
+    db.sql("update ouf_udp.open_data_job set renew_at=clock_timestamp()+interval '2 days'").update();
+    if(withdraw)base.withdraw(csv);else closeColumn();
+    unavailable.set(false);
+    worker.execute(old);
+    worker=restart();
+    if(withdraw)stopped();
+    else{
+      run();
+      assertThat(readFile().getContentAsString()).startsWith("id,first").doesNotContain("second","Luce");
+    }
+  }
+
   private void cleanup(){
     worker=restart();
     while(worker.clean()){}
@@ -241,6 +359,10 @@ class OpenDataPostgresTest extends LotPostgresContext {
     db.sql("update ouf_udp.open_data_job set attempts=127,renew_at=clock_timestamp()").update();
     worker=restart();
     run();
+    db.sql("update ouf_udp.open_data_job set renew_at=clock_timestamp()").update();
+    worker=restart();
+    run();
+    assertThat(db.sql("select attempts from ouf_udp.open_data_job").query(Integer.class).single()).isEqualTo(129);
     assertThat(db.sql("select count(*) from ouf_udp.open_data_issue where resolved_at is null")
         .query(Integer.class).single()).isOne();
     assertThat(log.getAll()).containsOnlyOnce("UDP_OPEN_DATA_WAITING edition=");

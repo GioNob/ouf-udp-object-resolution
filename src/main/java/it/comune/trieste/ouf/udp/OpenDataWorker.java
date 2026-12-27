@@ -32,6 +32,7 @@ final class OpenDataWorker {
   private final LotWorkerCycle deletes=new LotWorkerCycle(OpenDataWorker.class);
   private final Set<Job> running=ConcurrentHashMap.newKeySet();
   private final AtomicBoolean polling=new AtomicBoolean(),cleaning=new AtomicBoolean();
+  private final AtomicInteger admissions=new AtomicInteger();
 
   OpenDataWorker(OpenDataRows rows,TransactionTemplate tx,ObjectProvider<LakeObjectStoragePort> storage){
     this.rows=rows;
@@ -57,7 +58,8 @@ final class OpenDataWorker {
             """).param("id",job.id()).param("f",job.fence()).update();
         expire();
         if(!state.enabled())return;
-        while(running.size()<state.config.maxWorkers()){
+        // Fast failures can leave running before the next iteration. Bound admissions per tick too.
+        for(int slots=state.config.maxWorkers()-running.size();slots>0;slots--){
           var job=claim();
           if(job==null)break;
           running.add(job);
@@ -75,6 +77,35 @@ final class OpenDataWorker {
   }
 
   void expire(){
+    // Explicit, durable denial only. Missing or expired evidence remains retryable.
+    tx.executeWithoutResult(status->{
+      var revoked=db.sql("""
+          select s.id from ouf_udp.open_data d join ouf_udp.lot_partition s on s.id=d.partition_id
+          join ouf_udp.lot_generation g on g.visible_hash=s.visible_hash
+          join ouf_udp.lot_candidate c on c.id=g.candidate_id join ouf_udp.lot_profile p using(bundle_ref)
+          where d.tenant_id=:t and p.tenant_id=:t and (p.revoked or %s)
+            and (d.status in ('ACTIVE','HELD') or exists(select from ouf_udp.open_data_edition e
+                 where e.partition_id=s.id and e.state in ('COMPUTING','READY')))
+          order by s.id limit 16 for update of s skip locked
+          """.formatted(LotRetry.REVOKED.formatted("p"))).param("t",state.config.tenant()).query(String.class).list();
+      for(var p:revoked)OpenDataState.revoke(db,p);
+    });
+    tx.executeWithoutResult(status->{
+      // A server floor may be days away. Lock the job through insertion so finish cannot miss it.
+      var opened=db.sql("""
+          with overdue as (
+            select j.edition_id,j.reason from ouf_udp.open_data_job j
+            join ouf_udp.open_data d using(partition_id)
+            where d.tenant_id=:t and j.retry_since<=statement_timestamp()-interval '24 hours'
+              and not exists(select from ouf_udp.open_data_issue i where i.scope=j.edition_id::text)
+            order by j.retry_since,j.edition_id limit 64 for update of j skip locked)
+          insert into ouf_udp.open_data_issue(scope,reason)
+            select edition_id::text,coalesce(reason,'EDITION_FAILED') from overdue
+            on conflict(scope) do nothing returning scope
+          """).param("t",state.config.tenant()).query(String.class).list();
+      if(!opened.isEmpty())org.slf4j.LoggerFactory.getLogger(OpenDataWorker.class)
+          .warn("UDP_OPEN_DATA_WAITING editions={}",opened.size());
+    });
     tx.executeWithoutResult(status->{
       var due=db.sql("""
           select s.id from ouf_udp.lot_partition s join ouf_udp.open_data d on d.partition_id=s.id
@@ -114,18 +145,24 @@ final class OpenDataWorker {
         var now=head(db,p);
         state.enqueue(p,now.number(),now.effective(),null);
       });
-      return db.sql("""
+      // Give retries a turn under continuous intake, even with just one slot.
+      boolean retryTurn=(admissions.get() & 3)==3;
+      var claimed=db.sql("""
           with picked as (
             select j.edition_id from ouf_udp.open_data_job j join ouf_udp.open_data_edition e on e.id=j.edition_id
             join ouf_udp.open_data d on d.partition_id=j.partition_id
-            where d.tenant_id=:tenant and j.renew_at<=clock_timestamp() and not j.leased
+            where d.tenant_id=:tenant and j.renew_at<=statement_timestamp() and not j.leased
               and (not e.draft or e.expires_at>clock_timestamp())
               and not exists(select from ouf_udp.open_data_job busy where busy.partition_id=j.partition_id and busy.leased)
-            order by (d.urgent and not e.draft) desc,e.draft desc,j.renew_at,j.edition_id limit 1 for update of j skip locked)
+            order by (d.urgent and not e.draft and j.attempts=0) desc,
+              ((j.attempts>0)=:retry) desc,j.renew_at,j.edition_id
+            limit 1 for update of j skip locked)
           update ouf_udp.open_data_job j set leased=true,fence=fence+1,renew_at=clock_timestamp()+interval '5 minutes'
             from picked where j.edition_id=picked.edition_id returning partition_id,j.edition_id,fence,attempts
-          """).param("tenant",state.config.tenant()).query((r,i)->new Job(r.getString(1),r.getObject(2,UUID.class),
+          """).param("tenant",state.config.tenant()).param("retry",retryTurn).query((r,i)->new Job(r.getString(1),r.getObject(2,UUID.class),
               r.getLong(3),r.getInt(4))).optional().orElse(null);
+      if(claimed!=null)admissions.incrementAndGet();
+      return claimed;
     });
   }
 
@@ -143,7 +180,7 @@ final class OpenDataWorker {
 
   void execute(Job job){
     try{
-      var current=edition(job);
+      var current=tx.execute(status->locked(job));
       if(!current.ready())prepare(job);
       else verifyReady(job);
       if(!current.draft())publish(job);
@@ -357,7 +394,8 @@ final class OpenDataWorker {
     if(!verdict.temporary()){
       String code=cause(failure);
       // The person reads the code. Whoever looks after the service also needs the reason, never a value.
-      org.slf4j.LoggerFactory.getLogger(OpenDataWorker.class).warn("UDP_OPEN_DATA_EDITION_REFUSED edition={} code={} reason={}",
+      org.slf4j.LoggerFactory.getLogger(OpenDataWorker.class).warn(
+          "UDP_OPEN_DATA_EDITION_REFUSED edition={} code={} reason={} Verificare dati e regola e preparare una nuova bozza",
           e.id(),code,verdict.reason());
       if(e.draft())refused(e,code);
       else{
@@ -370,9 +408,11 @@ final class OpenDataWorker {
       }
       return;
     }
-    var next=LotRetry.next(job.attempts()+1,failure);
+    var next=db.sql("select retry_since,clock_timestamp() from ouf_udp.open_data_job where edition_id=:id")
+        .param("id",job.id()).query((r,i)->LotRetry.publication(job.attempts(),r.getTimestamp(1)==null?null:
+            r.getTimestamp(1).toInstant(),failure,r.getTimestamp(2).toInstant(),ThreadLocalRandom.current())).single();
     db.sql("""
-        update ouf_udp.open_data_job set leased=false,attempts=attempts+1,retry_since=coalesce(retry_since,clock_timestamp()),
+        update ouf_udp.open_data_job set leased=false,attempts=least(attempts,2147483646)+1,retry_since=coalesce(retry_since,clock_timestamp()),
           reason=:reason,renew_at=:next where edition_id=:id
         """).param("id",job.id()).param("reason",verdict.reason()).param("next",next).update();
     issue(job.id().toString(),verdict.reason(),true);

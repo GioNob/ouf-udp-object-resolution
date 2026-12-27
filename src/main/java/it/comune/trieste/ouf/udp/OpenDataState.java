@@ -244,6 +244,18 @@ final class OpenDataState {
     db.sql("select id from ouf_udp.open_data_edition where partition_id=:p and state='PUBLISHED'")
         .param("p",p).query(UUID.class).list().forEach(id->discard(db,id));
   }
+  static void revoke(JdbcClient db,String p){
+    cancel(db,p,true);
+    cancel(db,p,false);
+    remove(db,p);
+    // Keep exclusions. Only an actual withdrawal can erase those decisions.
+    db.sql("""
+        update ouf_udp.open_data set status='STOPPED',urgent=false,
+          waiting='{"code":"PERMISSION_REVOKED","rows":0}'::jsonb where partition_id=:p
+        """).param("p",p).update();
+    org.slf4j.LoggerFactory.getLogger(OpenDataState.class).warn(
+        "UDP_OPEN_DATA_PERMISSION_REVOKED Per ripubblicare occorrono una nuova autorizzazione e una nuova bozza");
+  }
   private static void stop(JdbcClient db,String p,Head now,long number,UUID event){
     revision(db,p,number,event==null?"WITHDRAW":"STOP",now.rule(),event);
     cancel(db,p,true);
