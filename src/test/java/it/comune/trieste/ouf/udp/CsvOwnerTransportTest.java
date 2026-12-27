@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.udp;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.net.http.*;
 import java.security.cert.X509Certificate;
 import java.util.*;
@@ -12,6 +13,94 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class CsvOwnerTransportTest {
+  @Test void exactCsvReadsAcrossReplacement() throws Exception {
+    var versions=CsvLocalKeyTest.vector(1);
+    // The shared examples are revisions of one practice. Give the replacement its own approved version.
+    var second=(ObjectNode)versions.get("revision2");
+    var replacement=(ObjectNode)second.get("mapping");
+    String id=UUID.randomUUID().toString();
+    var next=(ObjectNode)LotContract.read(second.get("configuration").toString()
+        .replace(replacement.get("onboardingVersionId").asText(),id));
+    next.put("checksum",LotContract.unsigned(next,"checksum"));
+    second.set("configuration",next);
+    replacement.put("onboardingVersionId",id);
+    ((ObjectNode)replacement.get("scope"))
+        .put("bundleRef",id+":"+next.get("bundleVersion").asText()+":"+next.get("checksum").asText());
+    replacement.put("bundleHash",LotContract.unsigned(replacement,"bundleHash"));
+    for(String revision:List.of("revision1","revision2")){
+      var pinned=versions.get(revision).get("mapping");
+      var publication=versions.get(revision).get("configuration");
+      var tenant=versions.get("tenant").asText();
+      var gateway=spy(CsvLocalKeyTest.resolver(publication,tenant));
+      gateway.lotContract=new LotContract(new FrozenContractValidator(LotContract.JSON),true);
+      var http=mock(HttpClient.class);
+      ReflectionTestUtils.setField(gateway,"http",http);
+      doReturn("synthetic").when(gateway).csvCredential("ouf.onboarding.configuration.read");
+      var tls=mock(SSLSession.class);
+      var cert=mock(X509Certificate.class);
+      when(tls.getLocalCertificates()).thenReturn(new X509Certificate[]{cert});
+      var envelope=LotContract.JSON.createObjectNode().put("tenantId",tenant)
+          .put("sourceId",versions.get("sourceId").asText()).put("sourceStatus","ENABLED")
+          .put("onboardingVersionId",pinned.get("onboardingVersionId").asText())
+          .put("checksum",publication.get("checksum").asText());
+      envelope.set("bundle",publication);
+      String query="?bundleRef="+java.net.URLEncoder.encode(pinned.at("/scope/bundleRef").asText(),java.nio.charset.StandardCharsets.UTF_8);
+      String exact="/api/onboarding/v1/runtime/publications/resolve"+query;
+      String mapping="/api/internal/v1/onboarding/mapping-bundles/resolve"+query;
+      var statuses=new HashMap<String,Integer>();
+      var bodies=new HashMap<String,com.fasterxml.jackson.databind.JsonNode>();
+      bodies.put(exact,envelope);
+      bodies.put(mapping,pinned);
+      when(http.sendAsync(any(),any())).thenAnswer(call->{
+        var request=call.<HttpRequest>getArgument(0);
+        assertThat(request.method()).isEqualTo("GET");
+        assertThat(request.headers().firstValue("Authorization")).contains("Bearer synthetic");
+        // /active would still return revision1 during preparation.
+        assertThat(request.uri().getHost()).isEqualTo("offline.invalid");
+        String path=request.uri().getRawPath()+"?"+request.uri().getRawQuery();
+        assertThat(path).isIn(exact,mapping);
+        int status=statuses.getOrDefault(path,200);
+        if(status==0)return CompletableFuture.failedFuture(new java.io.IOException("closed"));
+        var reply=mock(HttpResponse.class);
+        when(reply.sslSession()).thenReturn(Optional.of(tls));
+        when(reply.statusCode()).thenReturn(status);
+        when(reply.headers()).thenReturn(HttpHeaders.of(Map.of(),(a,b)->true));
+        when(reply.body()).thenReturn(LotContract.JSON.writeValueAsBytes(bodies.get(path)));
+        return CompletableFuture.completedFuture(reply);
+      });
+      LotCompatibility.nativePins(pinned,gateway.csvPublication(pinned));
+      verify(http,times(2)).sendAsync(any(),any());
+      for(String path:List.of(exact,mapping)){
+        for(int status:new int[]{500,503,0}){
+          statuses.put(path,status);
+          var failure=catchThrowableOfType(PublicationAccessFailure.class,()->gateway.csvPublication(pinned));
+          assertThat(failure.retryable()).as("%s HTTP %s",path,status).isTrue();
+          assertThat(LotRetry.of(failure).temporary()).isTrue();
+        }
+        statuses.clear();
+      }
+      LotCompatibility.nativePins(pinned,gateway.csvPublication(pinned));
+      // Once replaced, the old exact read is denied. A withdrawal between the two reads also vetoes the new one.
+      boolean replaced=revision.equals("revision1");
+      statuses.put(replaced?exact:mapping,403);
+      assertThatThrownBy(()->gateway.csvPublication(pinned)).as(replaced?"superseded":"withdrawn")
+          .isInstanceOf(PublicationAccessFailure.class).hasMessage("UDP_PUBLICATION_ACCESS_DENIED");
+      statuses.clear();
+      var other=versions.get(replaced?"revision2":"revision1");
+      bodies.put(exact,envelope.deepCopy().put("checksum",other.at("/configuration/checksum").asText())
+          .set("bundle",other.get("configuration")));
+      assertThatThrownBy(()->gateway.csvPublication(pinned)).hasMessage("UDP_PINNED_PROFILE_INVALID");
+      bodies.put(exact,envelope);
+      bodies.put(mapping,other.get("mapping"));
+      assertThatThrownBy(()->gateway.csvPublication(pinned)).hasMessage("UDP_PINNED_PROFILE_INVALID");
+      bodies.put(mapping,pinned);
+      envelope.put("sourceStatus","DISABLED");
+      assertThatThrownBy(()->gateway.csvPublication(pinned)).hasMessage("UDP_LOT_REVOKED");
+      envelope.put("sourceStatus","ENABLED").put("onboardingVersionId",UUID.randomUUID().toString());
+      assertThatThrownBy(()->gateway.csvPublication(pinned)).hasMessage("UDP_PINNED_PROFILE_INVALID");
+    }
+  }
+
   @Test void onlyExactReadRouteWithMtlsBoundedBodyAndNoMutationKey() throws Exception {
     var gateway=spy(new PublishedRuntimeConfiguration(new ObjectMapper(),"https://gateway.invalid","legacy",
         "tenant",new ReferenceBatchSettings(100,10,10,100,1,1,1)));

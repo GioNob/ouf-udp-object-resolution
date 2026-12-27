@@ -1027,7 +1027,8 @@ class LotHeadPostgresTest extends LotPostgresContext {
         .param("r",csv.ref).query(Long.class).single()).isZero();
   }
 
-  @Test void columnSwapAtInstallCannotInstallEvenWithBothReceipts() throws Exception {
+  @Test @org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
+  void columnSwapAtInstallCannotInstallEvenWithBothReceipts(org.springframework.boot.test.system.CapturedOutput output) throws Exception {
     configureOwner();
     var csv=new CsvLotFixture(fixture,head.partitionKey,false,Set.of("collaudo"));
     csv.checkAndGrant();
@@ -1040,14 +1041,48 @@ class LotHeadPostgresTest extends LotPostgresContext {
     csv.enqueue();
     var bad=swapped(csv);
     when(fixture.owner.csvPublication(csv.mapping)).thenReturn(bad);
+    for(var pending:List.of(installed("ONBOARDING",csv.proof),readHead("INGESTION",csv.query))){
+      assertThat(status(pending)).isEqualTo(503);
+      assertThat(pending.getHeaders().getFirst("Retry-After")).isEqualTo("1");
+    }
     fixture.gate.installNext();
     verify(fixture.owner).csvPublication(csv.mapping);
+    assertThat(output.getAll()).contains("LOT_INSTALL_HELD reason=UDP_LOT_INVALID");
+    for(boolean enabled:List.of(false,true)){
+      head.enabled=enabled;
+      for(String reader:List.of("ONBOARDING","INGESTION")){
+        for(var held:List.of(installed("ONBOARDING",csv.proof),readHead(reader,csv.query))){
+          assertThat(status(held)).isEqualTo(409);
+          assertThat(held.getHeaders().getContentType()).isEqualTo(org.springframework.http.MediaType.APPLICATION_PROBLEM_JSON);
+          assertThat(held.getHeaders().getCacheControl()).isEqualTo("no-store");
+          assertThat(held.getBody()).isEqualTo(Map.of("code","LOT_INSTALL_HELD","reason","UDP_LOT_INVALID"));
+        }
+        var wrong=csv.query.deepCopy();
+        ((ObjectNode)wrong.get("scope")).put("typeCode","other");
+        for(var denied:List.of(installed("ONBOARDING",csv.proof.deepCopy().put("candidateHash",hash("other"))),
+            installed("ONBOARDING",csv.proof.deepCopy().put("attestationRef",UUID.randomUUID().toString())),readHead(reader,wrong))){
+          assertThat(status(denied)).isEqualTo(403);
+          assertThat(denied.getBody()).isNull();
+        }
+      }
+    }
     assertThat(db.sql("""
         select state='HELD' and reason='UDP_LOT_INVALID' from ouf_udp.lot_install_job
         join ouf_udp.lot_attestation using(attestation_ref) where bundle_ref=:r
         """).param("r",csv.ref).query(Boolean.class).single()).isTrue();
     assertThat(db.sql("select count(*) from ouf_udp.lot_installation where bundle_ref=:r")
         .param("r",csv.ref).query(Long.class).single()).isZero();
+    var ungranted=compatibility.installed("INGESTION",request("INGESTION",scope("INGESTION","head"),csv.proof));
+    assertThat(status(ungranted)).isEqualTo(403);
+    assertThat(ungranted.getBody()).isNull();
+    db.sql("update ouf_udp.lot_install_job set reason='UDP_UNKNOWN_DATA' where attestation_ref=:id")
+        .param("id",UUID.fromString(str(csv.proof,"attestationRef"))).update();
+    assertThat(installed("ONBOARDING",csv.proof).getBody()).isEqualTo(Map.of("code","LOT_INSTALL_HELD"));
+    assertThat(csv.decide("AUTHORIZATION",2,true)).isEqualTo(200);
+    for(var denied:List.of(installed("ONBOARDING",csv.proof),readHead("INGESTION",csv.query))){
+      assertThat(status(denied)).isEqualTo(403);
+      assertThat(denied.getBody()).isNull();
+    }
   }
 
   @Test void columnSwapAtPromotionCannotMovePointer() throws Exception {
@@ -1110,6 +1145,11 @@ class LotHeadPostgresTest extends LotPostgresContext {
     when(unavailable.candidate(any(),anyString(),anyString())).thenThrow(PublicationAccessFailure.network());
     fixture.gate.ownerClient=unavailable;
     fixture.gate.installNext();
+    for(var pending:List.of(installed("ONBOARDING",csv.proof),readHead("INGESTION",csv.query))){
+      assertThat(status(pending)).isEqualTo(503);
+      assertThat(pending.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+      assertThat(pending.getBody()).isNull();
+    }
     db.sql("""
         update ouf_udp.lot_install_job set attempts=127,retry_since=clock_timestamp()-interval '30 hours',
           due=clock_timestamp()-interval '1 second' where attestation_ref=:ref and state='READY'
@@ -1126,7 +1166,13 @@ class LotHeadPostgresTest extends LotPostgresContext {
     restarted.ownerClient=client;
     restarted.head=head;
     restarted.installNext();
-    if(withdraw)assertThat(csv.decide("AUTHORIZATION",2,true)).isEqualTo(200);
+    if(withdraw){
+      advanceCheckDay();
+      assertThat(status(installed("ONBOARDING",csv.proof))).isEqualTo(503);
+      assertThat(status(readHead("INGESTION",csv.query))).isEqualTo(503);
+      assertThat(csv.decide("AUTHORIZATION",2,true)).isEqualTo(200);
+      assertThat(status(installed("ONBOARDING",csv.proof))).isEqualTo(403);
+    }
     db.sql("update ouf_udp.lot_install_job set due=clock_timestamp()-interval '1 second' where attestation_ref=:ref")
         .param("ref",ref).update();
     restarted.installNext();

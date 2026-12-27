@@ -42,6 +42,18 @@ final class LotRetry {
   static void warn(String reason){
     org.slf4j.LoggerFactory.getLogger(LotRetry.class).warn("UDP_LOT_HELD reason={} Richiesta nuova conferma in THS",reason);
   }
+  static final String INSTALL_HELD="LOT_INSTALL_HELD";
+  private static final Set<String> INSTALL_REASONS=Set.of("REVOKED","CONFLICT","UDP_LOT_INVALID",
+      "UDP_LOT_DATA_REJECTED","UDP_PINNED_PROFILE_INVALID","UDP_LOT_CONTENT_CHANGED","UDP_LOT_VETO",
+      "UDP_LOT_REVOKED","UDP_LOT_SUPERSEDED","UDP_LOT_CONSENT_EXPIRED","UDP_LOT_CONFLICT",
+      "UDP_RESOLUTION_PROFILE_UNSUPPORTED","UDP_GOVERNED_IDENTITY_PROFILE_INVALID","UDP_IDENTITY_DATATYPE_COMPARATOR_INVALID",
+      "UDP_SEMANTIC_REFERENCE_MISMATCH","UDP_SEMANTIC_REFERENCE_TOO_LARGE","UDP_CSV_BITEMPORAL_PROPERTIES_REQUIRED");
+  static String installReason(String reason){
+    return reason!=null && INSTALL_REASONS.contains(reason)?reason:null;
+  }
+  static void warn(String code,String reason){
+    org.slf4j.LoggerFactory.getLogger(LotRetry.class).warn("UDP_LOT_HELD code={} reason={}",code,Objects.toString(installReason(reason),"UNKNOWN"));
+  }
   private static final Set<String> OWNER_UNSETTLED=Set.of("UDP_SEMANTIC_REGISTRY_VERSION_UNSTABLE",
       "UDP_SEMANTIC_REFERENCE_UNRESOLVABLE");
   private static final long[] DELAYS={5,15,60,300,900};

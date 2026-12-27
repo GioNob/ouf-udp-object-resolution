@@ -675,7 +675,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         from ouf_udp.lot_attestation a where a.attestation_ref=j.attestation_ref
           and (j.state='READY' or (j.state='HELD' and j.reason='EXHAUSTED'))
           and (%s or %s) returning j.reason
-        """.formatted(revoked,revoked,conflict)).query(String.class).list().forEach(LotRetry::warn);
+        """.formatted(revoked,revoked,conflict)).query(String.class).list().forEach(reason->LotRetry.warn(LotRetry.INSTALL_HELD,reason));
     db.sql("""
         update ouf_udp.lot_install_job j set state='READY',reason=null,due=greatest(j.due,clock_timestamp()),
           retry_since=coalesce(j.retry_since,clock_timestamp())
@@ -731,7 +731,7 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
           where j.attestation_ref=:ref and j.attempts=:attempt and j.state='READY' and j.due>clock_timestamp()
           """).param("due",due).param("reason",verdict.reason()).param("retry",retry)
           .param("ref",row.get("attestation_ref")).param("attempt",attempt).update();
-      if(changed==1 && !retry)LotRetry.warn(verdict.reason());
+      if(changed==1 && !retry)LotRetry.warn(LotRetry.INSTALL_HELD,verdict.reason());
     }
   }
 

@@ -150,7 +150,8 @@ final class LotHead {
         coalesce((select max(g.expires_at) from ouf_udp.lot_check_generation g
           where g.attestation_ref=a.attestation_ref),a.expires_at)<=clock_timestamp() as expired,
         """;
-    String csvTime="case when :historical then prior.installed_at else clock_timestamp() end";
+    // READY proves only that INSTALL was accepted. Its worker rechecks expired receipts before any effect.
+    String csvTime="case when :historical then prior.installed_at when j.state='READY' then r.created_at else clock_timestamp() end";
     String validity=csv?"a.expires_at>"+csvTime:"""
         not exists(select from ouf_udp.lot_consent_limit l
           where l.attestation_ref=a.attestation_ref and l.consent_until<=extract(epoch from clock_timestamp())*1000)
@@ -208,7 +209,7 @@ final class LotHead {
               where p.tenant_id=:t and p.source_id=:s and p.bundle_ref=:r and p.bundle=r.mapping
                 and p.outcome_contract='ouf.lot-outcome.v1' and i.attestation_ref=a.attestation_ref
                 and i.ingestion_attestation='ingestion:'||substring(a.candidate_hash from 8)))
-            or (j.state='READY' and (cast(:id as uuid) is not null or :csvHead)
+            or ((j.state='READY' or (:csv and j.state='HELD')) and (cast(:id as uuid) is not null or :csvHead)
               and exists(select from ouf_udp.lot_control_ready ok where ok.attestation_ref=a.attestation_ref)
               and exists(select from ouf_udp.lot_control c where c.kind='install'
                 and c.tenant_id=:t and c.source_id=:s and c.bundle_ref=:r)
@@ -231,6 +232,11 @@ final class LotHead {
     var job=jobs.getFirst();
     var mapping=LotContract.read((String)job.get("mapping"));
     if(headScope!=null && !headScope.equals(mapping.get("scope")))throw denied();
+    if("HELD".equals(job.get("state"))){
+      String reason=(String)job.get("reason");
+      if(reason!=null && LotRetry.RESUMABLE.contains(reason))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+      throw new InstallHeld(reason);
+    }
     if(!csv && Boolean.TRUE.equals(job.get("expired")))throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
     if("READY".equals(job.get("state")))throw job.get("reason")==null?new Installing():new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
     if(csv && !historical && job.get("version")!=null)
@@ -241,6 +247,10 @@ final class LotHead {
   /** The first attempt is running and takes a few seconds. After a failure the usual wait applies. */
   static final class Installing extends ResponseStatusException {
     Installing(){super(HttpStatus.SERVICE_UNAVAILABLE);}
+  }
+
+  static final class InstallHeld extends ResponseStatusException {
+    InstallHeld(String reason){super(HttpStatus.CONFLICT,LotRetry.installReason(reason));}
   }
 
   void requireOwner(JsonNode scope){

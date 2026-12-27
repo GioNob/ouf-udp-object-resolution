@@ -39,7 +39,12 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
       if(!tenant.equals(str(scope,"tenant")))throw LotHead.denied();
       boolean owner=auth.ownerBound(request);
       if(owner)head.requireOwner(scope);
-      var result=head.readHead(query);
+      JsonNode result;
+      try{result=head.readHead(query);}
+      catch(LotHead.InstallHeld held){
+        if(owner)auth.require(request,capability,str(scope,"sourceId"),null);
+        throw held;
+      }
       if(owner)auth.require(request,capability,str(scope,"sourceId"),null);
       return result;
     });
@@ -63,6 +68,11 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
       return new CsvOwnerFailures().failure(unavailable);
     }catch(IllegalArgumentException malformed){
       return ResponseEntity.badRequest().cacheControl(CacheControl.noStore()).build();
+    }catch(LotHead.InstallHeld held){
+      var problem=held.getReason()==null?java.util.Map.of("code",LotRetry.INSTALL_HELD)
+          :java.util.Map.of("code",LotRetry.INSTALL_HELD,"reason",held.getReason());
+      return ResponseEntity.status(HttpStatus.CONFLICT).contentType(MediaType.APPLICATION_PROBLEM_JSON)
+          .cacheControl(CacheControl.noStore()).body(problem);
     }catch(ResponseStatusException denied){
       var response=ResponseEntity.status(denied.getStatusCode()).headers(denied.getHeaders()).cacheControl(CacheControl.noStore());
       if(denied.getStatusCode().value()==503)response.header(HttpHeaders.RETRY_AFTER,denied instanceof LotHead.Installing?"1":"5");

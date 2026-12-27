@@ -316,6 +316,13 @@ public class PublishedRuntimeConfiguration {
     String source=LotContract.str(scope,"sourceId");
     var exact=read(configuration("/api/onboarding/v1/runtime/publications/resolve?bundleRef="+escape(ref),csv));
     var historical=verifiedPublication(ref,type,exact);
+    if(csv){
+      if(!tenant.equals(LotContract.str(scope,"tenant")) || !source.equals(exact.get("sourceId"))
+          || !LotContract.str(pinned,"onboardingVersionId").equals(exact.get("onboardingVersionId")))throw invalid();
+      if("DISABLED".equals(exact.get("sourceStatus")))throw new IllegalArgumentException("UDP_LOT_REVOKED");
+      if(!"ENABLED".equals(exact.get("sourceStatus")) && !"REGISTERED".equals(exact.get("sourceStatus")))
+        throw PublicationAccessFailure.invalid();
+    }
     var answer=configuration("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+escape(ref),csv).body();
     JsonNode mapping;
     // An unreadable answer says nothing about the mapping. A readable but different one is definitive.
