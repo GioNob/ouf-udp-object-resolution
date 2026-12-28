@@ -13,6 +13,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.ssl.SslBundles;
 import org.springframework.stereotype.Component;
 
 /** Exact historical publication resolution over the Gateway, including checksum validation. */
@@ -42,12 +43,37 @@ public class PublishedRuntimeConfiguration {
     return uri;
   }
   private final GatewayReadPacing pacing = new GatewayReadPacing();
-  private final ObjectMapper json;private final URI gateway;private final Path token;private final String tenant;private final HttpClient http;
+  private final ObjectMapper json;private final URI gateway;private final Path token;private final String tenant;
+  private SslBundles gatewayBundles;
+  private HttpClient http;
   public PublishedRuntimeConfiguration(ObjectMapper json,@Value("${ouf.udp.execution.gateway-url}") String gateway,@Value("${ouf.udp.execution.token-file}") String token,@Value("${ouf.udp.lake.tenant-id}") String tenant, ReferenceBatchSettings limits){
     this.limits=limits;
     this.json=json;this.gateway=parseGateway(gateway,"UDP_GATEWAY_INVALID");this.token=Path.of(token);this.tenant=tenant;
     if(tenant.isBlank())throw new IllegalArgumentException("UDP_GATEWAY_INVALID");
-    http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  void configureGatewayTls(SslBundles bundles){
+    if(!bundles.getBundleNames().contains("ingresso"))return;
+    gatewayBundles=bundles;
+    bundles.addBundleUpdateHandler("ingresso", updated -> invalidateGatewayClient());
+  }
+
+  private synchronized void invalidateGatewayClient(){
+    // Already submitted requests keep their client until completion.
+    http=null;
+  }
+
+  synchronized HttpClient gatewayClient(){
+    if(http==null){
+      var builder=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER);
+      if(gatewayBundles!=null){
+        try{builder.sslContext(gatewayBundles.getBundle("ingresso").createSslContext());}
+        catch(IllegalStateException unavailable){throw PublicationAccessFailure.network();}
+      }
+      http=builder.build();
+    }
+    return http;
   }
   public Profiles resolve(String ref,String type){
     return resolve(ref,type,publication(ref),null);
@@ -503,7 +529,7 @@ public class PublishedRuntimeConfiguration {
     var request=body==null ? builder.GET().build() : builder.header("Content-Type","application/json")
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
     GatewayReadPacing.beforeSend();
-    var pending=http.sendAsync(request,info->codes!=null && (info.statusCode()==200 || info.statusCode()==202)
+    var pending=gatewayClient().sendAsync(request,info->codes!=null && (info.statusCode()==200 || info.statusCode()==202)
         ? new LimitedResponse(responseLimit,v2 && info.statusCode()==200) : info.statusCode()==200 || (csv && info.statusCode()/100!=5)
         ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
