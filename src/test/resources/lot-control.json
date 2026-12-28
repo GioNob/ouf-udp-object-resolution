@@ -1,0 +1,142 @@
+{
+  "asset": {
+    "fileHash": "sha256:a05edf894895a8375a46692c783d7d61d1424389afd0f87a00bd7afd532d2346",
+    "unitProfileRef": {
+      "profileId": "712728fc-c3a1-5aa3-b1aa-86233a324f76",
+      "profileVersion": 1,
+      "unitRef": "table:0",
+      "schemaHash": "sha256:cf871062ca43fee3583483b325bb00f6ae429165e1c4b17b09631a736baca753"
+    },
+    "rowHashes": [
+      "sha256:8d80eb77663257748c38ac824c7ec1a194b732791077610778a68afb006408a5",
+      "sha256:53b81ccad297f399a209b2aee5670ebe874666aba7c8ec9f2ff9719708ce4b8a"
+    ]
+  },
+  "apiChild": {
+    "lot": {
+      "scope": {
+        "tenant": "9872343b-fad8-59d7-a048-8d39e2462db5",
+        "sourceId": "prisma-gestione",
+        "typeCode": "MOD",
+        "bundleRef": "c6599295-18f9-5351-89b1-af222e421242:1:sha256:bc3340890e41788ff6f46a50da7e5b063a10f24fcb570ea751c9c3eefb683ded",
+        "bundleVersion": "1"
+      },
+      "bundleHash": "sha256:2f08f6222b6c9b84b67a77625f4e068a9eb5f90a1643b276130b4755e755fa5d",
+      "revision": 3,
+      "partitionKey": "part-0",
+      "lotId": "81d46c54-3483-5302-8db4-eb0a2c2e0346",
+      "ingestionRunId": "bdfdcd04-809f-51d1-af67-eef88eb20adb",
+      "sequenceNo": 1,
+      "baseVisibleHash": null
+    },
+    "unitProfileRef": {
+      "profileId": "a1f0ebe3-d01f-5132-9bbc-379e87f73c1c",
+      "profileVersion": 1,
+      "unitRef": "collection:0",
+      "schemaHash": "sha256:c4b727d89182c79f0f658dd94bbb9c72733c7af8c09eb25839de83548ef1e962"
+    },
+    "lotOccurrence": {
+      "ordinal": 0,
+      "node": "ente",
+      "step": 1,
+      "indices": [],
+      "group": "all"
+    },
+    "rowRef": "sha256:8e33edc3f9923217ac8801e699fb7e8e2ad5827142ed60508eaf98732d062fa4",
+    "sourceObjectId": "sha256:2db89bf08938db1786c63542b0e0d22cf502904810703f61a2bf2c0caaf3a73a"
+  },
+  "csvRows": [
+    {
+      "lot": {
+        "scope": {
+          "tenant": "9872343b-fad8-59d7-a048-8d39e2462db5",
+          "sourceId": "prisma-liste",
+          "typeCode": "MOD",
+          "bundleRef": "ab6045a9-bd49-520f-b915-965851ef0ea8:1:sha256:f95531f169ef73c8ff481a530d221efa700d4634ded3247e6031b9fecd33eb06",
+          "bundleVersion": "1"
+        },
+        "bundleHash": "sha256:177c52856a4919131a091022343d421f0064e1cfc67d9340a56361ae08d8fef3",
+        "revision": 2,
+        "partitionKey": "part-0",
+        "lotId": "81d46c54-3483-5302-8db4-eb0a2c2e0346",
+        "ingestionRunId": "bdfdcd04-809f-51d1-af67-eef88eb20adb",
+        "sequenceNo": 1,
+        "baseVisibleHash": null
+      },
+      "unitProfileRef": {
+        "profileId": "712728fc-c3a1-5aa3-b1aa-86233a324f76",
+        "profileVersion": 1,
+        "unitRef": "table:0",
+        "schemaHash": "sha256:cf871062ca43fee3583483b325bb00f6ae429165e1c4b17b09631a736baca753"
+      },
+      "lotOccurrence": {
+        "ordinal": 0,
+        "node": "record",
+        "step": 0,
+        "indices": [],
+        "group": "all"
+      },
+      "rowRef": "sha256:052413441c8c28cea6744c7eb482ab34710ade30bb0939ac1193d924a555b8af",
+      "sourceObjectId": "sha256:705f26a367a8d995e3ecb4695320d0c997d4b826f4a7b5d9dccb1ea457ff5fe3"
+    },
+    {
+      "lot": {
+        "scope": {
+          "tenant": "9872343b-fad8-59d7-a048-8d39e2462db5",
+          "sourceId": "prisma-liste",
+          "typeCode": "MOD",
+          "bundleRef": "ab6045a9-bd49-520f-b915-965851ef0ea8:1:sha256:f95531f169ef73c8ff481a530d221efa700d4634ded3247e6031b9fecd33eb06",
+          "bundleVersion": "1"
+        },
+        "bundleHash": "sha256:177c52856a4919131a091022343d421f0064e1cfc67d9340a56361ae08d8fef3",
+        "revision": 2,
+        "partitionKey": "part-0",
+        "lotId": "81d46c54-3483-5302-8db4-eb0a2c2e0346",
+        "ingestionRunId": "bdfdcd04-809f-51d1-af67-eef88eb20adb",
+        "sequenceNo": 1,
+        "baseVisibleHash": null
+      },
+      "unitProfileRef": {
+        "profileId": "712728fc-c3a1-5aa3-b1aa-86233a324f76",
+        "profileVersion": 1,
+        "unitRef": "table:0",
+        "schemaHash": "sha256:cf871062ca43fee3583483b325bb00f6ae429165e1c4b17b09631a736baca753"
+      },
+      "lotOccurrence": {
+        "ordinal": 1,
+        "node": "record",
+        "step": 0,
+        "indices": [],
+        "group": "all"
+      },
+      "rowRef": "sha256:282326655b601e4f591cc97490d05a30ede2e4297f45079397ef03142a0b1faf",
+      "sourceObjectId": "sha256:3c5a5ea7f04c0b17c5b8d572c943d46fb088b16f480635a4fd97adb151cce841"
+    }
+  ],
+  "withdrawals": [
+    {
+      "body": {
+        "eventId": "8b0f2094-d2c2-592b-b907-1f580c2ca77d",
+        "tenant": "9872343b-fad8-59d7-a048-8d39e2462db5",
+        "sourceId": "prisma-gestione",
+        "bundleRef": "c6599295-18f9-5351-89b1-af222e421242:1:sha256:bc3340890e41788ff6f46a50da7e5b063a10f24fcb570ea751c9c3eefb683ded",
+        "sourceSequence": 1,
+        "versionId": "446560fb-5146-5667-9bb9-fe66a92e0cb3",
+        "effectiveAt": "2026-01-02T00:00:00Z"
+      },
+      "bodyHash": "sha256:fea9a23b821fa4c058ad49d0219305309204b0fdf7f974815c40cbd3434d0f5b"
+    },
+    {
+      "body": {
+        "eventId": "9a0cf716-9af6-5de8-8c26-e3951d990cb1",
+        "tenant": "9872343b-fad8-59d7-a048-8d39e2462db5",
+        "sourceId": "prisma-gestione",
+        "bundleRef": "synthetic:second",
+        "sourceSequence": 2,
+        "versionId": "9ea0d24d-6109-5f6f-b213-9991b955942d",
+        "effectiveAt": "2026-01-02T00:00:00Z"
+      },
+      "bodyHash": "sha256:d47bfdd7ad35839ca6cb9aef031415e87105b97d96f20e30b2cd4f35bb6f07c5"
+    }
+  ]
+}

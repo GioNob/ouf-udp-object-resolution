@@ -40,6 +40,18 @@ public class RelatedSearchService {
     return new Result(visible, truncated, plan,visible.size()!=rows.size());
   }
 
+  @org.springframework.beans.factory.annotation.Autowired(required=false) LotServing lots;
+
+  @Transactional(isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED,readOnly=true,timeout=10)
+  public com.fasterxml.jackson.databind.JsonNode csvCount(com.fasterxml.jackson.databind.JsonNode selector,ServingAuthorizationContext auth){
+    auth.require("urban.object.related_search");
+    if(lots==null || !lots.linksChoice || !"HUMAN".equals(auth.principalType()))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+    budgets.consume(auth,"GRAPH",1,0,0,64,2000);
+    db.sql("set local statement_timeout='2000ms'").update();
+    return lots.relatedCount(selector,auth);
+  }
+
   LogicalQueryPlan translate(Request request) {
     if (request == null || request.anchorObjectId() == null
         || invalidIri(request.anchorType()) || invalidIri(request.relationIri())

@@ -1,0 +1,111 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.OpenDataRule.*;
+import static it.comune.trieste.ouf.udp.OpenDataTable.*;
+import static it.comune.trieste.ouf.udp.OpenDataSignals.Signal;
+import java.util.*;
+
+final class OpenDataSelection {
+  enum Part { FILE, HELD, OUT }
+  record Linked(Key key,UUID object,Value value) {}
+  /** @param values the cells of the row @param linked those of its linked objects again, each with its object */
+  record Result(Part part,String valueHash,Set<Acceptance> signals,Map<Key,List<Value>> values,Set<Linked> linked,Set<Key> unread) {}
+  final OpenDataRule rule;
+  private final OpenDataTable table;
+  private final OpenDataSignals detector;
+  final Set<Key> chosen=new HashSet<>();
+  final List<String> headers;
+
+  OpenDataSelection(OpenDataRule rule,OpenDataTable table,OpenDataConfig config){
+    config.requireEnabled();
+    this.rule=rule;
+    this.table=table;
+    detector=new OpenDataSignals(config.national());
+    var names=new LinkedHashSet<>(Set.of("id"));
+    for(var column:rule.columns()){
+      var key=column.key();
+      var field=table.fields().get(key);
+      if(field==null || !field.open())throw new IllegalArgumentException("COLUMN_NOT_OPEN");
+      if("geometry".equals(field.type()) && !rule.accepted().contains(new Acceptance(key,Signal.LOCATION)))
+        throw new IllegalArgumentException("LOCATION_NOT_ACCEPTED");
+      chosen.add(key);
+      require(names.add(column.header()));
+      if(field.controlled())require(names.add(column.header()+"_uri") && names.add(column.header()+"_fino_al"));
+    }
+    headers=List.copyOf(names);
+    for(var a:rule.accepted())require(table.fields().containsKey(a.key()));
+    for(var c:rule.person().rowCriteria()){
+      var field=table.fields().get(c.key());
+      require(field!=null && field.controlled());
+      for(var group:List.of(c.out(),c.known()))
+        for(var uri:group)require(field.vocabulary().lookup(uri)!=null);
+    }
+  }
+
+  Result select(Row row){
+    if(!table.fields().keySet().containsAll(row.values().keySet()))
+      throw new IllegalArgumentException("COLUMNS_CHANGED");
+    var ends=new HashSet<End>();
+    row.links().forEach(link->ends.add(link.end()));
+    var values=new HashMap<Key,List<Value>>();
+    var shown=new HashMap<Key,List<Value>>();
+    var linked=new LinkedHashSet<Linked>();
+    var unread=new HashSet<Key>();
+    var incomplete=new HashSet<Key>();
+    var signals=new HashSet<Acceptance>();
+    var raw=new TreeMap<String,Map<String,List<List<String>>>>();
+    var inspect=new HashMap<Key,List<String>>();
+    for(var item:row.values().entrySet()){
+      var key=item.getKey();
+      var field=table.fields().get(key);
+      boolean own="record".equals(key.node());
+      var recognized=new ArrayList<Value>();
+      var leaving=new TreeMap<String,Value>();
+      var originals=new ArrayList<List<String>>();
+      for(var cell:item.getValue()){
+        var value=recognized(field,cell);
+        if(value==null)incomplete.add(key);
+        else if(!recognized.contains(value))recognized.add(value);
+        if(chosen.contains(key) && (own || ends.contains(new End(new LotOverview.Position(key.node(),0),cell.object())))){
+          if(value!=null){
+            leaving.put(value.identity(),value);
+            if(!own)linked.add(new Linked(key,cell.object(),value));
+          }else if(!ValueWhitespace.isEmpty(cell.source()))unread.add(key);
+        }
+        originals.add(List.of(cell.source(),value==null?"":value.identity()));
+        if(value==null || !field.controlled()){
+          var texts=inspect.computeIfAbsent(key,k->new ArrayList<>());
+          texts.add(cell.source());
+          if(value!=null && !cell.source().equals(value.text()))texts.add(value.text());
+        }
+      }
+      values.put(key,recognized);
+      if(chosen.contains(key))shown.put(key,List.copyOf(leaving.values()));
+      originals.sort(Comparator.<List<String>,String>comparing(v->v.getFirst()).thenComparing(v->v.getLast()));
+      raw.computeIfAbsent(key.node(),k->new TreeMap<>()).put(key.iri(),originals);
+    }
+    String hash=LotContract.hash(List.of(raw,row.localKeys()));
+    for(var criterion:rule.person().rowCriteria()){
+      var key=criterion.key();
+      var entries=values.getOrDefault(key,List.of());
+      if(entries.stream().anyMatch(v->criterion.out().contains(v.uri()))){
+        // OUT is also a HUMAN preview page. Keep only the selected, open values there.
+        return new Result(Part.OUT,hash,Set.of(),Map.copyOf(shown),Set.of(),Set.of());
+      }
+      if(entries.isEmpty() || incomplete.contains(key)
+          || entries.stream().anyMatch(v->!criterion.known().contains(v.uri())))
+        signals.add(new Acceptance(key,Signal.NEW_VALUE));
+    }
+    inspect.put(LOCAL_KEY,List.copyOf(row.localKeys().values()));
+    inspect.forEach((key,texts)->{
+      for(var text:texts)for(var signal:detector.detect(text))
+        if(signal!=Signal.FORMULA || chosen.contains(key))signals.add(new Acceptance(key,signal));
+    });
+    boolean held=signals.stream().anyMatch(a->a.signal()==Signal.NEW_VALUE || !rule.accepted().contains(a));
+    var choice=rule.rows().get(row.id());
+    // A yes is for the values that the person saw. A no is for the row, until a person takes it back.
+    Part part=choice!=null && !choice.publish()?Part.OUT
+        :held && (choice==null || !hash.equals(choice.valueHash()))?Part.HELD:Part.FILE;
+    return new Result(part,hash,Set.copyOf(signals),Map.copyOf(shown),linked,Set.copyOf(unread));
+  }
+}

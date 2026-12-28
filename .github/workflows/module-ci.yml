@@ -28,10 +28,14 @@ jobs:
             revision: 149f9aa8f6481ffe2dedc0c98bdf7e0a4dc4ae78
           - schema: '45'
             revision: d3fc066eb18f4c0ee86d7b67e0c9bdf1dfc6ba09
+          - schema: '46'
+            revision: 78dd42bcb0864068a27f65c7bcf6b64d3b1489e0
+          - schema: '47'
+            revision: 7c5832c0ce596f8bbecbc02138d123a365c3f16c
     env:
       PREDECESSOR: ${{ matrix.schema == '39' && inputs.predecessor || matrix.revision }}
       PREDECESSOR_SCHEMA: ${{ matrix.schema }}
-      CANDIDATE_SCHEMA: '46'
+      CANDIDATE_SCHEMA: '48'
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
@@ -50,9 +54,13 @@ jobs:
           path: target/predecessor-return/
           if-no-files-found: error
           retention-days: 30
-  java21-postgresql17:
+  surefire:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     services:
       postgres:
         image: postgis/postgis:17-3.5-alpine
@@ -72,18 +80,9 @@ jobs:
       AWS_REGION: us-east-1
     steps:
       - uses: actions/checkout@v4
-      - name: Validate PET traceability overlay
-        run: python3 scripts/ci/verify-pet-traceability.py
-      - name: Test predecessor publication and retrieval offline
-        run: python3 -B -m unittest discover -s tests -p test_predecessor.py
-      - name: Validate deployed Flyway history
-        run: |
-          python3 -B -m unittest discover -s tests -p test_live_migration_compatibility.py
-          python3 scripts/ci/verify-live-migration-compatibility.py
-      - name: Validate MCP capability manifest
-        run: python3 scripts/ci/verify-mcp-capability-manifest.py
-      - name: Run agent tool-selection regression
-        run: python3 scripts/ci/verify-tool-selection-regression.py
+        with: {ref: '${{ github.sha }}'}
+      - name: Check test partition
+        run: python3 -B -m unittest discover -s tests -p test_surefire_shards.py
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -113,12 +112,67 @@ jobs:
           done
           cat "$RUNNER_TEMP/udp-minio.log"
           exit 1
+      - name: Run Surefire shard
+        run: |
+          source scripts/ci/maven-central-retry.sh
+          export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }${central_retry_opts[*]}"
+          bash scripts/install-authorization-sdk.sh
+          classes="$(python3 -B scripts/ci/surefire_shards.py ${{ matrix.part }})"
+          timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean test "-Dtest=$classes" -Dsurefire.failIfNoSpecifiedTests=true
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: 'udp-evidence-${{ matrix.part }}-${{ github.run_id }}', path: 'target/surefire-reports/', if-no-files-found: error, retention-days: 30}
+  java21-postgresql17:
+    needs: surefire
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Require all Surefire shards to pass
+        run: test '${{ needs.surefire.result }}' = success
+      - uses: actions/checkout@v4
+        with: {ref: '${{ github.sha }}'}
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - name: Verify Onboarding codelist exchange before running its code
+        working-directory: contracts/ouf.codelist-exchange.v1
+        run: |
+          echo 'da4d8704c46e654e672a374adfec8951e4d3a9564f8d7960ab66325b33681a03  manifest.json' | sha256sum --check
+          node -e "for (const [file, hash] of Object.entries(require('./manifest.json').files)) require('node:assert').equal('sha256:'+require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync(file)).digest('hex'),hash)"
+          node verify.mjs
+      - name: Verify bulk lot exchange before running its code
+        working-directory: contracts/ouf.lot-bulk.v1
+        run: |
+          echo '7049fa144927dcf643d063e0495cb421a3268920960e6259ea397828e21d84a6  manifest.json' | sha256sum --check
+          node verify.mjs
+      - name: Validate PET traceability overlay
+        run: python3 scripts/ci/verify-pet-traceability.py
+      - name: Test predecessor publication and retrieval offline
+        run: python3 -B -m unittest discover -s tests -p test_predecessor.py
+      - name: Validate deployed Flyway history
+        run: |
+          python3 -B -m unittest discover -s tests -p test_live_migration_compatibility.py
+          python3 scripts/ci/verify-live-migration-compatibility.py
+          python3 -B -m unittest discover -s tests -p test_lot_qualification.py -k test_return_verifies_all_migrations_including_owner
+      - name: Validate MCP capability manifest
+        run: python3 scripts/ci/verify-mcp-capability-manifest.py
+      - name: Run agent tool-selection regression
+        run: python3 scripts/ci/verify-tool-selection-regression.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            scripts/ci/maven-central-settings.xml
       - name: Verify and package
         run: |
           source scripts/ci/maven-central-retry.sh
           export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }${central_retry_opts[*]}"
           bash scripts/install-authorization-sdk.sh
-          timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
+          timeout --signal=TERM --kill-after=30s 8m mvn -B -ntp clean verify -DskipTests
       - name: Build non-root container
         run: |
           bash scripts/ci/build-module-image.sh . \
@@ -174,10 +228,6 @@ jobs:
           jar tf target/udp-object-resolution-*.jar > target/sdk-packaging.txt
           grep -q 'BOOT-INF/lib/authorization-sdk-1.2.0.jar' target/sdk-packaging.txt
           if grep -q 'authorization-sdk-1.2.0-tests.jar' target/sdk-packaging.txt; then exit 1; fi
-      - name: Upload evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with: {name: 'udp-evidence-${{ github.run_id }}', path: 'target/surefire-reports/', retention-days: 30}
   disaster-recovery-drill:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -236,17 +286,21 @@ jobs:
           cache-dependency-path: |
             **/pom.xml
             scripts/ci/maven-central-settings.xml
-      - name: Execute reproducible performance gate
+      - name: Measure performance baseline (informational latency budgets)
         run: |
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 15m mvn -B -ntp -Dtest=PerformanceBaselineIT test
       - name: Freeze performance evidence checksums
         if: always()
-        run: if test -f target/performance-evidence/PERFORMANCE_RESULT.json; then (cd target/performance-evidence && sha256sum PERFORMANCE_RESULT.json PERFORMANCE_RESULT.md >SHA256SUMS); fi
+        run: |
+          cd target/performance-evidence
+          test -s PERFORMANCE_RESULT.json
+          test -s PERFORMANCE_RESULT.md
+          sha256sum PERFORMANCE_RESULT.json PERFORMANCE_RESULT.md >SHA256SUMS
       - name: Upload performance evidence
         if: always()
         uses: actions/upload-artifact@v4
-        with: {name: 'udp-performance-evidence-${{ github.run_id }}', path: 'target/performance-evidence/', retention-days: 30}
+        with: {name: 'udp-performance-evidence-${{ github.run_id }}', path: 'target/performance-evidence/', if-no-files-found: error, retention-days: 30}
   supply-chain-deployment:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

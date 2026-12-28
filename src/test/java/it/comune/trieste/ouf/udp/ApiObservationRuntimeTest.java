@@ -457,7 +457,7 @@ class ApiObservationRuntimeTest {
     return result;
   }
 
-  @Test void r4TwoConflictingOccurrencesKeepIndependentConclusionsOnTheOriginalHandoff(){
+  @Test void r4TwoConflictingOccurrencesKeepIndependentConclusionsOnTheOriginalHandoff() throws Exception {
     var original=envelope("registry","EVENT",1,null,false,"v1","a",1,1);
     String handoff="api:"+"1".repeat(64);
     original.put("handoffId",handoff);
@@ -466,7 +466,16 @@ class ApiObservationRuntimeTest {
     UUID jobId=job(original);
     var first=conflictReport(original,"first reread","2/0","OPEN");
     var second=conflictReport(original,"second reread","2/1","OPEN");
-    assertThat(conflicts.report("default",first)).isEqualTo(conflicts.report("default",first));
+    var start=new java.util.concurrent.CyclicBarrier(2);
+    java.util.concurrent.Callable<ApiConflictOccurrences.Receipt> report=()->{
+      start.await();
+      return conflicts.report("default",first);
+    };
+    try(var pool=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()){
+      var a=pool.submit(report);
+      var b=pool.submit(report);
+      assertThat(a.get()).isEqualTo(b.get()).isEqualTo(conflicts.report("default",first));
+    }
     conflicts.report("default",second);
     assertThatThrownBy(()->conflicts.report("default",new ApiConflictOccurrences.Report(handoff,"registry","run-1",
         first.occurrenceRef(),second.itemSha256()))).hasMessageContaining("UDP_API_CONFLICT_OCCURRENCE_CHANGED");

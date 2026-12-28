@@ -118,7 +118,7 @@ public class ApiConflictOccurrences {
     return new Incoming(raw,segment,item);
   }
 
-  private static void verifyItem(JsonNode item,Map<String,Object> identity,ApiObservation observation,
+  static void verifyItem(JsonNode item,Map<String,Object> identity,ApiObservation observation,
                                  LakeCatalogRepository.LakeObject raw) {
     if ("ABSENCE".equals(observation.kind())) {
       if (!raw.hash().equals("sha256:"+observation.hash())) throw invalid();

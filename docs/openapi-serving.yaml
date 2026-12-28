@@ -10,8 +10,55 @@ paths:
           responses: {'200': {description: Authorized object page, content: {application/json: {schema: {$ref: '#/components/schemas/ObjectSearchPage'}}}}}}
   /api/udp/v1/objects/search:
     post: {operationId: searchObjectsMediated, x-ouf-capability: urban.object.search, x-ouf-mcp-eligible: true,
-           requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ObjectSearchQuery'}}}},
-           responses: {'200': {description: Authorized object page, content: {application/json: {schema: {$ref: '#/components/schemas/ObjectSearchPage'}}}}}}
+           requestBody: {required: true, content: {application/json: {schema: {oneOf: [
+             {$ref: '#/components/schemas/ObjectSearchQuery'}, {$ref: '#/components/schemas/CsvGenerationQuery'}]}}}},
+           responses: {'200': {description: Authorized page or aggregate CSV receipt, content: {application/json: {schema: {oneOf: [
+             {$ref: '#/components/schemas/ObjectSearchPage'}, {$ref: '#/components/schemas/CsvGenerationReceipt'}]}}}},
+                       '404': {description: No single readable current CSV generation}}}
+  /api/udp/v1/objects/published:
+    post:
+      operationId: readPublishedCsv
+      x-ouf-capability: urban.object.search
+      x-ouf-mcp-eligible: false
+      description: >
+        THS only, with ouf.udp.published-data.enabled and deferred visibility.
+        A verified HUMAN token is required on every page. No query parameters.
+        Only authorized root properties enter columns and items. Geometry requires
+        urban.geometry.read and is returned as point coordinates in longitude, latitude order.
+        Local concepts use their notation. The cursor is a seek position bound to the
+        tenant, person, selector and visible hash. It grants no access.
+        Each page checks the full bounded generation and rechecks visibility before return.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sourceId, canonicalType, publicationRef, practiceRef]
+              properties:
+                sourceId: {$ref: '#/components/schemas/CsvGenerationQuery/properties/sourceId'}
+                canonicalType: {$ref: '#/components/schemas/CsvGenerationQuery/properties/canonicalType'}
+                publicationRef: {$ref: '#/components/schemas/CsvGenerationQuery/properties/publicationRef'}
+                practiceRef: {$ref: '#/components/schemas/CsvGenerationQuery/properties/practiceRef'}
+                pageSize: {type: integer, minimum: 1, maximum: 100, default: 50}
+                cursor: {type: string, pattern: '^[A-Za-z0-9_-]{107}$'}
+      responses:
+        '200':
+          description: Readable CSV roots ordered by UUID. Count matches the visible receipt.
+          headers:
+            Cache-Control: {schema: {type: string, const: no-store}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublishedDataPage'}
+        '400': {description: UDP_INVALID_SEARCH_REQUEST}
+        '403': {description: Access denied}
+        '404': {description: CSV_GENERATION_NOT_VISIBLE}
+        '409': {description: PUBLISHED_DATA_CHANGED}
+        '503':
+          description: Transient database failure. Caller owns the retry budget.
+          headers:
+            Retry-After: {schema: {type: integer, minimum: 1}}
   /api/udp/v1/operations/acquisition:
     post: {operationId: readAcquisitionEvidence, x-ouf-capability: urban.acquisition.read, x-ouf-max-page-size: 100, x-ouf-mcp-eligible: true,
            requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AcquisitionEvidenceQuery'}}}},
@@ -57,6 +104,63 @@ components:
       else:
         properties:
           pollAfterSeconds: false
+    PublishedScalar:
+      type: [string, number, boolean, 'null']
+    PublishedDataPage:
+      type: object
+      additionalProperties: false
+      required: [contract, publicationRef, visibleHash, count, columns, items, nextCursor]
+      properties:
+        contract: {type: string, const: ouf.published-data.v1}
+        publicationRef: {type: string}
+        visibleHash: {type: string}
+        count: {type: integer, minimum: 1, maximum: 10000}
+        nextCursor: {type: [string, 'null'], maxLength: 107}
+        columns:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [propertyIri]
+            properties:
+              propertyIri: {type: string}
+        items:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, values]
+            properties:
+              id: {type: string, format: uuid}
+              values:
+                type: object
+                additionalProperties:
+                  oneOf:
+                    - {$ref: '#/components/schemas/PublishedScalar'}
+                    - {type: array, items: {$ref: '#/components/schemas/PublishedScalar'}}
+    CsvGenerationQuery:
+      description: Requires deferred visibility. The type code selects record roots and the practice is the onboarding version.
+      type: object
+      additionalProperties: false
+      required: [sourceId, canonicalType, publicationRef, practiceRef, limit]
+      properties:
+        sourceId: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'}
+        canonicalType: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$'}
+        publicationRef: {type: string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]*:[A-Za-z0-9][A-Za-z0-9_.-]*:sha256:[0-9a-f]{64}$'}
+        practiceRef: {type: string, format: uuid}
+        limit: {type: integer, const: 1}
+    CsvGenerationReceipt:
+      type: object
+      additionalProperties: false
+      required: [publicationRef, lotId, sequenceNo, visibleHash, count, state]
+      properties:
+        publicationRef: {type: string}
+        lotId: {type: string, format: uuid}
+        sequenceNo: {type: integer, minimum: 1}
+        visibleHash: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        count: {type: integer, minimum: 1, description: Authorized record roots with a readable property}
+        state: {const: VISIBLE}
     ObjectSearchQuery:
       type: object
       additionalProperties: false

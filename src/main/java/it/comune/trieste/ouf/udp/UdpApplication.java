@@ -7,5 +7,8 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @SpringBootApplication
 @EnableScheduling
 public class UdpApplication {
-  public static void main(String[] args){SpringApplication.run(UdpApplication.class,args);}
+  public static void main(String[] args){
+    MemoryGuard.start(MemoryGuard.PERIOD_MILLIS);
+    SpringApplication.run(UdpApplication.class,args);
+  }
 }
