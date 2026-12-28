@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.udp;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.http.*;
 import org.springframework.web.server.ResponseStatusException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -20,14 +21,31 @@ public class RelatedSearchApi implements CsvOwnerFailures.DatabaseHandler {
   Object relatedSearch(@RequestBody JsonNode body,HttpServletRequest request) {
     if(linksChoice && body.has("canonicalType")){
       ObjectSearchReceiptFilter.requireVerifiedReceipt(request,ObjectSearchReceiptFilter.RELATED_PATH);
-      if(request.getQueryString()!=null || !ServingApi.csvSelector(body)
+      boolean selector=body.size()==4 ? ServingApi.csvIdentity(body) : ServingApi.csvSelector(body);
+      if(request.getQueryString()!=null || !selector
           || !ObjectSearchReceiptFilter.matchesCsvBody(request,body))
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
       return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.csvCount(body,ServingApi.context(request)));
     }
-    try{return service.search(json.treeToValue(body,RelatedSearchService.Request.class),ServingApi.context(request));}
+    if(!(body instanceof ObjectNode input))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_RELATED_SEARCH_INPUT_INVALID");
+    // Keep the signed body intact. Session context is not part of the graph query.
+    ObjectNode query=input.deepCopy();
+    query.remove("applicationSessionRef");
+    alias(query,"anchorTypeCode","anchorType");
+    alias(query,"targetTypeCodes","targetTypes");
+    alias(query,"limit","maxResults");
+    try{return service.search(json.treeToValue(query,RelatedSearchService.Request.class),ServingApi.context(request));}
     catch(com.fasterxml.jackson.core.JsonProcessingException malformed){
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_RELATED_SEARCH_INPUT_INVALID");
     }
+  }
+
+  private static void alias(ObjectNode query,String name,String field){
+    JsonNode value=query.remove(name);
+    if(value==null)return;
+    if(query.has(field) && !value.equals(query.get(field)))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_RELATED_SEARCH_INPUT_INVALID");
+    query.set(field,value);
   }
 }
