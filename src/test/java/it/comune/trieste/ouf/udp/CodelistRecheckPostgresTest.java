@@ -8,6 +8,7 @@ import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
 import java.util.concurrent.*;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -41,6 +42,18 @@ class CodelistRecheckPostgresTest extends LotPostgresContext {
   private static void publishThird(CodelistDoubtFixture source){
     ((ObjectNode)source.bundle.at("/include/0/codelist/rule")).put("edition","8");
     publish(source,null);
+  }
+
+  /**
+   * The database is shared and the waits of an operation run in real time: on a slow machine the work left by an
+   * earlier test falls due again and takes the cycles of this one.
+   */
+  @BeforeEach void nothingLeftFromOtherTests(){
+    tx.executeWithoutResult(status->{
+      db.sql("set local session_replication_role=replica").update();
+      db.sql("update ouf_udp.codelist_recovery_operation set state='STALE_TARGET' where state in "+ACTIVE).update();
+      db.sql("update ouf_udp.codelist_recheck set state='SETTLED',signalled=false").update();
+    });
   }
 
   private void load(CodelistDoubtFixture source,int doubts){
@@ -124,13 +137,24 @@ class CodelistRecheckPostgresTest extends LotPostgresContext {
     var few=source();
     load(few,20);
     for(int i=0;i<10;i++)worker.tick();
-    long small=read(worker);
+    long small=idle(worker);
     var many=source();
     load(many,1500);
     for(int i=0;i<10;i++)source();
     for(int i=0;i<10;i++)worker.tick();
-    long large=read(worker);
+    long large=idle(worker);
     assertThat(large).as("rows read with 1520 open doubts, %s with 20",small).isLessThan(small+100);
+    // A suspended group is looked at in turn, one window for each cycle, however long it is.
+    db.sql("update ouf_udp.codelist_recheck set state='WAITING' where source_id=:s").param("s",many.source).update();
+    long suspended=0;
+    for(int i=0;i<4;i++)suspended=Math.max(suspended,read(worker));
+    assertThat(suspended).as("rows read looking at a suspended group").isLessThan(small+10L*CodelistRecheck.WINDOW);
+  }
+  /** The fixed part of a cycle. Groups suspended by anyone on the same database take turns in the others. */
+  private long idle(CodelistRecoveryOutbox worker){
+    long least=Long.MAX_VALUE;
+    for(int i=0;i<4;i++)least=Math.min(least,read(worker));
+    return least;
   }
 
   @Test void anotherRuleAnswersEveryDoubtOnce()throws Exception{
