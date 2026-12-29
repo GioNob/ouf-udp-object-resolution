@@ -172,7 +172,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     var draft=current(selector,auth);
     var source=draft.source();
     var rule=state.rule(draft.edition().rule());
-    var table=rows.table(source);
+    var table=rows.table(source,rule);
     var selection=new OpenDataSelection(rule,table,state.config);
     var edition=draft.edition().id();
     var binding=hash(List.of(selector,auth.tenantId(),auth.subject(),edition.toString()));

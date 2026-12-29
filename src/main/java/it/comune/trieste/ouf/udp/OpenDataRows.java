@@ -38,6 +38,10 @@ final class OpenDataRows {
   }
 
   OpenDataTable table(OpenDataSource source){
+    return table(source,null);
+  }
+
+  OpenDataTable table(OpenDataSource source,OpenDataRule rule){
     var mapping=source.data().mapping();
     var readers=contract.readers(mapping);
     var vocabularies=new HashMap<OpenDataRule.Key,Vocabulary>();
@@ -58,7 +62,7 @@ final class OpenDataRows {
         return Entry.official(item,until==null?null:LocalDate.parse(until));
       });
     }
-    return OpenDataTable.from(mapping,source.visibility().open(),vocabularies);
+    return OpenDataTable.from(mapping,source.visibility().open(),vocabularies,rule);
   }
 
   private record Visit(UUID root,LotOverview.Position position,UUID object){}

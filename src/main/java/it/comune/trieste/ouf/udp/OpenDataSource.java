@@ -38,7 +38,17 @@ record OpenDataSource(Visibility.DataSet data,Visibility.State visibility,JsonNo
     db.sql("select id from ouf_udp.lot_partition where id=:p for update").param("p",partition).query(String.class).single();
   }
 
-  // Publication identifiers, labels, observation dates and counts are not column meanings.
+  static boolean hasTerms(JsonNode rule){
+    for(var column:rule.path("columns"))if(column.has("term"))return true;
+    return false;
+  }
+
+  static String meaning(JsonNode mapping,JsonNode rule){
+    String original=meaning(mapping);
+    return hasTerms(rule)?hash(List.of(original,mapping.at("/model/catalog"),rule.get("columns"))):original;
+  }
+
+  // Legacy rules do not pin a semantic release.
   static String meaning(JsonNode mapping){
     var columns=JSON.createArrayNode();
     for(var leaf:mapping.path("include")){

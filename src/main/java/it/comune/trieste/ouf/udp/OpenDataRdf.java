@@ -8,6 +8,7 @@ import java.util.*;
 final class OpenDataRdf {
   static final String RDF="http://www.w3.org/1999/02/22-rdf-syntax-ns#";
   static final String TYPE=RDF+"type";
+  static final String MU="https://w3id.org/italia/onto/MU/";
   private record Term(String value,String datatype,String language,boolean resource) {}
   private final Map<String,Map<String,Set<Term>>> subjects=new LinkedHashMap<>();
 
@@ -19,6 +20,30 @@ final class OpenDataRdf {
   void link(String s,String p,String iri){add(s,p,new Term(iri,null,null,true));}
   void literal(String s,String p,String value,String datatype){add(s,p,new Term(value,datatype,null,false));}
   void italian(String s,String p,String value){add(s,p,new Term(value,null,"it",false));}
+
+  /** One description per selected property, shared by distributions and the catalogue. */
+  void properties(OpenDataRule rule,String dataset){
+    for(var column:rule.columns()){
+      var term=column.term();
+      if(term==null)continue;
+      String property=column.key().iri();
+      if(dataset!=null)link(dataset,OpenDataCatalog.DCT+"relation",property);
+      type(property,RDF+"Property");
+      if(term.vocabularyRef()!=null){
+        link(property,OpenDataCatalog.DCT+"relation",term.vocabularyRef());
+        type(term.vocabularyRef(),OpenDataCatalog.SKOS+"ConceptScheme");
+      }else{
+        link(property,OpenDataCatalog.RDFS+"range",term.datatype());
+        var unit=term.unit();
+        if(unit.iri()==null)italian(property,OpenDataCatalog.RDFS+"comment","Unità di misura in "+unit.label());
+        else{
+          link(property,MU+"hasMeasurementUnit",unit.iri());
+          type(unit.iri(),MU+"MeasurementUnit");
+          literal(unit.iri(),OpenDataCatalog.RDFS+"label",unit.label(),null);
+        }
+      }
+    }
+  }
 
   private static String quote(String text) throws IOException {
     return JSON.writeValueAsString(text);

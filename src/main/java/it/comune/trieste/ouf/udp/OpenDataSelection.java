@@ -26,6 +26,7 @@ final class OpenDataSelection {
       var key=column.key();
       var field=table.fields().get(key);
       if(field==null || !field.open())throw new IllegalArgumentException("COLUMN_NOT_OPEN");
+      require(Objects.equals(column.term(),field.term()));
       if("geometry".equals(field.type()) && !rule.accepted().contains(new Acceptance(key,Signal.LOCATION)))
         throw new IllegalArgumentException("LOCATION_NOT_ACCEPTED");
       chosen.add(key);

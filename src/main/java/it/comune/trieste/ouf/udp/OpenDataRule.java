@@ -9,7 +9,11 @@ record OpenDataRule(String name,String title,String description,String theme,Str
     String office,String hvd,boolean territorial,List<Column> columns,Person person,
     Set<Acceptance> accepted,Map<UUID,Choice> rows) {
   record Key(String node,String iri) {}
-  record Column(Key key,String header) {}
+  record Unit(String label,String iri) {}
+  // La regola firmata da Onboarding attesta la revisione semantica che UDP non può verificare autonomamente.
+  record Term(String revisionId,String semanticVersion,String publicationSetId,String datatype,Unit unit,String vocabularyRef) {}
+  record Column(Key key,String header,Term term) {}
+  boolean hasTerms(){return columns.stream().anyMatch(c->c.term()!=null);}
   record Person(String answer,String reason,List<Criterion> rowCriteria) {}
   record Criterion(Key key,Set<String> out,Set<String> known) {}
   record Acceptance(Key key,Signal signal) {}
@@ -32,14 +36,23 @@ record OpenDataRule(String name,String title,String description,String theme,Str
     String hvd=root.get("hvd").isNull()?null:vocabulary(root,"hvd",OpenDataConfig.HVD,config);
 
     var columns=new ArrayList<Column>();
+    var properties=new HashMap<String,Term>();
+    var revisions=new HashMap<String,String>();
     var headers=new HashSet<>(Set.of("id"));
     var selected=array(root,"columns");
     require(selected.size()>=1 && selected.size()<=1024);
     for(var column:selected){
-      fields(column,"node","iri","header");
+      if(column.has("term"))fields(column,"node","iri","header","term");
+      else fields(column,"node","iri","header");
       String header=text(column,"header",63);
       require(header.matches("[a-z][a-z0-9_]*") && headers.add(header));
-      columns.add(new Column(key(column),header));
+      var key=key(column);
+      var term=column.has("term")?term(column.get("term")):null;
+      if(term!=null){
+        require(term.equals(properties.computeIfAbsent(key.iri(),k->term)));
+        require(key.iri().equals(revisions.computeIfAbsent(term.revisionId(),k->key.iri())));
+      }
+      columns.add(new Column(key,header,term));
     }
 
     var person=root.get("person");
@@ -73,6 +86,35 @@ record OpenDataRule(String name,String title,String description,String theme,Str
     return new OpenDataRule(name,text(root,"title",200),text(root,"description",4000),theme,frequency,
         office,hvd,bool(root,"territorial"),List.copyOf(columns),
         new Person(answer,text(person,"reason",1000),List.copyOf(criteria)),Set.copyOf(accepted),Map.copyOf(rows));
+  }
+
+  private static String uuid(JsonNode node,String name){
+    String value=text(node,name,36);
+    require(value.matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"));
+    return value;
+  }
+
+  private static Term term(JsonNode node){
+    String revision=uuid(node,"revisionId"),publication=uuid(node,"publicationSetId");
+    String version=text(node,"semanticVersion",4096);
+    require(version.matches("(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)"));
+    if(node.has("vocabularyRef")){
+      fields(node,"revisionId","semanticVersion","publicationSetId","vocabularyRef");
+      String ref=text(node,"vocabularyRef");
+      require(iri(ref));
+      return new Term(revision,version,publication,null,null,ref);
+    }
+    fields(node,"revisionId","semanticVersion","publicationSetId","datatype","unit");
+    String datatype=text(node,"datatype");
+    require(datatype.equals(CanonicalValueType.XSD+"integer") || datatype.equals(CanonicalValueType.XSD+"decimal"));
+    var unit=node.get("unit");
+    if(unit.has("iri"))fields(unit,"label","iri");
+    else fields(unit,"label");
+    String label=text(unit,"label");
+    require(label.codePoints().noneMatch(Character::isISOControl));
+    String ref=unit.has("iri")?text(unit,"iri"):null;
+    require(ref==null || iri(ref));
+    return new Term(revision,version,publication,datatype,new Unit(label,ref),null);
   }
 
   private static String vocabulary(JsonNode rule,String field,String prefix,OpenDataConfig config){

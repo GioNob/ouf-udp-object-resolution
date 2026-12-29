@@ -82,6 +82,12 @@ final class OpenDataFiles {
     var ttl=sinks.get(Format.ttl).writer;
     csv(csv,selection.headers);
     json.write('[');
+    boolean described=rule.hasTerms();
+    if(described){
+      var properties=new OpenDataRdf();
+      properties.properties(rule,null);
+      properties.write(ttl,json,false);
+    }
     var signals=new TreeMap<Acceptance,Long>(Comparator.comparing((Acceptance a)->a.key().node())
         .thenComparing(a->a.key().iri()).thenComparing(Acceptance::signal));
     var unread=new HashMap<Key,Long>();
@@ -115,12 +121,12 @@ final class OpenDataFiles {
         }
         linked(row,result,graph,objects);
         csv(csv,line);
-        graph.write(ttl,json,published>0);
+        graph.write(ttl,json,described || published>0);
         published++;
       }
       if(read!=represented)throw new IllegalStateException("UDP_INCOMPLETE_READ");
       single=unique.finish();
-      objects.write(base,ttl,json,published>0);
+      objects.write(base,ttl,json,described || published>0);
     }
     json.write("]\n");
     var files=new ArrayList<FileInfo>();

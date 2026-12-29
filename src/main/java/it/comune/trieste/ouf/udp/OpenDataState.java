@@ -64,7 +64,8 @@ final class OpenDataState {
     boolean ready(){return "READY".equals(state);}
     boolean matches(OpenDataSource source){
       return source.visibility().number()==visibility && source.permit().equals(permit)
-          && (!draft || source.readNumber()==read);
+          && (!draft || source.readNumber()==read)
+          && (!OpenDataSource.hasTerms(rule) || OpenDataSource.meaning(source.data().mapping(),rule).equals(meaning));
     }
     ObjectNode summary(){
       var out=JSON.createObjectNode().put("number",number).put("status",code==null?state:"REFUSED")
@@ -346,15 +347,22 @@ final class OpenDataState {
     ObjectNode effective=now.effective().deepCopy();
     var kept=effective.putArray("columns");
     for(var column:now.effective().get("columns"))if(visible(column,nodes,open))kept.add(column);
+    boolean pinned=OpenDataSource.hasTerms(now.effective());
+    boolean drift=(pinned || "VERSION".equals(origin))
+        && !OpenDataSource.meaning(mapping,now.effective()).equals(now.meaning());
+    // Keep the approved revision for review. A later delivery cannot restore an obsolete attestation.
+    if(pinned && drift)kept.removeAll();
     boolean reduced=!effective.equals(now.effective());
     if(reduced)remove(db,p);
-    boolean changed=kept.isEmpty() || "VERSION".equals(origin) && !OpenDataSource.meaning(mapping).equals(now.meaning());
+    boolean changed=kept.isEmpty() || drift;
+    String meaning=pinned && reduced && !changed?OpenDataSource.meaning(mapping,effective):now.meaning();
     if(reduced || changed)db.sql("""
-        update ouf_udp.open_data set effective_rule=cast(:rule as jsonb),urgent=(:reduced or urgent) and not :changed,
+        update ouf_udp.open_data set effective_rule=cast(:rule as jsonb),meaning=:meaning,urgent=(:reduced or urgent) and not :changed,
           status=case when :changed then 'HELD' else status end,
           waiting=case when :changed then '{"code":"COLUMNS_CHANGED","rows":0}'::jsonb else waiting end,
           observed=case when :changed then (select read_number from ouf_udp.lot_partition where id=:p) else observed end
         where partition_id=:p
-        """).param("p",p).param("rule",effective.toString()).param("reduced",reduced).param("changed",changed).update();
+        """).param("p",p).param("rule",effective.toString()).param("meaning",meaning,Types.VARCHAR)
+        .param("reduced",reduced).param("changed",changed).update();
   }
 }

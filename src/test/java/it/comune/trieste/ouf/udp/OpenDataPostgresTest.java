@@ -145,6 +145,51 @@ class OpenDataPostgresTest extends LotPostgresContext {
   private MockHttpServletResponse readFile() throws IOException {return get("items",file);}
   private void closeColumn(){base.applied(base.closing(csv,base.state(csv)));}
 
+  private ObjectNode measuredDraft() throws Exception {
+    csv=base.next(2,(mapping,plan,data)->{
+      for(var leaf:List.of(mapping.at("/include/1"),plan.at("/leaves/1")))
+        ((ObjectNode)leaf).put("reader","DECIMAL_DOT_V1");
+      for(var row:data)((ObjectNode)row).put(str(mapping.at("/include/1"),"field"),"12.5");
+    });
+    var prepare=event("PREPARE");
+    OpenDataTermTest.term((ObjectNode)prepare.get("rule"),1)
+        .put("publicationSetId",str(csv.mapping.at("/model/catalog"),"publicationSetId"))
+        .put("datatype",CanonicalValueType.XSD+"decimal").putObject("unit").put("label","metri");
+    return prepare;
+  }
+
+  @Test void measuredEditionCannotBeReusedAfterAChangeOfReader() throws Exception {
+    var prepare=measuredDraft();
+    send(prepare);
+    run();
+    assertThat(current().at("/draft/status").asText()).isEqualTo("READY");
+    assertThat(preview(OpenDataSelection.Part.FILE).get(0).at("/values/1").asText()).isEqualTo("12.5");
+    confirmed();
+    assertThat(get("items",null).getContentAsString()).contains("metri","Numero decimale");
+    assertThat(get("catalogo.ttl",null).getContentAsString()).contains("metri");
+    var response=readFile();
+    assertThat(response.getContentAsString()).contains(",12.5").doesNotContain("metri");
+    assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store");
+    csv=base.next(3);
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("COLUMNS_CHANGED");
+    assertThat(get("items",null).getStatus()).isEqualTo(410);
+    assertThat(get("catalogo.ttl",null).getContentAsString()).doesNotContain("metri","downloadURL");
+    clearInvocations(lake);
+    for(var f:OpenDataFiles.Format.values())
+      assertThat(get("items",state.config.fileStem()+"."+f,"If-None-Match","*","Range","bytes=0-8").getStatus()).isEqualTo(410);
+    verifyNoInteractions(lake);
+    assertThat(restart().claim()).isNull();
+  }
+
+  @Test void anotherPublicationIsRefusedBeforeStorage() throws Exception {
+    var prepare=measuredDraft();
+    prepare.withObject("/rule/columns/1/term").put("publicationSetId",UUID.randomUUID().toString());
+    send(prepare);
+    run();
+    assertThat(current().at("/draft/code").asText()).isEqualTo("INVALID_OPEN_DATA_RULE");
+    assertThat(files).isEmpty();
+  }
+
   @Test void onlyOneReplicaCanClaimAndAnExpiredOwnerCannotPublish() throws Exception {
     approve();
     changed();

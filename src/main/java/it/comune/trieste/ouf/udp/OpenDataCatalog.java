@@ -18,7 +18,11 @@ final class OpenDataCatalog {
   private static final Map<String,String> PREFIXES=Map.of(RDF,"rdf",DCAT,"dcat",AP,"dcatap",
       DCT,"dct",FOAF,"foaf",SKOS,"skos",VCARD,"vcard");
 
-  record Table(OpenDataRule rule,LocalDate issued,LocalDate modified,Report report) {
+  record Table(OpenDataRule rule,LocalDate issued,LocalDate modified,Report report,
+               Map<OpenDataRule.Key,OpenDataTable.Definition> layout) {
+    Table(OpenDataRule rule,LocalDate issued,LocalDate modified,Report report){
+      this(rule,issued,modified,report,Map.of());
+    }
     Table {
       require(!modified.isBefore(issued));
       if(report!=null){
@@ -67,6 +71,10 @@ final class OpenDataCatalog {
     for(var t:ordered(tables)){
       if(t.rule.territorial() && !config.catalogTerritorial())continue;
       if(t.removed())prefixes.put(ADMS,"adms");
+      else if(t.rule.hasTerms()){
+        prefixes.put(RDFS,"rdfs");
+        prefixes.put(MU,"mu");
+      }
       if(t.modified.isAfter(modified))modified=t.modified;
       dataset(g,t);
     }
@@ -96,7 +104,20 @@ final class OpenDataCatalog {
     g.type(dataset,IT+"Dataset",DCAT+"Dataset");
     g.literal(dataset,DCT+"identifier",config.ipa()+":"+r.name(),null);
     g.italian(dataset,DCT+"title",r.title());
-    g.italian(dataset,DCT+"description",r.description());
+    String description=r.description();
+    if(!t.removed() && r.hasTerms()){
+      g.properties(r,dataset);
+      var details=new StringBuilder(description).append("\n\nCampi del file");
+      for(var c:r.columns()){
+        details.append("\n").append(c.header()).append(" — ").append(type(t,c));
+        if(c.term()!=null){
+          if(c.term().unit()!=null)details.append(" in ").append(c.term().unit().label());
+          else details.append(" — ").append(c.term().vocabularyRef());
+        }
+      }
+      description=details.toString();
+    }
+    g.italian(dataset,DCT+"description",description);
     date(g,dataset,"issued",t.issued);
     date(g,dataset,"modified",t.modified);
     describe(g,r.theme(),SKOS+"Concept");
@@ -173,6 +194,72 @@ final class OpenDataCatalog {
     return html.append("</body></html>").toString();
   }
 
+  private static String type(Table table,OpenDataRule.Column c){
+    var term=c.term();
+    var field=table.layout.get(c.key());
+    String type=term!=null ? (term.unit()==null?"concept":CanonicalValueType.BASE.get(term.datatype()))
+        : field==null?"":field.type();
+    return switch(type){
+      case "integer" -> "Numero intero";
+      case "decimal" -> "Numero decimale";
+      case "concept" -> "Voce di un elenco";
+      case "string" -> "Testo";
+      case "date" -> "Data";
+      case "datetime" -> "Data e ora";
+      case "geometry" -> "Posizione";
+      case "boolean" -> "Sì o no";
+      default -> "Non indicato";
+    };
+  }
+
+  private static String reference(String iri,String label,String fallback){
+    var uri=java.net.URI.create(iri);
+    if(uri.getHost()==null || uri.getRawUserInfo()!=null || !Set.of("http","https").contains(uri.getScheme()))
+      return escape(fallback);
+    return "<a href=\""+escape(iri)+"\">"+escape(label)+"</a>";
+  }
+
+  private static void fields(StringBuilder html,Table table){
+    html.append("<table><caption>Campi del file</caption><thead><tr>");
+    for(String title:List.of("Nome","Significato","Tipo","Unità","Elenco"))
+      html.append("<th scope=\"col\">").append(title).append("</th>");
+    html.append("</tr></thead><tbody><tr><th scope=\"row\">id</th><td>Identificativo della riga</td>")
+        .append("<td>Testo</td><td>—</td><td>—</td></tr>");
+    for(var c:table.rule.columns()){
+      var term=c.term();
+      String name=c.header().replace('_',' ');
+      String meaning=Character.toUpperCase(name.charAt(0))+name.substring(1);
+      String unit="—",list="—";
+      if(term!=null && term.unit()!=null){
+        var u=term.unit();
+        unit=u.iri()==null?escape(u.label()):reference(u.iri(),u.label(),u.label());
+      }
+      if(term!=null && term.vocabularyRef()!=null){
+        String ref=term.vocabularyRef();
+        list=reference(ref,"Elenco per "+name,ref);
+      }
+      html.append("<tr><th scope=\"row\">").append(escape(c.header())).append("</th><td>")
+          .append(reference(c.key().iri(),meaning,meaning));
+      unread(html,table.report,c);
+      html.append("</td><td>").append(type(table,c)).append("</td><td>").append(unit)
+          .append("</td><td>").append(list).append("</td></tr>");
+      var field=table.layout.get(c.key());
+      if(term!=null && term.vocabularyRef()!=null || field!=null && field.type().equals("concept")){
+        html.append("<tr><th scope=\"row\">").append(escape(c.header())).append("_uri</th><td>Riferimento alla voce di ")
+            .append(escape(name)).append("</td><td>Testo</td><td>—</td><td>—</td></tr>")
+            .append("<tr><th scope=\"row\">").append(escape(c.header())).append("_fino_al</th><td>Ultimo giorno di validità della voce di ")
+            .append(escape(name)).append("</td><td>Data</td><td>—</td><td>—</td></tr>");
+      }
+    }
+    html.append("</tbody></table><p>Le definizioni sono quelle approvate per questa edizione. ")
+        .append("Quando riceviamo una modifica o un ritiro, sospendiamo i file interessati fino a una nuova approvazione.</p>");
+  }
+
+  private static void unread(StringBuilder html,Report report,OpenDataRule.Column c){
+    for(var count:report.unread())if(count.node().equals(c.key().node()) && count.iri().equals(c.key().iri()))
+      html.append(" (").append(count.rows()).append(count.rows()==1?" cella non riconosciuta)":" celle non riconosciute)");
+  }
+
   private void section(StringBuilder html,Table table,boolean index){
     var r=table.rule;
     String page=base+"/"+r.name();
@@ -180,17 +267,23 @@ final class OpenDataCatalog {
     if(index)html.append("<h2><a href=\"").append(escape(page)).append("\">").append(escape(r.title())).append("</a></h2>");
     html.append("<p>").append(escape(r.description())).append("</p><p>")
         .append(table.removed()?"Non più pubblica dal ":"Aggiornata il ").append(table.modified).append("</p>");
+    if(table.removed() && r.hasTerms())
+      html.append("<p>I file di questa edizione non sono più disponibili. Per pubblicarli di nuovo occorre una nuova approvazione.</p>");
     if(!table.removed()){
       var report=table.report;
       html.append("<p>").append(report.rows()).append(" righe, ").append(report.notIncluded())
-          .append(" righe non incluse</p><h3>Colonne</h3><ul><li>id</li>");
-      for(var c:r.columns()){
-        html.append("<li>").append(escape(c.header()));
-        for(var count:report.unread())if(count.node().equals(c.key().node()) && count.iri().equals(c.key().iri()))
-          html.append(" (").append(count.rows()).append(count.rows()==1?" cella non riconosciuta)":" celle non riconosciute)");
-        html.append("</li>");
+          .append(" righe non incluse</p>");
+      if(r.hasTerms())fields(html,table);
+      else{
+        html.append("<h3>Colonne</h3><ul><li>id</li>");
+        for(var c:r.columns()){
+          html.append("<li>").append(escape(c.header()));
+          unread(html,report,c);
+          html.append("</li>");
+        }
+        html.append("</ul>");
       }
-      html.append("</ul><p>Licenza <a href=\"").append(escape(config.license().uri())).append("\">")
+      html.append("<p>Licenza <a href=\"").append(escape(config.license().uri())).append("\">")
           .append(escape(config.license().name())).append("</a></p><ul>");
       for(var file:report.files())html.append("<li><a href=\"").append(escape(download(page,file))).append("\">")
           .append(file.format()).append("</a> (").append(file.bytes()).append(" byte)</li>");

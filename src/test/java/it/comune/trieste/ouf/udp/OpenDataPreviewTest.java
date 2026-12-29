@@ -35,7 +35,7 @@ class OpenDataPreviewTest extends OpenDataFixture {
     when(source.generation()).thenReturn(new LotServing.Generation("lot",1,"h",input.size(),"shown",0,0,null));
     var edition=new OpenDataState.Edition(id(0),"partition",1,request,true,"READY",null,"base","draft",1,1,"p","m",null,null);
     doReturn(new OpenDataPreview.Draft(edition,source)).when(preview).current(selector,viewer);
-    doReturn(schema).when(rows).table(source);
+    doReturn(schema).when(rows).table(eq(source),any(OpenDataRule.class));
     doNothing().when(rows).verify(eq(source),anyMap());
     doAnswer(call->{
       List<UUID> ids=call.getArgument(2);
@@ -150,7 +150,7 @@ class OpenDataPreviewTest extends OpenDataFixture {
     when(source.generation()).thenReturn(new LotServing.Generation("lot",1,"h",0,"shown",0,0,null));
     var edition=new OpenDataState.Edition(id(0),"partition",1,request,true,"READY",null,"base","draft",1,1,"p","m",null,null);
     doReturn(new OpenDataPreview.Draft(edition,source)).when(preview).current(selector,viewer);
-    doReturn(schema).when(rows).table(source);
+    doReturn(schema).when(rows).table(eq(source),any(OpenDataRule.class));
     var lost=new LinkedHashMap<UUID,OpenDataParts.Lost>();
     lost.put(id(1),new OpenDataParts.Lost(JSON.createArrayNode(),JSON.createObjectNode()));
     var evidence=mock(OpenDataAccess.class);

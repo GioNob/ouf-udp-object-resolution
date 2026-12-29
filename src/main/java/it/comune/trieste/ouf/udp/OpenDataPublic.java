@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.udp;
 
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import static it.comune.trieste.ouf.udp.OpenDataFiles.*;
+import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -31,8 +32,8 @@ final class OpenDataPublic {
     downloads=new Semaphore(Math.max(0,config.maxDownloads()));
   }
 
-  private record Page(UUID id,String partition,OpenDataCatalog.Table table,Instant changed,boolean urgent){}
-  private record Download(String locator,String digest,long bytes,Instant modified){}
+  private record Page(UUID id,OpenDataCatalog.Table table,Instant changed){}
+  private record Download(String locator,String digest,long bytes,Instant modified,boolean pinned){}
   private static final class Missing extends RuntimeException {}
   private static final class Gone extends RuntimeException {}
   private static final class Busy extends RuntimeException {}
@@ -40,23 +41,44 @@ final class OpenDataPublic {
   /** Common gate for pages, catalogues, full and conditional requests. Only the current file gets a locator. */
   private List<Page> authorized(String name){
     if(!state.enabled())throw new Missing();
-    var pages=state.db.sql("""
-        select * from ouf_udp.open_data_page where tenant_id=:tenant and (cast(:name as text) is null or name=:name)
-        order by name
+    record Candidate(UUID id,String partition,JsonNode rule,String meaning,LocalDate issued,Instant changed,
+                     Report report,boolean urgent){}
+    var candidates=state.db.sql("""
+        select p.*,e.meaning from ouf_udp.open_data_page p join ouf_udp.open_data_edition e on e.id=p.id
+        where p.tenant_id=:tenant and (cast(:name as text) is null or p.name=:name)
+        order by p.name
         """).param("tenant",config.tenant()).param("name",name,java.sql.Types.VARCHAR).query((r,i)->{
           boolean live="PUBLISHED".equals(r.getString("state"));
           var issued=r.getTimestamp("issued").toInstant().atOffset(ZoneOffset.UTC).toLocalDate();
           var changed=r.getTimestamp(live?"published_at":"removed_at").toInstant();
           var report=live?JSON.convertValue(read(r.getString("report")),Report.class):null;
-          var table=new OpenDataCatalog.Table(state.rule(read(r.getString("rule"))),issued,
-              changed.atOffset(ZoneOffset.UTC).toLocalDate(),report);
-          return new Page(r.getObject("id",UUID.class),r.getString("partition_id"),table,changed,r.getBoolean("urgent"));
+          return new Candidate(r.getObject("id",UUID.class),r.getString("partition_id"),read(r.getString("rule")),
+              r.getString("meaning"),issued,changed,report,r.getBoolean("urgent"));
         }).list();
-    if(name!=null && pages.isEmpty())throw new Missing();
-    for(var page:pages){
-      if(page.table().removed()){
+    if(name!=null && candidates.isEmpty())throw new Missing();
+    var pages=new ArrayList<Page>();
+    for(var page:candidates){
+      var rule=state.rule(page.rule());
+      Map<OpenDataRule.Key,OpenDataTable.Definition> layout=Map.of();
+      if(page.report()==null){
         if(page.urgent() && name!=null)throw new Busy();
-      }else OpenDataSource.current(state.lots,page.partition(),config.tenant());
+      }else{
+        var source=OpenDataSource.current(state.lots,page.partition(),config.tenant());
+        if(rule.hasTerms()){
+          var mapping=source.data().mapping();
+          try{
+            OpenDataRule.require(OpenDataSource.meaning(mapping,page.rule()).equals(page.meaning()));
+            layout=OpenDataTable.layout(mapping,source.visibility().open(),rule);
+          }catch(IllegalArgumentException changed){
+            // No old description, validator or locator, even if the withdrawal has not been materialized.
+            if(name!=null)throw new Gone();
+            continue;
+          }
+        }
+      }
+      var table=new OpenDataCatalog.Table(rule,page.issued(),page.changed().atOffset(ZoneOffset.UTC).toLocalDate(),
+          page.report(),layout);
+      pages.add(new Page(page.id(),table,page.changed()));
     }
     return pages;
   }
@@ -69,7 +91,8 @@ final class OpenDataPublic {
         join ouf_udp.open_data_edition e on e.id=f.edition_id
         where e.id=:id and e.state='PUBLISHED' and f.format=:format and not f.obsolete
         """).param("id",page.id()).param("format",format.name()).query((r,i)->
-          new Download(r.getString(1),r.getString(2),r.getLong(3),page.changed())).optional().orElseThrow(Busy::new);
+          new Download(r.getString(1),r.getString(2),r.getLong(3),page.changed(),page.table().rule().hasTerms()))
+        .optional().orElseThrow(Busy::new);
   }
 
   @GetMapping({"","/","/{name}","/{name}/{file}"})
@@ -124,16 +147,17 @@ final class OpenDataPublic {
     var bytes=content.getBytes(StandardCharsets.UTF_8);
     response.setContentType(media);
     if(response.getStatus()==200 && cached(request,response,tag(RuntimeLakeApi.hash(bytes)),
-        pages.stream().map(Page::changed).max(Instant::compareTo).orElse(Instant.EPOCH)))return;
+        pages.stream().map(Page::changed).max(Instant::compareTo).orElse(Instant.EPOCH),
+        pages.stream().anyMatch(p->p.table().rule().hasTerms())))return;
     response.setContentLengthLong(bytes.length);
     if(!"HEAD".equals(request.getMethod()))response.getOutputStream().write(bytes);
   }
 
   private static String tag(String hash){return "\""+hash+"\"";}
-  private static boolean cached(HttpServletRequest request,HttpServletResponse response,String etag,Instant modified){
+  private static boolean cached(HttpServletRequest request,HttpServletResponse response,String etag,Instant modified,boolean pinned){
     response.setHeader("ETag",etag);
     response.setDateHeader("Last-Modified",modified.toEpochMilli());
-    response.setHeader("Cache-Control","public, max-age=60, must-revalidate");
+    if(!pinned)response.setHeader("Cache-Control","public, max-age=60, must-revalidate");
     String condition=request.getHeader("If-None-Match");
     if(condition!=null && Arrays.stream(condition.split(",")).map(String::trim)
         .anyMatch(t->t.equals("*") || t.equals(etag) || t.equals("W/"+etag))){
@@ -156,7 +180,7 @@ final class OpenDataPublic {
     String etag=tag(current.digest());
     response.setContentType(OpenDataWorker.media(format));
     response.setHeader("Accept-Ranges","bytes");
-    if(cached(request,response,etag,current.modified()))return;
+    if(cached(request,response,etag,current.modified(),current.pinned()))return;
     LakeObjectStoragePort.Range range;
     try{range=range(request.getHeader("Range"),request.getHeader("If-Range"),etag,current.bytes());}
     catch(IllegalArgumentException invalid){

@@ -220,10 +220,10 @@ final class OpenDataWorker {
   private Computed compute(Job job,Spool spool){
     var e=edition(job);
     var source=OpenDataSource.current(state.lots,job.partition(),state.config.tenant());
-    var meaning=OpenDataSource.meaning(source.data().mapping());
+    var meaning=OpenDataSource.meaning(source.data().mapping(),e.rule());
     if(!e.draft() && !meaning.equals(head(db,job.partition()).meaning()))throw new IllegalArgumentException("COLUMNS_CHANGED");
     var rule=state.rule(e.rule());
-    var table=rows.table(source);
+    var table=rows.table(source,rule);
     var files=new OpenDataFiles(state.config,rule,table);
     var parts=new OpenDataParts(rule,table,e.draft());
     files.seen=parts::add;

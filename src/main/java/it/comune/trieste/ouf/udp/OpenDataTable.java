@@ -30,12 +30,14 @@ record OpenDataTable(String classIri,Map<Key,Field> fields) {
     }
   }
 
-  record Field(String type,boolean open,Vocabulary vocabulary) {
+  record Field(String type,boolean open,Vocabulary vocabulary,Term term) {
+    Field(String type,boolean open,Vocabulary vocabulary){this(type,open,vocabulary,null);}
     Field {
       require(CanonicalValueType.BASE.containsValue(type) && ("concept".equals(type)==(vocabulary!=null)));
     }
     boolean controlled(){return vocabulary!=null;}
     String datatype(){
+      if(term!=null && term.datatype()!=null)return term.datatype();
       return switch(type){
         case "geometry" -> "http://www.opengis.net/ont/geosparql#wktLiteral";
         case "datetime" -> CanonicalValueType.XSD+"dateTime";
@@ -46,12 +48,34 @@ record OpenDataTable(String classIri,Map<Key,Field> fields) {
 
   /** The installed paths, including intermediate and inverse hops, must all be open in 512. */
   static OpenDataTable from(JsonNode mapping,Visibility.Open visibility,Map<Key,Vocabulary> vocabularies){
-    var nodes=LotContract.index(mapping.get("nodes"),"id");
+    return from(mapping,visibility,vocabularies,null);
+  }
+
+  static OpenDataTable from(JsonNode mapping,Visibility.Open visibility,Map<Key,Vocabulary> vocabularies,OpenDataRule rule){
+    var layout=layout(mapping,visibility,rule);
     var fields=new HashMap<Key,Field>();
+    for(var entry:layout.entrySet()){
+      var key=entry.getKey();
+      var field=entry.getValue();
+      if("concept".equals(field.type()) && !vocabularies.containsKey(key))
+        throw new IllegalStateException("UDP_VOCABULARY_UNAVAILABLE");
+      fields.put(key,new Field(field.type(),field.open(),vocabularies.get(key),field.term()));
+    }
     String root=null;
     for(var p:mapping.path("projections"))
       if("record".equals(p.path("node").asText()) && p.path("step").asInt()==0)
         root=LotContract.str(p,"classIri");
+    return new OpenDataTable(root,fields);
+  }
+
+  record Definition(String type,boolean open,Term term) {}
+
+  /** Check the installed transformation and the whole path, also on reads that need no concept values. */
+  static Map<Key,Definition> layout(JsonNode mapping,Visibility.Open visibility,OpenDataRule rule){
+    var nodes=LotContract.index(mapping.get("nodes"),"id");
+    var fields=new HashMap<Key,Definition>();
+    var terms=new HashMap<Key,Term>();
+    if(rule!=null)for(var column:rule.columns())if(column.term()!=null)terms.put(column.key(),column.term());
     for(var leaf:mapping.path("include")){
       if(CsvLocalKey.technical(leaf))continue;
       var target=leaf.get("target");
@@ -65,11 +89,23 @@ record OpenDataTable(String classIri,Map<Key,Field> fields) {
         id=LotContract.str(node,"parent");
       }
       var type=LotValues.output(leaf);
-      if("concept".equals(type) && !vocabularies.containsKey(key))
-        throw new IllegalStateException("UDP_VOCABULARY_UNAVAILABLE");
-      require(fields.put(key,new Field(type,open,vocabularies.get(key)))==null);
+      var term=terms.get(key);
+      if(term!=null){
+        require(term.publicationSetId().equals(mapping.at("/model/catalog/publicationSetId").textValue()));
+        if(term.vocabularyRef()!=null){
+          var code=leaf.at("/codelist/rule");
+          var scheme=code.has("vocabulary")?code.at("/vocabulary/schemeIri"):code.at("/target/schemeIri");
+          require("concept".equals(type) && term.vocabularyRef().equals(scheme.textValue())
+              && term.publicationSetId().equals(code.path("publicationSetId").textValue()));
+        }else require(term.datatype().equals(CanonicalValueType.XSD+type));
+      }
+      require(fields.put(key,new Definition(type,open,term))==null);
     }
-    return new OpenDataTable(root,fields);
+    if(rule!=null)for(var column:rule.columns()){
+      var field=fields.get(column.key());
+      if(field==null || !field.open())throw new IllegalArgumentException("COLUMN_NOT_OPEN");
+    }
+    return fields;
   }
 
   /** Source text is internal only. The second component is the approved reader's output, null on failure.
@@ -117,7 +153,13 @@ record OpenDataTable(String classIri,Map<Key,Field> fields) {
     }
     if("geometry".equals(field.type()))return point(read);
     if(!read.isValueNode() || "string".equals(field.type()) && !read.isTextual())return null;
-    String text=read.asText();
+    // DecimalNode.asText() can emit an exponent, which is not an xsd:decimal lexical form.
+    String text;
+    if("decimal".equals(field.type()) && read.isNumber()){
+      var exact=LotValues.decimal("DECIMAL_DOT_V1",read);
+      if(exact==null)return null;
+      text=exact.get("decimal").textValue();
+    }else text=read.asText();
     if(("date".equals(field.type()) || "datetime".equals(field.type())) && text.startsWith("0000-"))return null;
     try{
       CanonicalValueType.validateBase(field.type(),read.isBoolean()?read.booleanValue():text,(crs,geo)->{});
