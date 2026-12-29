@@ -330,6 +330,7 @@ final class LotLifecycle {
   }
 
   /** Some rows bring no object: who refers to them must not stop. */
+  boolean carries(){return !kept.isEmpty();}
   boolean missing(){return heldRows>0 || rows.values().stream().anyMatch(d->!d.show());}
 
   String digest(){

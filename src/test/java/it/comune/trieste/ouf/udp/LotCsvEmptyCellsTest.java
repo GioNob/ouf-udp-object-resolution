@@ -162,6 +162,24 @@ class LotCsvEmptyCellsTest extends LotPostgresContext {
     assertThat(lots.relatedCount(csv.search,auth).get("count").asInt()).isEqualTo(expected);
   }
 
+  @Test void csvCountIsOnlyTheInstalledPublicationPaths() throws Exception {
+    var csv=published(false,LotCsvEmptyCellsTest::coded);
+    var before=lots.relatedCount(csv.search,INNER);
+    var pinned=lots.generation(csv.search,INNER.tenantId());
+    var list=db.sql("select partition_id from ouf_udp.lot_current where visible_hash=:h")
+        .param("h",pinned.visibleHash()).query(String.class).single();
+    var rule=(com.fasterxml.jackson.databind.node.ObjectNode)LotReferencesIndexTest.spec().get("rule");
+    rule.put("da",list);
+    ((com.fasterxml.jackson.databind.node.ObjectNode)rule.path("a")).put("elenco",list);
+    db.sql("""
+        insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+        values(:t,'regola','outside',1,cast(:rule as jsonb),'fixture')
+        """).param("t",INNER.tenantId()).param("rule",rule.toString()).update();
+    new LotReferenceInstallation(db,owner.tx).advance();
+    assertThat(LotReferenceIndex.active(db,INNER.tenantId(),list)).hasSize(1);
+    assertThat(lots.relatedCount(csv.search,INNER)).isEqualTo(before);
+  }
+
   @ParameterizedTest @CsvSource({"false,false","false,true","true,false","true,true"})
   void aRowWithAnEmptyColumnIsInEveryReading(boolean grouped,boolean code) throws Exception {
     var csv=published(grouped,code?LotCsvEmptyCellsTest::coded:LotCsvEmptyCellsTest::numbered);

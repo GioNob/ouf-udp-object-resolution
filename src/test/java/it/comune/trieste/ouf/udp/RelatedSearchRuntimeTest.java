@@ -128,7 +128,13 @@ class RelatedSearchRuntimeTest {
     assertStatus(HttpStatus.NOT_FOUND, relatedRequest(otherTenantAnchor, 10), ownerAuth);
     assertStatus(HttpStatus.NOT_FOUND, relatedRequest(inactiveAnchor, 10), ownerAuth);
     assertStatus(HttpStatus.NOT_FOUND, relatedRequest(wrongType, 10), ownerAuth);
-    assertStatus(HttpStatus.FORBIDDEN, relatedRequest(deniedAnchor, 10), ownerAuth);
+    for(UUID hidden:List.of(deniedAnchor,UUID.randomUUID())){
+      assertThatThrownBy(()->related.search(relatedRequest(hidden,10),ownerAuth))
+          .isInstanceOfSatisfying(ResponseStatusException.class,failure->{
+            assertThat(failure.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+            assertThat(failure.getReason()).isEqualTo("UDP_RELATED_SEARCH_ANCHOR_NOT_VISIBLE");
+          });
+    }
     assertThatThrownBy(() -> related.search(relatedRequest(anchor, 201), ownerAuth))
         .isInstanceOf(IllegalArgumentException.class).hasMessage("UDP_RELATED_SEARCH_INPUT_INVALID");
     var tooManyTypes = new RelatedSearchService.Request(anchor, "ouf:Street", "ouf:locatedOn",
@@ -165,7 +171,9 @@ class RelatedSearchRuntimeTest {
     var result = related.search(relatedRequest(anchor, 10), ownerAuth);
     assertThat(result.hits()).extracting(RelatedSearchService.Hit::urbanObjectId)
         .containsExactlyInAnyOrder(open, anonymous);
-    assertThat(result.partial()).isTrue();
+    assertThat(result.partial()).isFalse();
+    assertThat(result.hits().getFirst()).isEqualTo(limited.hits().getFirst());
+    assertThat(result.hits()).hasSize(2);
     assertThat(result.truncated()).isFalse();
 
     budgets.consume(ownerAuth, "GRAPH", 1, 0, 0, 0, 16000);

@@ -181,6 +181,14 @@ class CsvAgreementV3Test {
   }
 
   @Test void unversionedLotKeepsBothLinkedObjects()throws Exception{
+    checkLinkedObjects(false);
+  }
+
+  @Test void referenceTextPrecedesTrimmingOfTheSourceCell()throws Exception{
+    checkLinkedObjects(true);
+  }
+
+  private void checkLinkedObjects(boolean pad)throws Exception{
     var fixture=read("keyed");
     var candidate=fixture.get("candidate");
     assertFalse(candidate.get("asset").has("version"));
@@ -189,6 +197,8 @@ class CsvAgreementV3Test {
     var mapping=candidate.get("mapping");
     var run=read("lots/keyed");
     var items=new ArrayList<LotGraph.Contribution>();
+    if(pad)for(var leaf:mapping.get("include"))if("sede".equals(str(leaf,"field")))
+      ((ObjectNode)leaf).putArray("transformations").add("SPACES_V1");
     var names=Map.of("Nord 0","\u00e8","Sud 1","e\u0300");
     for(var metric:run.at("/outcome/measures"))if("sede".equals(str(metric,"field")))
       for(var bucket:metric.get("distribution"))names.forEach((from,to)->{
@@ -197,14 +207,14 @@ class CsvAgreementV3Test {
       });
     for(var row:run.get("rows")){
       var name=names.get(row.path("sede").asText());
-      if(name!=null)((ObjectNode)row).put("sede",name);
+      if(name!=null)((ObjectNode)row).put("sede",pad?" "+name+" ":name);
     }
     String property="urn:fixture:prisma:nome";
     for(var message:run.get("handoffs")){
       var p=message.get("payload");
       var row=run.get("rows").get((int)LotOccurrence.parse(p).ordinal());
       var values=(ObjectNode)p.get("canonicalPayload");
-      if(values.has(property))values.set(property,row.get("sede"));
+      if(values.has(property))values.set(property,pad?JSON.valueToTree(row.get("sede").asText().strip()):row.get("sede"));
       items.add(new LotGraph.Contribution(UUID.fromString(str(p,"handoffId")),p,row));
     }
     var graph=new LotGraph(mapping,run.get("outcome"),JSON.createObjectNode(),
@@ -212,7 +222,10 @@ class CsvAgreementV3Test {
     graph.prepareIdentities(items);
     var document=graph.build(items,contract.readers(mapping));
     var found=document.get("objects").findValuesAsText(property);
-    for(var name:names.values())assertEquals(1,Collections.frequency(found,name));
+    for(var name:names.values()){
+      assertEquals(1,Collections.frequency(found,name));
+      if(pad)assertEquals(1,Collections.frequency(found," "+name+" "));
+    }
   }
 
   /** The generation a promotion would store. */

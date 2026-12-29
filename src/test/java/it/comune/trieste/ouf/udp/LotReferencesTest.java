@@ -8,6 +8,21 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class LotReferencesTest {
+  @Test void anAlreadyContradictedStarDoesNotTriggerOneQueryPerNeighbour(){
+    var visits=new ArrayList<Obj>();
+    var data=new Memory(){
+      @Override public void materialized(Graph graph,Obj near){
+        visits.add(near);
+        if(near.equals(A))for(int n=0;n<10000;n++)
+          graph.add(R,A,obj("b",n),raw("x"));
+      }
+    };
+    var plan=new Plan(rule("r","a","b",false,1,1),K);
+    var graph=around(A,List.of(plan),data,new Graph(edge->fail("contradicted edge")));
+    assertThat(graph.certain()).isEmpty();
+    assertThat(visits).containsExactly(A);
+  }
+
   static Obj obj(String list,long id){return new Obj(list,new UUID(0,id));}
   static final Obj A=obj("a",1), B=obj("b",2), C=obj("c",3);
   static Rule rule(String id,String from,String to,boolean reversed,Integer out,Integer in){
@@ -31,8 +46,18 @@ class LotReferencesTest {
     assertThat(new Plan(R,K).citations(fields("01; 01;02;??;;01;?? ",null))).extracting(Token::text)
         .containsExactly(raw("01"),raw(" 01"),raw("02"));
     assertThat(Mode.identico.apply(" 01 ")).isNotEqualTo(Mode.identico.apply("1"));
-    assertThat(Mode.normalizzato.apply(" à-/ B.\\ ")).isEqualTo("AB");
+    // The independent oracle removes .-/ and whitespace only. Backslash is significant.
+    assertThat(Mode.normalizzato.apply(" à-/ B.\\ ")).isEqualTo("AB\\");
+    assertThat(Mode.normalizzato.apply(" à-/ B. ")).isEqualTo("AB");
+    assertThat(Mode.nome.apply("½ + Ω/È")).isEqualTo("+ E ½ Ω");
+    assertThat(Mode.nome.apply("A+B")).isNotEqualTo(Mode.nome.apply("A B"));
+    var punctuation=new Plan(R,new Key("T",Set.of(),List.of("k"),Mode.nome));
+    assertThat(punctuation.offer(fields(null,"..."))).containsExactly("");
+    assertThat(punctuation.citations(fields("!",null)).getFirst().key()).containsExactly("");
     assertThat(Mode.nome.apply("...")).isEmpty();
+    assertThat(Mode.normalizzato.apply("A\ufe0f")).isEqualTo("A\ufe0f"); // class zero, despite Mn
+    assertThat(Mode.identico.apply("\u001cA\u001f")).isEqualTo("A");
+    assertThat(Mode.nome.apply("\ud83d\ude00 \ue000")).isEqualTo("\ue000 \ud83d\ude00");
   }
 
   @Test void decisionsTypeChangesAndReversals(){
@@ -78,6 +103,46 @@ class LotReferencesTest {
     }
     data.rows.keySet().removeIf(o->o.list().equals("b"));
     for(int i=0;i<keys.length;i++)assertThat(around(obj("a",i),inverse,data).certain()).isEmpty();
+  }
+
+  @Test void relationMetadataIsIndependentOfProofsAndArrivalOrder(){
+    var strict=new Rule("unused","d","e","p","first",false,List.of("x"),null,Set.of(),"T",1,null);
+    var data=new Memory();
+    var other=obj("b",4);
+    data.put(A,fields("a;b",null));
+    data.put(B,fields(null,"a"));
+    data.put(other,fields(null,"b"));
+    var loose=new Plan(rule("r","a","b",false,2,null),K);
+    var plans=new ArrayList<>(List.of(loose,new Plan(strict,K)));
+    for(int i=0;i<2;i++){
+      Collections.reverse(plans);
+      var g=around(A,plans,data);
+      assertThat(g.certain()).isEmpty();
+      assertThat(g.contradicted()).containsExactlyInAnyOrder(R.edge(A,B),R.edge(A,other));
+      assertThat(around(B,plans,data).inverse(R.edge(A,B))).isEqualTo("first");
+    }
+    data.hidden.add(other);
+    assertThat(around(B,plans,data).certain()).containsExactly(R.edge(A,B));
+  }
+
+  @Test void storedProofCannotEscapeAnAuthorizedContradiction(){
+    var other=obj("b",5);
+    var data=new Memory(){
+      public void materialized(Graph graph,Obj near){
+        if(!hidden.contains(other) && (near.equals(A) || near.equals(other)))
+          graph.add(R.edge(A,other),new Proof("stored",A,List.of()));
+      }
+    };
+    data.put(A,fields("a",null));
+    data.put(B,fields(null,"a"));
+    data.put(other,fields(null,"b"));
+    var plans=List.of(new Plan(rule("r","a","b",false,1,null),K));
+    assertThat(around(A,plans,data).contradicted()).containsExactlyInAnyOrder(R.edge(A,B),R.edge(A,other));
+    assertThat(around(other,plans,data).certain()).isEmpty();
+    data.hidden.add(other);
+    assertThat(around(A,plans,data).certain()).containsExactly(R.edge(A,B));
+    data.put(A,fields("z",null));
+    assertThat(around(A,plans,data).unresolved().values()).extracting(Resolution::state).containsExactly(State.OPEN);
   }
 
   @Test void limitsAreNotCascadingAndProofsAreNotEdges(){
@@ -153,6 +218,9 @@ class LotReferencesTest {
     final Set<Obj> hidden=new HashSet<>();
     Choice choice;
     void put(Obj obj,JsonNode values){rows.put(obj,values);}
+    public void each(Plan p,Obj near,java.util.function.Consumer<Citation> accept){
+      citations(p,near).forEach(accept);
+    }
     public Collection<Citation> citations(Plan p,Obj near){
       var all=new ArrayList<Citation>();
       rows.forEach((obj,row)->{
@@ -160,6 +228,9 @@ class LotReferencesTest {
           for(var token:p.citations(row))all.add(new Citation(obj,token,choice));
       });
       return all;
+    }
+    public Collection<Obj> permittedCandidates(Plan p,Obj origin,Token token){
+      return candidates(p,token).stream().filter(o->permitted(p,origin,o)).toList();
     }
     public Collection<Obj> candidates(Plan p,Token token){
       return rows.entrySet().stream().filter(e->e.getKey().list().equals(p.rule().to()))

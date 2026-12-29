@@ -187,15 +187,50 @@ public class GovernedServingService {
     if(!Set.of("OUTBOUND","INBOUND").contains(direction))throw new IllegalArgumentException("UDP_RELATION_DIRECTION_INVALID");boolean inbound="INBOUND".equals(direction);
     String endpoint=inbound?"r.source_object_id":"r.target_object_id",anchor=inbound?"r.target_object_id":"r.source_object_id";
     auth.require("urban.relationship.read");
+    int size=size(requested,100);
+    UUID after=decodeUuid(cursor);
     if(lots!=null){
-      var current=lots.current(id,auth);
-      if(current.isPresent())return lots.relationships(current.get(),inbound,decodeUuid(cursor),size(requested,100),auth);
+      var current=lots.linkAnchor(id,auth);
+      if(current.isPresent())return lots.relationships(current.get(),inbound,after,size,auth);
     }
-    var origin=object(id,auth);auth.requireResource("urban.object.read","object",id,"OPEN",Map.of());int size=size(requested,100);if(Boolean.TRUE.equals(origin.get("api_retired"))||auth.allowedDataLabels().isEmpty())return new Page<>(List.of(),null);UUID after=decodeUuid(cursor);List<Map<String,Object>> rows=db.sql("select r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id,v.access_label,h.source_id as _policy_source,h.ingestion_run_id as _policy_job from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.relationship_contribution rc on rc.contribution_id=v.contribution_id join ouf_udp.handoff_intake h on h.handoff_id=rc.handoff_id join ouf_udp.urban_object_record target on target.urban_object_id="+endpoint+" where "+anchor+"=:u and r.status='ACTIVE' and target.tenant_id=:t and target.status='ACTIVE' and v.access_label in (:labels) and (cast(:a as uuid) is null or r.relationship_id>cast(:a as uuid)) order by r.relationship_id limit :l").param("u",id).param("t",auth.tenantId()).param("labels",auth.allowedDataLabels()).param("a",after,Types.OTHER).param("l",size+1).query().listOfRows();boolean more=rows.size()>size;if(more)rows=rows.subList(0,size);List<Map<String,Object>> visible=new ArrayList<>();for(var row:rows){
-    if(!auth.permits("urban.relationship.read","relationship",row.get("relationship_id"),String.valueOf(row.get("access_label")),dataScope(row,Map.of("sourceObjectRef",row.get("source_object_id").toString(),"targetObjectRef",row.get("target_object_id").toString(),"relationIri",String.valueOf(row.get("relation_iri"))))))continue;
-    Object opposite=row.get(inbound?"source_object_id":"target_object_id");if(!auth.permits("urban.object.read","object",opposite,"OPEN",Map.of())){audit(auth,"urban.object.read","object://"+opposite,"OPEN","REDACTED");continue;}
-    var projection=new LinkedHashMap<>(row);projection.remove("_policy_source");projection.remove("_policy_job");visible.add(projection);
-  }String next=more&&visible.size()==rows.size()?encode(rows.getLast().get("relationship_id").toString()):null;return new Page<>(visible,next,visible.size()!=rows.size());}
+    var origin=object(id,auth);
+    if(!auth.permits("urban.object.read","object",id,"OPEN",
+        Map.of("canonicalType",String.valueOf(origin.get("canonical_type")))))throw LotServing.invisible();
+    if(Boolean.TRUE.equals(origin.get("api_retired")) || auth.allowedDataLabels().isEmpty())return new Page<>(List.of(),null);
+    var visible=new ArrayList<Map<String,Object>>();
+    // A seek position, never a grant. Each call computes a new authorized snapshot.
+    while(true){
+      var rows=db.sql("select target.canonical_type as _opposite_type,r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id,v.access_label,h.source_id as _policy_source,h.ingestion_run_id as _policy_job from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.relationship_contribution rc on rc.contribution_id=v.contribution_id join ouf_udp.handoff_intake h on h.handoff_id=rc.handoff_id join ouf_udp.urban_object_record target on target.urban_object_id="+endpoint+" where "+anchor+"=:u and r.status='ACTIVE' and target.tenant_id=:t and target.status='ACTIVE' and v.access_label in (:labels) and (cast(:a as uuid) is null or r.relationship_id>cast(:a as uuid)) order by r.relationship_id limit :l").param("u",id).param("t",auth.tenantId()).param("labels",auth.allowedDataLabels()).param("a",after,Types.OTHER).param("l",size+1).query().listOfRows();
+      for(var row:rows){
+        after=(UUID)row.get("relationship_id");
+        Object opposite=row.get(inbound?"source_object_id":"target_object_id");
+        if(!auth.permits("urban.object.read","object",opposite,"OPEN",
+            Map.of("canonicalType",String.valueOf(row.get("_opposite_type"))))){
+          audit(auth,"urban.object.read","object://"+opposite,"OPEN","REDACTED");
+          continue;
+        }
+        if(!auth.permits("urban.relationship.read","relationship",after,String.valueOf(row.get("access_label")),
+            dataScope(row,Map.of("sourceObjectRef",row.get("source_object_id").toString(),
+                "targetObjectRef",row.get("target_object_id").toString(),"relationIri",String.valueOf(row.get("relation_iri"))))))continue;
+        if(visible.size()==size)return new Page<>(visible,encode(visible.getLast().get("relationship_id").toString()));
+        var projection=new LinkedHashMap<>(row);
+        projection.keySet().removeAll(Set.of("_policy_source","_policy_job","_opposite_type"));
+        visible.add(projection);
+      }
+      if(rows.size()<=size)return new Page<>(visible,null);
+    }
+  }
+  /** Internal owner diagnostics. No public raw-proof route. */
+  @Transactional(isolation=Isolation.REPEATABLE_READ,readOnly=true)
+  public List<LotReferenceReader.Finding> referenceState(UUID id,ServingAuthorizationContext auth){
+    for(String cap:List.of("resolution.issue.read","urban.relationship.read","urban.object.read","lineage.raw.read"))auth.require(cap);
+    if(lots==null || !lots.references)throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LOT_REFERENCES_DISABLED");
+    var origin=lots.linkAnchor(id,auth).filter(row->lots.readableAnchor(row,auth)).orElseThrow(LotServing::invisible);
+    if(!auth.permits("resolution.issue.read","object",id,"RESTRICTED",
+        Map.of("canonicalType",origin.get("canonical_type").toString())))throw LotServing.invisible();
+    return new LotReferenceReader(lots,auth,"urban.relationship.read").inspect(origin);
+  }
+
   @Transactional public List<Map<String,Object>> lineage(UUID id,String property,ServingAuthorizationContext auth){auth.require(property==null?"lineage.object.read":"lineage.property.read");
     if(lots!=null){
       var current=lots.current(id,auth);

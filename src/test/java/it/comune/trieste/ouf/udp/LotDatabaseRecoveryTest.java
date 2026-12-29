@@ -185,6 +185,22 @@ class LotDatabaseRecoveryTest {
   }
 
   @ParameterizedTest @MethodSource("failures")
+  void referenceInstallationOnlyStopsOnRejectedData(RuntimeException failure,boolean outage,boolean retry){
+    when(db.sql(anyString())).thenReturn(sql);
+    var install=new LotReferenceInstallation(db,null);
+    var start=OffsetDateTime.now();
+    install.failed(new LotReferenceInstallation.Work("tenant","rule",7,1,null,null),failure);
+    verify(db).sql(contains("fence=:f"));
+    verify(sql).param("tenant","tenant");
+    verify(sql).param("rule","rule");
+    verify(sql).param("f",7L);
+    verify(sql).param("held",!retry);
+    verify(sql).param("reason",retry?"UDP_DATABASE_UNAVAILABLE":"UDP_LOT_DATA_REJECTED");
+    verifySecondAttempt(start);
+    verify(sql).update();
+  }
+
+  @ParameterizedTest @MethodSource("failures")
   void promotionOnlyStopsOnRejectedData(RuntimeException failure,boolean outage,boolean retry){
     when(db.sql(anyString())).thenReturn(sql);
     var worker=spy(new LotPromotion(db,null,null,null,null,null));

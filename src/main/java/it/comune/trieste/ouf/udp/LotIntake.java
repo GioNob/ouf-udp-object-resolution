@@ -138,7 +138,7 @@ final class LotIntake {
     final var verifiedRaw=stored;
     final var segment=packed;
     // Duplicate receipts are read under the same fence as new writes. No second RAW reservation.
-    return tx.execute(status->{
+    return admit(key,lot,()->tx.execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
       if(owner!=null)runs.client.protectCommit(owner,authorize);
       var previous=db.sql("""
@@ -342,7 +342,29 @@ final class LotIntake {
         }
       }
       return new Ack(receipt.toString(),false);
-    });
+    }));
+  }
+
+  private Ack admit(Scope key,JsonNode lot,java.util.function.Supplier<Ack> action){
+    try{return action.get();}
+    catch(ResponseStatusException wait){
+      if("UDP_LOT_PREDECESSOR_PENDING".equals(wait.getReason())){
+        // The rejected transaction cannot retain this observation. Do not retain
+        // its authority, payload or a receipt. The sender must redeliver.
+        tx.executeWithoutResult(status->{
+          ApiQuarantineService.lockSource(db,key.tenant(),key.source());
+          db.sql("""
+              insert into ouf_udp.lot_predecessor_wait(partition_id,seq,candidate_id,bundle_ref,lot_hash)
+              select :p,:n,:id,:ref,:hash where not exists(select from ouf_udp.lot_candidate where id=:id)
+                and not exists(select from ouf_udp.lot_partition where id=:p and seq>=:n)
+                and (select count(*) from ouf_udp.lot_predecessor_wait where partition_id=:p)<128
+              on conflict do nothing
+              """).param("p",key.partition()).param("n",lot.path("sequenceNo").asLong())
+              .param("id",key.id()).param("ref",key.ref()).param("hash",hash(lot)).update();
+        });
+      }
+      throw wait;
+    }
   }
 
   /** A null candidate means a refusal without evidence against the lot already admitted. */
@@ -416,6 +438,8 @@ final class LotIntake {
         insert into ouf_udp.lot_candidate(id,partition_id,bundle_ref,lot) values(:id,:p,:r,cast(:lot as jsonb)) on conflict do nothing
         """).param("id",key.id()).param("p",key.partition()).param("r",key.ref()).param("lot",lot.toString()).update()==0)
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+    if(csv || periodic)db.sql("delete from ouf_udp.lot_predecessor_wait where partition_id=:p and seq<=:n")
+        .param("p",key.partition()).param("n",lot.path("sequenceNo").asLong()).update();
     // Keep the withdrawal and its ACK without opening a slot for later positives.
     if(draining)hold(db,key.id(),"DRAINING");
     return null;

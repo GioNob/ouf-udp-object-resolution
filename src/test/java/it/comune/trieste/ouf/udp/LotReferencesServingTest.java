@@ -9,6 +9,110 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 class LotReferencesServingTest {
+  @Test void ownerPolicyFailureCannotRevealAnObjectAlreadyExcludedByIam(){
+    var db=mock(JdbcClient.class);
+    var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var result=mock(JdbcClient.ResultQuerySpec.class);
+    when(db.sql(anyString())).thenReturn(sql);
+    when(sql.query()).thenReturn(result);
+    var lots=new LotServing(db);
+    lots.reader="fixture";
+    lots.policy=mock(it.comune.trieste.ouf.authorization.LocalAuthorization.class);
+    var row=CsvColumnAccessTest.row((com.fasterxml.jackson.databind.node.ObjectNode)LotContract.read("""
+        {"labels":[{"labelId":"RESTRICTED"}],"properties":{"x":"value"}}
+        """));
+    row.put("_csv_owner",true);
+    row.put("status","ACTIVE");
+    when(result.listOfRows()).thenReturn(List.of(row),List.of(),List.of(row));
+    var auth=new ServingAuthorizationContext("HUMAN","a","e",
+        Set.of("urban.object.read","urban.relationship.read"),Set.of("OPEN"),"d","c");
+    assertThat(lots.linkAnchor((UUID)row.get("urban_object_id"),auth)).isEmpty();
+    assertThat(lots.linkRows("",auth,q->q)).isEmpty();
+    verifyNoInteractions(lots.policy);
+  }
+
+  @Test void disabledEngineSaysSoAndDoesNotTouchTheDatabase(){
+    var db=mock(JdbcClient.class);
+    var env=new org.springframework.mock.env.MockEnvironment().withProperty("ouf.udp.references.enabled","false")
+        .withProperty("ouf.udp.deferred-visibility.enabled","true");
+    var feed=new LotReferenceFeed(db,null,env);
+    feed.tick();
+    verifyNoInteractions(db);
+    assertThatThrownBy(()->new GovernedServingService(db,null,null).referenceState(A.id(),
+        new ServingAuthorizationContext("HUMAN","a","e",Set.of("resolution.issue.read","urban.relationship.read",
+            "urban.object.read","lineage.raw.read"),Set.of("OPEN"),"d","c")))
+        .hasMessageContaining("UDP_LOT_REFERENCES_DISABLED");
+  }
+
+  @Test void aConfiguredActorNameCannotReplaceAHumanDecision(){
+    var config=LotContract.read("""
+        {"tenant":"e","lists":[{"ente":"e","elenco":"a","sourceId":"s","typeCode":"T","partitionKey":"p"}]}
+        """);
+    var event=LotContract.read("""
+        {"e":"decidi","numero":2,"regola":"r","testo":[" a "],"chi":["e","a","00000000-0000-0000-0000-000000000001"],
+          "scelta":null,"actor":"fixture","decisionRef":"00000000-0000-0000-0000-000000000002"}
+        """);
+    var db=mock(JdbcClient.class);
+    var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    when(db.sql(anyString())).thenReturn(sql);
+    JdbcClient.MappedQuerySpec<Boolean> audit=mock();
+    when(sql.query(Boolean.class)).thenReturn(audit);
+    when(audit.single()).thenReturn(false);
+    var feed=new LotReferenceFeed(db,null,new org.springframework.mock.env.MockEnvironment());
+    assertThatThrownBy(()->feed.accept(config,event)).isInstanceOf(IllegalArgumentException.class);
+    verify(db).sql(contains("governance_audit"));
+    verify(sql,never()).update();
+  }
+
+  @Test void invalidPageDoesNotProbeTheObject(){
+    var db=mock(JdbcClient.class);
+    var lots=mock(LotServing.class);
+    var service=new GovernedServingService(db,null,null);
+    org.springframework.test.util.ReflectionTestUtils.setField(service,"lots",lots);
+    var auth=new ServingAuthorizationContext("HUMAN","a","e",
+        Set.of("urban.object.read","urban.relationship.read"),Set.of("OPEN"),"d","c");
+    assertThatThrownBy(()->service.relationships(A.id(),101,null,auth)).hasMessage("UDP_PAGE_SIZE_OUT_OF_RANGE");
+    assertThatThrownBy(()->service.relationships(A.id(),1,"!",auth)).hasMessage("UDP_CURSOR_INVALID");
+    verifyNoInteractions(lots,db);
+  }
+
+  @Test void anAuthorizedRetirementHasNoEdgesAndAnUnauthorizedOneLooksAbsent(){
+    var lots=spy(new LotServing(null));
+    var auth=mock(ServingAuthorizationContext.class);
+    var row=CsvColumnAccessTest.row(LotContract.JSON.createObjectNode().putObject("properties"));
+    row.put("status","RETIRED");
+    doReturn(true,false).when(lots).permits(eq(row),eq(auth),eq("urban.object.read"),eq("object"),any(),anyMap());
+    assertThat(lots.relationships(row,true,null,1,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null));
+    assertThatThrownBy(()->lots.relationships(row,true,null,1,auth)).hasMessageContaining("404 NOT_FOUND").hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+  }
+
+  @Test void hiddenRowsDoNotUseUpAPageOrCreateASentinel(){
+    var db=mock(JdbcClient.class);
+    var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var result=mock(JdbcClient.ResultQuerySpec.class);
+    when(db.sql(anyString())).thenReturn(sql);
+    when(sql.query()).thenReturn(result);
+    var auth=mock(ServingAuthorizationContext.class);
+    when(auth.permits(anyString(),anyString(),any(),anyString(),anyMap()))
+        .thenAnswer(c->!B.id().equals(c.getArgument(2)));
+    when(auth.allowedDataLabels()).thenReturn(Set.of("OPEN"));
+    var service=new GovernedServingService(db,null,null);
+    Map<String,Object> row=Map.of("canonical_type","T","urban_object_id",A.id());
+    var hidden=edge(B.id(),B.id());
+    var shown=edge(C.id(),C.id());
+    when(result.listOfRows()).thenReturn(List.of(row),List.of(shown),
+        List.of(row),List.of(hidden,shown),List.of(),List.of(row),List.of(hidden));
+    var page=service.relationships(A.id(),1,null,auth);
+    assertThat(page.items()).hasSize(1);
+    assertThat(service.relationships(A.id(),1,null,auth)).isEqualTo(page);
+    assertThat(service.relationships(A.id(),1,null,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null));
+  }
+
+  private static Map<String,Object> edge(UUID id,UUID target){
+    return Map.of("relationship_id",id,"source_object_id",A.id(),"target_object_id",target,
+        "relation_iri","p","access_label","OPEN","_policy_source","s","_policy_job","j");
+  }
+
   @Test void accessToAVisibleObjectDoesNotOpenARestrictedKeyOrAnotherRequiredInput(){
     var lots=spy(new LotServing(null));
     lots.linksChoice=true;
@@ -47,7 +151,7 @@ class LotReferencesServingTest {
       var id=inbound?B.id():A.id();
       var request=new Request(id,"T",inbound?"q":"p",direction,List.of("T"),1);
       Map<String,Object> row=Map.of("canonical_type","T","urban_object_id",id,"status","ACTIVE");
-      doReturn(Optional.of(row)).when(lots).current(id,auth);
+      doReturn(Optional.of(row)).when(lots).linkAnchor(id,auth);
       doReturn(true).when(lots).readableAnchor(row,auth);
       doReturn(List.of(match)).when(lots).links(eq(row),eq(inbound),isNull(),eq(1),eq(auth),any());
       var result=search.search(request,auth);

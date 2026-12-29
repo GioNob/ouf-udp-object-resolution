@@ -3,20 +3,27 @@ package it.comune.trieste.ouf.udp;
 import static it.comune.trieste.ouf.udp.LotReferences.*;
 import static it.comune.trieste.ouf.udp.LotServing.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.sql.Types;
 import java.util.*;
+import java.util.function.Consumer;
 
-/** One authorized snapshot for either public interface. The inverted index is
- * private: it suggests candidates, never proves readability or a unique match. */
+/** Request-local, inside a repeatable-read transaction. Index membership is
+ * never an authorization, a proof of uniqueness or a degree. */
 final class LotReferenceReader implements Lookup {
   private final LotServing lots;
   private final ServingAuthorizationContext auth;
   private final String capability;
   private final Map<Plan,String> indexes=new LinkedHashMap<>();
-  private final Map<Obj,Optional<Map<String,Object>>> rows=new HashMap<>();
+  private final Map<Obj,Map<String,Object>> rows=new HashMap<>();
   private final Map<String,String> versions=new HashMap<>();
-  private record Wanted(Plan plan,List<String> key){}
-  private final Map<Wanted,List<Obj>> offers=new HashMap<>();
+  private final Map<String,String> inverses=new HashMap<>();
+  private final Map<String,Boolean> allowedModels=new HashMap<>();
+  private final Map<Edge,UUID> storedIds=new HashMap<>();
+  private final Set<String> live=new HashSet<>();
   private static final String READ="urban.object.read";
+  private static final int BLOCK=256;
+  private Obj anchor;
+  private boolean diagnostic;
 
   LotReferenceReader(LotServing lots,ServingAuthorizationContext auth,String capability){
     this.lots=lots;
@@ -31,132 +38,254 @@ final class LotReferenceReader implements Lookup {
     UUID other(boolean inbound){return inbound?source:target;}
   }
 
-  List<Match> matches(Map<String,Object> origin,boolean inbound){
-    var db=lots.db;
-    var active=db.sql("""
-        select active::text from ouf_udp.lot_reference_install
-        where tenant_id=:tenant and active#>>'{rule,attiva}'='true' order by rule_id
-        """).param("tenant",auth.tenantId()).query(String.class).list();
-    if(active.isEmpty())return List.of();
+  boolean manages(String iri){return inverses.containsKey(iri);}
+
+  private void prepare(Map<String,Object> origin){
+    String list=(String)origin.get("_partition");
+    anchor=new Obj(list,(UUID)origin.get("urban_object_id"));
+    rows.put(anchor,origin);
+    var active=lots.db.sql("""
+        with rules as (
+          select active,rule_id,active#>>'{rule,relazione}' iri from ouf_udp.lot_reference_install
+          where tenant_id=:tenant and active#>>'{rule,attiva}'='true')
+        select active::text from rules where iri in (
+          select iri from rules where :list in (active#>>'{rule,da}',active#>>'{rule,a,elenco}')
+          union all select relation_iri from ouf_udp.lot_edge where visible_hash=:h and source_object_id=:id
+          union all select relation_iri from ouf_udp.lot_edge where visible_hash=:h and target_object_id=:id
+          union all select relation_iri from ouf_udp.codelist_visible_edge where visible_hash=:h
+            and (source_object_id=:id or target_object_id=:id)
+          union all select relation_iri from ouf_udp.lot_link where (visible_hash=:h or dependency_hash=:h)
+            and (source_object_id=:id or target_object_id=:id))
+        order by rule_id
+        """).param("tenant",auth.tenantId()).param("list",list,Types.VARCHAR)
+        .param("id",anchor.id()).param("h",origin.get("visible_hash")).query(String.class).list();
+    if(active.isEmpty())return;
     var partitions=new HashSet<String>();
     for(String spec:active){
       var index=LotReferenceIndex.parse(LotContract.read(spec));
       indexes.put(index.plan(),index.id());
-      partitions.add(index.plan().rule().from());
-      partitions.add(index.plan().rule().to());
+      var r=index.plan().rule();
+      partitions.add(r.from());
+      partitions.add(r.to());
+      inverses.merge(r.relation(),r.inverse(),(x,y)->Mode.compare(x,y)<0?x:y);
     }
-    db.sql("""
+    lots.db.sql("""
         select partition_id,visible_hash from ouf_udp.lot_current
         where tenant_id=:tenant and partition_id=any(:parts)
         """).param("tenant",auth.tenantId()).param("parts",partitions.toArray(String[]::new))
         .query(rs->{versions.put(rs.getString(1),rs.getString(2));});
-    String list=versions.entrySet().stream().filter(e->e.getValue().equals(origin.get("visible_hash")))
-        .map(Map.Entry::getKey).findFirst().orElse(null);
-    if(list==null)return List.of();
-    var anchor=new Obj(list,(UUID)origin.get("urban_object_id"));
-    rows.put(anchor,Optional.of(origin));
-    var graph=around(anchor,List.copyOf(indexes.keySet()),this);
-    var result=new ArrayList<Match>();
-    for(var edge:graph.certain()){
-      if(!anchor.equals(inbound?edge.target():edge.source()))continue;
-      var other=rows.get(edge.opposite(anchor)).orElseThrow();
-      result.add(new Match(edge.id(),edge.source().id(),edge.relation(),graph.inverse(edge),edge.target().id(),
+  }
+
+  void matches(Map<String,Object> origin,boolean inbound,Consumer<Match> take){
+    prepare(origin);
+    if(indexes.isEmpty())return;
+    Consumer<Edge> emit=e->{
+      if(!anchor.equals(inbound?e.target():e.source()))return;
+      var other=rows.get(e.opposite(anchor));
+      take.accept(new Match(storedIds.getOrDefault(e,e.id()),e.source().id(),e.relation(),inverses.get(e.relation()),e.target().id(),
           (String)other.get("canonical_type")));
+    };
+    var graph=around(anchor,List.copyOf(indexes.keySet()),this,new Graph(emit));
+    graph.certain().forEach(emit);
+  }
+
+  record Finding(String state,Edge edge,Set<Proof> proofs,List<Obj> candidates){}
+  List<Finding> inspect(Map<String,Object> origin){
+    diagnostic=true;
+    prepare(origin);
+    var graph=around(anchor,List.copyOf(indexes.keySet()),this);
+    var result=new ArrayList<Finding>();
+    var conflicts=new LinkedHashSet<>(graph.contradicted());
+    for(var edges:List.of(graph.certain(),conflicts))for(var edge:edges){
+      if(!edge.source().equals(anchor) && !edge.target().equals(anchor))continue;
+      result.add(new Finding(conflicts.contains(edge)?"CONTRADICTED":"MATCH",edge,graph.proofs(edge),List.of()));
     }
-    return result;
+    graph.unresolved().forEach((proof,resolution)->{
+      if(anchor.equals(proof.origin()))result.add(new Finding(resolution.state().name(),null,Set.of(proof),resolution.candidates()));
+    });
+    return List.copyOf(result);
+  }
+
+  public void materialized(Graph graph,Obj near){
+    if(indexes.isEmpty())return;
+    for(boolean inbound:List.of(false,true)){
+      lots.storedMatches(rows.get(near),inbound,null,BLOCK,auth,capability,this::manages,(m,row)->{
+        var other=new Obj((String)row.get("_partition"),m.other(inbound));
+        rows.put(other,row);
+        var edge=inbound?new Edge(other,m.relation(),near):new Edge(near,m.relation(),other);
+        storedIds.putIfAbsent(edge,m.id());
+        graph.add(edge,new Proof("stored:"+m.id(),edge.source(),List.of()));
+      },ignored->false);
+    }
   }
 
   private static final String CITATIONS="""
-      select l.origin,l.original::text,l.canonical::text,d.version,d.target_list,d.target
-      from ouf_udp.lot_open_link l
+      select l.origin,l.original::text,l.canonical::text,d.version,d.target_list,d.target,l.link_hash
+      from ouf_udp.lot_reference_posting l
       left join lateral (
         select version,target_list,target from ouf_udp.lot_reference_decision d
         where d.tenant_id=:tenant and d.rule_id=:rule and d.origin_list=:src and d.origin=l.origin
           and d.fingerprint=md5(l.original::text) and d.original=l.original order by version desc limit 1
       ) d on true
-      where l.visible_hash=:h and l.plan=:plan and not l.offered and
+      where l.visible_hash=:h and l.plan=:plan and not l.offered
+        and not ouf_udp.hidden(l.visible_hash,l.origin)
+        and (cast(:last as uuid) is null or (l.origin,l.link_hash)>(:last,:hash)) and
       """;
 
-  public Collection<Citation> citations(Plan p,Obj near){
+  public void each(Plan p,Obj near,Consumer<Citation> accept){
     var r=p.rule();
-    if(!versions.containsKey(r.from()) || !versions.containsKey(r.to()))return List.of();
-    var found=new LinkedHashSet<Citation>();
-    if(near.list().equals(r.from()))read(p,near,"l.origin=:id",found);
-    if(near.list().equals(r.to())){
+    if(!versions.containsKey(r.from()))return;
+    if(near.list().equals(r.from()))read(p,near,"l.origin=:id",accept);
+    if(near.list().equals(r.to()) && versions.containsKey(r.to())){
       read(p,near,"""
-          (l.key_hash,l.canonical) in (select key_hash,canonical from ouf_udp.lot_open_link
+          (l.key_hash,l.canonical) in (select key_hash,canonical from ouf_udp.lot_reference_posting
             where visible_hash=:other and plan=:plan and offered and origin=:id)
-          """,found);
+          """,accept);
       read(p,near,"""
           l.origin in (select origin from ouf_udp.lot_reference_decision
             where tenant_id=:tenant and rule_id=:rule and origin_list=:src and target_list=:dest and target=:id)
           and d.target_list=:dest and d.target=:id
-          """,found);
+          """,accept);
     }
-    return found;
   }
 
-  private void read(Plan p,Obj near,String predicate,Set<Citation> found){
+  private record Entry(Citation citation,byte[] hash){}
+  private void read(Plan p,Obj near,String predicate,Consumer<Citation> accept){
     var r=p.rule();
-    var query=lots.db.sql(CITATIONS+predicate).param("tenant",auth.tenantId()).param("rule",r.id())
-        .param("src",r.from()).param("h",versions.get(r.from())).param("plan",indexes.get(p)).param("id",near.id());
-    if(predicate.contains(":other"))query.param("other",versions.get(r.to()));
-    if(predicate.contains(":dest"))query.param("dest",r.to());
-    query.query(rs->{
-      var origin=new Obj(r.from(),rs.getObject(1,UUID.class));
-      var text=new ArrayList<JsonNode>();
-      stored(rs.getString(2)).forEach(text::add);
-      var key=new ArrayList<String>();
-      if(rs.getString(3)!=null)stored(rs.getString(3)).forEach(x->key.add(x.asText()));
-      var choice=rs.getObject(4)==null?null:new Choice(rs.getString(5)==null?null:new Obj(rs.getString(5),rs.getObject(6,UUID.class)));
-      found.add(new Citation(origin,new Token(text,key.isEmpty()?null:key),choice));
-    });
+    Entry after=null;
+    do{
+      var query=lots.db.sql(CITATIONS+predicate+" order by l.origin,l.link_hash limit :block")
+          .param("tenant",auth.tenantId()).param("rule",r.id()).param("src",r.from())
+          .param("h",versions.get(r.from())).param("plan",indexes.get(p)).param("id",near.id())
+          .param("last",after==null?null:after.citation.origin().id(),Types.OTHER)
+          .param("hash",after==null?new byte[0]:after.hash).param("block",BLOCK);
+      if(predicate.contains(":other"))query.param("other",versions.get(r.to()));
+      if(predicate.contains(":dest"))query.param("dest",r.to());
+      var entries=query.query((rs,n)->{
+        var origin=new Obj(r.from(),rs.getObject(1,UUID.class));
+        var text=new ArrayList<JsonNode>();
+        stored(rs.getString(2)).forEach(text::add);
+        var key=new ArrayList<String>();
+        if(rs.getString(3)!=null)stored(rs.getString(3)).forEach(x->key.add(x.asText()));
+        var choice=rs.getObject(4)==null?null:new Choice(rs.getString(5)==null?null:new Obj(rs.getString(5),rs.getObject(6,UUID.class)));
+        return new Entry(new Citation(origin,new Token(text,key.isEmpty()?null:key),choice),rs.getBytes(7));
+      }).list();
+      load(r.from(),entries.stream().map(e->e.citation.origin().id()).toList());
+      load(r.to(),entries.stream().map(e->e.citation.choice()).filter(Objects::nonNull).map(Choice::selected)
+          .filter(o->o!=null && r.to().equals(o.list())).map(Obj::id).toList());
+      for(var entry:entries)accept.accept(entry.citation);
+      if(entries.size()<BLOCK)return;
+      after=entries.getLast();
+      if(!diagnostic && r.maxIn()==null && r.maxOut()==null && indexes.keySet().stream()
+          .noneMatch(other->other.rule().maxOut()!=null || other.rule().maxIn()!=null))
+        rows.keySet().removeIf(o->!o.equals(anchor) && !o.equals(near));
+    }while(true);
   }
 
-  public Collection<Obj> candidates(Plan p,Token token){
+  private void load(String list,Collection<UUID> requested){
+    if(!versions.containsKey(list))return;
+    UUID[] ids=requested.stream().distinct().filter(id->!rows.containsKey(new Obj(list,id))).toArray(UUID[]::new);
+    if(ids.length==0)return;
+    for(var row:lots.linkRows(" and visible_hash=:h and urban_object_id=any(:ids)",auth,
+        q->q.param("h",versions.get(list)).param("ids",ids)))
+      rows.put(new Obj(list,(UUID)row.get("urban_object_id")),row);
+  }
+
+  private record Wanted(Plan plan,List<String> key){}
+  private final Map<Wanted,List<Obj>> offers=new HashMap<>();
+  public Collection<Obj> permittedCandidates(Plan p,Obj origin,Token token){
     String list=p.rule().to();
-    return offers.computeIfAbsent(new Wanted(p,token.key()),ignored->lots.db.sql("""
-        select origin from ouf_udp.lot_open_link
-        where visible_hash=:h and plan=:plan and offered
-          and key_hash='sha256:'||encode(sha256(convert_to(cast(:key as jsonb)::text,'UTF8')),'hex')
-          and canonical=cast(:key as jsonb)
-        """).param("h",versions.get(list)).param("plan",indexes.get(p))
-        .param("key",LotContract.JSON.valueToTree(token.key()).toString())
-        .query((rs,n)->new Obj(list,rs.getObject(1,UUID.class))).list());
+    if(!versions.containsKey(list))return List.of();
+    var key=new Wanted(p,token.key());
+    var cached=offers.get(key);
+    if(cached!=null){
+      load(list,cached.stream().map(Obj::id).toList());
+      return cached.stream().filter(o->permitted(p,origin,o)).toList();
+    }
+    var result=new ArrayList<Obj>();
+    UUID after=null;
+    while(true){
+      var ids=lots.db.sql("""
+          select origin from ouf_udp.lot_reference_posting l
+          where visible_hash=:h and plan=:plan and offered
+            and key_hash='sha256:'||encode(sha256(convert_to(cast(:key as jsonb)::text,'UTF8')),'hex')
+            and canonical=cast(:key as jsonb) and (cast(:after as uuid) is null or origin>:after)
+            and not ouf_udp.hidden(l.visible_hash,l.origin)
+          order by origin limit :block
+          """).param("h",versions.get(list)).param("plan",indexes.get(p))
+          .param("key",LotContract.JSON.valueToTree(token.key()).toString()).param("after",after,Types.OTHER)
+          .param("block",BLOCK).query(UUID.class).list();
+      var fresh=new HashSet<Obj>();
+      for(var id:ids){
+        var obj=new Obj(list,id);
+        if(!rows.containsKey(obj))fresh.add(obj);
+      }
+      load(list,ids);
+      if(after==null && ids.size()<BLOCK){
+        if(offers.size()>=BLOCK)offers.clear();
+        offers.put(key,ids.stream().map(id->new Obj(list,id)).filter(rows::containsKey).toList());
+      }
+      for(UUID id:ids){
+        var obj=new Obj(list,id);
+        if(permitted(p,origin,obj)){
+          result.add(obj);
+          // The second distinct permitted endpoint settles ambiguity.
+          if(!diagnostic && result.size()==2)break;
+        }
+      }
+      if(!diagnostic){
+        if(result.size()==1)fresh.remove(result.getFirst());
+        fresh.forEach(rows::remove);
+        if(result.size()==2)break;
+      }
+      if(ids.size()<BLOCK)break;
+      after=ids.getLast();
+    }
+    return result;
   }
 
-  private Optional<Map<String,Object>> row(Obj obj){
-    return rows.computeIfAbsent(obj,o->lots.rows(" and visible_hash=:h and urban_object_id=:id",auth,false,
-        q->q.param("h",versions.get(o.list())).param("id",o.id())).stream().findFirst());
+  public boolean readable(Plan p,Obj who){
+    var row=rows.get(who);
+    if(row==null || !inputs(row,p.rule().columns(),p.rule().relation()))return false;
+    return !diagnostic || auth.permits("lineage.raw.read","object",who.id(),"RESTRICTED",
+        Map.of("revisionRef",row.get("current_revision_id").toString(),"sourceRef",row.get("_policy_source").toString(),
+            "jobRef",row.get("_policy_job").toString()));
   }
 
   public boolean permitted(Plan p,Obj who,Obj target){
     var r=p.rule();
-    var cited=row(target);
-    var citing=row(who);
-    if(cited.isEmpty() || citing.isEmpty() || p.key()==null
-        || !p.key().type().equals(cited.get().get("canonical_type")))return false;
+    var cited=rows.get(target);
+    var citing=rows.get(who);
+    if(cited==null || citing==null || p.key()==null || !p.key().type().equals(cited.get("canonical_type")))return false;
     var edge=r.edge(who,target);
-    Map<String,Object> view=Map.of("relationship_id",edge.id(),"source_object_id",edge.source().id(),
-        "target_object_id",edge.target().id(),"relation_iri",edge.relation());
-    return endpoint(citing.get(),r.columns(),view,r.reversed()) && endpoint(cited.get(),p.key().fields(),view,!r.reversed());
+    var view=new Match(edge.id(),edge.source().id(),edge.relation(),r.inverse(),edge.target().id(),"").view(false);
+    return inputs(cited,p.key().fields(),r.relation()) && end(citing,view,r.reversed()) && end(cited,view,!r.reversed());
   }
 
-  private boolean endpoint(Map<String,Object> row,List<String> fields,Map<String,Object> edge,boolean inbound){
+  private boolean inputs(Map<String,Object> row,List<String> fields,String iri){
     var body=stored((String)row.get("lot_body"));
     var id=row.get("urban_object_id");
-    boolean columns=body.has("columnAccess");
+    String h=(String)row.get("visible_hash");
     for(String field:fields){
-      if(!property(row,body,auth,READ,field))return false;
-      if(!columns && !lots.permits(row,auth,READ,"object",id,
-          Map.of("propertyIri",field,"revisionRef",row.get("current_revision_id").toString())))return false;
+      if(!body.path("properties").hasNonNull(field) || !property(row,body,auth,READ,field))return false;
+      if(row.get("_inputs")!=null && !inputsAllowed(row,body.path("labels"),auth,READ,id,Map.of("propertyIri",field)))return false;
     }
-    if(row.get("_model")!=null && !lots.db.sql("""
+    if(!live.contains(h)){
+      if(!lots.live(row,auth))return false;
+      live.add(h);
+    }
+    if(row.get("_model")!=null && !allowedModels.computeIfAbsent(h+"\n"+iri,ignored->lots.db.sql("""
         select exists(select from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
           join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref
           left join ouf_udp.publication_visibility_current v on v.partition_id=g.partition_id
-          where g.visible_hash=:h and jsonb_exists(ouf_udp.model_allowed(m.links,v.links),:iri))
-        """).param("h",row.get("visible_hash")).param("iri",edge.get("relation_iri")).query(Boolean.class).single())return false;
-    return lots.readEnd(row,body,inbound,edge,auth,capability,true);
+          where g.visible_hash=:h and coalesce(jsonb_exists(ouf_udp.model_allowed(m.links,v.links),:iri),true))
+        """).param("h",h).param("iri",iri).query(Boolean.class).single()))return false;
+    return !fields.isEmpty() || lots.readableAnchor(row,auth);
+  }
+
+  private boolean end(Map<String,Object> row,Map<String,Object> view,boolean inbound){
+    var body=stored((String)row.get("lot_body"));
+    // The generation and at least one visible input have just been proved above.
+    return lots.authorizeEnd(row,body,inbound,view,auth,capability,true);
   }
 }

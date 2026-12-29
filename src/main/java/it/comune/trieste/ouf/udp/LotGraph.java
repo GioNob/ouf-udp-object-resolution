@@ -551,6 +551,7 @@ final class LotGraph {
     var accepted=JSON.createObjectNode();
     var states=JSON.createObjectNode();
     var decimalLexemes=JSON.createObjectNode();
+    var referenceOriginals=JSON.createObjectNode();
     var allowed=new HashSet<String>();
     for(var leaf:fields.values()){
       var target=leaf.get("target");
@@ -676,6 +677,11 @@ final class LotGraph {
       if(open)continue;
       if("Point".equals(value.path("type").asText()))geometries.put(hash(List.of(id,iri)),value);
       if(lot==null)expected.add(hash(List.of(id,iri,value)));
+      // Only a represented, single source cell. A constructor has no single original.
+      var sourceCell=cell(c.record(),field,indices);
+      if(sourceCell.isValueNode() && !sourceCell.isNull() && !sourceCell.equals(value) && !leaf.has("constructor")
+          && !CodelistValueVerifier.controlled(leaf) && !leaf.has("nativeList"))
+        referenceOriginals.set(iri,sourceCell);
       accepted.set(iri,value);
     }
     actual.fieldNames().forEachRemaining(k->{
@@ -728,6 +734,7 @@ final class LotGraph {
     check(objects.put(id,JSON.valueToTree(Map.of("typeCode",c.type(),"classIri",classIri,
         "properties",accepted,"decimalLexemes",decimalLexemes,"handoffId",c.handoff(),"lineageId",c.payload().get("lineageId"),
         "labels",c.labels())))==null);
+    if(!referenceOriginals.isEmpty())((ObjectNode)objects.get(id)).set("referenceOriginals",referenceOriginals);
     if(c.decision()!=null)sent.put(id,c.payload().get("dataAccessLabels"));
     if(!states.isEmpty())((ObjectNode)objects.get(id)).set("conceptStatus",states);
     types.computeIfAbsent(c.type(),ignored->new ArrayList<>()).add(id);

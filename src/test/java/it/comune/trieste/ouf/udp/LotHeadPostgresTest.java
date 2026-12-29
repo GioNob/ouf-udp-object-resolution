@@ -373,6 +373,24 @@ class LotHeadPostgresTest extends LotPostgresContext {
     }
   }
 
+  @Test void earlyVersionsAreRememberedWithoutAcknowledgingOrTakingThePlaceOfTheSender(){
+    var first=promoteEmpty();
+    var second=outcome(2,visible(first));
+    empty(second);
+    var future=outcome(3,visible(second));
+    empty(future);
+    for(int i=0;i<2;i++)assertThatThrownBy(()->fixture.intake.accept(future,false,null))
+        .hasMessageContaining("UDP_LOT_PREDECESSOR_PENDING");
+    assertThat(db.sql("select count(*) from ouf_udp.lot_predecessor_wait where seq=3").query(Integer.class).single()).isOne();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_candidate where lot->>'sequenceNo'='3'").query(Integer.class).single()).isZero();
+    for(var next:List.of(second,future)){
+      assertThat(fixture.intake.accept(next,false,null)).isNotNull();
+      fixture.worker.tick();
+      assertThat(db.sql("select visible_hash from ouf_udp.lot_current").query(String.class).single()).isEqualTo(visible(next));
+    }
+    assertThat(db.sql("select count(*) from ouf_udp.lot_predecessor_wait").query(Integer.class).single()).isZero();
+  }
+
   private void stageWithRelations(ObjectNode closing){
     stageWithRelations(closing,null);
   }

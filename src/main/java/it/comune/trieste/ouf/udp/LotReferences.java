@@ -24,18 +24,50 @@ final class LotReferences {
 
   enum Mode implements UnaryOperator<String> {
     identico, normalizzato, nome;
+    private static boolean space(int c){return ValueWhitespace.contains(c) || c>=28 && c<=31;}
+    private static boolean punctuation(int c){
+      return switch(Character.getType(c)){
+        case Character.CONNECTOR_PUNCTUATION,Character.DASH_PUNCTUATION,Character.START_PUNCTUATION,
+            Character.END_PUNCTUATION,Character.INITIAL_QUOTE_PUNCTUATION,Character.FINAL_QUOTE_PUNCTUATION,
+            Character.OTHER_PUNCTUATION -> true;
+        default -> false;
+      };
+    }
+    static String trim(String s){
+      int a=0,b=s.length();
+      while(a<b && space(s.charAt(a)))a++;
+      while(b>a && space(s.charAt(b-1)))b--;
+      return s.substring(a,b);
+    }
+
+    // Combining class, not the general Mn category. A class-zero mark blocks
+    // canonical reordering of the two surrounding marks (classes 240 and 1).
+    private static boolean combining(int c){
+      if(Character.getType(c)!=Character.NON_SPACING_MARK && Character.getType(c)!=Character.COMBINING_SPACING_MARK)return false;
+      return !Normalizer.isNormalized("\u0345"+Character.toString(c)+"\u0334",Normalizer.Form.NFD);
+    }
+
+    static int compare(String a,String b){
+      for(int i=0;i<Math.min(a.length(),b.length());){
+        int left=a.codePointAt(i),right=b.codePointAt(i);
+        if(left!=right)return Integer.compare(left,right);
+        i+=Character.charCount(left);
+      }
+      return Integer.compare(a.length(),b.length());
+    }
+
     public String apply(String value){
-      String s=ValueWhitespace.trim(value);
+      String s=Mode.trim(value);
       if(this==identico)return s;
       var out=new StringBuilder();
       Normalizer.normalize(s.toUpperCase(Locale.ROOT),Normalizer.Form.NFD).codePoints().forEach(c->{
-        if(Character.getType(c)==Character.NON_SPACING_MARK)return;
-        if(this==nome)out.appendCodePoint(Character.isLetterOrDigit(c)?c:' ');
-        else if(!ValueWhitespace.contains(c) && ".-/\\".indexOf(c)<0)out.appendCodePoint(c);
+        if(combining(c))return;
+        if(this==nome)out.appendCodePoint(space(c) || punctuation(c)?' ':c);
+        else if(!space(c) && ".-/".indexOf(c)<0)out.appendCodePoint(c);
       });
       if(this!=nome)return out.toString();
       String[] words=out.toString().strip().split(" +");
-      Arrays.sort(words);
+      Arrays.sort(words,Mode::compare);
       return String.join(" ",words);
     }
   }
@@ -54,7 +86,7 @@ final class LotReferences {
   record Plan(Rule rule,Key key){
     private boolean valid(JsonNode value){
       if(value==null || value.isNull() || !value.isValueNode())return false;
-      String s=ValueWhitespace.trim(value.asText());
+      String s=Mode.trim(value.asText());
       return !s.isEmpty() && !rule.placeholders.contains(s);
     }
 
@@ -64,7 +96,6 @@ final class LotReferences {
       for(var part:parts){
         if(!valid(part))return null;
         String s=key.mode.apply(part.asText());
-        if(s.isEmpty())return null;
         values.add(s);
       }
       return values;
@@ -103,24 +134,41 @@ final class LotReferences {
 
   /** Only permitted evidence reaches this accumulator. Degrees never depend on iteration order. */
   static final class Graph {
+    private final Map<Proof,Resolution> unresolved=new LinkedHashMap<>();
+    private final java.util.function.Consumer<Edge> stream;
+    Graph(){this(null);}
+    Graph(java.util.function.Consumer<Edge> stream){this.stream=stream;}
+    Map<Proof,Resolution> unresolved(){return Map.copyOf(unresolved);}
     private record End(String relation,Obj object){}
     private final Map<Edge,Set<Proof>> proofs=new LinkedHashMap<>();
     private final Map<String,String> inverses=new HashMap<>();
     private final Map<String,Integer> maxOut=new HashMap<>(),maxIn=new HashMap<>();
     private final Map<End,Integer> out=new HashMap<>(),in=new HashMap<>();
 
-    void add(Rule r,Obj origin,Obj cited,List<JsonNode> text){
-      var e=r.edge(origin,cited);
+    void register(Rule r){
       if(r.maxOut!=null)maxOut.merge(r.relation,r.maxOut,Math::min);
       if(r.maxIn!=null)maxIn.merge(r.relation,r.maxIn,Math::min);
-      inverses.merge(r.relation,r.inverse,(x,y)->x.compareTo(y)<0?x:y);
-      proofs.computeIfAbsent(e,k->{
+      inverses.merge(r.relation,r.inverse,(x,y)->Mode.compare(x,y)<0?x:y);
+    }
+    void add(Rule r,Obj origin,Obj cited,List<JsonNode> text){
+      register(r);
+      add(r.edge(origin,cited),new Proof(r.id,origin,text));
+    }
+    void add(Edge e,Proof proof){
+      // With no degree constraints a match is final. A page collector need
+      // retain only its best size+1 distinct IDs, however many citations arrive.
+      if(stream!=null && !maxOut.containsKey(e.relation) && !maxIn.containsKey(e.relation)){
+        stream.accept(e);
+        return;
+      }
+      var evidence=proofs.computeIfAbsent(e,k->{
         out.merge(new End(k.relation,k.source),1,Integer::sum);
         in.merge(new End(k.relation,k.target),1,Integer::sum);
-        return new LinkedHashSet<>();
-      }).add(new Proof(r.id,origin,text));
+        return stream==null?new LinkedHashSet<>():Set.of();
+      });
+      if(stream==null)evidence.add(proof);
     }
-    String inverse(Edge e){return inverses.get(e.relation);}
+    String inverse(Edge e){return inverses.getOrDefault(e.relation,e.relation);}
     Set<Proof> proofs(Edge e){return proofs.getOrDefault(e,Set.of());}
     private boolean conflict(Edge e){
       return out.get(new End(e.relation,e.source))>maxOut.getOrDefault(e.relation,Integer.MAX_VALUE)
@@ -131,17 +179,24 @@ final class LotReferences {
   }
 
   interface Lookup {
-    Collection<Citation> citations(Plan p,Obj near);
-    Collection<Obj> candidates(Plan p,Token token);
+    default void materialized(Graph graph,Obj near){}
+    default boolean readable(Plan p,Obj origin){return true;}
+    void each(Plan p,Obj near,java.util.function.Consumer<Citation> accept);
+    Collection<Obj> permittedCandidates(Plan p,Obj origin,Token token);
     boolean permitted(Plan p,Obj origin,Obj target);
   }
 
   static Graph around(Obj anchor,List<Plan> plans,Lookup lookup){
-    var graph=new Graph();
+    return around(anchor,plans,lookup,new Graph());
+  }
+
+  static Graph around(Obj anchor,List<Plan> plans,Lookup lookup,Graph graph){
+    plans.forEach(p->graph.register(p.rule));
     collect(graph,anchor,plans,lookup);
     // The other end can be over its limit too. Only its direct neighbours matter.
     var opposite=new HashSet<Obj>();
     for(var e:graph.proofs.keySet()){
+      if(graph.stream!=null && graph.conflict(e))continue;
       if(plans.stream().anyMatch(p->p.rule.relation.equals(e.relation)
           && (e.source.equals(anchor)?p.rule.maxIn:p.rule.maxOut)!=null))opposite.add(e.opposite(anchor));
     }
@@ -151,17 +206,21 @@ final class LotReferences {
   }
 
   private static void collect(Graph graph,Obj near,List<Plan> plans,Lookup lookup){
+    lookup.materialized(graph,near);
     for(var p:plans){
       var rule=p.rule;
       if(!rule.from.equals(near.list) && !rule.to.equals(near.list))continue;
-      for(var c:lookup.citations(p,near)){
+      lookup.each(p,near,c->{
+        if(!lookup.readable(p,c.origin))return;
         var d=c.choice;
         if(d!=null && d.selected!=null && (!rule.to.equals(d.selected.list) || !lookup.permitted(p,c.origin,d.selected)))d=null;
-        var matches=d!=null || c.token.key==null?List.<Obj>of():lookup.candidates(p,c.token).stream()
-            .filter(o->lookup.permitted(p,c.origin,o)).toList();
-        var target=p.resolve(d,matches).target();
+        var matches=d!=null || c.token.key==null?List.<Obj>of():lookup.permittedCandidates(p,c.origin,c.token);
+        var result=p.resolve(d,matches);
+        if(graph.stream==null && result.state()!=State.MATCH && near.equals(c.origin))
+          graph.unresolved.put(new Proof(rule.id,c.origin,c.token.text),result);
+        var target=result.target();
         if(target!=null && (near.equals(c.origin) || near.equals(target)))graph.add(rule,c.origin,target,c.token.text);
-      }
+      });
     }
   }
 }

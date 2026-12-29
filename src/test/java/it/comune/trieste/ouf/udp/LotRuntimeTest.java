@@ -654,14 +654,39 @@ class LotRuntimeTest {
           """).param("t",TENANT).param("rule",rule.toString()).param("list",list)
           .param("type",spec.get("declaration").toString()).update();
       new LotReferenceInstallation(db,tx).advance();
-      worker.publish(claim,new LotPromotion.Prepared(doc,prepared.items(),HistoricalContractCatalog.hash(doc.toString()),
-          prepared.proof(),prepared.renewal(),null,prepared.lifecycle(),prepared.version()));
+      // The rule arrived after preparation. A stale plan cannot publish. Re-prepare
+      // the synthetic document under the same reservation, then replay its checkpoint.
+      var changed=new LotPromotion.Prepared(doc,prepared.items(),HistoricalContractCatalog.hash(doc.toString()),
+          prepared.proof(),prepared.renewal(),null,prepared.lifecycle(),prepared.version());
+      new LotReferencePreparation(db,tx).prepare(claim,changed,()->{});
+      new LotReferencePreparation(BulkLot.tapped(db,sql->{
+        if(sql.contains("insert into ouf_udp.lot_reference_staged"))throw new AssertionError("committed page replay");
+      }),tx).prepare(claim,changed,()->{});
+      worker.publish(claim,changed);
+      assertThat(db.sql("select count(*) from ouf_udp.lot_reference_posting where plan is not null").query(Integer.class).single())
+          .isGreaterThanOrEqualTo(3);
       var lots=new LotServing(db);
       var auth=LotVisible.READER;
       var a=lots.current(UUID.fromString(who),auth).orElseThrow();
       var b=lots.current(UUID.fromString(cited),auth).orElseThrow();
       assertThat(lots.relationships(a,false,null,10,auth).items()).anyMatch(e->"p".equals(e.get("relation_iri")));
       assertThat(lots.relationships(b,true,null,10,auth).items()).anyMatch(e->"q".equals(e.get("relation_iri")));
+      // Hidden versus missing: even a second authorized-looking key must have
+      // no effect on a page or on a typed result when the object is denied.
+      var before=lots.relationships(a,false,null,1,auth);
+      var blocked=org.mockito.Mockito.spy(auth);
+      org.mockito.Mockito.doReturn(false).when(blocked).permits(anyString(),eq("object"),eq(UUID.fromString(cited)),anyString(),anyMap());
+      var hidden=lots.relationships(a,false,null,1,blocked);
+      var query=new RelatedSearchService.LogicalQueryPlan(UUID.fromString(who),str(objects.get(who),"classIri"),
+          "p",RelatedSearchService.Direction.OUTBOUND,List.of(type),1,"FIXED_RELATIONSHIP_JOIN");
+      assertThat(lots.links(a,false,null,1,blocked,query)).isEmpty();
+      assertThat(lots.links(a,false,null,1,auth,query)).hasSize(1);
+      var storedOnly=new LotServing(db);
+      storedOnly.references=false;
+      assertThat(hidden).isEqualTo(storedOnly.relationships(a,false,null,1,blocked));
+      assertThat(hidden.partial()).isFalse();
+      assertThat(hidden.items()).noneMatch(e->UUID.fromString(cited).equals(e.get("target_object_id")));
+      assertThat(lots.relationships(a,false,null,1,auth)).isEqualTo(before);
       rule.put("provenienza","ontopia").put("relazione","p2").put("verso","inverso");
       db.sql("""
           insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
@@ -676,6 +701,59 @@ class LotRuntimeTest {
           """).param("t",TENANT).param("list",list).param("who",UUID.fromString(who)).update();
       assertThat(lots.relationships(b,false,null,10,auth).items()).noneMatch(e->"p2".equals(e.get("relation_iri")));
     });
+  }
+
+  @Test void threeConfiguredSourcesUseTheRealFeedAndReplayIdentically(){
+    var input=JSON.createObjectNode().put("tenant",TENANT);
+    var lists=input.putArray("lists");
+    var events=input.putArray("events");
+    for(String name:List.of("a","b","c")){
+      lists.addObject().put("ente",TENANT).put("elenco",name).put("typeCode","T").put("sourceId",name).put("partitionKey","p");
+      var type=(ObjectNode)LotReferencesIndexTest.spec().get("declaration");
+      events.add(type.put("e","tipo").put("ente",TENANT).put("elenco",name).put("versione",1).put("decisionRef","fixture"));
+      if(name.equals("a"))continue;
+      var r=(ObjectNode)LotReferencesIndexTest.spec().get("rule");
+      r.putObject("da").put("ente",TENANT).put("elenco","a");
+      ((ObjectNode)r.get("a")).put("ente",TENANT).put("elenco",name);
+      events.add(r.put("e","regola").put("id",name).put("versione",1).put("decisionRef","fixture"));
+    }
+    var env=new org.springframework.mock.env.MockEnvironment().withProperty("ouf.udp.deferred-visibility.enabled","true")
+        .withProperty("ouf.udp.references.configuration",input.toString());
+    for(int restart=0;restart<2;restart++){
+      new LotReferenceFeed(db,tx,env).tick();
+      assertThat(db.sql("select count(*) from ouf_udp.lot_reference_definition").query(Integer.class).single()).isEqualTo(5);
+      assertThat(db.sql("select count(*) from ouf_udp.lot_reference_install where active is not null and pending is null")
+          .query(Integer.class).single()).isEqualTo(2);
+    }
+  }
+
+  @Test void sharedTypeNeverActivatesJustOneRule(){
+    stage();
+    worker.tick();
+    var list=LotIntake.Scope.of(event.get("lot")).partition();
+    var spec=LotReferencesIndexTest.spec();
+    var rule=(ObjectNode)spec.get("rule");
+    rule.put("da",list);
+    ((ObjectNode)rule.path("a")).put("elenco",list);
+    String type="""
+        insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+        values(:t,'tipo',:list,:v,cast(:definition as jsonb),'type-change')
+        """;
+    for(int v=1;v<=2;v++){
+      if(v==1)for(String name:List.of("r","s"))db.sql("""
+          insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+          values(:t,'regola',:name,1,cast(:rule as jsonb),'rule')
+          """).param("t",TENANT).param("name",name).param("rule",rule.toString()).update();
+      db.sql(type).param("t",TENANT).param("list",list).param("v",v)
+          .param("definition",spec.get("declaration").toString()).update();
+      for(int i=0;i<8;i++){
+        new LotReferenceInstallation(db,tx).advance(1);
+        assertThat(db.sql("select count(distinct coalesce(active->>'typeVersion','missing')) from ouf_udp.lot_reference_install")
+            .query(Integer.class).single()).isOne();
+      }
+      assertThat(db.sql("select active->>'typeVersion' from ouf_udp.lot_reference_install").query(String.class).list())
+          .containsExactly(""+v,""+v);
+    }
   }
 
   @Test void concurrentInstallationFencesLateWorkerAndResumesWithoutReplayingCommittedPages() throws Exception {
@@ -708,7 +786,7 @@ class LotRuntimeTest {
         // Simulate the death of the process that claimed the switch. No data page is repeated.
         db.sql("update ouf_udp.lot_reference_install set due=clock_timestamp() where rule_id='r'").update();
         new LotReferenceInstallation(BulkLot.tapped(db,sql->{
-          if(sql.contains("select o.urban_object_id::text,(o.body->'properties')"))throw new AssertionError("page replay");
+          if(sql.contains("from ouf_udp.lot_reference_input"))throw new AssertionError("page replay");
         }),tx).advance();
         db.sql(insert).param("t",TENANT).param("v",2).param("rule",rule.put("attiva",false).toString()).update();
         new LotReferenceInstallation(db,tx).advance();

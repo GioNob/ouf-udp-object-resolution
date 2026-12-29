@@ -20,7 +20,7 @@ record LotReferenceIndex(String id,Plan plan) {
     if(!r.path("attiva").asBoolean())return new LotReferenceIndex(id,null);
     var target=r.path("a");
     var placeholders=new HashSet<String>();
-    for(var x:r.path("segnaposto"))placeholders.add(ValueWhitespace.trim(x.asText()));
+    for(var x:r.path("segnaposto"))placeholders.add(x.asText());
     var columns=names(r,"colonne");
     var separator=r.path("separatore").textValue();
     if(separator!=null)check(!separator.isEmpty() && columns.size()==1);
@@ -77,45 +77,66 @@ record LotReferenceIndex(String id,Plan plan) {
         .map(s->parse(read(s))).toList();
   }
 
+  static JsonNode inputs(JsonNode body){
+    var values=JSON.createObjectNode();
+    body.path("properties").properties().forEach(e->{
+      var original=body.path("referenceOriginals").get(e.getKey());
+      values.set(e.getKey(),original==null?e.getValue():original);
+    });
+    return values;
+  }
+
   static void write(JdbcClient db,String list,String visible,List<LotReferenceIndex> indexes,Map<String,JsonNode> objects){
+    write(db,list,visible,indexes,objects,false);
+  }
+
+  static void write(JdbcClient db,String list,String visible,List<LotReferenceIndex> indexes,Map<String,JsonNode> objects,boolean stage){
     for(var index:indexes){
       var batch=JSON.createArrayNode();
-      objects.forEach((id,body)->index.post(list,UUID.fromString(id),body.path("properties"),posting->{
+      objects.forEach((id,body)->index.post(list,UUID.fromString(id),inputs(body),posting->{
         var item=batch.addObject().put("origin",id).put("offered",posting.offered());
+        if(stage)item.put("handoff",str(body,"handoffId"));
         if(posting.key()!=null)item.set("canonical",JSON.valueToTree(posting.key()));
         if(posting.text()!=null)item.set("original",JSON.valueToTree(posting.text()));
         if(batch.size()>=BLOCK){
-          index.flush(db,visible,batch);
+          index.flush(db,visible,batch,stage);
           batch.removeAll();
         }
       }));
-      if(!batch.isEmpty())index.flush(db,visible,batch);
+      if(!batch.isEmpty())index.flush(db,visible,batch,stage);
     }
   }
 
-  private void flush(JdbcClient db,String visible,JsonNode batch){
-    db.sql("""
+  private void flush(JdbcClient db,String visible,JsonNode batch,boolean stage){
+    String insert=stage?"""
+        insert into ouf_udp.lot_reference_staged(batch,origin,handoff,key_hash,link_hash,plan,offered,original,canonical)
+        select :h,x.origin,x.handoff,
+        """:"""
         insert into ouf_udp.lot_open_link(visible_hash,origin,relation_iri,direction,key_hash,link_hash,
           plan,offered,original,canonical)
         select :h,x.origin,:iri,:direction,
+        """;
+    var query=db.sql(insert+"""
           'sha256:'||encode(sha256(convert_to(coalesce(x.canonical::text,'null'),'UTF8')),'hex'),
           sha256(convert_to(jsonb_build_array(:plan,x.origin,x.offered,x.original)::text,'UTF8')),
           :plan,x.offered,x.original,x.canonical
-        from jsonb_to_recordset(cast(:batch as jsonb)) x(origin uuid,offered boolean,original jsonb,canonical jsonb)
-        order by 6 on conflict do nothing
-        """).param("h",visible).param("iri",plan.rule().relation()).param("direction",plan.rule().reversed()?"INVERSE":"FORWARD")
+        from jsonb_to_recordset(cast(:batch as jsonb)) x(origin uuid,offered boolean,original jsonb,canonical jsonb,handoff text)
+        order by x.origin on conflict do nothing
+        """).param("h",visible);
+    if(!stage)query.param("iri",plan.rule().relation()).param("direction",plan.rule().reversed()?"INVERSE":"FORWARD");
+    query
         .param("plan",id).param("batch",batch.toString()).update();
   }
 
   /** One keyset page; read the stored projection, never a previous match. */
-  static UUID page(JdbcClient db,String list,String visible,List<LotReferenceIndex> indexes,UUID after,boolean kept){
+  static UUID page(JdbcClient db,String list,String visible,List<LotReferenceIndex> indexes,UUID after){
     var objects=new LinkedHashMap<String,JsonNode>();
     db.sql("""
-        select o.urban_object_id::text,(o.body->'properties')::text
-        from ouf_udp.lot_object o where o.visible_hash=:h and (cast(:after as uuid) is null or o.urban_object_id>:after)
-        """+(kept?" and not exists(select from ouf_udp.lot_open_link l where l.visible_hash=o.visible_hash and l.origin=o.urban_object_id and l.plan is not null) ":"")
-        +" order by o.urban_object_id limit :limit").param("h",visible).param("after",after,Types.OTHER).param("limit",BLOCK)
-        .query(rs->{objects.put(rs.getString(1),JSON.createObjectNode().set("properties",LotServing.stored(rs.getString(2))));});
+        select o.urban_object_id::text,o.reference_input::text
+        from ouf_udp.lot_reference_input o where o.visible_hash=:h and (cast(:after as uuid) is null or o.urban_object_id>:after)
+        order by o.urban_object_id limit :limit
+        """).param("h",visible).param("after",after,Types.OTHER).param("limit",BLOCK)
+        .query(rs->{objects.put(rs.getString(1),LotServing.stored(rs.getString(2)));});
     write(db,list,visible,indexes,objects);
     return objects.size()<BLOCK?null:UUID.fromString(objects.lastEntry().getKey());
   }

@@ -8,12 +8,15 @@ final class OwnerQueryGuard {
  private final JdbcClient db;
  OwnerQueryGuard(JdbcClient db){this.db=db;}
  boolean object(UUID id,ServingAuthorizationContext auth){return auth.owner()==null||auth.permits("urban.object.read","object",id,"OPEN",Map.of());}
+ boolean object(UUID id,ServingAuthorizationContext auth,String type){
+   return auth.owner()==null || auth.permits("urban.object.read","object",id,"OPEN",Map.of("canonicalType",type));
+ }
  void requireObject(UUID id,ServingAuthorizationContext auth){if(!object(id,auth))throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN,"UDP_OBJECT_NOT_AUTHORIZED");}
  Map<UUID,Boolean> edges(String capability,Collection<UUID> ids,ServingAuthorizationContext auth){
   var allowed=new HashMap<UUID,Boolean>();if(auth.owner()==null){ids.forEach(id->allowed.put(id,true));return allowed;}if(ids.isEmpty())return allowed;
-  var rows=db.sql("select r.relationship_id,r.source_object_id,r.target_object_id,r.relation_iri,v.access_label,h.source_id,h.ingestion_run_id from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.relationship_contribution c on c.contribution_id=v.contribution_id join ouf_udp.handoff_intake h on h.handoff_id=c.handoff_id where r.relationship_id in (:ids)").param("ids",new HashSet<>(ids)).query().listOfRows();
+  var rows=db.sql("select s.canonical_type source_type,t.canonical_type target_type,r.relationship_id,r.source_object_id,r.target_object_id,r.relation_iri,v.access_label,h.source_id,h.ingestion_run_id from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.relationship_contribution c on c.contribution_id=v.contribution_id join ouf_udp.handoff_intake h on h.handoff_id=c.handoff_id join ouf_udp.urban_object_record s on s.urban_object_id=r.source_object_id join ouf_udp.urban_object_record t on t.urban_object_id=r.target_object_id where r.relationship_id in (:ids)").param("ids",new HashSet<>(ids)).query().listOfRows();
   for(var row:rows){UUID id=(UUID)row.get("relationship_id");var scope=Map.of("sourceObjectRef",row.get("source_object_id").toString(),"targetObjectRef",row.get("target_object_id").toString(),"relationIri",row.get("relation_iri").toString(),"sourceRef",row.get("source_id").toString(),"jobRef",row.get("ingestion_run_id").toString());
-   boolean permit=object((UUID)row.get("source_object_id"),auth)&&object((UUID)row.get("target_object_id"),auth)&&auth.permits(capability,"relationship",id,(String)row.get("access_label"),scope);allowed.put(id,permit);if(!permit)audit(auth,capability,"relationship://"+id,(String)row.get("access_label"));
+   boolean permit=object((UUID)row.get("source_object_id"),auth,(String)row.get("source_type"))&&object((UUID)row.get("target_object_id"),auth,(String)row.get("target_type"))&&auth.permits(capability,"relationship",id,(String)row.get("access_label"),scope);allowed.put(id,permit);if(!permit)audit(auth,capability,"relationship://"+id,(String)row.get("access_label"));
   }return allowed;
  }
  Map<UUID,Boolean> geometries(String capability,Collection<UUID> ids,ServingAuthorizationContext auth){

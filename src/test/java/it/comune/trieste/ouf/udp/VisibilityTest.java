@@ -177,6 +177,21 @@ class VisibilityTest {
     assertThat(storedLabels("select leaf->>'dataAccessLabel' from ouf_udp.lot_profile p")).isTrue();
     assertThat(storedLabels("select body from ouf_udp.lot_visible_object")).isFalse();
   }
+  @Test void privateReferenceInputsCannotBecomeAServingView() throws Exception {
+    var root=Path.of("src/main/java");
+    var readers=new TreeSet<String>();
+    try(var files=Files.walk(root)){
+      for(var file:files.filter(f->f.toString().endsWith(".java")).toList()){
+        if(Files.readString(file).contains("ouf_udp.lot_reference_input"))readers.add(file.getFileName().toString());
+      }
+    }
+    assertThat(readers).containsExactly("LotReferenceFeed.java","LotReferenceIndex.java","LotReferencePreparation.java");
+    var migration=Files.readString(Path.of("src/main/resources/db/lot/V89__reference_publication.sql"));
+    var input=migration.substring(migration.indexOf("create view ouf_udp.lot_reference_input"),migration.indexOf("from ouf_udp.lot_object;"));
+    assertThat(input).contains("body->'properties'","body->'referenceOriginals'","body->'handoffId'")
+        .doesNotContain("columnAccess","labels","body as");
+  }
+
   static boolean storedLabels(String sql){
     if(!sql.contains("ouf_udp."))return false;
     boolean tables=Pattern.compile("ouf_udp\\.(lot_object|lot_build|lot_class|lot_generation)\\b").matcher(sql).find();

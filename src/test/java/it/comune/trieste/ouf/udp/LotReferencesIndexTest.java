@@ -10,6 +10,45 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class LotReferencesIndexTest {
+  @Test void ownerConfigurationBindsEachListToItsTenantAndKeepsOriginalText(){
+    var config=read("""
+        {"tenant":"e","lists":[{"ente":"e","elenco":"a","sourceId":"s","typeCode":"T","partitionKey":"p"},
+         {"ente":"e","elenco":"b","sourceId":"s2","typeCode":"T","partitionKey":"p"}]}
+        """);
+    var r=(ObjectNode)spec().get("rule");
+    r.putObject("da").put("ente","e").put("elenco","a");
+    ((ObjectNode)r.get("a")).put("ente","e");
+    var translated=LotReferenceFeed.rule(config,r);
+    assertThat(translated.path("da").textValue()).isEqualTo(hash(List.of("e","s","T","p")));
+    assertThat(translated.at("/a/elenco").textValue()).isEqualTo(hash(List.of("e","s2","T","p")));
+    ((ObjectNode)r.get("da")).put("ente","other");
+    assertThatThrownBy(()->LotReferenceFeed.rule(config,r)).isInstanceOf(IllegalArgumentException.class);
+    var body=read("""
+        {"properties":{"x":1},"referenceOriginals":{"x":" 001 ","closed":"no"}}
+        """);
+    var values=LotReferenceIndex.inputs(body);
+    assertThat(values.has("closed")).isFalse();
+    assertThat(LotReferenceIndex.parse(spec()).plan().citations(values).getFirst().text()).isEqualTo(raw(" 001 "));
+  }
+
+  @Test void judgeDistributionLeavesFourHundredThousandCitationsOpen(){
+    var index=LotReferenceIndex.parse(spec());
+    var waiting=new HashMap<List<String>,UUID>();
+    for(int i=0;i<100_000;i++){
+      StringJoiner row=new StringJoiner(";");
+      for(int n=0;n<5;n++)row.add(""+(5*i+n));
+      index.post("a",obj("a",i).id(),fields(row.toString(),null),p->waiting.put(p.key(),p.origin()));
+    }
+    assertThat(waiting).hasSize(500_000);
+    long start=System.nanoTime();
+    for(int i=0;i<100_000;i++){
+      var key=index.plan().offer(fields(null,""+(5*i)));
+      assertThat(waiting.remove(key)).isEqualTo(obj("a",i).id());
+    }
+    assertThat(waiting).hasSize(400_000);
+    assertThat(System.nanoTime()-start).isLessThan(60_000_000_000L);
+  }
+
   static ObjectNode spec(){
     return (ObjectNode)read("""
         {"tenant":"e","id":"r","version":1,"typeVersion":1,
@@ -38,6 +77,18 @@ class LotReferencesIndexTest {
     assertThat(point.next(changed)).contains(steps.getFirst());
   }
 
+  @Test void aChangingSmallSideDoesNotResetTheLargeSideAfterRestart(){
+    var saved=new Checkpoint(null,null,null,JSON.createObjectNode());
+    var mark=saved.mark("b","large",B.id());
+    var resumed=new Checkpoint(null,null,null,read(mark.toString()));
+    for(int v=1;v<200;v++){
+      var latest=JSON.createObjectNode().put("a","v"+v).put("b","large");
+      assertThat(resumed.next(latest)).contains(new Page("b",B.id()));
+      var finished=new Checkpoint(null,null,null,resumed.mark("b","large",null));
+      assertThat(finished.next(latest)).contains(new Page("a",null));
+    }
+  }
+
   @Test void cursorReplayAndDefinitionReplacement(){
     var spec=spec();
     var index=LotReferenceIndex.parse(spec);
@@ -62,6 +113,13 @@ class LotReferencesIndexTest {
     assertThat(LotReferenceIndex.parse(spec).plan().citations(batch.getFirst())).hasSize(3).allMatch(t->t.key()==null);
     ((ObjectNode)spec.get("rule")).put("attiva",false);
     assertThat(LotReferenceIndex.parse(spec).plan()).isNull();
+  }
+
+  @Test void changingOnlyTheSecondListPreservesTheFirstCheckpoint(){
+    var versions=read("{\"a\":\"1\",\"b\":\"1\"}");
+    var changed=read("{\"a\":\"1\",\"b\":\"2\"}");
+    assertThat(new Checkpoint(versions,"a",A.id()).next(changed)).contains(new Page("a",A.id()));
+    assertThat(new Checkpoint(versions,"b",B.id()).next(changed)).contains(new Page("b",null));
   }
 
   @Test void changingOneOfOneHundredThousandKeysTouchesOnlyItsFiveReferences(){

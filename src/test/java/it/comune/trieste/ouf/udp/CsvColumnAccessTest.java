@@ -690,6 +690,9 @@ class CsvColumnAccessTest {
     body.set("columnAccess",CsvColumnAccess.classification(csv.mapping));
     var a=row(body);
     var b=row(body);
+    // Both rows are returned by LotServing.SELECT, which always projects an explicit status.
+    a.put("status","ACTIVE");
+    b.put("status","ACTIVE");
     Map<String,Object> edge=Map.of("relationship_id",UUID.randomUUID(),"relation_iri","urn:related",
         "source_object_id",a.get("urban_object_id"),"target_object_id",b.get("urban_object_id"));
     var db=database();
@@ -702,6 +705,9 @@ class CsvColumnAccessTest {
     var auth=mock(ServingAuthorizationContext.class);
     when(auth.principalType()).thenReturn("HUMAN");
     when(auth.tenantId()).thenReturn("tenant");
+    JdbcClient.MappedQuerySpec<String> active=mock();
+    when(db.sql("query").query(String.class)).thenReturn(active);
+    when(active.list()).thenReturn(List.of());
     var denied=new HashSet<String>();
     when(auth.permits(anyString(),anyString(),any(),anyString(),anyMap())).thenAnswer(call->{
       var attributes=call.<Map<String,String>>getArgument(4);
@@ -715,6 +721,10 @@ class CsvColumnAccessTest {
     denied.clear();
     denied.add(b.get("urban_object_id").toString());
     assertThat(serving.relationships(a,false,null,10,auth).items()).isEmpty();
+    denied.clear();
+    denied.add(a.get("urban_object_id").toString());
+    when(db.sql("query").query()).thenReturn(edges,target);
+    assertThat(serving.relationships(a,false,null,10,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null));
   }
 
   @Test void mixedProjectionDoesNotExposeHiddenMetadata(){
