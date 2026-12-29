@@ -153,7 +153,7 @@ public class GovernedServingService {
     if(!row.containsKey("lot_body"))
       return auth.permits(capability,"object",row.get("urban_object_id"),"OPEN",dataScope(row,Map.of("canonicalType",type)))?identity(row):null;
     // The columns first, without the database: a whole source may be unreadable to this person.
-    var body=LotContract.read((String)row.get("lot_body"));
+    var body=LotServing.stored((String)row.get("lot_body"));
     return body.has("columnAccess") && !lots.visible(row,body,auth,capability)?null:lots.project(row,capability,auth);
   }
 
@@ -166,6 +166,7 @@ public class GovernedServingService {
 
   private SearchPage bounded(SearchPage page){
     var items=page.items();
+    if(items.isEmpty())return page;
     long total=0;
     int fits=0;
     for(int i=0;i<items.size();i++){

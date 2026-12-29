@@ -113,7 +113,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     UUID last=null;
     var edition=draft.edition().id();
     // First the rows left out by a person that are not there any more, then those of today.
-    var lost=part==OpenDataSelection.Part.OUT?OpenDataParts.lost(state.db,edition):new LinkedHashMap<UUID,JsonNode>();
+    var lost=part==OpenDataSelection.Part.OUT?OpenDataParts.lost(state.db,edition):new LinkedHashMap<UUID,OpenDataParts.Lost>();
     if(after!=null && !lost.containsKey(after))lost.clear();
     else if(after!=null){
       for(var ids=lost.keySet().iterator();!after.equals(ids.next());)ids.remove();
@@ -121,24 +121,27 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
       after=null;
     }
     var shown=new ArrayList<ObjectNode>();
-    lost.forEach((id,cells)->{
-      if(shown.size()>50)return;
-      var item=JSON.createObjectNode().put("id",id.toString()).putNull("valueHash");
-      item.set("values",JSON.valueToTree(OpenDataParts.line(cells,rule,table)));
-      item.putArray("signals");
-      shown.add(item);
-    });
-    var ids=OpenDataParts.page(state.db,edition,part,after,51-shown.size());
-    for(var row:rows.rows(source,selection,ids,auth)){
-      var result=selection.select(row);
-      if(result.part()!=part)throw LotServing.changed();
-      var item=JSON.createObjectNode().put("id",row.id().toString()).put("valueHash",result.valueHash());
-      var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
-      item.set("values",JSON.valueToTree(line.subList(1,line.size())));
-      var signals=item.putArray("signals");
-      for(var a:result.signals())signals.addObject().put("node",a.key().node()).put("iri",a.key().iri())
-          .put("signal",a.signal().name());
-      shown.add(item);
+    var missing=List.copyOf(lost.keySet());
+    for(int start=0;start<missing.size() && shown.size()<51;start+=51){
+      var batch=missing.subList(start,Math.min(start+51,missing.size()));
+      var access=OpenDataAccess.history(state,source,edition,batch,lost);
+      for(var id:batch){
+        if(shown.size()==51)break;
+        if(access.containsKey(id))show(shown,selection,table,auth,id,access.get(id),lost.get(id).cells(),null);
+      }
+    }
+    while(shown.size()<51){
+      int limit=51-shown.size();
+      var ids=OpenDataParts.page(state.db,edition,part,after,limit);
+      var access=new HashMap<UUID,OpenDataAccess>();
+      for(var row:rows.rows(source,selection,ids,access)){
+        var result=selection.select(row);
+        if(result.part()!=part)throw LotServing.changed();
+        var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
+        show(shown,selection,table,auth,row.id(),access.get(row.id()),OpenDataParts.cells(line,rule,table),result);
+      }
+      if(ids.size()<limit)break;
+      after=ids.getLast();
     }
     for(var item:shown){
       bytes+=LotServing.jsonBytes(item)+1;
@@ -152,5 +155,19 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     }
     if(LotServing.jsonBytes(out)>LotServing.PAGE_BYTES)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
     return out;
+  }
+
+  private void show(List<ObjectNode> shown,OpenDataSelection selection,OpenDataTable table,ServingAuthorizationContext auth,
+                    UUID id,OpenDataAccess access,JsonNode cells,OpenDataSelection.Result result){
+    var requested=new HashSet<>(selection.chosen);
+    if(result!=null)for(var signal:result.signals())requested.add(signal.key());
+    var allowed=access.visible(state.lots,auth,requested);
+    if(allowed==null)return;
+    var item=JSON.createObjectNode().put("id",id.toString()).put("valueHash",result==null?null:result.valueHash());
+    item.set("values",JSON.valueToTree(OpenDataParts.line(cells,selection.rule,table,allowed)));
+    var signals=item.putArray("signals");
+    if(result!=null)for(var a:result.signals())if(allowed.contains(a.key()))
+      signals.addObject().put("node",a.key().node()).put("iri",a.key().iri()).put("signal",a.signal().name());
+    shown.add(item);
   }
 }

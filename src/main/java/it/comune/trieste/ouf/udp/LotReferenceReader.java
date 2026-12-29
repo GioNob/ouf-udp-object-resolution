@@ -23,6 +23,7 @@ final class LotReferenceReader implements Lookup {
   private static final String READ="urban.object.read";
   private static final int BLOCK=256;
   private Obj anchor;
+  private Graph degrees;
   private boolean diagnostic;
 
   LotReferenceReader(LotServing lots,ServingAuthorizationContext auth,String capability){
@@ -95,12 +96,26 @@ final class LotReferenceReader implements Lookup {
     if(indexes.isEmpty())return;
     Consumer<Edge> emit=e->{
       if(!anchor.equals(inbound?e.target():e.source()))return;
-      var other=rows.get(e.opposite(anchor));
+      var end=e.opposite(anchor);
+      var other=rows.get(end);
       take.accept(new Match(storedIds.getOrDefault(e,e.id()),e.source().id(),e.relation(),inverses.get(e.relation()),e.target().id(),
           (String)other.get("canonical_type")));
     };
-    var graph=around(anchor,List.copyOf(indexes.keySet()),this,new Graph(emit));
-    graph.certain().forEach(emit);
+    degrees=new Graph(emit).direction(inbound);
+    around(anchor,List.copyOf(indexes.keySet()),this,degrees);
+    // Proofs outlive a row block. Reload only surviving endpoints, in batches.
+    var certain=degrees.certain();
+    for(int i=0;i<certain.size();i+=BLOCK){
+      var batch=certain.subList(i,Math.min(i+BLOCK,certain.size()));
+      var ids=new HashMap<String,List<UUID>>();
+      for(var edge:batch)if(anchor.equals(inbound?edge.target():edge.source())){
+        var end=edge.opposite(anchor);
+        ids.computeIfAbsent(end.list(),k->new ArrayList<>()).add(end.id());
+      }
+      ids.forEach(this::load);
+      batch.forEach(emit);
+      rows.keySet().removeIf(o->!o.equals(anchor));
+    }
   }
 
   record Finding(String state,Edge edge,Set<Proof> proofs,List<Obj> candidates){}
@@ -122,13 +137,20 @@ final class LotReferenceReader implements Lookup {
 
   public void materialized(Graph graph,Obj near){
     if(indexes.isEmpty())return;
+    if(!diagnostic)rows.keySet().removeIf(o->!o.equals(anchor) && !o.equals(near));
+    if(!rows.containsKey(near))load(near.list(),List.of(near.id()));
     for(boolean inbound:List.of(false,true)){
       lots.storedMatches(rows.get(near),inbound,null,BLOCK,auth,capability,this::manages,(m,row)->{
         var other=new Obj(partition(row),m.other(inbound));
+        versions.putIfAbsent(other.list(),(String)row.get("visible_hash"));
         rows.put(other,row);
         var edge=inbound?new Edge(other,m.relation(),near):new Edge(near,m.relation(),other);
         storedIds.putIfAbsent(edge,m.id());
         graph.add(edge,new Proof("stored:"+m.id(),edge.source(),List.of()));
+        if(!diagnostic){
+          if(graph.constrained(edge.relation()) && !graph.retained(edge))storedIds.remove(edge);
+          if(!other.equals(anchor) && !other.equals(near))rows.remove(other);
+        }
       },m->{
         if(near.equals(anchor) && inbound==requestedInbound && deniedStored!=null)
           deniedStored.accept(new Match(m.id(),m.source(),m.relation(),inverses.get(m.relation()),m.target(),m.type()));
@@ -171,6 +193,7 @@ final class LotReferenceReader implements Lookup {
     var r=p.rule();
     Entry after=null;
     do{
+      if(degrees!=null && degrees.saturated(r))return;
       var query=lots.db.sql(CITATIONS+predicate+" order by l.origin,l.link_hash limit :block")
           .param("tenant",auth.tenantId()).param("rule",r.id()).param("src",r.from())
           .param("h",versions.get(r.from())).param("plan",indexes.get(p)).param("id",near.id())
@@ -191,11 +214,9 @@ final class LotReferenceReader implements Lookup {
       load(r.to(),entries.stream().map(e->e.citation.choice()).filter(Objects::nonNull).map(Choice::selected)
           .filter(o->o!=null && r.to().equals(o.list())).map(Obj::id).toList());
       for(var entry:entries)accept.accept(entry.citation);
+      if(!diagnostic)rows.keySet().removeIf(o->!o.equals(anchor) && !o.equals(near));
       if(entries.size()<BLOCK)return;
       after=entries.getLast();
-      if(!diagnostic && r.maxIn()==null && r.maxOut()==null && indexes.keySet().stream()
-          .noneMatch(other->other.rule().maxOut()!=null || other.rule().maxIn()!=null))
-        rows.keySet().removeIf(o->!o.equals(anchor) && !o.equals(near));
     }while(true);
   }
 

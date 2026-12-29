@@ -563,7 +563,8 @@ public class PublishedRuntimeConfiguration {
       }
       return response;
     }
-    String retryAfter=response.headers().firstValue("Retry-After").orElse(null);
+    var delays=response.headers().allValues("Retry-After");
+    String retryAfter=delays.size()==1?delays.getFirst():null;
     boolean throttled=response.statusCode()==429 || response.statusCode()==503;
     java.time.Instant admission;
     try{
@@ -571,7 +572,7 @@ public class PublishedRuntimeConfiguration {
           : pacing.observe(route,response.headers(),now,null);
     }catch(PublicationAccessFailure malformed){
       // A counter that cannot be read says nothing about the permission.
-      if(!csv)throw malformed;
+      if(!csv && response.statusCode()/100!=5 && !throttled)throw malformed;
       admission=null;
     }
     if(csv && response.statusCode()==401)throw PublicationAccessFailure.credentialUnavailable(null);
@@ -579,9 +580,8 @@ public class PublishedRuntimeConfiguration {
       throw PublicationAccessFailure.status(response.statusCode(),retryAfter,now,admission);
     if (response.statusCode()!=200 && !(body!=null && Set.of(404,405,413).contains(response.statusCode()))
         && !(legacy && Set.of(404,410).contains(response.statusCode()))) {
-      var failure=PublicationAccessFailure.status(response.statusCode(),throttled?null:retryAfter,now,admission);
-      if(throttled)failure.serverFloor=PublicationAccessFailure.retryAfter(retryAfter,now);
-      throw failure;
+      // The cap belongs only to local route pacing. All durable retries get the full owner deadline.
+      throw PublicationAccessFailure.status(response.statusCode(),retryAfter,now,admission);
     }
     return response;
   }

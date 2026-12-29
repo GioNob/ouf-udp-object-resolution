@@ -21,6 +21,7 @@ create table ouf_udp.open_data_excluded (
   urban_object_id uuid not null,
   found boolean not null,
   cells jsonb not null,
+  evidence jsonb,
   primary key(edition_id,urban_object_id)
 );
 create index open_data_excluded_partition on ouf_udp.open_data_excluded(partition_id);

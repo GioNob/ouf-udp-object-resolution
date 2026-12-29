@@ -57,11 +57,12 @@ class VisibilityPostgresTest extends LotPostgresContext {
   // --- A file and its versions ---
 
   /** Two columns, both open: one on the row and one on the object linked to it. */
+  int rowCount=9;
   private CsvLotFixture installed() throws Exception {
     return installed(null,Map.of());
   }
   private CsvLotFixture installed(CsvLotFixture.Example example,Map<Integer,String> held) throws Exception {
-    var csv=example==null?CsvLotFixture.manyLinked(runtime,base.head.partitionKey,9,1):
+    var csv=example==null?CsvLotFixture.manyLinked(runtime,base.head.partitionKey,rowCount,1):
         new CsvLotFixture(runtime,base.head.partitionKey,9,true,example);
     csv.commonRaw=runtime.lake.store("{\"many\":true}".getBytes(),TENANT,SOURCE,"row","RAW","application/json","AUDIT","RESTRICTED",
         OffsetDateTime.now().plusDays(365),"many");

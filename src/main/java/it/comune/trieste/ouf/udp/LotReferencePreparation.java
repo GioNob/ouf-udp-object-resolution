@@ -92,5 +92,6 @@ record LotReferencePreparation(JdbcClient db,TransactionTemplate tx) {
         insert into ouf_udp.lot_reference_publication(visible_hash,batch)
         select :h,batch from ouf_udp.lot_reference_batch where batch=:b and candidate_id=:c and complete
         """).param("h",visible).param("b",batch.id).param("c",claim.scope().id()).update()!=1)throw changed();
+    if(batch.previous!=null)LotReferenceIndex.carried(db,claim.scope().partition(),visible,batch.indexes);
   }
 }

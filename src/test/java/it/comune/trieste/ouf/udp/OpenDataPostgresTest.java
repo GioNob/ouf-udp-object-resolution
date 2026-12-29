@@ -552,8 +552,27 @@ class OpenDataPostgresTest extends LotPostgresContext {
   }
   private JsonNode preview(OpenDataSelection.Part part){return page(part,JSON.nullNode()).get("items");}
   private JsonNode page(OpenDataSelection.Part part,JsonNode cursor){
-    var auth=new ServingAuthorizationContext("HUMAN","reader",TENANT,
-        Set.of("urban.object.search","urban.object.read","urban.relationship.read"),Set.of("OPEN"),"d","r");
+    return page(part,cursor,previewReader());
+  }
+  private ServingAuthorizationContext previewReader(){
+    return new ServingAuthorizationContext("HUMAN","reader",TENANT,
+        Set.of("urban.object.search","urban.object.read","urban.relationship.read","urban.object.history.read"),Set.of("OPEN"),"d","r");
+  }
+
+  @Test void restrictedSignalStillHoldsTheRowWithoutDisclosingItsColumn() throws Exception {
+    csv=base.next(2,(mapping,plan,data)->((ObjectNode)data.get(0)).put("titolo","person@example.invalid"));
+    closeColumn();
+    var request=event("PREPARE");
+    ((com.fasterxml.jackson.databind.node.ArrayNode)request.at("/rule/columns")).remove(1);
+    send(request);
+    run();
+    var held=page(OpenDataSelection.Part.HELD,JSON.nullNode());
+    assertThat(held.get("items")).hasSize(1);
+    assertThat(held.toString()).doesNotContain("EMAIL","person@",str(csv.mapping.at("/include/1/target"),"propertyIri"));
+    assertThat(held.at("/items/0/signals")).isEmpty();
+  }
+
+  private JsonNode page(OpenDataSelection.Part part,JsonNode cursor,ServingAuthorizationContext auth){
     var selector=JSON.createObjectNode().put("sourceId",SOURCE).put("canonicalType",csv.type).put("publicationRef",csv.ref)
         .put("practiceRef",csv.practice).put("part",part.name()).put("contract",OpenDataState.CONTRACT)
         .put("draftHash",current().at("/draft/draftHash").asText());
@@ -876,6 +895,16 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(lost.get(0).get("id")).isEqualTo(first.get("id"));
     assertThat(lost.get(0).get("valueHash").isNull()).isTrue();
     assertThat(lost.get(0).get("values")).isEqualTo(first.get("values"));
+    var blocked=spy(previewReader());
+    doReturn(false).when(blocked).permits(anyString(),eq("object"),eq(UUID.fromString(str(first,"id"))),anyString(),anyMap());
+    var denied=page(OpenDataSelection.Part.OUT,JSON.nullNode(),blocked);
+    assertThat(denied.get("items")).isEmpty();
+    assertThat(denied.toString()).doesNotContain(str(first,"id"));
+    var restricted=spy(previewReader());
+    doReturn(false).when(restricted).permits(eq("urban.object.history.read"),eq("object"),any(),anyString(),
+        argThat(scope->str(csv.mapping.at("/include/1/target"),"propertyIri").equals(scope.get("propertyIri"))));
+    assertThat(page(OpenDataSelection.Part.OUT,JSON.nullNode(),restricted).toString())
+        .doesNotContain(first.at("/values/1").asText());
     assertThat(preview(OpenDataSelection.Part.FILE)).hasSize(9);
     JsonNode second=null;
     for(var item:preview(OpenDataSelection.Part.FILE))if(item.get("values").equals(first.get("values")))second=item;
@@ -955,13 +984,25 @@ class OpenDataPostgresTest extends LotPostgresContext {
 
   /** Two pages, and in each part first what is not there any more. */
   @Test void theLostRowsComeBeforeTheOthersOverSeveralPages() throws Exception {
+    base.rowCount=80;
+    csv=base.next(2);
+    draft();
+    var excluded=new ArrayList<JsonNode>();
+    var first=page(OpenDataSelection.Part.FILE,JSON.nullNode());
+    first.get("items").forEach(excluded::add);
+    page(OpenDataSelection.Part.FILE,first.get("nextCursor")).get("items").forEach(excluded::add);
+    var past=excluded.subList(0,70).toArray(JsonNode[]::new);
+    prepared(past);
+    confirmed();
+    base.rowCount=9;
+    csv=base.next(3);
     var ids=new ArrayList<UUID>();
+    for(var row:past)ids.add(UUID.fromString(str(row,"id")));
     var request=event("PREPARE");
-    for(int i=0;i<70;i++){
-      var id=UUID.randomUUID();
-      ids.add(id);
-      ((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",id.toString()).put("valueHash",hash("x")).put("publish",false);
-    }
+    leaveOut(request,past);
+    // An arbitrary UUID with no historical evidence must not appear or consume a slot.
+    ((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",UUID.randomUUID().toString())
+        .put("valueHash",hash("x")).put("publish",false);
     var today=db.sql("""
         select o.urban_object_id from ouf_udp.open_data_root o join ouf_udp.lot_partition using(visible_hash) where type_code=:t order by 1 limit 2
         """).param("t",csv.type).query(UUID.class).list();

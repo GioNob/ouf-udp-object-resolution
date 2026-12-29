@@ -21,6 +21,44 @@ class LotReferencesTest {
     var graph=around(A,List.of(plan),data,new Graph(edge->fail("contradicted edge")));
     assertThat(graph.certain()).isEmpty();
     assertThat(visits).containsExactly(A);
+    assertThat(graph.contradicted()).hasSizeLessThanOrEqualTo(2);
+  }
+
+  @Test void aContradictionAtTheFarEndNeedsOnlyTwoWitnesses(){
+    var plan=new Plan(rule("r","a","b",false,null,1),K);
+    var data=new Memory(){
+      @Override public void materialized(Graph graph,Obj near){
+        graph.add(plan.rule(),A,B,raw("x"));
+        assertThat(graph.saturated(plan.rule())).isFalse();
+        if(near.equals(B)){
+          for(int n=2;n<10_000;n++)graph.add(plan.rule(),obj("a",n),B,raw("x"));
+          assertThat(graph.saturated(plan.rule())).isTrue();
+        }
+      }
+    };
+    var result=around(A,List.of(plan),data,new Graph(e->fail("conflict")).direction(false));
+    assertThat(result.certain()).isEmpty();
+    assertThat(result.contradicted()).hasSize(2);
+  }
+
+  @Test void boundedDegreeCountsDistinctEdgesInBothDirectionsEvenOnSelfLoops(){
+    var loop=rule("self","a","a",false,1,1);
+    var plans=List.of(new Plan(loop,K));
+    for(boolean inbound:List.of(false,true)){
+      var data=new Memory(){
+        @Override public void materialized(Graph graph,Obj near){
+          if(!near.equals(A))return;
+          for(int i=0;i<5;i++)graph.add(loop,A,A,raw("duplicate"));
+          for(int n=2;n<10_000;n++){
+            var other=obj("a",n);
+            graph.add(loop,inbound?A:other,inbound?other:A,raw("x"));
+          }
+        }
+      };
+      var result=around(A,plans,data,new Graph(e->fail("conflict")).direction(inbound));
+      assertThat(result.certain()).isEmpty();
+      assertThat(result.contradicted().size()).isEqualTo(2);
+    }
   }
 
   static Obj obj(String list,long id){return new Obj(list,new UUID(0,id));}

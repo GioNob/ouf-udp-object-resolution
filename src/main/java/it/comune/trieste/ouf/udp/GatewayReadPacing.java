@@ -79,7 +79,7 @@ final class GatewayReadPacing {
    * no Retry-After), otherwise null so the configured durable pacing applies. Capped, with jitter.
    */
   synchronized Instant deferral(Route route, HttpHeaders headers, String retryAfter, Instant now) {
-    Instant base = PublicationAccessFailure.retryAfter(retryAfter, now);
+    Instant base = PublicationAccessFailure.readable(retryAfter, now);
     if (base == null) base = quota(headers, now);
     if (base == null) return null;
     Instant cap = now.plusMillis(maxDelayMs);

@@ -228,7 +228,7 @@ final class OpenDataWorker {
     var parts=new OpenDataParts(rule,table,e.draft());
     files.seen=parts::add;
     try{
-      var report=files.write(rows.rows(source,files.selection),source.generation().roots(),
+      var report=files.write(rows.rows(source,files.selection,parts),source.generation().roots(),
           source.generation().heldRows(),spool.outputs);
       return new Computed(source,JSON.valueToTree(report),meaning,parts);
     }catch(IOException failure){throw new UncheckedIOException(failure);}

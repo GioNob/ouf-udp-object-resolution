@@ -72,7 +72,7 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
           source_object_id,content_hash,payload_json,receipt_ref)
         values(:r,:r,:r,:r,'TYPE',:r,:hash,cast(:payload as jsonb),:r)
         """).param("r",ref).param("hash",hash(ref))
-        .param("payload",row?"{\"apiObservation\":{},\"propertyProvenance\":{}}":"{\"apiObservation\":{}}").update();
+        .param("payload",row?"{\"apiObservation\":{},\"propertyProvenance\":{}}":JSON.valueToTree(payload).toString()).update();
     db.sql("""
         insert into ouf_udp.materialization_job(job_id,handoff_id,state,claimed_by,lease_until,state_version)
         values(:j,:r,'RUNNING','worker',clock_timestamp()+interval '2 minutes',1)
@@ -97,6 +97,36 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
     assertTrue(main.recovered(next));
     assertEquals(2,db.sql("select dependency_cumulative_attempts from ouf_udp.materialization_job where job_id=:j")
         .param("j",first.jobId()).query(Integer.class).single());
+  }
+
+  @Test void malformed503PausesAndResumesTheSameDelta(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+    var ref=profile();
+    var first=claim(ref);
+    var catalog=mock(HistoricalContractCatalog.class);
+    when(catalog.resolve(anyMap())).thenReturn(new HistoricalContractCatalog.Resolution(
+        java.util.List.of(),java.util.List.of(),hash("baseline")));
+    var owner=PublicationWaitTest.gateway(dir,503,"bad",null);
+    var work=new CodelistJobRecovery(db,tx,jobs,catalog,owner,null).forClaim(first,ref);
+    assertTrue(work.begin());
+    work.fail(assertThrows(PublicationAccessFailure.class,()->owner.exchange(PublicationWaitTest.PATH,null)));
+    var id=db.sql("""
+        select r.id from ouf_udp.codelist_recovery_operation r join ouf_udp.materialization_job j using(handoff_id)
+        where j.job_id=:j and j.state='PAUSED' and r.state='READY' and r.due>clock_timestamp()
+        """).param("j",first.jobId()).query(UUID.class).single();
+    due(id);
+    db.sql("update ouf_udp.materialization_job set next_integrity_check_at=transaction_timestamp()-interval '1 minute' where job_id=:j")
+        .param("j",first.jobId()).update();
+    var next=jobs.claimPublished("restart",Duration.ofMinutes(2)).orElseThrow();
+    assertEquals(first.jobId(),next.jobId());
+    var resumed=new CodelistJobRecovery(db,tx,jobs,catalog,owner,null).forClaim(next,ref);
+    assertTrue(resumed.begin());
+    assertEquals(200,owner.exchange(PublicationWaitTest.PATH,null).statusCode());
+    resumed.complete();
+    jobs.complete(next);
+    assertEquals("SUCCEEDED",db.sql("select state from ouf_udp.materialization_job where job_id=:j")
+        .param("j",first.jobId()).query(String.class).single());
+    assertEquals("VERIFIED",db.sql("select state from ouf_udp.codelist_recovery_operation where id=:id")
+        .param("id",id).query(String.class).single());
   }
 
   @Test void deltaWaitsOnTheFileAndSkipsTheCatalogOnProbe(){

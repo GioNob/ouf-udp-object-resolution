@@ -10,7 +10,6 @@ final class PublicationAccessFailure extends IllegalStateException {
   private final int httpStatus;
   private final Instant retryNotBefore;
   final CodelistRetry.Cause failedRead;
-  Instant serverFloor;
   private PublicationAccessFailure(String code,boolean retryable,Instant retryNotBefore){
     this(code,retryable,retryNotBefore,null);
   }
@@ -22,9 +21,7 @@ final class PublicationAccessFailure extends IllegalStateException {
   }
   PublicationAccessFailure at(CodelistRetry.Cause read){
     if(failedRead!=null)return this;
-    var tagged=new PublicationAccessFailure(getMessage(),retryable,retryNotBefore,read,httpStatus);
-    tagged.serverFloor=serverFloor;
-    return tagged;
+    return new PublicationAccessFailure(getMessage(),retryable,retryNotBefore,read,httpStatus);
   }
   boolean retryable(){return retryable;}
   Instant retryNotBefore(){return retryNotBefore;}

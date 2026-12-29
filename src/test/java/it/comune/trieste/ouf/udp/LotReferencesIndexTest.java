@@ -10,6 +10,15 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class LotReferencesIndexTest {
+  @Test void activeRulesNeedAKeyEvenBeforeTheDeclarationArrives(){
+    var spec=spec();
+    spec.remove("declaration");
+    ((ObjectNode)spec.at("/rule/a")).remove("chiave");
+    assertThatThrownBy(()->LotReferenceIndex.parse(spec)).isInstanceOf(IllegalArgumentException.class);
+    ((ObjectNode)spec.get("rule")).put("attiva",false);
+    assertThat(LotReferenceIndex.parse(spec).plan()).isNull();
+  }
+
   @Test void ownerConfigurationBindsEachListToItsTenantAndKeepsOriginalText(){
     var config=read("""
         {"tenant":"e","lists":[{"ente":"e","elenco":"a","sourceId":"s","typeCode":"T","partitionKey":"p"},
@@ -29,6 +38,30 @@ class LotReferencesIndexTest {
     var values=LotReferenceIndex.inputs(body);
     assertThat(values.has("closed")).isFalse();
     assertThat(LotReferenceIndex.parse(spec()).plan().citations(values).getFirst().text()).isEqualTo(raw(" 001 "));
+  }
+
+  @Test void projectedComponentsCompleteOnlyTheirOwnTuple(){
+    var spec=spec();
+    var rule=(ObjectNode)spec.get("rule");
+    ((ObjectNode)rule.get("a")).put("elenco","a");
+    rule.remove("separatore");
+    rule.putArray("colonne").add("x").add("second");
+    ((ObjectNode)spec.at("/declaration/chiavi/K")).putArray("campi").add("k").add("second");
+    var index=LotReferenceIndex.parse(spec);
+    var body=read("""
+        {"properties":{"x":"01"},"referenceOriginals":{"x":" 01 "},
+         "projections":{"k":["02"],"second":["yes","no"],"unrelated":["private"]}}
+        """);
+    var offers=new HashSet<List<String>>();
+    var citations=new HashSet<List<String>>();
+    index.postInputs("a",A.id(),body,(posting,required)->{
+      assertThat(required.has("unrelated")).isFalse();
+      assertThat(required.has("k")).isEqualTo(posting.offered());
+      if(!posting.offered())assertThat(posting.text().getFirst().asText()).isEqualTo(" 01 ");
+      (posting.offered()?offers:citations).add(posting.key());
+    });
+    assertThat(offers).containsExactlyInAnyOrder(List.of("02","YES"),List.of("02","NO"));
+    assertThat(citations).containsExactlyInAnyOrder(List.of("01","YES"),List.of("01","NO"));
   }
 
   @Test void judgeDistributionLeavesFourHundredThousandCitationsOpen(){

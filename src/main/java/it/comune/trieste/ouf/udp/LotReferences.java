@@ -145,6 +145,36 @@ final class LotReferences {
     private final Map<String,Integer> maxOut=new HashMap<>(),maxIn=new HashMap<>();
     private final Map<End,Integer> out=new HashMap<>(),in=new HashMap<>();
 
+    // Only the endpoint being visited needs a degree proof. Once its limit
+    // is exceeded, further neighbours cannot restore it. The opposite endpoint
+    // gets its own visit, so a contradiction never cascades to another edge.
+    private Obj anchor,focus;
+    private Boolean inbound;
+    Graph direction(boolean inbound){this.inbound=inbound;return this;}
+    boolean constrained(String relation){return maxIn.containsKey(relation) || maxOut.containsKey(relation);}
+    boolean retained(Edge edge){return proofs.containsKey(edge);}
+    boolean saturated(Rule rule){
+      // A same-list lookup can also prove a self-loop on the other side.
+      if(stream==null || rule.from.equals(rule.to))return false;
+      boolean incoming=focus.list.equals(rule.to)!=rule.reversed;
+      var limit=(incoming?maxIn:maxOut).get(rule.relation);
+      return limit!=null && (incoming?in:out).getOrDefault(new End(rule.relation,focus),0)>limit;
+    }
+    private boolean needed(Edge e){
+      if(focus==null)return true;
+      // A self-loop also depends on the opposite degree at this same anchor.
+      if(focus.equals(anchor) && !requested(e) && !(inbound?maxOut:maxIn).containsKey(e.relation))return false;
+      return focus.equals(e.source) && needs(e.relation,maxOut,out)
+          || focus.equals(e.target) && needs(e.relation,maxIn,in);
+    }
+    private boolean requested(Edge edge){
+      return inbound==null || anchor.equals(inbound?edge.target:edge.source);
+    }
+    private boolean needs(String relation,Map<String,Integer> limits,Map<End,Integer> counts){
+      Integer limit=limits.get(relation);
+      return limit==null?focus.equals(anchor):counts.getOrDefault(new End(relation,focus),0)<=limit;
+    }
+
     void register(Rule r){
       if(r.maxOut!=null)maxOut.merge(r.relation,r.maxOut,Math::min);
       if(r.maxIn!=null)maxIn.merge(r.relation,r.maxIn,Math::min);
@@ -161,6 +191,7 @@ final class LotReferences {
         stream.accept(e);
         return;
       }
+      if(stream!=null && !needed(e))return;
       var evidence=proofs.computeIfAbsent(e,k->{
         out.merge(new End(k.relation,k.source),1,Integer::sum);
         in.merge(new End(k.relation,k.target),1,Integer::sum);
@@ -192,11 +223,12 @@ final class LotReferences {
 
   static Graph around(Obj anchor,List<Plan> plans,Lookup lookup,Graph graph){
     plans.forEach(p->graph.register(p.rule));
+    graph.anchor=anchor;
     collect(graph,anchor,plans,lookup);
     // The other end can be over its limit too. Only its direct neighbours matter.
     var opposite=new HashSet<Obj>();
     for(var e:graph.proofs.keySet()){
-      if(graph.stream!=null && graph.conflict(e))continue;
+      if(graph.stream!=null && (!graph.requested(e) || graph.conflict(e)))continue;
       if(plans.stream().anyMatch(p->p.rule.relation.equals(e.relation)
           && (e.source.equals(anchor)?p.rule.maxIn:p.rule.maxOut)!=null))opposite.add(e.opposite(anchor));
     }
@@ -206,6 +238,7 @@ final class LotReferences {
   }
 
   private static void collect(Graph graph,Obj near,List<Plan> plans,Lookup lookup){
+    graph.focus=near;
     lookup.materialized(graph,near);
     for(var p:plans){
       var rule=p.rule;

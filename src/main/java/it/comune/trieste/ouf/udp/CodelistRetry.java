@@ -39,8 +39,6 @@ record CodelistRetry(State state,long number,Instant started,long attempts,long 
         : integrity || (semantic ? !(failure instanceof CodelistFetch.Revoked || failure instanceof CodelistV2.Limit) : temporary(failure));
     if(!retry)return new CodelistRetry(INVALID,number,started,attempts,total,probes,now,failed);
     Instant next=LotRetry.next(integrity || exhausted(now)?5:(int)Math.min(attempts,5),failure,now).toInstant();
-    if(failure instanceof PublicationAccessFailure remote && remote.serverFloor!=null)
-      next=later(next,remote.serverFloor);
     return new CodelistRetry(READY,number,started,attempts,total,probes,next,failed);
   }
 
@@ -57,8 +55,6 @@ record CodelistRetry(State state,long number,Instant started,long attempts,long 
     if(!temporary(failure))
       return new CodelistRetry(INVALID,number,started,attempts,total,probes,now,state==PROBING?cause:failed);
     Instant next=LotRetry.next((int)Math.min(attempts,5),failure,now).toInstant();
-    if(failure instanceof PublicationAccessFailure remote && remote.serverFloor!=null)
-      next=later(next,remote.serverFloor);
     if(state==PROBING || exhausted(now) || exhausted(next))
       return pause(later(now.plusSeconds(3600),next),state==PROBING?cause:failed);
     return new CodelistRetry(READY,number,started,attempts,total,probes,next,failed);

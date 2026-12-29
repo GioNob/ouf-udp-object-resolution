@@ -730,6 +730,32 @@ class LotRuntimeTest {
     }
   }
 
+  @Test void withdrawalDoesNotDependOnABrokenPeer(){
+    var spec=LotReferencesIndexTest.spec();
+    var rule=(ObjectNode)spec.get("rule");
+    var insert="""
+        insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+        values(:t,:k,:name,:v,cast(:def as jsonb),'fixture')
+        """;
+    db.sql(insert).param("t",TENANT).param("k","tipo").param("name","b").param("v",1)
+        .param("def",spec.get("declaration").toString()).update();
+    db.sql(insert).param("t",TENANT).param("k","regola").param("name","r").param("v",1)
+        .param("def",rule.toString()).update();
+    new LotReferenceInstallation(db,tx).advance();
+    assertThat(LotReferenceIndex.active(db,TENANT,"b")).hasSize(1);
+    db.sql(insert).param("t",TENANT).param("k","regola").param("name","r").param("v",2)
+        .param("def",rule.deepCopy().put("attiva",false).toString()).update();
+    // Even an invalid definition reaching installation without the feed must be isolated.
+    ((ObjectNode)rule.path("a")).remove("chiave");
+    db.sql(insert).param("t",TENANT).param("k","regola").param("name","s").param("v",1)
+        .param("def",rule.toString()).update();
+    for(int step=0;step<4;step++)new LotReferenceInstallation(db,tx).advance();
+    assertThat(LotReferenceIndex.active(db,TENANT,"b")).isEmpty();
+    assertThat(db.sql("select rule_id from ouf_udp.lot_reference_install where held").query(String.class).list()).containsExactly("s");
+    assertThat(db.sql("select active#>>'{rule,attiva}' from ouf_udp.lot_reference_install where rule_id='r' and pending is null")
+        .query(String.class).single()).isEqualTo("false");
+  }
+
   @Test void sharedTypeNeverActivatesJustOneRule(){
     stage();
     worker.tick();
@@ -806,6 +832,10 @@ class LotRuntimeTest {
     suspended(request,null,verify);
   }
   private void suspended(JsonNode request,JsonNode v2,java.util.function.Consumer<Suspended> verify){
+    suspended(request,v2,(doc,from)->{},verify);
+  }
+  private void suspended(JsonNode request,JsonNode v2,java.util.function.BiConsumer<ObjectNode,String> arrange,
+                         java.util.function.Consumer<Suspended> verify){
     stage();
     var claim=worker.claim();
     var plan=worker.prepare(claim);
@@ -814,6 +844,7 @@ class LotRuntimeTest {
     ((com.fasterxml.jackson.databind.node.ArrayNode)doc.get("inverse")).remove(0);
     String from=edge.get(0).asText(),iri=str(request,"propertyIri");
     ((ObjectNode)doc.get("datatypes")).put(iri,CanonicalValueType.XSD+"anyURI");
+    arrange.accept(doc,from);
     doc.putArray("suspendedEdges").addObject().set("edge",edge);
     ((ObjectNode)doc.at("/suspendedEdges/0")).putArray("requires").addArray().add(from).add(iri);
     tx.executeWithoutResult(status->{
@@ -1055,15 +1086,20 @@ class LotRuntimeTest {
     });
   }
 
+  private String uninstalledTarget(JsonNode request){
+    String old=request.at("/target/bundleRef").asText();
+    db.sql("""
+        insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,outcome_contract)
+        select :old,tenant_id,source_id,jsonb_set(bundle,'{scope,bundleRef}',to_jsonb(cast(:old as text))),outcome_contract
+        from ouf_udp.lot_profile
+        """).param("old",old).update();
+    return old;
+  }
+
   @Test void replacementFencesAndReusesSameRuleOperation()throws Exception{
     var request=CodelistValueVerifierTest.vector("13-").get("request");
     suspended(request,s->{
-      String old=request.at("/target/bundleRef").asText();
-      db.sql("""
-          insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,outcome_contract)
-          select :old,tenant_id,source_id,jsonb_set(bundle,'{scope,bundleRef}',to_jsonb(cast(:old as text))),outcome_contract
-          from ouf_udp.lot_profile
-          """).param("old",old).update();
+      String old=uninstalledTarget(request);
       operation(request,old);
       var outbox=new CodelistRecoveryOutbox(db,tx,owner,contract,materializer,CodelistExchange.RECHECK.path());
       ((CodelistRecheck)org.springframework.test.util.ReflectionTestUtils.getField(outbox,"recheck")).cycle();
@@ -1073,6 +1109,75 @@ class LotRuntimeTest {
           and b.request#>>'{target,bundleRef}'=r.target_ref and b.request->>'operationId'=r.id::text
           """).param("key",CodelistRecoveryApi.key(request)).query(String.class).list())
           .containsExactly(BUNDLE.at("/scope/bundleRef").asText());
+    });
+  }
+
+  @Test void recoveredInputsChangeBothSidesOfTheReferenceIndexAndWithdrawTogether() throws Exception {
+    var request=CodelistValueVerifierTest.vector("13-").get("request");
+    String iri=str(request,"propertyIri"),concept="urn:test:concept";
+    var ids=new HashMap<String,UUID>();
+    suspended(request,null,(doc,from)->{
+      ((ObjectNode)doc.get("datatypes")).put("x",CanonicalValueType.XSD+"anyURI");
+      var objects=doc.get("objects");
+      for(var entry:objects.properties()){
+        if(entry.getKey().equals(from))continue;
+        boolean same=entry.getValue().get("classIri").equals(objects.get(from).get("classIri"));
+        if(ids.putIfAbsent(same?"b":"a",UUID.fromString(entry.getKey()))!=null)continue;
+        ((ObjectNode)entry.getValue().get("properties")).put(same?iri:"x",concept);
+      }
+    },s->{
+      var lots=new LotServing(db);
+      var auth=LotVisible.READER;
+      var a=lots.current(ids.get("a"),auth).orElseThrow();
+      var b=lots.current(ids.get("b"),auth).orElseThrow();
+      var list=LotIntake.Scope.of(event.get("lot")).partition();
+      var spec=LotReferencesIndexTest.spec();
+      var rule=(ObjectNode)spec.get("rule");
+      rule.put("da",list).remove("max_a");
+      String type=b.get("canonical_type").toString();
+      ((ObjectNode)rule.get("a")).put("elenco",list).put("tipo",type);
+      ((ObjectNode)spec.get("declaration")).put("tipo",type);
+      ((ObjectNode)spec.at("/declaration/chiavi/K")).putArray("campi").add(iri);
+      var cite=rule.deepCopy().put("relazione","recovered").put("inversa","recovered-inverse");
+      cite.putArray("colonne").add(iri);
+      db.sql("""
+          insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+          values(:t,'regola','r',1,cast(:r as jsonb),'d'),(:t,'tipo',:list,1,cast(:type as jsonb),'d'),
+            (:t,'regola','cite',1,cast(:cite as jsonb),'d')
+          """).param("t",TENANT).param("list",list).param("r",rule.toString()).param("cite",cite.toString())
+          .param("type",spec.get("declaration").toString()).update();
+      new LotReferenceInstallation(db,tx).advance();
+      var query=new RelatedSearchService.LogicalQueryPlan(ids.get("a"),a.get("canonical_type").toString(),
+          "p",RelatedSearchService.Direction.OUTBOUND,List.of(type),1,"FIXED_RELATIONSHIP_JOIN");
+      java.util.function.Consumer<Boolean> checkLinks=unique->{
+        var current=lots.current(s.from(),auth).orElseThrow();
+        assertThat(LotServing.stored((String)current.get("lot_body")).path("properties").hasNonNull(iri)).isEqualTo(!unique);
+        assertThat(lots.relationships(a,false,null,10,auth).items().stream().anyMatch(e->"p".equals(e.get("relation_iri")))).isEqualTo(unique);
+        assertThat(lots.relationships(b,true,null,10,auth).items().stream().anyMatch(e->"q".equals(e.get("relation_iri")))).isEqualTo(unique);
+        assertThat(lots.links(a,false,null,1,auth,query).matches()).hasSize(unique?1:0);
+        assertThat(db.sql("select count(*) from ouf_udp.lot_reference_posting where origin=:id and not offered and original=cast(:value as jsonb)")
+            .param("id",s.from()).param("value",JSON.valueToTree(List.of(concept)).toString()).query(Integer.class).single())
+            .isEqualTo(unique?0:1);
+      };
+      checkLinks.accept(true);
+      operation(request,BUNDLE.at("/scope/bundleRef").asText());
+      db.sql("insert into ouf_udp.codelist_recovery_effect(effect_key,receipt) select effect_key,'{}' from ouf_udp.codelist_recovery_operation").update();
+      var work=new CodelistRecoveryOutbox.Claim(UUID.fromString(str(request,"operationId")),7,request,BUNDLE,null,null,null);
+      CodelistRecoveryProjection.publish(db,materializer,work,db.sql("select * from ouf_udp.codelist_property_state").query().singleRow(),concept);
+      checkLinks.accept(false);
+      // A late installation must see the same effective values.
+      db.sql("""
+          insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+          values(:t,'regola','r',2,cast(:r as jsonb),'d2')
+          """).param("t",TENANT).param("r",rule.toString()).update();
+      new LotReferenceInstallation(db,tx).advance();
+      assertThat(db.sql("select active->>'version' from ouf_udp.lot_reference_install where rule_id='r'")
+          .query(String.class).single()).isEqualTo("2");
+      checkLinks.accept(false);
+      // Withdraw only the authority for the projection, leaving its immutable input in place.
+      db.sql("update ouf_udp.codelist_recovery_operation set target_ref=:old where effect_key=:key")
+          .param("old",uninstalledTarget(request)).param("key",CodelistRecoveryApi.key(request)).update();
+      checkLinks.accept(true);
     });
   }
 
@@ -1453,6 +1558,19 @@ class LotRuntimeTest {
     }
     Arrays.sort(samples);
     System.out.println("UDP_LOT_LOCAL_POSTGRES_DUPLICATE_ACK_P99_NS="+samples[98]);
+  }
+
+  @Test void gatewayCapCannotAdvanceAPromotionAfterRestart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+    stage();
+    var gateway=PublicationWaitTest.gateway(dir,503,"3600",null);
+    var before=OffsetDateTime.now();
+    var failure=catchThrowableOfType(PublicationAccessFailure.class,()->gateway.exchange(PublicationWaitTest.PATH,null));
+    when(owner.lotPublication(BUNDLE)).thenThrow(failure);
+    worker.tick();
+    restart();
+    assertThat(worker.claim()).isNull();
+    assertThat(db.sql("select due from ouf_udp.lot_candidate where state='READY'").query(OffsetDateTime.class).single())
+        .isAfterOrEqualTo(before.plusHours(1));
   }
 
   @Test void hoursLongPauseAndRecoveryRecheckTheFence(){

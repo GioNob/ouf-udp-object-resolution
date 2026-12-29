@@ -142,7 +142,13 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx) {
     if(!db.sql("select pg_try_advisory_xact_lock("+LOCK+")").param("tenant",w.tenant).query(Boolean.class).single()
         || !current(w,index).equals(versions))
       throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_REFERENCE_CHANGED");
-    activate(w);
+    if(index.plan()==null){
+      // A withdrawal installs no type or key. Its own fence and current intent suffice.
+      if(bind(w,"""
+          update ouf_udp.lot_reference_install set active=pending,pending=null,due=clock_timestamp(),
+            fence=fence+1,issue_opened=null,retry_since=null,attempts=0,reason=null
+          """).update()!=1)throw new LotBuild.Lost();
+    }else activate(w);
   }
 
   /** A change of type is one switch, even when a rule is simultaneously moved to another type.

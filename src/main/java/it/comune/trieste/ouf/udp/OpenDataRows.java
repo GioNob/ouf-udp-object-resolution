@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.udp;
 
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import static it.comune.trieste.ouf.udp.OpenDataTable.*;
+import it.comune.trieste.ouf.udp.OpenDataAccess.Vertex;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.time.*;
 import java.util.*;
@@ -60,13 +61,13 @@ final class OpenDataRows {
     return OpenDataTable.from(mapping,source.visibility().open(),vocabularies);
   }
 
-  private record Vertex(Map<String,Object> row,JsonNode body){
-    UUID id(){return (UUID)row.get("urban_object_id");}
-  }
   private record Visit(UUID root,LotOverview.Position position,UUID object){}
 
   /** All of them. */
   Iterable<Row> rows(OpenDataSource source,OpenDataSelection selection){
+    return rows(source,selection,null);
+  }
+  Iterable<Row> rows(OpenDataSource source,OpenDataSelection selection,OpenDataParts parts){
     return ()->new Iterator<>(){
       UUID after;
       Iterator<Row> current=Collections.emptyIterator();
@@ -74,7 +75,7 @@ final class OpenDataRows {
       final Map<UUID,Boolean> published=new HashMap<>();
       @Override public boolean hasNext(){
         if(!end && !current.hasNext()){
-          var page=page(source,selection,after);
+          var page=page(source,selection,after,parts);
           published(source,selection,page,published);
           end=page.size()<state.lots.roots;
           if(!page.isEmpty())after=page.getLast().id();
@@ -106,7 +107,7 @@ final class OpenDataRows {
     return result;
   }
 
-  private List<Row> page(OpenDataSource source,OpenDataSelection selection,UUID after){
+  private List<Row> page(OpenDataSource source,OpenDataSelection selection,UUID after,OpenDataParts parts){
     var h=source.generation().visibleHash();
     var ids=state.db.sql("""
         select urban_object_id from ouf_udp.open_data_root where visible_hash=:h and type_code=:type
@@ -114,13 +115,22 @@ final class OpenDataRows {
         order by urban_object_id limit :limit
         """).param("h",h).param("type",str(source.selector(),"canonicalType")).param("after",after,java.sql.Types.OTHER)
         .param("limit",state.lots.roots).query(UUID.class).list();
-    return ids.isEmpty()?List.of():load(source,selection,ids,null);
+    if(ids.isEmpty())return List.of();
+    var access=new HashMap<UUID,OpenDataAccess>();
+    if(parts!=null)for(var id:ids){
+      var choice=selection.rule.rows().get(id);
+      if(choice!=null && !choice.publish())access.put(id,null);
+    }
+    var page=load(source,selection,ids,access);
+    access.forEach((id,proof)->parts.remember(id,proof.pins()));
+    return page;
   }
 
   /** Only these rows, which must all be there. */
-  List<Row> rows(OpenDataSource source,OpenDataSelection selection,List<UUID> ids,ServingAuthorizationContext viewer){
+  List<Row> rows(OpenDataSource source,OpenDataSelection selection,List<UUID> ids,Map<UUID,OpenDataAccess> access){
     if(ids.isEmpty())return List.of();
-    var page=load(source,selection,ids,viewer);
+    ids.forEach(id->access.put(id,null));
+    var page=load(source,selection,ids,access);
     var published=new HashMap<UUID,Boolean>();
     published(source,selection,page,published);
     return page.stream().map(row->reachable(row,published)).toList();
@@ -154,18 +164,17 @@ final class OpenDataRows {
     return new Row(row.id(),row.values(),row.localKeys(),links);
   }
 
-  private List<Row> load(OpenDataSource source,OpenDataSelection selection,List<UUID> ids,ServingAuthorizationContext viewer){
-    var db=state.db;
+  private List<Row> load(OpenDataSource source,OpenDataSelection selection,List<UUID> ids,Map<UUID,OpenDataAccess> access){
     var h=source.generation().visibleHash();
     var roots=vertices(h,ids);
     var origins=origins(source,roots.values());
     if(origins.size()!=roots.size())throw new IllegalStateException("UDP_INCOMPLETE_READ");
     var selected=selection.chosen;
     var links=new HashMap<UUID,List<Link>>();
-    var groups=linked(source,roots,origins,viewer,selected,links);
+    if(access!=null)access.replaceAll((id,unused)->new OpenDataAccess(roots.get(id),false));
+    var groups=linked(source,roots,origins,access,selected,links);
     var result=new ArrayList<Row>();
     for(var root:roots.values()){
-      if(viewer!=null && !state.lots.visible(root.row(),root.body(),viewer,"urban.object.search"))throw LotServing.invisible();
       var raw=origins.get(str(root.body(),"handoffId")).record();
       var values=new HashMap<OpenDataRule.Key,List<Cell>>();
       var local=new TreeMap<String,String>();
@@ -177,10 +186,6 @@ final class OpenDataRows {
         List<Vertex> objects=linked?groups.getOrDefault(root.id(),Map.of()).getOrDefault(key.node(),List.of()):List.of(root);
         var cells=new ArrayList<Cell>();
         for(var object:objects){
-          if(viewer!=null && selected.contains(key) &&
-              (!LotServing.property(object.row(),object.body(),viewer,"urban.object.search",key.iri()) ||
-               linked && !LotServing.readable(object.row(),object.body(),viewer,"urban.object.read",key.iri())))
-            throw LotServing.invisible();
           var value=object.body().path("properties").get(key.iri());
           var owner=linked?object.id():null;
           if(value!=null && value.isArray())for(var item:value)cells.add(new Cell(original,item,owner));
@@ -266,7 +271,7 @@ final class OpenDataRows {
    * rows can attach objects to the same one, and what another row says leaves with that row. Nothing is lost, because
    * each row that leaves brings its own. Never substitute a different generation. */
   private Map<UUID,Map<String,List<Vertex>>> linked(OpenDataSource source,Map<UUID,Vertex> roots,Map<String,Origin> origins,
-      ServingAuthorizationContext viewer,Set<OpenDataRule.Key> selected,Map<UUID,List<Link>> links){
+      Map<UUID,OpenDataAccess> access,Set<OpenDataRule.Key> selected,Map<UUID,List<Link>> links){
     var h=source.generation().visibleHash();
     var mapping=source.data().mapping();
     var plan=CsvLinks.plan(mapping,source.selector());
@@ -347,8 +352,8 @@ final class OpenDataRows {
         var from=objects.get(visit.object());
         var to=m.to();
         boolean row=step.type().equals(type);
-        if(viewer!=null && needed.contains(step.node()) && !state.lots.authorizedStep(
-            from.row(),from.body(),to.row(),to.body(),step.inverse(),m.edge(),viewer))throw LotServing.invisible();
+        if(access!=null && access.containsKey(visit.root()))
+          access.get(visit.root()).step(from,to,visit.position(),step,m.edge());
         if(!next.add(new Visit(visit.root(),step.end(),to.id())))continue;
         UUID teller=row?to.id():null;
         if(!row && !m.own() && !delivered.containsKey(m.place().sent())){

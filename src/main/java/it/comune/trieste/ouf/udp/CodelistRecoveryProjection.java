@@ -77,6 +77,7 @@ final class CodelistRecoveryProjection {
             and d.urban_object_id in ((x.edge->>0)::uuid,(x.edge->>2)::uuid))))
         """).param("items",items.toString()).param("h",lot).param("iri",iri).query(Boolean.class).single())
       throw PublicationAccessFailure.network();
+    LotReferenceIndex.recovered(db,(String)lot,linked);
     return linked;
   }
 }

@@ -17,6 +17,9 @@ final class OpenDataParts {
   private final Map<Part,List<UUID>> parts=new EnumMap<>(Part.class);
   private final Map<UUID,JsonNode> found=new HashMap<>();
 
+  private final Map<UUID,OpenDataAccess.Pins> evidence=new HashMap<>();
+  void remember(UUID id,OpenDataAccess.Pins pins){evidence.put(id,pins);}
+
   OpenDataParts(OpenDataRule rule,OpenDataTable table,boolean draft){
     this.rule=rule;
     this.table=table;
@@ -27,12 +30,12 @@ final class OpenDataParts {
   void add(UUID id,OpenDataSelection.Result result){
     if(draft)parts.computeIfAbsent(result.part(),k->new ArrayList<>()).add(id);
     var choice=rule.rows().get(id);
-    if(choice!=null && !choice.publish())found.put(id,cells(OpenDataFiles.line(id.toString(),result,rule,table)));
+    if(choice!=null && !choice.publish())found.put(id,cells(OpenDataFiles.line(id.toString(),result,rule,table),rule,table));
   }
 
   private static int width(OpenDataTable table,OpenDataRule.Key key){return table.fields().get(key).controlled()?3:1;}
 
-  private JsonNode cells(List<String> line){
+  static JsonNode cells(List<String> line,OpenDataRule rule,OpenDataTable table){
     var out=JSON.createArrayNode();
     int from=1;
     for(var column:rule.columns()){
@@ -44,12 +47,12 @@ final class OpenDataParts {
     return out;
   }
   /** The same cells under the columns of today. What was not known then is empty. */
-  static List<String> line(JsonNode cells,OpenDataRule rule,OpenDataTable table){
+  static List<String> line(JsonNode cells,OpenDataRule rule,OpenDataTable table,Set<OpenDataRule.Key> allowed){
     var line=new ArrayList<String>();
     for(var column:rule.columns()){
       int width=width(table,column.key());
       var values=Collections.nCopies(width,"");
-      for(var cell:cells)if(str(cell,"node").equals(column.key().node()) && str(cell,"iri").equals(column.key().iri())
+      if(allowed.contains(column.key()))for(var cell:cells)if(str(cell,"node").equals(column.key().node()) && str(cell,"iri").equals(column.key().iri())
           && cell.get("values").size()==width){
         values=new ArrayList<>();
         for(var value:cell.get("values"))values.add(value.asText());
@@ -73,12 +76,17 @@ final class OpenDataParts {
     });
     var rows=JSON.createArrayNode();
     rule.rows().forEach((id,choice)->{
-      if(!choice.publish())rows.addObject().put("id",id.toString()).set("cells",found.get(id));
+      if(!choice.publish()){
+        var item=rows.addObject().put("id",id.toString());
+        item.set("cells",found.get(id));
+        if(evidence.containsKey(id))item.set("evidence",JSON.valueToTree(evidence.get(id)));
+      }
     });
     if(!rows.isEmpty())db.sql("""
-        insert into ouf_udp.open_data_excluded(edition_id,partition_id,urban_object_id,found,cells)
+        insert into ouf_udp.open_data_excluded(edition_id,partition_id,urban_object_id,found,cells,evidence)
           select :e,:p,(r->>'id')::uuid,r->'cells'<>'null',
-            case when r->'cells'<>'null' then r->'cells' else coalesce(old.cells,'[]') end
+            case when r->'cells'<>'null' then r->'cells' else coalesce(old.cells,'[]') end,
+            case when r->'cells'<>'null' then r->'evidence' else old.evidence end
           from jsonb_array_elements(cast(:rows as jsonb)) r
           left join ouf_udp.open_data d on d.partition_id=:p
           left join ouf_udp.open_data_excluded old on old.edition_id=d.excluded and old.urban_object_id=(r->>'id')::uuid
@@ -109,7 +117,7 @@ final class OpenDataParts {
   /** This edition does not leave, but the rows it found are there again: the next time they are missing is news. */
   static void returned(JdbcClient db,String partition,UUID edition){
     db.sql("""
-        update ouf_udp.open_data_excluded old set found=true,cells=x.cells from ouf_udp.open_data_excluded x
+        update ouf_udp.open_data_excluded old set found=true,cells=x.cells,evidence=x.evidence from ouf_udp.open_data_excluded x
         where old.edition_id=(select excluded from ouf_udp.open_data where partition_id=:p) and not old.found
           and x.edition_id=:e and x.found and x.urban_object_id=old.urban_object_id
         """).param("p",partition).param("e",edition).update();
@@ -145,12 +153,14 @@ final class OpenDataParts {
   }
 
   /** The rows of a draft that cannot be found, with what they said. */
-  static LinkedHashMap<UUID,JsonNode> lost(JdbcClient db,UUID edition){
-    var out=new LinkedHashMap<UUID,JsonNode>();
+  record Lost(JsonNode cells,JsonNode evidence){}
+  static LinkedHashMap<UUID,Lost> lost(JdbcClient db,UUID edition){
+    var out=new LinkedHashMap<UUID,Lost>();
     db.sql("""
-        select urban_object_id,cells::text from ouf_udp.open_data_excluded where edition_id=:e and not found
+        select urban_object_id,cells::text,evidence::text from ouf_udp.open_data_excluded
+        where edition_id=:e and not found and evidence is not null
         order by urban_object_id
-        """).param("e",edition).query(r->{out.put(r.getObject(1,UUID.class),read(r.getString(2)));});
+        """).param("e",edition).query(r->{out.put(r.getObject(1,UUID.class),new Lost(read(r.getString(2)),read(r.getString(3))));});
     return out;
   }
 

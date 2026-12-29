@@ -40,11 +40,28 @@ language sql immutable parallel safe as $$
   ),'{}') from masked
 $$;
 
+-- The preview may reauthorize only the exact objects and revisions of the
+-- exclusion. History reapplies current visibility and projection authority.
+create view ouf_udp.open_data_excluded_history with (security_barrier=true) as
+select x.edition_id,x.urban_object_id as root,x.partition_id,p.tenant_id,
+       o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,g.visible_hash,
+       p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job,o.body
+from ouf_udp.open_data_excluded x
+join ouf_udp.lot_generation g on g.visible_hash=x.evidence->>'generation' and g.partition_id=x.partition_id
+join ouf_udp.lot_candidate c on c.id=g.candidate_id and c.state='PROMOTED'
+join ouf_udp.lot_authorized p on p.bundle_ref=c.bundle_ref
+cross join lateral jsonb_each_text(x.evidence->'revisions') pin(id,revision)
+join ouf_udp.codelist_object_history o on o.visible_hash=g.visible_hash
+  and o.urban_object_id=pin.id::uuid and o.revision_id=pin.revision::uuid
+where not x.found and not ouf_udp.hidden(g.visible_hash,o.urban_object_id);
+
 -- Check the surviving handoff through the current projection. Neither the raw
 -- object nor the private builder input is a source for the serving join.
 create or replace view ouf_udp.lot_reference_posting as
 select visible_hash,origin,plan,offered,original,canonical,key_hash,link_hash
-from ouf_udp.lot_open_link where plan is not null
+from ouf_udp.lot_open_link l where plan is not null and (l.projected is null or exists(
+  select from ouf_udp.codelist_visible_object v
+  where v.visible_hash=l.visible_hash and v.urban_object_id=l.origin and (v.body->'properties') @> l.projected))
 union all
 select p.visible_hash,s.origin,s.plan,s.offered,s.original,s.canonical,s.key_hash,s.link_hash
 from ouf_udp.lot_reference_publication p join ouf_udp.lot_reference_staged s using(batch)
