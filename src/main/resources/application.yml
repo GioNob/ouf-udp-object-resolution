@@ -88,9 +88,6 @@ ouf.udp.lake:
     lease-seconds: ${OUF_UDP_LAKE_SHADOW_LEASE_SECONDS:1800}
 ouf.udp.historical-contracts:
   catalog-path: ${OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH:}
-ouf.udp.reference-integrity:
-  max-attempts: ${OUF_UDP_REFERENCE_INTEGRITY_MAX_ATTEMPTS:5}
-  retry-base-ms: ${OUF_UDP_REFERENCE_INTEGRITY_RETRY_BASE_MS:30000}
 ouf.udp.capability-router:
   mismatch-threshold: ${OUF_UDP_CAPABILITY_MISMATCH_THRESHOLD:3}
 ouf.udp.query-budget:
@@ -109,6 +106,7 @@ ouf.udp.search:
 
 ouf.udp.materialization-recovery:
   enabled: ${OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED:false}
+  cursor-key: ${OUF_UDP_MATERIALIZATION_RECOVERY_CURSOR_KEY:}
 ouf.udp.reference-batch:
   request-bytes: ${OUF_UDP_REFERENCE_BATCH_REQUEST_BYTES:262144}
   items: ${OUF_UDP_REFERENCE_BATCH_ITEMS:1000}

@@ -1,0 +1,161 @@
+package it.comune.trieste.ouf.udp;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.file.*;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.web.server.ResponseStatusException;
+import org.yaml.snakeyaml.Yaml;
+
+class MaterializationJobsTest {
+  private static final String CAP=MaterializationRecoveryService.CAPABILITY;
+  private static TrustedHumanContext human(String tenant,String subject){
+    return new TrustedHumanContext("HUMAN",subject,tenant,Set.of(CAP),"decision","correlation");
+  }
+  private final TrustedHumanContext user=human("tenant","subject");
+  private final JdbcClient db=mock(JdbcClient.class);
+  private final JdbcClient.StatementSpec statement=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+  private final JdbcClient.ResultQuerySpec rows=mock(JdbcClient.ResultQuerySpec.class);
+  private final HistoricalContractCatalog catalog=mock(HistoricalContractCatalog.class);
+  private final PublicationDependencyRecovery dependencies=mock(PublicationDependencyRecovery.class);
+  private final ResolutionRepository jobs=mock(ResolutionRepository.class);
+  private final MaterializationRecoveryService service=new MaterializationRecoveryService(db,new ObjectMapper(),catalog,null,"");
+  private final ResolutionRepository.Claim claim=new ResolutionRepository.Claim(UUID.randomUUID(),"handoff","ROAD",
+      Map.of("contractRefs",Map.of("bundleRef","bundle")),"worker",null,128,300);
+
+  @org.junit.jupiter.api.BeforeEach void setup(){
+    when(db.sql(anyString())).thenReturn(statement);
+    when(statement.query()).thenReturn(rows);
+  }
+
+  @Test void noCapabilityOrWrongActorIsDeniedBeforeQuery(){
+    for(var actor:List.of(new TrustedHumanContext("HUMAN","user","tenant",Set.of(),"d","c"),
+        new TrustedHumanContext("SERVICE","user","tenant",Set.of(CAP),"d","c"),
+        new TrustedHumanContext("AI_AGENT","user","tenant",Set.of(CAP),"d","c"),human("","subject")))
+      assertThatThrownBy(()->service.list(1,null,actor,r->true)).isInstanceOf(SecurityException.class);
+    verifyNoInteractions(db,catalog);
+  }
+
+  @Test void emptyPageIsScopedAndLimitsAreStrict(){
+    for(int limit:List.of(0,-1,51))
+      assertThatThrownBy(()->service.list(limit,null,user,r->true)).isInstanceOfSatisfying(
+          ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(400));
+    verifyNoInteractions(db);
+    var page=service.list(50,null,user,r->{throw new AssertionError();});
+    assertThat(page.items()).isEmpty();assertThat(page.nextCursor()).isNull();
+    verify(statement).param("tenant","tenant");
+    verifyNoInteractions(catalog);
+  }
+
+  @Test void opaqueSeekIsBoundToSubjectAndTenantAndRejectsChangedBytes(){
+    String key=Base64.getEncoder().encodeToString(new byte[32]);
+    var codec=new MaterializationCursor(key);
+    var position=new MaterializationCursor.Position(java.time.Instant.parse("2026-03-01T12:00:00.123456Z"),UUID.randomUUID());
+    String token=codec.encode(position,user);
+    assertThat(new MaterializationCursor(key).decode(token,user)).isEqualTo(position);
+    assertThat(codec.encode(position,user)).isNotEqualTo(token);
+    for(var actor:List.of(human("other","subject"),human("tenant","other")))
+      assertThatThrownBy(()->codec.decode(token,actor)).isInstanceOf(ResponseStatusException.class);
+    for(String altered:List.of("",token+"=",token.substring(1),(token.startsWith("A")?"B":"A")+token.substring(1),
+        token.substring(0,74)+"!"))
+      assertThatThrownBy(()->codec.decode(altered,user)).isInstanceOfSatisfying(
+          ResponseStatusException.class,e->assertThat(e.getStatusCode().value()).isEqualTo(400));
+  }
+
+  private static Map<String,Object> candidate(){
+    return new HashMap<>(Map.of("job_id",UUID.randomUUID(),"created_at",java.sql.Timestamp.from(java.time.Instant.now()),
+        "source_id","roads","type_code","ROAD","ingestion_run_id","run","access_label","OPEN"));
+  }
+
+  @Test void deniedWindowStopsAtFiftyWithoutReadingContracts(){
+    var candidates=java.util.stream.IntStream.range(0,51).mapToObj(i->candidate()).toList();
+    when(rows.listOfRows()).thenReturn(candidates);
+    var checked=new ArrayList<String>();
+    var page=service.list(1,null,user,r->{checked.add(r.resourceId());return false;});
+    assertThat(checked).hasSize(50);assertThat(page.items()).isEmpty();assertThat(page.nextCursor()).isNotBlank();
+    when(rows.listOfRows()).thenReturn(List.of());
+    service.list(1,page.nextCursor(),user,r->true);
+    verify(statement).param("job",candidates.get(49).get("job_id"));
+    verifyNoInteractions(catalog);
+  }
+
+  @Test void filtersByLiveReviewAndProjectsOnlySafeFields() throws Exception {
+    var denied=candidate();var missing=candidate();var available=candidate();
+    for(var row:List.of(missing,available)){
+      row.putAll(Map.of("state","QUARANTINED","state_version",2L,"attempts",1,"integrity_attempts",1,
+          "intake_state","DURABLE","lake_state","VERIFIED","handoff_id","handoff",
+          "safe_failure_code","UDP_REFERENCE_INTEGRITY_CATALOG_INVALID",
+          "payload","{\"contractRefs\":{\"bundleRef\":\"private\"},\"canonicalPayload\":{\"cell\":\"secret\"}}"));
+    }
+    when(rows.listOfRows()).thenReturn(List.of(denied,missing,available),List.of(missing),List.of(),List.of(available),List.of());
+    when(catalog.resolve(anyMap())).thenReturn(new HistoricalContractCatalog.Resolution(List.of(),List.of("missing"),null),
+        new HistoricalContractCatalog.Resolution(List.of(),List.of(),"sha256:"+"a".repeat(64)));
+    var page=service.list(1,null,user,r->!r.resourceId().equals(denied.get("job_id").toString()));
+    assertThat(page.items()).singleElement().satisfies(item->{
+      assertThat(item.jobId()).isEqualTo(available.get("job_id"));
+      assertThat(item.retryEligible()&&item.contractReady()).isTrue();
+      assertThat(item.reason()).contains("catalogo");
+    });
+    assertThat(new ObjectMapper().writeValueAsString(page)).doesNotContain("cell","secret","private","contractRefs","payload");
+    verify(catalog,times(2)).resolve(anyMap());
+  }
+
+  @Test void missingAfterThresholdStillUsesTheDurableDependencyEpisode(){
+    var gate=new MaterializationReferenceGate(catalog,jobs,dependencies);
+    when(dependencies.beforeAttempt(claim)).thenReturn(true);
+    when(catalog.resolve(anyMap())).thenReturn(new HistoricalContractCatalog.Resolution(List.of(),List.of("hash"),null));
+    assertThat(gate.verify(claim)).isFalse();
+    verifyNoInteractions(jobs);
+    verify(dependencies).missing(claim,List.of("hash"));
+  }
+
+  @Test void exhaustedOrDayOldEpisodeKeepsItsClaimFenceAndSchedulesAnotherRead(){
+    var now=java.time.OffsetDateTime.parse("2026-03-01T10:00:00Z");
+    var recovery=new PublicationDependencyRecovery(db,128,86_400_000);
+    for(int count:List.of(2,128)){
+      var start=now.minusHours(count==2?25:1);
+      when(rows.listOfRows()).thenReturn(List.of(Map.of("dependency_attempts",count,
+          "dependency_started_at",start,"observed_at",now)));
+      clearInvocations(statement,db);
+      recovery.defer(claim,PublicationAccessFailure.network());
+      verify(statement).param("v",claim.stateVersion());
+      verify(db).sql(contains("PUBLICATION_DEPENDENCY_ISSUE_OPEN"));
+      verify(db).sql(contains("state='PAUSED'"));
+      var due=org.mockito.ArgumentCaptor.forClass(java.time.OffsetDateTime.class);
+      verify(statement).param(eq("due"),due.capture());
+      assertThat(due.getValue()).isBetween(now.plusSeconds(720),now.plusSeconds(1080));
+    }
+    when(rows.listOfRows()).thenReturn(List.of());
+    clearInvocations(db);
+    assertThatThrownBy(()->recovery.defer(claim,PublicationAccessFailure.network()))
+        .hasMessage("UDP_RESOLUTION_LEASE_LOST");
+    verify(db,never()).sql(contains("state='PAUSED'"));
+  }
+
+  @Test void explicitRevocationIsNeverClassifiedAsAnAbsentReference(@TempDir Path temp) throws Exception {
+    Path file=temp.resolve("catalog.json");
+    Files.writeString(file,"""
+        [{"kind":"BUNDLE","ref":"bundle","version":"1","contentHash":"sha256:%s","status":"REVOKED"}]
+        """.formatted("b".repeat(64)));
+    var local=new HistoricalContractCatalog(new ObjectMapper(),file.toString());
+    assertThatThrownBy(()->local.resolve(Map.of("sourceSchemaRef","schema","bundleRef","bundle",
+        "semanticPublicationSetRef","semantic","adapterProfileRef","adapter")))
+        .hasMessage("UDP_REFERENCE_INTEGRITY_REVOKED");
+    for(String invalid:List.of("{broken","null","[null]","[{}]")){
+      Files.writeString(file,invalid);
+      assertThatThrownBy(()->local.resolve(Map.of("sourceSchemaRef","schema","bundleRef","bundle",
+          "semanticPublicationSetRef","semantic","adapterProfileRef","adapter")))
+          .hasMessage("UDP_HISTORICAL_CATALOG_INVALID");
+    }
+  }
+  @Test void contractIncludesTheCollectionAndKeepsTheOriginalCommands() throws Exception {
+    Map<String,Object> spec=new Yaml().load(Files.readString(Path.of("docs/openapi-ths.yaml")));
+    String path="/api/udp/v1/governance/materialization/jobs";
+    assertThat(((Map<?,?>)spec.get("paths")).keySet().stream().map(Object::toString).toList())
+        .contains(path,path+"/{id}",path+"/{id}/retry","/api/udp/v1/governance/codelist/doubts/read");
+  }
+}

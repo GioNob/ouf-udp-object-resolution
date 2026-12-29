@@ -49,6 +49,75 @@ class MaterializationRecoveryRuntimeTest {
   @Autowired ObjectMapper json;
   @Autowired MockMvc http;
   @MockitoBean HistoricalContractCatalog catalog;
+  private static final String COLLECTION="/api/udp/v1/governance/materialization/jobs";
+
+  @Test void listRequiresHumanScopeEvenWhenEmpty() throws Exception {
+    var engine=scopedPolicy(UUID.randomUUID(),"operator","OPEN","roads");
+    for(var actor:List.of(principal("operator",PrincipalContext.ActorType.HUMAN,Set.of()),
+        principal("operator",PrincipalContext.ActorType.SERVICE,Set.of(CAP)),
+        principal("operator",PrincipalContext.ActorType.AI_AGENT,Set.of(CAP)))){
+      http.perform(get(COLLECTION).with(identity(engine,actor))).andExpect(status().isForbidden());
+    }
+    var user=identity(engine,principal("operator",PrincipalContext.ActorType.HUMAN,Set.of(CAP)));
+    http.perform(get(COLLECTION).with(user)).andExpect(status().isOk())
+        .andExpect(jsonPath("$.items").isEmpty()).andExpect(jsonPath("$.nextCursor").isEmpty());
+    for(String invalid:List.of("0","51","-1","bad"))
+      http.perform(get(COLLECTION).with(user).param("limit",invalid)).andExpect(status().isBadRequest());
+    http.perform(get(COLLECTION).with(user).param("cursor","broken")).andExpect(status().isBadRequest());
+    verifyNoInteractions(catalog);
+  }
+
+  @Test void collectionChecksExactGrantBeforeCatalogAndReturnsOnlySafeSummary() throws Exception {
+    var denied=fixture("outside");var job=fixture("inside");
+    var engine=scopedPolicy(job,"operator","OPEN","roads");
+    var user=identity(engine,principal("operator",PrincipalContext.ActorType.HUMAN,Set.of(CAP)));
+    var result=http.perform(get(COLLECTION).with(user)).andExpect(status().isOk())
+        .andExpect(jsonPath("$.items.length()").value(1))
+        .andExpect(jsonPath("$.items[0].jobId").value(job.toString()))
+        .andExpect(jsonPath("$.items[0].reason").isNotEmpty())
+        .andExpect(jsonPath("$.items[0].retryEligible").value(true))
+        .andExpect(jsonPath("$.items[0].contractReady").value(true)).andReturn();
+    assertThat(result.getResponse().getContentAsString()).doesNotContain(denied.toString(),"outside",
+        "bundleRef","contractRefs","canonicalPayload","private-locator","schema","identity_review_snapshot");
+    verify(catalog).resolve(anyMap());
+    var summary=json.readTree(result.getResponse().getContentAsByteArray()).at("/items/0");
+    assertThat(summary.path("snapshotHash").asText()).isEqualTo(recovery.review(job,human(),r->{}).snapshotHash());
+    assertThat(events()).isZero();
+  }
+
+  @Test void orderedSeekSurvivesRemovedAnchorRejectsTamperingAndSeparatesTenants(){
+    UUID last=fixture("last"),first=fixture("first"),middle=fixture("middle");
+    db.sql("update ouf_udp.materialization_job set created_at='2026-01-01'::timestamptz "
+        +"+ case when handoff_id='last' then interval '1 day' else interval '0 days' end").update();
+    var other=new TrustedHumanContext("HUMAN","operator","other",Set.of(CAP),"auth","corr");
+    assertThat(recovery.list(50,null,other,r->{throw new AssertionError();}).items()).isEmpty();
+    verifyNoInteractions(catalog);
+    var page=recovery.list(1,null,human(),r->true);
+    var tied=java.util.stream.Stream.of(first,middle).sorted(Comparator.comparing(UUID::toString)).toList();
+    assertThat(page.items().getFirst().jobId()).isEqualTo(tied.getFirst());
+    String cursor=page.nextCursor();
+    String changed=(cursor.startsWith("A")?"B":"A")+cursor.substring(1);
+    for(Runnable invalid:List.<Runnable>of(()->recovery.list(1,changed,human(),r->true),
+        ()->recovery.list(1,cursor,other,r->true)))
+      assertThatThrownBy(invalid::run).isInstanceOfSatisfying(ResponseStatusException.class,
+          e->assertThat(e.getStatusCode().value()).isEqualTo(400));
+    db.sql("update ouf_udp.materialization_job set state='READY' where job_id=:id").param("id",tied.getFirst()).update();
+    var tail=recovery.list(50,cursor,human(),r->true);
+    assertThat(tail.items()).extracting(i->i.jobId()).containsExactly(tied.getLast(),last);
+    assertThat(tail.nextCursor()).isNull();
+  }
+
+  @Test void excludesAutomaticWaitingDriftAndUnavailableContracts(){
+    fixture("missing");fixture("transport");fixture("drift");fixture("unavailable");
+    db.sql("update ouf_udp.materialization_job set safe_failure_code=case handoff_id "
+        +"when 'missing' then 'UDP_REFERENCE_INTEGRITY_MISSING' when 'transport' then 'UDP_PUBLICATION_RETRY_EXHAUSTED' "
+        +"else safe_failure_code end,integrity_baseline_hash=case when handoff_id='drift' then :hash end")
+        .param("hash","sha256:"+"c".repeat(64)).update();
+    db.sql("update ouf_udp.materialization_job set created_at=transaction_timestamp()-interval '1 day' where handoff_id='drift'").update();
+    when(catalog.resolve(anyMap())).thenReturn(ready(HASH),new HistoricalContractCatalog.Resolution(List.of(),List.of(HASH),null));
+    assertThat(recovery.list(50,null,human(),r->true).items()).isEmpty();
+    verify(catalog,times(2)).resolve(anyMap());
+  }
 
   @BeforeEach void clean(){
     db.sql("truncate table ouf_udp.handoff_intake,ouf_udp.lake_object restart identity cascade").update();
@@ -331,7 +400,7 @@ class MaterializationRecoveryRuntimeTest {
     db.sql("insert into ouf_udp.resolution_issue(issue_id,resolution_decision_id,handoff_id,reason_code,candidate_refs,evidence_refs,state,tenant_id,version,resolved_at,resolved_by_subject,authorization_decision_ref)values(:id,:decision,:h,'UNRESOLVED_IDENTITY','[]','[{\"complete\":true,\"tenantId\":\"tenant\"}]','RESOLVED','tenant',1,'2026-10-01T10:00:00Z','operator','approved-human')")
         .param("id",issue).param("decision",decision).param("h",handoff).update();
     db.sql("insert into ouf_udp.human_resolution_decision(decision_id,issue_id,action,actor_subject,authorization_decision_ref,reason,evidence_hash,decided_at)values(gen_random_uuid(),:id,'CREATE_NEW','operator','approved-human','','hash','2026-10-01T10:00:00Z')").param("id",issue).update();
-    db.sql("update ouf_udp.materialization_job set safe_failure_code='UDP_REFERENCE_INTEGRITY_MISSING',integrity_attempts=5,integrity_baseline_hash=:hash where job_id=:id").param("hash",HASH).param("id",job).update();return issue;
+    db.sql("update ouf_udp.materialization_job set safe_failure_code='UDP_REFERENCE_INTEGRITY_CATALOG_INVALID',integrity_attempts=5,integrity_baseline_hash=:hash where job_id=:id").param("hash",HASH).param("id",job).update();return issue;
   }
   private String humanDecision(UUID issue){return db.sql("select to_jsonb(hd)::text from ouf_udp.human_resolution_decision hd where issue_id=:id").param("id",issue).query(String.class).single();}
   @Autowired HandoffIntakeService intake;

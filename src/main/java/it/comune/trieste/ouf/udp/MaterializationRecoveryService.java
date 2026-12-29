@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import it.comune.trieste.ouf.authorization.ResourceContext;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -16,18 +18,70 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class MaterializationRecoveryService {
   public static final String CAPABILITY="udp.materialization.retry";
-  private static final Set<String> TECHNICAL_CODES=Set.of(
-      "UDP_REFERENCE_INTEGRITY_CONTRACT_INVALID","UDP_REFERENCE_INTEGRITY_CATALOG_INVALID",
-      "UDP_REFERENCE_INTEGRITY_MISSING","UDP_SEMANTIC_REFERENCE_MISMATCH","UDP_SEMANTIC_REFERENCE_UNRESOLVABLE",
-      "UDP_SEMANTIC_REFERENCE_TOO_LARGE");
+  private static final Map<String,String> REASONS=Map.of(
+      "UDP_REFERENCE_INTEGRITY_CONTRACT_INVALID","Il contratto originale non era valido.",
+      "UDP_REFERENCE_INTEGRITY_CATALOG_INVALID","Il catalogo dei riferimenti non era valido.",
+      "UDP_SEMANTIC_REFERENCE_MISMATCH","Il riferimento semantico non corrispondeva alla revisione richiesta.",
+      "UDP_SEMANTIC_REFERENCE_UNRESOLVABLE","La revisione semantica richiesta era stata rifiutata.",
+      "UDP_SEMANTIC_REFERENCE_TOO_LARGE","Il riferimento semantico superava la dimensione consentita.");
+  private static final int MAX_PAGE=50;
+  private final MaterializationCursor cursors;
   private final JdbcClient db;
   private final TransactionTemplate transactions;
   private final ObjectMapper json;
   private final HistoricalContractCatalog catalog;
   @org.springframework.beans.factory.annotation.Autowired private org.springframework.beans.factory.ObjectProvider<PublishedRuntimeConfiguration> publications;
-  public MaterializationRecoveryService(JdbcClient db,ObjectMapper json,HistoricalContractCatalog catalog,TransactionTemplate transactions){
+  public MaterializationRecoveryService(JdbcClient db,ObjectMapper json,HistoricalContractCatalog catalog,TransactionTemplate transactions,
+      @Value("${ouf.udp.materialization-recovery.cursor-key:}") String cursorKey){
+    this.cursors=new MaterializationCursor(cursorKey);
     this.transactions=transactions;
     this.db=db;this.json=json;this.catalog=catalog;
+  }
+
+  public Page list(int limit,String cursor,TrustedHumanContext actor,Predicate<ResourceContext> allowed){
+    actor.require(CAPABILITY);
+    String tenant=actor.tenantId();
+    if(tenant==null||tenant.isBlank()||actor.subject()==null||actor.subject().isBlank())
+      throw new SecurityException("UDP_MATERIALIZATION_RECOVERY_TENANT_REQUIRED");
+    if(limit<1||limit>MAX_PAGE)
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_MATERIALIZATION_LIMIT_INVALID");
+    var after=cursor==null?null:cursors.decode(cursor,actor);
+    // Bound the expensive owner and live contract checks even on a sparse page.
+    var query=db.sql("""
+        select j.created_at,j.job_id,h.source_id,h.type_code,h.ingestion_run_id,l.access_label
+        from ouf_udp.materialization_job j
+        join ouf_udp.handoff_intake h using(handoff_id)
+        join ouf_udp.lake_object l on l.lake_object_id=h.raw_lake_object_id
+        where j.state='QUARANTINED' and j.claimed_by is null and j.lease_until is null
+          and j.safe_failure_code in (:codes) and j.api_provenance_quarantine_code is null
+          and h.state='DURABLE' and l.tenant_id=:tenant and l.tier='RAW'
+          and l.source_id=h.source_id and l.type_code=h.type_code and l.state in ('VERIFIED','COMPACTED','COLD')
+        """+(after==null?"":" and (j.created_at,j.job_id)>(:created,:job)")
+        +" order by j.created_at,j.job_id limit :windowSize")
+        .param("codes",REASONS.keySet()).param("tenant",tenant).param("windowSize",MAX_PAGE+1);
+    if(after!=null)query.param("created",java.sql.Timestamp.from(after.createdAt())).param("job",after.jobId());
+    var candidates=query.query().listOfRows();
+    var items=new ArrayList<Summary>();
+    MaterializationCursor.Position last=null;
+    for(int i=0;i<candidates.size();i++){
+      if(items.size()==limit||i==MAX_PAGE)
+        return new Page(List.copyOf(items),cursors.encode(last,actor));
+      var candidate=candidates.get(i);
+      var id=(UUID)candidate.get("job_id");
+      last=new MaterializationCursor.Position(((java.sql.Timestamp)candidate.get("created_at")).toInstant(),id);
+      var scope=resource(candidate,tenant);
+      if(!allowed.test(scope))continue;
+      Map<String,Object> row;
+      try{row=load(id,tenant,false);}
+      catch(ResponseStatusException gone){
+        if(gone.getStatusCode().value()==404)continue;
+        throw gone;
+      }
+      if(!scope.equals(resource(row,tenant)))continue;
+      var review=review(row);
+      if(review.retryEligible()&&review.contractReady())items.add(new Summary(review));
+    }
+    return new Page(List.copyOf(items),null);
   }
 
   public Review review(UUID jobId,TrustedHumanContext actor,Consumer<ResourceContext> authorize){
@@ -77,12 +131,10 @@ public class MaterializationRecoveryService {
     // Revalidate the entire local input under the original locks after paced external reads.
     if(current==null||!row.equals(observed))throw conflict("UDP_MATERIALIZATION_RETRY_STALE");
     if(!current.retryEligible())throw conflict("UDP_MATERIALIZATION_RETRY_INELIGIBLE");
+    if("BASELINE_DRIFT".equals(current.contractCheck()))throw conflict("UDP_MATERIALIZATION_RETRY_BASELINE_DRIFT");
     if(!current.contractReady())throw conflict("UDP_MATERIALIZATION_RETRY_REFERENCES_UNAVAILABLE");
     if(!current.snapshotHash().equals(request.expectedSnapshotHash()))
       throw conflict("UDP_MATERIALIZATION_RETRY_STALE");
-    Object baseline=row.get("integrity_baseline_hash");
-    if(baseline!=null&&!baseline.equals(current.verifiedBaselineHash()))
-      throw conflict("UDP_MATERIALIZATION_RETRY_BASELINE_DRIFT");
     int changed=db.sql("update ouf_udp.materialization_job set state='READY',state_version=state_version+1,"
         +"next_integrity_check_at=null,updated_at=transaction_timestamp() "
         +"where job_id=:id and state='QUARANTINED' and state_version=:version "
@@ -172,18 +224,24 @@ public class MaterializationRecoveryService {
 
   private Review review(Map<String,Object> row){
     boolean eligible="QUARANTINED".equals(row.get("state"))&&"DURABLE".equals(row.get("intake_state"))
-        &&TECHNICAL_CODES.contains(Objects.toString(row.get("safe_failure_code"),""))
+        &&REASONS.containsKey(Objects.toString(row.get("safe_failure_code"),""))
         &&row.get("claimed_by")==null&&row.get("lease_until")==null
         &&!Boolean.TRUE.equals(row.get("canonical_effect_present"))
         &&(!Boolean.TRUE.equals(row.get("decision_present"))||approvedNewIdentity(row)||pendingReevaluation(row))
-        &&Set.of("VERIFIED","COMPACTED","COLD").contains(row.get("lake_state"))&&compatibleBinding(row);
+        &&Set.of("VERIFIED","COMPACTED","COLD").contains(row.get("lake_state"));
     String baseline=null;String check="NOT_ELIGIBLE";
     Map<String,Object> referenceFailure=row.get("reference_failure") instanceof String detail ? read(detail) : null;
     if(eligible){
       try{
-        var result=catalog.resolve(HandoffIntakeService.object(read(String.valueOf(row.get("payload"))),"contractRefs"));
-        if(result.ready()&&result.baselineHash()!=null){baseline=result.baselineHash();check="READY";}
-        else check="MISSING";
+        eligible=compatibleBinding(row);
+        if(eligible){
+          var result=catalog.resolve(HandoffIntakeService.object(read(String.valueOf(row.get("payload"))),"contractRefs"));
+          if(result.ready()&&result.baselineHash()!=null){
+            baseline=result.baselineHash();
+            Object stored=row.get("integrity_baseline_hash");
+            check=stored==null||baseline.equals(stored)?"READY":"BASELINE_DRIFT";
+          }else check="MISSING";
+        }
       }catch(SemanticReferenceFailure rejected){check=rejected.getMessage();referenceFailure=rejected.detail;}
       catch(IllegalArgumentException invalid){check="CONTRACT_INVALID";}
       catch(IllegalStateException unavailable){check="CATALOG_UNAVAILABLE";}
@@ -258,6 +316,16 @@ public class MaterializationRecoveryService {
   private static ResponseStatusException conflict(String code){return new ResponseStatusException(HttpStatus.CONFLICT,code);}
   private static ResponseStatusException badRequest(){return new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_MATERIALIZATION_RETRY_REQUEST_INVALID");}
   public record Request(UUID operationId,Long expectedVersion,String expectedSnapshotHash,String reason){}
+  public record Page(List<Summary> items,String nextCursor){}
+  public record Summary(UUID jobId,String handoffId,String ingestionRunId,String sourceId,String state,long stateVersion,
+      String intakeState,String safeFailureCode,boolean retryEligible,boolean contractReady,String contractCheck,
+      String verifiedBaselineHash,String snapshotHash,int attempts,int integrityAttempts,String reason){
+    Summary(Review r){
+      this(r.jobId(),r.handoffId(),r.ingestionRunId(),r.sourceId(),r.state(),r.stateVersion(),r.intakeState(),
+          r.safeFailureCode(),r.retryEligible(),r.contractReady(),r.contractCheck(),r.verifiedBaselineHash(),
+          r.snapshotHash(),r.attempts(),r.integrityAttempts(),REASONS.get(r.safeFailureCode()));
+    }
+  }
   public record Review(UUID jobId,String handoffId,String ingestionRunId,String sourceId,String state,long stateVersion,
       String intakeState,String safeFailureCode,boolean retryEligible,boolean contractReady,String contractCheck,
       String verifiedBaselineHash,String snapshotHash,int attempts,int integrityAttempts,Map<String,Object> referenceFailure){}

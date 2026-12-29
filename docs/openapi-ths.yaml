@@ -1,6 +1,66 @@
 openapi: 3.1.0
-info: {title: OUF UDP Trusted Human Governance API, version: 1.0.0}
+info: {title: OUF UDP Trusted Human Governance API, version: 1.1.0}
+components:
+  schemas:
+    MaterializationChoice:
+      type: object
+      additionalProperties: false
+      required: [jobId, handoffId, ingestionRunId, sourceId, state, stateVersion, intakeState, safeFailureCode,
+                 retryEligible, contractReady, contractCheck, verifiedBaselineHash, snapshotHash, attempts, integrityAttempts, reason]
+      properties:
+        jobId: {type: string, format: uuid}
+        handoffId: {type: string}
+        ingestionRunId: {type: string}
+        sourceId: {type: string}
+        state: {type: string, const: QUARANTINED}
+        stateVersion: {type: integer, format: int64, minimum: 0}
+        intakeState: {type: string, const: DURABLE}
+        safeFailureCode:
+          type: string
+          enum: [UDP_REFERENCE_INTEGRITY_CONTRACT_INVALID, UDP_REFERENCE_INTEGRITY_CATALOG_INVALID,
+                 UDP_SEMANTIC_REFERENCE_MISMATCH, UDP_SEMANTIC_REFERENCE_UNRESOLVABLE, UDP_SEMANTIC_REFERENCE_TOO_LARGE]
+        retryEligible: {type: boolean, const: true}
+        contractReady: {type: boolean, const: true}
+        contractCheck: {type: string, const: READY}
+        verifiedBaselineHash: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        snapshotHash: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+        attempts: {type: integer, minimum: 0}
+        integrityAttempts: {type: integer, minimum: 0}
+        reason: {type: string, minLength: 1, description: Safe Italian explanation of the previous failure}
 paths:
+  /api/udp/v1/governance/materialization/jobs:
+    get:
+      operationId: listTechnicalMaterializationChoices
+      x-ouf-capability: udp.materialization.retry
+      x-ouf-mcp-eligible: false
+      x-ouf-trusted-human-only: true
+      description: >
+        Feature-gated read of authorized jobs in the current tenant requiring a human choice.
+        Oldest creation first, then ascending job UUID. At most 50 candidates checked per request.
+        Follow nextCursor even after an empty page until null. Refresh the single review before confirmation.
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+        - name: cursor
+          in: query
+          description: Opaque nextCursor from the previous page for the same tenant and subject.
+          schema: {type: string, minLength: 75, maxLength: 75}
+      responses:
+        '200':
+          description: Authorized summaries without payloads or cell data
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, nextCursor]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 50
+                    items: {$ref: '#/components/schemas/MaterializationChoice'}
+                  nextCursor: {type: [string, 'null']}
+        '400': {description: Invalid limit or cursor}
+        '403': {description: Missing trusted human context or capability}
   /api/udp/v1/governance/materialization/jobs/{id}:
     get:
       operationId: reviewTechnicalMaterializationQuarantine
@@ -11,7 +71,7 @@ paths:
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
-        '200': {description: State version, eligibility, contract check, verified baseline and exact snapshot hash}
+        '200': {description: "State version, eligibility, contract check, verified baseline and exact snapshot hash"}
         '403': {description: Human capability or resource scope denied}
         '404': {description: No job backed by RAW metadata in the authorized tenant}
   /api/udp/v1/governance/materialization/jobs/{id}/retry:
@@ -33,13 +93,21 @@ paths:
               properties:
                 operationId: {type: string, format: uuid}
                 expectedVersion: {type: integer, minimum: 0}
-                expectedSnapshotHash: {type: string, pattern: '^sha256:[0-9a-f]{64}  /api/udp/v1/governance/identity/preflight:
+                expectedSnapshotHash: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
+                reason: {type: string, minLength: 1, maxLength: 2000}
+      responses:
+        '200': {description: Immutable operation receipt and accepted version; worker processing is asynchronous}
+        '400': {description: Invalid confirmation request}
+        '403': {description: Human capability or exact resource scope denied}
+        '404': {description: Job not visible in authorized tenant}
+        '409': {description: "Stale snapshot/version, ineligible job, unresolved contracts, baseline drift or operation conflict"}
+  /api/udp/v1/governance/identity/preflight:
     post:
       operationId: prepareGovernedIdentityPreflight
       x-ouf-capability: urban.identity.preflight
       x-ouf-mcp-eligible: false
       x-ouf-trusted-human-only: true
-      responses: {'200': {description: Frozen configuration hash, policy and complete indexed coverage attested after scoped rebuild}}
+      responses: {'200': {description: "Frozen configuration hash, policy and complete indexed coverage attested after scoped rebuild"}}
     get:
       operationId: readGovernedIdentityPreflight
       x-ouf-capability: urban.identity.preflight
@@ -51,13 +119,13 @@ paths:
       operationId: readCurrentGovernedIdentityAttestationForOnboarding
       x-ouf-capability: ouf.udp.identity.attestation.read
       x-ouf-mcp-eligible: false
-      responses: {'200': {description: Latest attestation for the exact frozen configuration hash and source, including current coverage validity}}
+      responses: {'200': {description: "Latest attestation for the exact frozen configuration hash and source, including current coverage validity"}}
   /api/udp/v1/governance/replays:
     post:
       operationId: planHistoricalReplay
       x-ouf-capability: udp.replay.plan
       x-ouf-mcp-eligible: true
-      responses: {'200': {description: Immutable REPRODUCE plan, READY or PAUSED by reference-integrity gate}}
+      responses: {'200': {description: "Immutable REPRODUCE plan, READY or PAUSED by reference-integrity gate"}}
   /api/udp/v1/governance/replays/{id}/resume:
     post:
       operationId: resumeHistoricalReplay
@@ -143,7 +211,7 @@ paths:
       operationId: readResolutionReviewPackage
       x-ouf-capability: resolution.issue.read
       x-ouf-mcp-eligible: true
-      responses: {'200': {description: Complete tenant-scoped OPEN issue snapshot with evidence, candidate references and version hash; read only}}
+      responses: {'200': {description: "Complete tenant-scoped OPEN issue snapshot with evidence, candidate references and version hash; read only"}}
   /api/udp/v1/governance/resolution/issues/package/confirm:
     post:
       description: A versioned REEVALUATE choice with no target queues the original identity review job. Read the refreshed package before confirming APPROVE or CREATE_NEW.
@@ -185,7 +253,7 @@ paths:
       x-ouf-mcp-eligible: true
       description: Column titles and numbers. Never values or entries. Reached only with the receipt signed by the Gateway. The view NOTICE answers at most once a day for each person, the view SUMMARY always.
       responses:
-        '200': {description: Doubts waiting for a decision, grouped by source and column}
+        '200': {description: "Doubts waiting for a decision, grouped by source and column"}
         '403': {description: Counting is not authorized}
   /api/udp/v1/governance/geometry/issues/{id}:
     get:
@@ -222,7 +290,7 @@ paths:
       responses:
         '200': {description: Immutable decision reference; an identical authorized retry returns the same reference}
         '403': {description: Human capability or access to either geometry is missing}
-        '409': {description: Stale geometry, invalid selection or conflicting repeated decision}
+        '409': {description: "Stale geometry, invalid selection or conflicting repeated decision"}
   /api/udp/v1/governance/properties/conflicts/{id}:
     get:
       operationId: reviewPropertyConflict
@@ -259,205 +327,5 @@ paths:
                 reason: {type: string, minLength: 1, maxLength: 2000}
       responses:
         '200': {description: Immutable decision reference; exact authorized retry is idempotent}
-        '403': {description: Human authority, classification, session or CSRF check failed}
-        '409': {description: Evidence changed or choice no longer eligible}
-}
-                reason: {type: string, minLength: 1, maxLength: 2000}
-      responses:
-        '200': {description: Immutable operation receipt and accepted version; worker processing is asynchronous}
-        '400': {description: Invalid confirmation request}
-        '403': {description: Human capability or exact resource scope denied}
-        '404': {description: Job not visible in authorized tenant}
-        '409': {description: Stale snapshot/version, ineligible job, unresolved contracts, baseline drift or operation conflict}
-  /api/udp/v1/governance/identity/preflight:
-    post:
-      operationId: prepareGovernedIdentityPreflight
-      x-ouf-capability: urban.identity.preflight
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Frozen configuration hash, policy and complete indexed coverage attested after scoped rebuild}}
-    get:
-      operationId: readGovernedIdentityPreflight
-      x-ouf-capability: urban.identity.preflight
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Current validity of the tenant-scoped attestation identified by id}}
-  /api/udp/v1/governance/internal/identity/preflight:
-    get:
-      operationId: readCurrentGovernedIdentityAttestationForOnboarding
-      x-ouf-capability: ouf.udp.identity.attestation.read
-      x-ouf-mcp-eligible: false
-      responses: {'200': {description: Latest attestation for the exact frozen configuration hash and source, including current coverage validity}}
-  /api/udp/v1/governance/replays:
-    post:
-      operationId: planHistoricalReplay
-      x-ouf-capability: udp.replay.plan
-      x-ouf-mcp-eligible: true
-      responses: {'200': {description: Immutable REPRODUCE plan, READY or PAUSED by reference-integrity gate}}
-  /api/udp/v1/governance/replays/{id}/resume:
-    post:
-      operationId: resumeHistoricalReplay
-      x-ouf-capability: udp.replay.plan
-      x-ouf-mcp-eligible: true
-      responses: {'200': {description: Revalidated REPRODUCE plan}}
-  /api/udp/v1/governance/replays/{id}/execute:
-    post:
-      operationId: executeHistoricalReplay
-      x-ouf-capability: udp.replay.execute
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Durable replay handoff pinned to the historical baseline}}
-  /api/udp/v1/governance/replays/{id}/abort:
-    post:
-      operationId: abortHistoricalReplay
-      x-ouf-capability: udp.replay.execute
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Aborted plan with retained evidence and no execution}}
-  /api/udp/v1/governance/lake/shadow-rebuilds:
-    post:
-      operationId: planLakeShadowRebuild
-      x-ouf-capability: lake.shadow.plan
-      x-ouf-mcp-eligible: true
-      responses: {'200': {description: Frozen tenant and tier rebuild plan}}
-  /api/udp/v1/governance/lake/shadow-rebuilds/{id}/cutover:
-    post:
-      operationId: cutoverLakeShadowRebuild
-      x-ouf-capability: lake.shadow.cutover
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Governed physical locator cutover}}
-  /api/udp/v1/governance/lake/shadow-rebuilds/{id}/rollback:
-    post:
-      operationId: rollbackLakeShadowRebuild
-      x-ouf-capability: lake.shadow.rollback
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Governed rollback to frozen source locators}}
-  /api/udp/v1/governance/lake/objects/{id}/deletion:
-    post:
-      operationId: authorizeLakeObjectDeletion
-      x-ouf-capability: lake.object.delete
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Deletion pending after all guards pass}}
-  /api/udp/v1/governance/merge/plans:
-    post:
-      operationId: planMerge
-      x-ouf-capability: urban.merge.plan
-      x-ouf-mcp-eligible: true
-      responses: {'200': {description: Immutable impact plan}}
-  /api/udp/v1/governance/merge/plans/{id}/execute:
-    post:
-      operationId: executeMerge
-      x-ouf-capability: urban.object.merge
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Executed merge}}
-  /api/udp/v1/governance/split/plans:
-    post:
-      operationId: planSplit
-      x-ouf-capability: urban.split.plan
-      x-ouf-mcp-eligible: true
-      responses: {'200': {description: Immutable impact plan}}
-  /api/udp/v1/governance/split/plans/{id}/execute:
-    post:
-      operationId: executeSplit
-      x-ouf-capability: urban.object.split
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Executed split}}
-  /api/udp/v1/governance/resolution/issues/{id}/decisions:
-    post:
-      operationId: decideResolutionIssue
-      x-ouf-capability: resolution.match.approve
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Human decision recorded}}
-  /api/udp/v1/governance/resolution/issues/package:
-    get:
-      operationId: readResolutionReviewPackage
-      x-ouf-capability: resolution.issue.read
-      x-ouf-mcp-eligible: true
-      responses: {'200': {description: Complete tenant-scoped OPEN issue snapshot with evidence, candidate references and version hash; read only}}
-  /api/udp/v1/governance/resolution/issues/package/confirm:
-    post:
-      operationId: confirmResolutionReviewPackage
-      x-ouf-capability: resolution.match.approve
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      responses: {'200': {description: Atomic human confirmation of the entire unchanged issue snapshot}}
-  /api/udp/v1/governance/geometry/issues/{id}:
-    get:
-      operationId: reviewGeometryConflict
-      x-ouf-capability: resolution.issue.read
-      x-ouf-mcp-eligible: true
-      description: Returns both geometries only after tenant, source and data-label authorization, including urban.geometry.read. The initial Gateway profile permits OPEN/ANONYMOUS only, even for more privileged principals. Coordinates are in EPSG:4326; original envelopes and provenance are retained.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-      responses:
-        '200': {description: Exact current and candidate revisions with permitted actions}
-        '403': {description: Evidence is not authorized}
-        '404': {description: Issue or active tenant object is unavailable}
-  /api/udp/v1/governance/geometry/issues/{id}/decisions:
-    post:
-      operationId: decideGeometryConflict
-      x-ouf-capability: authority.override
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      description: Requires the human session cookie and X-OUF-CSRF from the review GET. Human choice applies to this exact pair and policy. Atomically records immutable evidence and resumes the paused handoff. It does not create a global source priority.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [expectedCurrentRevision, chosenRevision, reason]
-              properties:
-                expectedCurrentRevision: {type: string, format: uuid}
-                chosenRevision: {type: string, format: uuid}
-                reason: {type: string, minLength: 1, maxLength: 2000}
-      responses:
-        '200': {description: Immutable decision reference; an identical authorized retry returns the same reference}
-        '403': {description: Human capability or access to either geometry is missing}
-        '409': {description: Stale geometry, invalid selection or conflicting repeated decision}
-  /api/udp/v1/governance/properties/conflicts/{id}:
-    get:
-      operationId: reviewPropertyConflict
-      x-ouf-capability: resolution.issue.read
-      x-ouf-mcp-eligible: true
-      description: Authorize every candidate and return the exact policy/evidence snapshot. Initial exposure is OPEN/ANONYMOUS only. Verified humans also receive a session-bound csrfToken; machine callers never receive it.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-      responses:
-        '200': {description: Current revision and permitted scalar candidates with provenance}
-        '403': {description: At least one candidate is not authorized}
-        '404': {description: Conflict or active tenant object unavailable}
-        '409': {description: Geometry must use the geometry review workflow}
-  /api/udp/v1/governance/properties/conflicts/{id}/decisions:
-    post:
-      operationId: decidePropertyConflict
-      x-ouf-capability: authority.override
-      x-ouf-mcp-eligible: false
-      x-ouf-trusted-human-only: true
-      description: Requires the human session cookie and X-OUF-CSRF from the review GET. Validates exact current revision, candidates, evidence and policy; appends an immutable decision and a canonical revision atomically. Unrelated properties are preserved.
-      parameters:
-        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-        - {name: X-OUF-CSRF, in: header, required: true, schema: {type: string}}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [expectedCurrentRevision, chosenContribution, reason]
-              properties:
-                expectedCurrentRevision: {type: string, format: uuid}
-                chosenContribution: {type: string, format: uuid}
-                reason: {type: string, minLength: 1, maxLength: 2000}
-      responses:
-        '200': {description: Immutable decision reference; exact authorized retry is idempotent}
-        '403': {description: Human authority, classification, session or CSRF check failed}
+        '403': {description: "Human authority, classification, session or CSRF check failed"}
         '409': {description: Evidence changed or choice no longer eligible}

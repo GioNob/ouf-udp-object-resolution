@@ -12,6 +12,13 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 public class MaterializationRecoveryApi {
   private final MaterializationRecoveryService recovery;
   public MaterializationRecoveryApi(MaterializationRecoveryService recovery){this.recovery=recovery;}
+  @GetMapping
+  MaterializationRecoveryService.Page list(@RequestParam(defaultValue="20") int limit,
+      @RequestParam(required=false) String cursor,HttpServletRequest request){
+    var trusted=TrustedHumanApi.trusted(request);var owner=OwnerAuthorization.bind(request);
+    return recovery.list(limit,cursor,admission(trusted,owner),
+        resource->owner.decide(MaterializationRecoveryService.CAPABILITY,resource).allowed());
+  }
   @GetMapping("/{id}")
   MaterializationRecoveryService.Review review(@PathVariable UUID id,HttpServletRequest request){
     var trusted=TrustedHumanApi.trusted(request);var owner=OwnerAuthorization.bind(request);
