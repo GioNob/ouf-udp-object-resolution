@@ -46,25 +46,53 @@ public class MaterializationRecoveryService {
     if(limit<1||limit>MAX_PAGE)
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_MATERIALIZATION_LIMIT_INVALID");
     var after=cursor==null?null:cursors.decode(cursor,actor);
-    var page=AuthorizedPage.<Map<String,Object>,MaterializationCursor.Position,Summary>scan(
-        limit,after,MAX_PAGE,(seek,count)->candidates(tenant,seek,count),
-        row->new MaterializationCursor.Position(((java.sql.Timestamp)row.get("created_at")).toInstant(),(UUID)row.get("job_id")),
-        block->{
-          var authorized=new HashMap<UUID,ResourceContext>();
-          for(var row:block){
-            var scope=resource(row,tenant);
-            if(allowed.test(scope))authorized.put((UUID)row.get("job_id"),scope);
-          }
-          var reviews=authorized.isEmpty()?Map.<UUID,Map<String,Object>>of():loadBlock(authorized.keySet(),tenant,false);
-          return candidate->{
-            var id=(UUID)candidate.get("job_id");
-            var row=reviews.get(id);
-            if(row==null || !resource(row,tenant).equals(authorized.get(id)))return null;
-            var checked=review(row);
-            return checked.retryEligible() && checked.contractReady()?new Summary(checked):null;
-          };
-        },window->false);
-    return new Page(List.copyOf(page.items()),page.next()==null?null:cursors.encode(page.next(),actor),page.partial());
+    var window=AuthorizedPage.Window.start();
+    try{
+      var page=AuthorizedPage.<Map<String,Object>,MaterializationCursor.Position,Summary>scan(
+          limit,after,MAX_PAGE,MAX_PAGE,(seek,count)->resolve(window,()->candidates(tenant,seek,count)),
+          row->new MaterializationCursor.Position(((java.sql.Timestamp)row.get("created_at")).toInstant(),(UUID)row.get("job_id")),
+          block->{
+            var authorized=new HashMap<UUID,ResourceContext>();
+            for(var row:block){
+              var scope=resource(row,tenant);
+              if(allowed.test(scope))authorized.put((UUID)row.get("job_id"),scope);
+            }
+            var reviews=authorized.isEmpty()?Map.<UUID,Map<String,Object>>of():resolve(window,()->loadBlock(authorized.keySet(),tenant,false));
+            return candidate->{
+              var id=(UUID)candidate.get("job_id");
+              var row=reviews.get(id);
+              if(row==null || !resource(row,tenant).equals(authorized.get(id)))return null;
+              var checked=review(row,window);
+              return checked.retryEligible() && checked.contractReady()?new Summary(checked):null;
+            };
+          },ignored->false,window);
+      return new Page(List.copyOf(page.items()),page.next()==null?null:cursors.encode(page.next(),actor),page.partial());
+    }catch(AuthorizedPage.TimeStop noProgress){throw new Unavailable(null);}
+  }
+
+  // The THS has ten seconds. Reserve two for projection and transport. Reads run
+  // outside a transaction and can be abandoned without advancing the cursor.
+  private static <T> T resolve(AuthorizedPage.Window window,java.util.function.Supplier<T> read){
+    if(window==null)return read.get();
+    if(window.remaining()<=0 || Thread.currentThread().isInterrupted())throw new AuthorizedPage.TimeStop();
+    var task=new java.util.concurrent.FutureTask<>(()->{
+      if(window.remaining()<=0)throw new AuthorizedPage.TimeStop();
+      return read.get();
+    });
+    Thread.startVirtualThread(task);
+    try{return task.get(Math.max(0,window.remaining()),java.util.concurrent.TimeUnit.NANOSECONDS);}
+    catch(java.util.concurrent.TimeoutException timeout){
+      task.cancel(true);
+      throw new AuthorizedPage.TimeStop();
+    }catch(InterruptedException cancelled){
+      task.cancel(true);
+      Thread.currentThread().interrupt();
+      throw new AuthorizedPage.TimeStop();
+    }catch(java.util.concurrent.ExecutionException failure){
+      if(failure.getCause() instanceof RuntimeException cause)throw cause;
+      if(failure.getCause() instanceof Error error)throw error;
+      throw new Unavailable(null);
+    }
   }
 
   private List<Map<String,Object>> candidates(String tenant,MaterializationCursor.Position after,int count){
@@ -219,23 +247,24 @@ public class MaterializationRecoveryService {
   }
 
   @SuppressWarnings("unchecked")
-  private boolean compatibleBinding(Map<String,Object> row){
+  private boolean compatibleBinding(Map<String,Object> row,AuthorizedPage.Window window){
     var binding=(List<Map<String,Object>>)row.get("binding_snapshot");
     if(binding.isEmpty())return true;
     var current=binding.getFirst();
     return (!Boolean.TRUE.equals(row.get("decision_present"))||pendingReevaluation(row))&&"ACTIVE".equals(current.get("state"))
-        &&current.get("current_revision_id")!=null&&"ACTIVE".equals(current.get("status"))&&row.get("tenant_id").equals(current.get("tenant_id"))&&compatibleClass(row,current);
+        &&current.get("current_revision_id")!=null&&"ACTIVE".equals(current.get("status"))&&row.get("tenant_id").equals(current.get("tenant_id"))&&compatibleClass(row,current,window);
   }
-  private boolean compatibleClass(Map<String,Object> row,Map<String,Object> binding){
+  private boolean compatibleClass(Map<String,Object> row,Map<String,Object> binding,AuthorizedPage.Window window){
     if(Boolean.TRUE.equals(binding.get("same_profile")))return true;
     var published=publications==null?null:publications.getIfAvailable();
     if(published==null)return false;
     if(!(row.get("bundle_ref") instanceof String bundle)||bundle.isBlank())return false;
-    return published.resolve(bundle,String.valueOf(row.get("type_code")))
+    return resolve(window,()->published.resolve(bundle,String.valueOf(row.get("type_code"))))
         .canonicalType().equals(binding.get("canonical_type"));
   }
 
-  private Review review(Map<String,Object> row){
+  private Review review(Map<String,Object> row){return review(row,null);}
+  private Review review(Map<String,Object> row,AuthorizedPage.Window window){
     boolean eligible="QUARANTINED".equals(row.get("state"))&&"DURABLE".equals(row.get("intake_state"))
         &&REASONS.containsKey(Objects.toString(row.get("safe_failure_code"),""))
         &&row.get("claimed_by")==null&&row.get("lease_until")==null
@@ -246,9 +275,9 @@ public class MaterializationRecoveryService {
     Map<String,Object> referenceFailure=row.get("reference_failure") instanceof String detail ? read(detail) : null;
     if(eligible){
       try{
-        eligible=compatibleBinding(row);
+        eligible=compatibleBinding(row,window);
         if(eligible){
-          var result=catalog.resolve(HandoffIntakeService.object(read(String.valueOf(row.get("payload"))),"contractRefs"));
+          var result=resolve(window,()->catalog.resolve(HandoffIntakeService.object(read(String.valueOf(row.get("payload"))),"contractRefs")));
           if(result.ready()&&result.baselineHash()!=null){
             baseline=result.baselineHash();
             Object stored=row.get("integrity_baseline_hash");

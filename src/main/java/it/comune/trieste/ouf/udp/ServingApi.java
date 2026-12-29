@@ -30,8 +30,8 @@ public class ServingApi {
     if(deferred && body!=null && body.has("canonicalType")){
       if(r.getQueryString()!=null || !csvSelector(body) || !ObjectSearchReceiptFilter.matchesCsvBody(r,body))
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
-      return org.springframework.http.ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
-          .body(service.csvReceipt(body,context(r)));
+      var auth=context(r);
+      return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(auth.release(service.csvReceipt(body,auth)));
     }
     if(body==null||!body.isObject()||!body.has("type")||!body.get("type").isTextual()||body.get("type").asText().isBlank()||body.get("type").asText().length()>128||body.get("type").asText().contains("*")||body.get("type").asText().contains("%")
       ||body.has("pageSize")&&(!body.get("pageSize").isIntegralNumber()||!body.get("pageSize").canConvertToInt()||body.get("pageSize").asInt()<1||body.get("pageSize").asInt()>100)
@@ -100,12 +100,16 @@ public class ServingApi {
       try{
         var auth=context(request);
         if(!"HUMAN".equals(auth.principalType()))return forbidden();
-        auth.owner().require("urban.object.search",new it.comune.trieste.ouf.authorization.ResourceContext(
+        auth.requireRead("urban.object.search",new it.comune.trieste.ouf.authorization.ResourceContext(
             "capability",null,auth.tenantId(),null,Map.of()));
-        if(!body.has("contract"))
-          return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.published(body,auth));
+        if(!body.has("contract")){
+          var page=service.published(body,auth);
+          auth.fresh();
+          return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(page);
+        }
         var page=service.publishedV2(body,auth);
         if(concepts!=null)concepts.publishedNames(page,auth.tenantId(),body.get("sourceId").textValue());
+        auth.fresh();
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(page);
       }catch(SecurityException denied){return forbidden();}
       catch(ResponseStatusException error){
@@ -147,9 +151,7 @@ public class ServingApi {
       var decision=it.comune.trieste.ouf.authorization.ServletAuthorization.resolve(r).snapshot();
       var engine=(it.comune.trieste.ouf.authorization.LocalAuthorization)r.getServletContext()
           .getAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME);
-      return new ServingAuthorizationContext(owner.principal().actorType().name(),owner.principal().subjectId(),owner.principal().tenantId(),owner.candidates(),Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED"),owner.decisionRef(),correlation,owner,()->{
-        if(!RuntimeIntakeAuthorization.activePolicy(engine).sha256().equals(decision.sha256()))throw LotServing.invisible();
-      });
+      return new ServingAuthorizationContext(owner.principal().actorType().name(),owner.principal().subjectId(),owner.principal().tenantId(),owner.candidates(),Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED"),owner.decisionRef(),correlation,owner,new ReadPolicy(engine,owner.principal(),decision));
     }catch(SecurityException e){
       if("NO_POLICY_BUNDLE".equals(e.getMessage()) || "STALE_POLICY_BUNDLE".equals(e.getMessage()))
         throw LotServing.policyUnavailable(e.getMessage());

@@ -43,6 +43,8 @@ public class PublishedRuntimeConfiguration {
     return uri;
   }
   private final GatewayReadPacing pacing = new GatewayReadPacing();
+  @org.springframework.beans.factory.annotation.Autowired
+  void persistReadDeadlines(ReadDeadlines store){pacing.persist(store,gateway.toString());}
   private final ObjectMapper json;private final URI gateway;private final Path token;private final String tenant;
   private SslBundles gatewayBundles;
   private HttpClient http;
@@ -573,7 +575,7 @@ public class PublishedRuntimeConfiguration {
           : pacing.observe(route,response.headers(),now,null);
     }catch(PublicationAccessFailure malformed){
       // A counter that cannot be read says nothing about the permission.
-      if(!csv && response.statusCode()/100!=5 && !throttled)throw malformed;
+      if(malformed.retryNotBefore()!=null || !csv && response.statusCode()/100!=5 && !throttled)throw malformed;
       admission=null;
     }
     if(csv && response.statusCode()==401)throw PublicationAccessFailure.credentialUnavailable(null);

@@ -44,6 +44,10 @@ final class IamKeys implements JwtDecoder {
   }
 
 
+  void persist(ReadDeadlines store){
+    check.persist(store,"udp:iam:"+HistoricalContractCatalog.hash(issuer));
+  }
+
   private static String endpoint(String value) {
     try {
       var uri = URI.create(value);

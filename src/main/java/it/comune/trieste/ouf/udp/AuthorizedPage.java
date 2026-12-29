@@ -21,6 +21,7 @@ record AuthorizedPage<T,K>(List<T> items,K next,boolean partial){
     static Window start(){return new Window(System::nanoTime);}
     Window(LongSupplier nanos){this.nanos=nanos;started=nanos.getAsLong();}
 
+    long remaining(){return 8_000_000_000L-elapsed();}
     long elapsed(){return nanos.getAsLong()-started;}
 
     int count(int block){
@@ -48,15 +49,30 @@ record AuthorizedPage<T,K>(List<T> items,K next,boolean partial){
     }
   }
 
-  static Reviews reviews(Fetch<UUID,Integer> fetch,Function<UUID,Map<String,Object>> review,String kind,
+  record ReviewKey(java.sql.Timestamp created,UUID id){
+    String encode(PageCursor cursors,String scope){
+      var time=created.toInstant();
+      return cursors.seal(scope,PageCursor.put(java.nio.ByteBuffer.allocate(28)
+          .putLong(time.getEpochSecond()).putInt(time.getNano()),id));
+    }
+    static ReviewKey decode(PageCursor cursors,String scope,String token){
+      if(token==null)return null;
+      var data=cursors.open(scope,token,28);
+      return new ReviewKey(java.sql.Timestamp.from(java.time.Instant.ofEpochSecond(data.getLong(),data.getInt())),
+          PageCursor.take(data));
+    }
+  }
+
+  static Reviews reviews(Fetch<ReviewKey,ReviewKey> fetch,Function<UUID,Map<String,Object>> review,String kind,
                          ServingAuthorizationContext auth,PageCursor cursors,String continuation){
     String scope=PageCursor.scope(auth,"reviews",kind);
-    int start;
-    try{start=continuation==null?0:Math.toIntExact(cursors.before(scope,continuation));}
+    ReviewKey start;
+    try{start=ReviewKey.decode(cursors,scope,continuation);}
     catch(PageCursor.Invalid invalid){
       throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST,"UDP_CURSOR_INVALID");
     }
-    var page=AuthorizedPage.<UUID,Map<String,Object>>indexed(100,start,100,fetch,rows->id->{
+    var page=AuthorizedPage.<ReviewKey,ReviewKey,Map<String,Object>>scan(100,start,100,fetch,key->key,key->{
+      var id=key.id;
       try{
         var card=review.apply(id);
         return Map.of("id",id,"objectId",card.get("objectId"),"propertyIri",card.get("propertyIri"),
@@ -66,11 +82,20 @@ record AuthorizedPage<T,K>(List<T> items,K next,boolean partial){
         return null;
       }
     });
-    return new Reviews(page.items(),page.more(),continuation(page,cursors,scope));
+    auth.fresh();
+    return new Reviews(page.items(),page.more(),page.partial()?page.next.encode(cursors,scope):null);
   }
 
   static String continuation(AuthorizedPage<?,Integer> page,PageCursor cursors,String scope){
     return page.partial()?cursors.encode(scope,page.next().longValue()):null;
+  }
+
+  static <R,K> AuthorizedPage<R,K> permitted(int size,K after,Fetch<R,K> fetch,Function<R,K> position,
+                                            Function<List<R>,Predicate<R>> authorize){
+    return scan(size,after,Math.max(256,size+1),fetch,position,rows->{
+      var allowed=authorize.apply(rows);
+      return row->allowed.test(row)?row:null;
+    },window->false);
   }
 
   static <R,K,T> AuthorizedPage<T,K> scan(int size,K after,int block,Fetch<R,K> fetch,
@@ -83,31 +108,43 @@ record AuthorizedPage<T,K>(List<T> items,K next,boolean partial){
     return scan(size,after,block,block,fetch,position,prepare,expired);
   }
 
+  static final class TimeStop extends RuntimeException {}
+
   static <R,K,T> AuthorizedPage<T,K> scan(int size,K after,int block,int maxBlock,Fetch<R,K> fetch,
       Function<R,K> position,Function<List<R>,Function<R,T>> prepare,Predicate<Window> expired){
+    return scan(size,after,block,maxBlock,fetch,position,prepare,expired,Window.start());
+  }
+
+  static <R,K,T> AuthorizedPage<T,K> scan(int size,K after,int block,int maxBlock,Fetch<R,K> fetch,
+      Function<R,K> position,Function<List<R>,Function<R,T>> prepare,Predicate<Window> expired,Window window){
     var visible=new ArrayList<T>();
-    K last=after;
-    var window=Window.start();
-    while(true){
-      int count=window.count(block);
-      if(count==0)return new AuthorizedPage<>(visible,after,true);
-      var rows=fetch.read(after,count+1);
-      boolean end=rows.size()<=count;
-      if(!end)rows=rows.subList(0,count);
-      if(!rows.isEmpty()){
-        var project=prepare.apply(rows);
-        for(var row:rows){
-          T item=project.apply(row);
-          if(item==null)continue;
-          if(visible.size()==size)return new AuthorizedPage<>(visible,last,false);
-          visible.add(item);
-          last=position.apply(row);
+    K last=after,examined=null;
+    try{
+      while(true){
+        int count=window.count(block);
+        if(count==0)return new AuthorizedPage<>(visible,after,true);
+        var rows=fetch.read(after,count+1);
+        boolean end=rows.size()<=count;
+        if(!end)rows=rows.subList(0,count);
+        if(!rows.isEmpty()){
+          var project=prepare.apply(rows);
+          for(var row:rows){
+            T item=project.apply(row);
+            examined=position.apply(row);
+            if(item==null)continue;
+            if(visible.size()==size)return new AuthorizedPage<>(visible,last,false);
+            visible.add(item);
+            last=examined;
+          }
         }
+        if(end)return new AuthorizedPage<>(visible,null,false);
+        after=examined;
+        window.advance(count,expired.test(window));
+        block=Math.min(maxBlock,block*2);
       }
-      if(end)return new AuthorizedPage<>(visible,null,false);
-      after=position.apply(rows.getLast());
-      window.advance(count,expired.test(window));
-      block=Math.min(maxBlock,block*2);
+    }catch(TimeStop stop){
+      if(examined==null)throw stop;
+      return new AuthorizedPage<>(visible,examined,true);
     }
   }
 

@@ -20,15 +20,15 @@ public class MaterializationRecoveryApi {
   @GetMapping
   MaterializationRecoveryService.Page list(@RequestParam(defaultValue="20") int limit,
       @RequestParam(required=false) String cursor,HttpServletRequest request){
-    var trusted=TrustedHumanApi.trusted(request);var owner=OwnerAuthorization.bind(request);
-    return recovery.list(limit,cursor,admission(trusted,owner),
-        resource->owner.decide(MaterializationRecoveryService.CAPABILITY,resource).allowed());
+    var auth=ServingApi.context(request);
+    return auth.release(recovery.list(limit,cursor,admission(TrustedHumanApi.trusted(request),auth.owner()),
+        resource->auth.permits(MaterializationRecoveryService.CAPABILITY,resource)));
   }
   @GetMapping("/{id}")
   MaterializationRecoveryService.Review review(@PathVariable UUID id,HttpServletRequest request){
-    var trusted=TrustedHumanApi.trusted(request);var owner=OwnerAuthorization.bind(request);
-    var actor=admission(trusted,owner);
-    return recovery.review(id,actor,resource->owner.require(MaterializationRecoveryService.CAPABILITY,resource));
+    var auth=ServingApi.context(request);
+    var actor=admission(TrustedHumanApi.trusted(request),auth.owner());
+    return auth.release(recovery.review(id,actor,resource->auth.requireRead(MaterializationRecoveryService.CAPABILITY,resource)));
   }
   @PostMapping("/{id}/retry")
   MaterializationRecoveryService.Receipt retry(@PathVariable UUID id,

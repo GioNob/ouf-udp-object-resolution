@@ -93,4 +93,64 @@ class ResolutionPackageAuthorizationTest {
   assertThatThrownBy(()->TrustedHumanApi.resolutionPackageActor(request,"resolution.issue.read"))
       .hasMessageContaining("CAPABILITY_NOT_DECLARED");
  }
+
+ private void rotate(MockHttpServletRequest request,boolean revoke)throws Exception{
+   var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+   var old=engine.currentSnapshot().bundle();
+   var grants=new ArrayList<>(old.grants());
+   if(revoke)grants.clear();
+   grants.add(new Grant("bruno","resolution.issue.read","tenant-a","bruno",null,null,
+       Instant.now().minusSeconds(1),Instant.now().plusSeconds(3600)));
+   TestAuthorization.install(engine,new PolicyBundle("fixture",41,Instant.now(),old.capabilities(),grants));
+ }
+ @Test void rotationRechecksTheActualReader()throws Exception{
+   for(boolean revoke:List.of(false,true)){
+     var request=valid();
+     var auth=ServingApi.context(request);
+     assertThat(auth.permits("resolution.issue.read","resolution-issues",null,"OPEN",
+         Map.of("detailLevel","TENANT_OPERATIONAL"))).isTrue();
+     rotate(request,revoke);
+     if(revoke)assertThatThrownBy(auth::fresh).hasMessageContaining("404");
+     else auth.fresh();
+   }
+ }
+ @Test void packageRotationKeepsOtherReadersAndHonoursRevocation()throws Exception{
+   for(boolean revoke:List.of(false,true)){
+     var request=valid();
+     var packages=mock(ResolutionReviewPackageService.class);
+     when(packages.prepare(any())).thenAnswer(call->{rotate(request,revoke);return null;});
+     var api=new TrustedHumanApi(null,packages,null);
+     if(revoke)assertThatThrownBy(()->api.reviewPackage(request)).isInstanceOf(SecurityException.class);
+     else api.reviewPackage(request);
+   }
+ }
+ @Test void unavailableFinalPolicyIsTemporary()throws Exception{
+   var request=valid();
+   var auth=ServingApi.context(request);
+   var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+   engine.refresh(new LocalAuthorization.BundleReference(java.nio.file.Path.of("absent-test-file"),"fixture",41,"0".repeat(64),1));
+   assertThatThrownBy(auth::fresh).isInstanceOfSatisfying(ResponseStatusException.class,e->{
+     assertThat(e.getStatusCode().value()).isEqualTo(503);
+     assertThat(e.getHeaders().getFirst("Retry-After")).isNotBlank();
+   });
+ }
+
+ @Test void unchangedBundleCannotExtendAnExpiredGrant()throws Exception{
+   var now=Instant.now();
+   var clock=mock(Clock.class);
+   when(clock.instant()).thenReturn(now);
+   var engine=new LocalAuthorization(clock,Duration.ofMinutes(30));
+   var principal=TestAuthorization.principal("alice","HUMAN",CAPS).context();
+   var cap="resolution.issue.read";
+   var descriptor=new CapabilityDescriptor(cap,"READ",cap,Set.of(principal.actorType()));
+   var grant=new Grant("allow",cap,"tenant-a","alice",null,null,now.minusSeconds(1),now.plusSeconds(5));
+   TestAuthorization.install(engine,new PolicyBundle("fixture",1,now,List.of(descriptor),List.of(grant)));
+   var proof=new ReadPolicy(engine,principal,engine.currentSnapshot(),clock);
+   var resource=new ResourceContext("resolution-issues",null,"tenant-a",null,Map.of());
+   assertThat(engine.evaluate(principal,resource,cap,"READ").allowed()).isTrue();
+   proof.granted(Set.of(cap),resource,null);
+   proof.run();
+   when(clock.instant()).thenReturn(now.plusSeconds(5));
+   assertThatThrownBy(proof::run).hasMessageContaining("404");
+ }
 }

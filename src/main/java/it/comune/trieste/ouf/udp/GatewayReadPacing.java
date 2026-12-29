@@ -5,10 +5,23 @@ import java.time.*;
 import java.util.EnumMap;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** Local lower bounds on the next read of a route. A quota observation grants no permits. */
+/** Persistent owner deferrals and local spacing between reads of a route. A quota observation grants no permits. */
 final class GatewayReadPacing {
   enum Route { PUBLICATION, BATCH, LEGACY, CSV_CONFIGURATION, CSV_OWNER }
   private final EnumMap<Route,Instant> next = new EnumMap<>(Route.class);
+  private final java.util.concurrent.ConcurrentMap<Route,Instant> unsaved=new java.util.concurrent.ConcurrentHashMap<>();
+  private ReadDeadlines deadlines;
+  private String prefix;
+
+  void persist(ReadDeadlines store,String gateway){
+    deadlines=store;
+    prefix="udp:gateway:"+HistoricalContractCatalog.hash(gateway)+":";
+  }
+
+  private synchronized Instant merge(Route route,Instant at){
+    return next.merge(route,at,GatewayReadPacing::later);
+  }
+
   private volatile long maxDelayMs = 60_000;
   private volatile long jitterMs = 1_000;
 
@@ -48,6 +61,16 @@ final class GatewayReadPacing {
   static void beforeSend(){if(recovery.get()!=null)recovery.get().beforeSend.run();}
 
   void before(Route route, int intervalMs) {
+    if(deadlines!=null){
+      var pending=unsaved.get(route);
+      try{
+        if(pending==null)merge(route,deadlines.load(prefix+route));
+        else{
+          merge(route,deadlines.extend(prefix+route,pending));
+          unsaved.remove(route,pending);
+        }
+      }catch(RuntimeException offline){throw PublicationAccessFailure.deferred(pending);}
+    }
     while (true) {
       Instant due;
       Instant now=now();
@@ -78,7 +101,7 @@ final class GatewayReadPacing {
    * Admission after a 429 or 503: Retry-After first, then X-RateLimit-Reset (APISIX limit-count sends
    * no Retry-After), otherwise null so the configured durable pacing applies. Only quota estimates are capped.
    */
-  synchronized Instant deferral(Route route, HttpHeaders headers, String retryAfter, Instant now) {
+  Instant deferral(Route route, HttpHeaders headers, String retryAfter, Instant now) {
     Instant base = PublicationAccessFailure.readable(retryAfter, now);
     boolean ownerFloor=base!=null;
     if (!ownerFloor) base = quota(headers, now);
@@ -88,7 +111,13 @@ final class GatewayReadPacing {
     long window = Math.max(0, Duration.between(now, base).toMillis());
     long spread = Math.min(jitterMs, Math.max(1, window / 10));
     base = base.plusMillis(java.util.concurrent.ThreadLocalRandom.current().nextLong(spread + 1));
-    return next.merge(route, base, GatewayReadPacing::later);
+    var local=merge(route,base);
+    if(deadlines==null)return local;
+    try{return merge(route,deadlines.extend(prefix+route,base));}
+    catch(RuntimeException offline){
+      unsaved.merge(route,base,GatewayReadPacing::later);
+      throw PublicationAccessFailure.deferred(local);
+    }
   }
 
   synchronized Instant observe(Route route, HttpHeaders headers, Instant now, Instant retryFloor) {

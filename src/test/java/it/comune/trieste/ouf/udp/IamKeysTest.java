@@ -119,19 +119,45 @@ class IamKeysTest {
     assertThat(keys.ready()).isTrue();
   }
 
-  @Test void restartMakesOneProbeDespiteRepeatedRefreshRequests(){
+  @Test void restartRespectsTheIssuerDeadline(){
+    var store=mock(ReadDeadlines.class);
+    var due=new AtomicReference<>(Instant.MIN);
+    when(store.load(anyString())).thenAnswer(c->due.get());
+    when(store.extend(anyString(),any())).thenAnswer(c->{due.set(c.getArgument(1));return due.get();});
     for(int boot=0;boot<2;boot++){
       var instance=new IamKeys(issuer,"udp",clock,url->{
         calls.incrementAndGet();
         throw IamKeys.failure(429,List.of("3600"),clock.instant());
       },Duration.ofMinutes(15));
+      instance.persist(store);
       for(int second=0;second<60;second++){
         at(boot*60+second);
         instance.check.poll();
         instance.check.requestRefresh();
       }
-      assertThat(calls.get()).isEqualTo(boot+1);
+      assertThat(calls.get()).isOne();
+      if(boot==1){
+        at(3599);instance.check.poll();
+        assertThat(calls.get()).isOne();
+        at(3600);instance.check.poll();
+        assertThat(calls.get()).isEqualTo(2);
+      }
     }
+  }
+
+  @Test void offlineStoreAllowsOnlyOneColdProbe(){
+    var store=mock(ReadDeadlines.class);
+    when(store.load(anyString())).thenThrow(new IllegalStateException());
+    var instance=new IamKeys(issuer,"udp",clock,url->{
+      calls.incrementAndGet();
+      throw new StartupCheck.Waiting();
+    },Duration.ofMinutes(15));
+    instance.persist(store);
+    for(int i=0;i<100;i++){at(i*72);instance.check.requestRefresh();instance.check.poll();}
+    assertThat(calls.get()).isOne();
+    org.mockito.Mockito.doReturn(Instant.MIN).when(store).load(anyString());
+    at(7300);instance.check.poll();
+    assertThat(calls.get()).isEqualTo(2);
   }
 
   @Test void retryAfterIsAFloorEvenForRotation(){

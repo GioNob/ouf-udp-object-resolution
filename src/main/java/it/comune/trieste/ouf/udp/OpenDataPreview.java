@@ -34,7 +34,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
       var part=OpenDataSelection.Part.valueOf(str(body,"part"));
       var auth=ServingApi.context(request);
       if(!"HUMAN".equals(auth.principalType()) || !state.config.tenant().equals(auth.tenantId()))return problem(403,null);
-      auth.owner().require("urban.object.search",new it.comune.trieste.ouf.authorization.ResourceContext(
+      auth.requireRead("urban.object.search",new it.comune.trieste.ouf.authorization.ResourceContext(
           "capability",null,auth.tenantId(),null,Map.of()));
       ObjectNode selector=body.deepCopy();
       selector.remove("cursor");

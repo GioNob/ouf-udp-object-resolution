@@ -239,6 +239,7 @@ public class AcquisitionEvidenceService {
           Map.of("canonicalType",canonicalType,"sourceRef",run.sourceId(),"jobRef",run.runId().toString())))return false;
       return permitted(run,actor,null,"OPEN",Map.of())&&labelRedactionReason(run,actor,row)==null;
     });
+    if(page.items().isEmpty() && page.partial())return 5;
     return page.items().isEmpty()?null:(Integer)page.items().getFirst().get("poll_after");
   }
 
@@ -262,8 +263,8 @@ public class AcquisitionEvidenceService {
     if(actor.owner()==null||!Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED").contains(label))return false;
     var attrs=new HashMap<>(extra);attrs.put("module","UDP");attrs.put("sourceRef",q.sourceId());attrs.put("jobRef",q.runId().toString());attrs.put("detailLevel","TENANT_OPERATIONAL");attrs.put("dataAccessLabel",label);attrs.put("requiresDataAccessLabel","true");
     var resource=new ResourceContext(object==null?"operational":"object",object==null?q.runId().toString():object.toString(),actor.tenantId(),null,attrs);
-    boolean allowed=CAPABILITIES.stream().allMatch(cap->{var d=actor.owner().decide(cap,resource);return d.allowed()&&"TENANT_OPERATIONAL".equals(d.permittedDetailLevel());});
-    if(allowed && ServingSnapshot.preparing())ServingSnapshot.check(()->require(q,actor,object,label,extra));
+    boolean allowed=CAPABILITIES.stream().allMatch(cap->{var d=actor.decide(cap,resource);return d.allowed()&&"TENANT_OPERATIONAL".equals(d.permittedDetailLevel());});
+    if(allowed)actor.granted(CAPABILITIES,resource,"TENANT_OPERATIONAL");
     return allowed;
   }
   static String hash(String value){try{return "sha256:"+HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));}catch(java.security.NoSuchAlgorithmException impossible){throw new IllegalStateException(impossible);}}

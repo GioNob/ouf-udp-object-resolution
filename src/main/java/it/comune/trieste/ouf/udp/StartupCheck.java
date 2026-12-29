@@ -15,6 +15,33 @@ final class StartupCheck {
   private final Runnable check;
   private final int refreshSeconds;
   private volatile Result result = new Result(State.WAITING, false, 0);
+  private ReadDeadlines deadlines;
+  private String dependency;
+  private boolean probed;
+  private Instant unsaved;
+  private Instant retryStore=Instant.MIN;
+  private int storeFailures;
+
+  void persist(ReadDeadlines deadlines,String dependency){
+    this.deadlines=deadlines;
+    this.dependency=dependency;
+  }
+
+  private boolean admitted(Instant now){
+    if(deadlines==null)return true;
+    if(now.isBefore(retryStore))return false;
+    try{
+      retryAfter=unsaved==null?deadlines.load(dependency):deadlines.extend(dependency,unsaved);
+      unsaved=null;
+      storeFailures=0;
+      return !now.isBefore(retryAfter);
+    }catch(RuntimeException offline){
+      retryStore=now.plusSeconds(delay(storeFailures++));
+      // One cold probe is allowed while the database cannot answer.
+      return !probed;
+    }
+  }
+
   private Instant due = Instant.MIN;
   private Instant earlyAllowed = Instant.MIN;
   private Instant retryAfter = Instant.MIN;
@@ -39,13 +66,15 @@ final class StartupCheck {
     if (!busy.compareAndSet(false, true)) return;
     try {
       var now = clock.instant();
-      if (now.isBefore(retryAfter)) return;
+      if (now.isBefore(retryAfter) && unsaved==null) return;
       if (now.isBefore(due)) {
         if (now.isBefore(earlyAllowed) || !requested.getAndSet(false)) return;
         earlyAllowed = now.plusSeconds(30);
       } else {
         requested.set(false);
       }
+      if(!admitted(now))return;
+      probed=true;
       check.run();
       due = clock.instant().plusSeconds(refreshSeconds);
       result = new Result(State.READY, true, 0);
@@ -84,6 +113,10 @@ final class StartupCheck {
     var previous = result;
     due = now.plusSeconds(delay(previous.failures()));
     retryAfter = hint;
+    if(deadlines!=null && hint.isAfter(now)){
+      unsaved=hint;
+      admitted(now);
+    }
     result = new Result(state, previous.started(), Math.min(2, previous.failures() + 1));
   }
 

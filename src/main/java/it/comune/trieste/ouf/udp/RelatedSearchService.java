@@ -62,14 +62,14 @@ public class RelatedSearchService {
           page.partial()?cursors.encode(binding,page.lastInspected()):null);
     }
     String scope=PageCursor.scope(auth,"related",plan);
-    int offset=cursor==null?0:Math.toIntExact(cursors.before(scope,cursor));
+    Hit after=seek(plan,scope,cursor);
     if(auth.allowedDataLabels().isEmpty())return new Result(List.of(),false,plan);
-    var page=AuthorizedPage.<Hit>bounded(plan.maxResults(),offset,(skip,count)->block(plan,auth,skip,count),rows->{
+    var page=AuthorizedPage.<Hit,Hit>permitted(plan.maxResults(),after,(key,count)->block(plan,auth,key,count),hit->hit,rows->{
       var allowed=new OwnerQueryGuard(db).edges("urban.object.related_search",rows.stream().map(Hit::relationshipId).toList(),auth);
       return hit->Boolean.TRUE.equals(allowed.get(hit.relationshipId()));
     });
     return new Result(page.items(),page.more(),plan,page.partial(),
-        AuthorizedPage.continuation(page,cursors,scope));
+        page.partial()?token(plan,scope,page.next()):null);
   }
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) LotServing lots;
@@ -81,7 +81,9 @@ public class RelatedSearchService {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN);
     budgets.consume(auth,"GRAPH",1,0,0,64,2000);
     db.sql("set local statement_timeout='2000ms'").update();
-    return lots.relatedCount(selector,auth);
+    var answer=lots.relatedCount(selector,auth);
+    auth.fresh();
+    return answer;
   }
 
   LogicalQueryPlan translate(Request request) {
@@ -108,7 +110,17 @@ public class RelatedSearchService {
     }
   }
 
-  private List<Hit> block(LogicalQueryPlan plan,ServingAuthorizationContext auth,int skip,int count){
+  private Hit seek(LogicalQueryPlan plan,String scope,String cursor){
+    if(cursor==null)return null;
+    var data=cursors.open(scope,cursor,36);
+    return new Hit(PageCursor.take(data),PageCursor.take(data),plan.targetTypes().get(data.getInt()));
+  }
+  private String token(LogicalQueryPlan plan,String scope,Hit hit){
+    var data=PageCursor.put(java.nio.ByteBuffer.allocate(36),hit.relationshipId());
+    PageCursor.put(data,hit.urbanObjectId()).putInt(plan.targetTypes().indexOf(hit.canonicalType()));
+    return cursors.seal(scope,data);
+  }
+  private List<Hit> block(LogicalQueryPlan plan,ServingAuthorizationContext auth,Hit after,int count){
     boolean inbound=plan.direction()==Direction.INBOUND;
     return db.sql("""
         select r.relationship_id,o.urban_object_id object_id,o.canonical_type
@@ -117,11 +129,15 @@ public class RelatedSearchService {
         join ouf_udp.urban_object_record o on o.urban_object_id=r.%s_object_id
         where r.%s_object_id=:anchor and r.relation_iri=:relation and r.status='ACTIVE' and o.status='ACTIVE'
           and o.tenant_id=:tenant and o.canonical_type in (:types) and v.access_label in (:labels)
-        order by o.canonical_type,o.urban_object_id,r.relationship_id limit :limit offset :skip
+          and (cast(:kind as text) is null or (o.canonical_type,o.urban_object_id,r.relationship_id)>(:kind,:object,:edge))
+        order by o.canonical_type,o.urban_object_id,r.relationship_id limit :limit
         """.formatted(inbound?"source":"target",inbound?"target":"source"))
         .param("anchor",plan.anchorObjectId()).param("relation",plan.relationIri())
         .param("tenant",auth.tenantId()).param("types",plan.targetTypes())
-        .param("labels",auth.allowedDataLabels()).param("limit",count).param("skip",skip)
+        .param("labels",auth.allowedDataLabels()).param("limit",count)
+        .param("kind",after==null?null:after.canonicalType(),java.sql.Types.VARCHAR)
+        .param("object",after==null?null:after.urbanObjectId(),java.sql.Types.OTHER)
+        .param("edge",after==null?null:after.relationshipId(),java.sql.Types.OTHER)
         .query((rs,row)->new Hit(rs.getObject("relationship_id",UUID.class),
             rs.getObject("object_id",UUID.class),rs.getString("canonical_type"))).list();
   }

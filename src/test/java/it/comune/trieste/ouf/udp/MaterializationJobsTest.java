@@ -244,4 +244,51 @@ class MaterializationJobsTest {
     assertThat(((Map<?,?>)spec.get("paths")).keySet().stream().map(Object::toString).toList())
         .contains(path,path+"/{id}",path+"/{id}/retry","/api/udp/v1/governance/codelist/doubts/read");
   }
+
+  @Test void slowCatalogResumesAtLastCompletedResolution(){
+    var all=new ArrayList<Map<String,Object>>();
+    for(int n=1;n<=100;n++){
+      var item=candidate();
+      item.put("job_id",new UUID(0,n));
+      item.putAll(Map.of("state","QUARANTINED","state_version",2L,"attempts",1,"integrity_attempts",1,
+          "intake_state","DURABLE","lake_state","VERIFIED","handoff_id","key"+n,
+          "safe_failure_code","UDP_REFERENCE_INTEGRITY_CATALOG_INVALID","binding_snapshot",List.of(),
+          "payload","{\"contractRefs\":{\"bundleRef\":\"b\"}}"));
+      if(n<100)item.put("integrity_baseline_hash","old");
+      all.add(item);
+    }
+    var now=new java.util.concurrent.atomic.AtomicLong();
+    var calls=new java.util.concurrent.atomic.AtomicInteger();
+    when(catalog.resolve(anyMap())).thenAnswer(c->{
+      calls.incrementAndGet();
+      now.addAndGet(125_000_000L);
+      return new HistoricalContractCatalog.Resolution(List.of(),List.of(),"baseline");
+    });
+    var seek=new java.util.concurrent.atomic.AtomicInteger();
+    doAnswer(c->{seek.set((int)c.<UUID>getArgument(1).getLeastSignificantBits());return statement;})
+        .when(statement).param(eq("job"),any(UUID.class));
+    var phase=new java.util.concurrent.atomic.AtomicInteger();
+    when(rows.listOfRows()).thenAnswer(c->switch(phase.getAndIncrement()%3){
+      case 0->all.subList(seek.get(),Math.min(100,seek.get()+51));
+      case 1->all.subList(seek.get(),Math.min(100,seek.get()+50));
+      default->List.of();
+    });
+    try(var windows=mockStatic(AuthorizedPage.Window.class)){
+      windows.when(AuthorizedPage.Window::start).thenAnswer(c->new AuthorizedPage.Window(now::get));
+      String cursor=null;
+      for(int i=0;i<8;i++){
+        long before=now.get();
+        var page=service.list(50,cursor,user,r->true);
+        assertThat(now.get()-before).isLessThan(10_000_000_000L);
+        if(!page.partial()){
+          assertThat(page.items()).extracting("jobId").containsExactly(new UUID(0,100));
+          assertThat(calls.get()).isEqualTo(100);
+          return;
+        }
+        assertThat(page.nextCursor()).isNotBlank().isNotEqualTo(cursor);
+        cursor=page.nextCursor();
+      }
+      fail("no progress");
+    }
+  }
 }

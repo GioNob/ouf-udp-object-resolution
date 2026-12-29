@@ -44,6 +44,9 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
     });
   }
 
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  void persistIam(ReadDeadlines store){if(iam!=null)iam.persist(store);}
+
   @Bean static Clock startupClock() { return Clock.systemUTC(); }
 
   @Bean static FlywayMigrationStrategy deferredMigration() { return flyway -> {}; }
@@ -54,8 +57,8 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
   }
 
   @Override public void run(ApplicationArguments arguments) {
-    if (iam != null) iam.check.poll();
     database.poll();
+    if (iam != null) iam.check.poll();
     running = true;
   }
 
