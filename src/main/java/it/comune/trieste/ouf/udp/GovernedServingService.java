@@ -198,27 +198,27 @@ public class GovernedServingService {
         Map.of("canonicalType",String.valueOf(origin.get("canonical_type")))))throw LotServing.invisible();
     if(Boolean.TRUE.equals(origin.get("api_retired")) || auth.allowedDataLabels().isEmpty())return new Page<>(List.of(),null);
     var visible=new ArrayList<Map<String,Object>>();
-    // A seek position, never a grant. Each call computes a new authorized snapshot.
-    while(true){
-      var rows=db.sql("select target.canonical_type as _opposite_type,r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id,v.access_label,h.source_id as _policy_source,h.ingestion_run_id as _policy_job from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.relationship_contribution rc on rc.contribution_id=v.contribution_id join ouf_udp.handoff_intake h on h.handoff_id=rc.handoff_id join ouf_udp.urban_object_record target on target.urban_object_id="+endpoint+" where "+anchor+"=:u and r.status='ACTIVE' and target.tenant_id=:t and target.status='ACTIVE' and v.access_label in (:labels) and (cast(:a as uuid) is null or r.relationship_id>cast(:a as uuid)) order by r.relationship_id limit :l").param("u",id).param("t",auth.tenantId()).param("labels",auth.allowedDataLabels()).param("a",after,Types.OTHER).param("l",size+1).query().listOfRows();
-      for(var row:rows){
-        after=(UUID)row.get("relationship_id");
-        Object opposite=row.get(inbound?"source_object_id":"target_object_id");
-        if(!auth.permits("urban.object.read","object",opposite,"OPEN",
-            Map.of("canonicalType",String.valueOf(row.get("_opposite_type"))))){
-          audit(auth,"urban.object.read","object://"+opposite,"OPEN","REDACTED");
-          continue;
-        }
-        if(!auth.permits("urban.relationship.read","relationship",after,String.valueOf(row.get("access_label")),
-            dataScope(row,Map.of("sourceObjectRef",row.get("source_object_id").toString(),
-                "targetObjectRef",row.get("target_object_id").toString(),"relationIri",String.valueOf(row.get("relation_iri"))))))continue;
-        if(visible.size()==size)return new Page<>(visible,encode(visible.getLast().get("relationship_id").toString()));
-        var projection=new LinkedHashMap<>(row);
-        projection.keySet().removeAll(Set.of("_policy_source","_policy_job","_opposite_type"));
-        visible.add(projection);
+    // The extra row establishes continuation only. Apply owner policy to this page.
+    var rows=db.sql("select target.canonical_type as _opposite_type,r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id,v.access_label,h.source_id as _policy_source,h.ingestion_run_id as _policy_job from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.relationship_contribution rc on rc.contribution_id=v.contribution_id join ouf_udp.handoff_intake h on h.handoff_id=rc.handoff_id join ouf_udp.urban_object_record target on target.urban_object_id="+endpoint+" where "+anchor+"=:u and r.status='ACTIVE' and target.tenant_id=:t and target.status='ACTIVE' and v.access_label in (:labels) and (cast(:a as uuid) is null or r.relationship_id>cast(:a as uuid)) order by r.relationship_id limit :l").param("u",id).param("t",auth.tenantId()).param("labels",auth.allowedDataLabels()).param("a",after,Types.OTHER).param("l",size+1).query().listOfRows();
+    boolean more=rows.size()>size;
+    if(more)rows=rows.subList(0,size);
+    for(var row:rows){
+      Object opposite=row.get(inbound?"source_object_id":"target_object_id");
+      if(!auth.permits("urban.object.read","object",opposite,"OPEN",
+          Map.of("canonicalType",String.valueOf(row.get("_opposite_type"))))){
+        audit(auth,"urban.object.read","object://"+opposite,"OPEN","REDACTED");
+        continue;
       }
-      if(rows.size()<=size)return new Page<>(visible,null);
+      if(!auth.permits("urban.relationship.read","relationship",row.get("relationship_id"),String.valueOf(row.get("access_label")),
+          dataScope(row,Map.of("sourceObjectRef",row.get("source_object_id").toString(),
+              "targetObjectRef",row.get("target_object_id").toString(),"relationIri",String.valueOf(row.get("relation_iri"))))))continue;
+      var projection=new LinkedHashMap<>(row);
+      projection.keySet().removeAll(Set.of("_policy_source","_policy_job","_opposite_type"));
+      visible.add(projection);
     }
+    boolean partial=visible.size()!=rows.size();
+    String next=more && !partial?encode(visible.getLast().get("relationship_id").toString()):null;
+    return new Page<>(visible,next,partial);
   }
   /** Internal owner diagnostics. No public raw-proof route. */
   @Transactional(isolation=Isolation.REPEATABLE_READ,readOnly=true)

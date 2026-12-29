@@ -89,7 +89,7 @@ final class CsvApplication {
           from ouf_udp.lot_generation g left join ouf_udp.lot_build b using(visible_hash) where g.visible_hash=:h)
         insert into ouf_udp.lot_object(visible_hash,urban_object_id,revision_id,canonical_type,body)
         select :h,o.urban_object_id,o.revision_id,o.canonical_type,
-          ouf_udp.model_body(o.body-'columnAccess'-'datatypes',coalesce(s.types,s.content->'datatypes'))
+          ouf_udp.retained_body(o.body-'columnAccess'-'datatypes',coalesce(s.types,s.content->'datatypes'))
           ||case when s.types is null then '{}'::jsonb else jsonb_strip_nulls(jsonb_build_object(
             'columnAccess',s.access,'datatypes',s.types)) end
         from ouf_udp.csv_member m join ouf_udp.lot_object o on o.visible_hash=:old and o.urban_object_id=m.object_id

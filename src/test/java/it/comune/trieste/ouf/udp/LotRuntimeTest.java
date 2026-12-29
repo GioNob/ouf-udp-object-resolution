@@ -636,8 +636,8 @@ class LotRuntimeTest {
     String list=claim.scope().partition();
     var doc=prepared.document().deepCopy();
     var objects=doc.get("objects");
-    var ids=objects.fieldNames();
-    String who=ids.next(),cited=ids.next();
+    // Isolate the computed edge from the fixture's stored MOD -> office edges.
+    String who=doc.at("/typeIndex/MOD/0").asText(),cited=doc.at("/typeIndex/MOD/1").asText();
     ((ObjectNode)objects.get(who).get("properties")).put("x"," 01 ;??;02");
     ((ObjectNode)objects.get(cited).get("properties")).put("k","01");
     var type=str(objects.get(cited),"classIri");
@@ -679,8 +679,11 @@ class LotRuntimeTest {
       var hidden=lots.relationships(a,false,null,1,blocked);
       var query=new RelatedSearchService.LogicalQueryPlan(UUID.fromString(who),str(objects.get(who),"classIri"),
           "p",RelatedSearchService.Direction.OUTBOUND,List.of(type),1,"FIXED_RELATIONSHIP_JOIN");
-      assertThat(lots.links(a,false,null,1,blocked,query)).isEmpty();
-      assertThat(lots.links(a,false,null,1,auth,query)).hasSize(1);
+      var filtered=lots.links(a,false,null,1,blocked,query);
+      assertThat(filtered.matches()).isEmpty();
+      assertThat(filtered.partial()).isFalse();
+      assertThat(filtered.more()).isFalse();
+      assertThat(lots.links(a,false,null,1,auth,query).matches()).hasSize(1);
       var storedOnly=new LotServing(db);
       storedOnly.references=false;
       assertThat(hidden).isEqualTo(storedOnly.relationships(a,false,null,1,blocked));

@@ -512,6 +512,11 @@ class LotHeldRowsTest extends LotPostgresContext {
     for(int revision:List.of(4,5,6)){
       if(revision>4)approve(successor(revision));
       var current=new LotServing(db).current(id,reader).orElseThrow();
+      assertThat((String)current.get("lot_body")).doesNotContain(color,"referenceOriginals");
+      assertThat(current.toString()).doesNotContain(color);
+      assertThat(db.sql("select body::text from ouf_udp.codelist_object_history where urban_object_id=:id")
+          .param("id",id).query(String.class).list()).isNotEmpty()
+          .allSatisfy(body->assertThat(body).doesNotContain(color,"referenceOriginals"));
       var view=serving.project(current,"urban.object.read",reader);
       assertThat(JSON.valueToTree(view.get("properties")).has(title)).isTrue();
       assertThat(view.toString()).doesNotContain(color,"urn:fixture:toni:blu");

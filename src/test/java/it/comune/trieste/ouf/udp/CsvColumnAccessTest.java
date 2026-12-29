@@ -700,7 +700,7 @@ class CsvColumnAccessTest {
     var target=mock(JdbcClient.ResultQuerySpec.class);
     when(edges.listOfRows()).thenReturn(List.of(edge));
     when(target.listOfRows()).thenReturn(List.of(b));
-    when(db.sql("query").query()).thenReturn(edges,target,edges,target,edges,target);
+    when(db.sql("query").query()).thenReturn(edges,target);
     var serving=new LotServing(db);
     var auth=mock(ServingAuthorizationContext.class);
     when(auth.principalType()).thenReturn("HUMAN");
@@ -716,15 +716,14 @@ class CsvColumnAccessTest {
       return !CODE.equals(attributes.get("propertyIri")) || !denied.contains(call.getArgument(2).toString());
     });
     assertThat(serving.relationships(a,false,null,10,auth).items()).containsExactly(edge);
-    denied.add("relation");
-    assertThat(serving.relationships(a,false,null,10,auth).items()).isEmpty();
-    denied.clear();
-    denied.add(b.get("urban_object_id").toString());
-    assertThat(serving.relationships(a,false,null,10,auth).items()).isEmpty();
-    denied.clear();
-    denied.add(a.get("urban_object_id").toString());
-    when(db.sql("query").query()).thenReturn(edges,target);
-    assertThat(serving.relationships(a,false,null,10,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null));
+    // This is a stored CSV edge. A denial on either key or the relation filters the page.
+    for(String blocked:List.of("relation",b.get("urban_object_id").toString(),a.get("urban_object_id").toString())){
+      denied.clear();
+      denied.add(blocked);
+      when(db.sql("query").query()).thenReturn(edges,target);
+      assertThat(serving.relationships(a,false,null,10,auth)).as(blocked)
+          .isEqualTo(new GovernedServingService.Page<>(List.of(),null,true));
+    }
   }
 
   @Test void mixedProjectionDoesNotExposeHiddenMetadata(){

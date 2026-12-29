@@ -65,10 +65,10 @@ final class LotServing {
       select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
         'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
         body::text as lot_body,visible_hash,recorded_at,bundle_ref,binding.owned as _csv_owner,
-        model.successor as _model,model.inputs as _inputs,
-        (select s.id from ouf_udp.lot_partition s where s.visible_hash=v.visible_hash) _partition%s
+        model.successor as _model,model.inputs as _inputs%s
       from ouf_udp.codelist_visible_object v
-      left join lateral (select coalesce(m.successor,'') successor,(m.pins->'inputs')::text inputs
+      left join lateral (select coalesce(m.successor,'') successor,
+        case when m.pins->'inputs' is not null then ouf_udp.model_inputs(v.visible_hash,m.pins->'inputs',m.columns)::text end inputs
         from ouf_udp.lot_model m where m.bundle_ref=v.bundle_ref) model on true
       cross join lateral (select exists(select from ouf_udp.lot_attestation a where a.tenant_id=v.tenant_id
         and a.source_id=v.source_id and a.bundle_ref=v.bundle_ref and a.capabilities->>'sourceBinding'='OWNER') as owned) binding
@@ -844,43 +844,50 @@ final class LotServing {
 
   GovernedServingService.Page<Map<String,Object>> relationships(Map<String,Object> origin,boolean inbound,
       UUID after,int size,ServingAuthorizationContext auth){
-    var edges=links(origin,inbound,after,size,auth,null);
-    String next=edges.size()>size?cursor(edges.get(size-1).id()):null;
-    return new GovernedServingService.Page<>(edges.stream().limit(size).map(e->e.view(inbound)).toList(),next);
+    var page=links(origin,inbound,after,size,auth,null);
+    var edges=page.matches();
+    String next=page.more() && !page.partial()?cursor(edges.getLast().id()):null;
+    return new GovernedServingService.Page<>(edges.stream().map(e->e.view(inbound)).toList(),next,page.partial());
   }
 
-  List<LotReferenceReader.Match> links(Map<String,Object> origin,boolean inbound,UUID after,int size,
-                                       ServingAuthorizationContext auth,RelatedSearchService.LogicalQueryPlan plan){
+  record LinkPage(List<LotReferenceReader.Match> matches,boolean more,boolean partial){}
+
+  LinkPage links(Map<String,Object> origin,boolean inbound,UUID after,int size,
+                 ServingAuthorizationContext auth,RelatedSearchService.LogicalQueryPlan plan){
     var body=stored((String)origin.get("lot_body"));
-    if(plan==null && "RETIRED".equals(origin.get("status")) && readObject(origin,body,auth))return List.of();
+    if(plan==null && "RETIRED".equals(origin.get("status")) && readObject(origin,body,auth))return new LinkPage(List.of(),false,false);
     if(!readableAnchor(origin,auth))throw invisible();
     String capability=plan==null?"urban.relationship.read":"urban.object.related_search";
     Comparator<LotReferenceReader.Match> order=plan==null?Comparator.comparing(e->e.id().toString()):
         Comparator.comparing(LotReferenceReader.Match::type).thenComparing(e->e.other(inbound).toString())
             .thenComparing(e->e.id().toString());
-    // Keep only the first authorized page plus one sentinel. A denied row
-    // changes neither the cursor nor the partial/truncated indicators.
-    var page=new TreeSet<>(order);
-    java.util.function.Consumer<LotReferenceReader.Match> take=e->{
+    // A denied stored edge occupies its original slot. A hidden computed match
+    // never reaches this merge. Neither the sentinel nor later rows mark this page.
+    var page=new TreeMap<LotReferenceReader.Match,Boolean>(order);
+    java.util.function.BiConsumer<LotReferenceReader.Match,Boolean> take=(e,allowed)->{
       if(after!=null && e.id().toString().compareTo(after.toString())<=0)return;
       if(plan!=null && (!plan.targetTypes().contains(e.type()) ||
           !(plan.relationIri().equals(e.relation()) || inbound && plan.relationIri().equals(e.inverse()))))return;
-      page.add(e);
-      if(page.size()>size+1)page.pollLast();
+      page.put(e,allowed);
+      if(page.size()>size+1)page.pollLastEntry();
     };
     var reader=references?new LotReferenceReader(this,auth,capability):null;
-    if(reader!=null)reader.matches(origin,inbound,take);
+    if(reader!=null)reader.matches(origin,inbound,e->take.accept(e,true),e->take.accept(e,false));
     storedMatches(origin,inbound,after,size,auth,capability,
         iri->(reader==null || !reader.manages(iri)) && (plan==null || plan.relationIri().equals(iri)),
-        (match,other)->take.accept(match),
-        seek->plan==null && page.size()>size && seek.toString().compareTo(page.last().id().toString())>=0);
+        (match,other)->take.accept(match,true),match->take.accept(match,false),
+        seek->plan==null && page.size()>size && seek.toString().compareTo(page.lastKey().id().toString())>=0);
     if(!live(origin,auth))throw invisible();
-    return List.copyOf(page);
+    boolean more=page.size()>size;
+    if(more)page.pollLastEntry();
+    boolean partial=page.values().removeIf(allowed->!allowed);
+    return new LinkPage(List.copyOf(page.keySet()),more,partial);
   }
 
   void storedMatches(Map<String,Object> origin,boolean inbound,UUID after,int size,ServingAuthorizationContext auth,
                      String capability,java.util.function.Predicate<String> include,
                      java.util.function.BiConsumer<LotReferenceReader.Match,Map<String,Object>> emit,
+                     java.util.function.Consumer<LotReferenceReader.Match> denied,
                      java.util.function.Predicate<UUID> enough){
     var body=stored((String)origin.get("lot_body"));
     UUID seek=after;
@@ -902,11 +909,14 @@ final class LotServing {
         String iri=(String)edge.get("relation_iri");
         if(!include.test(iri))continue;
         var other=ends.get(inbound?source:target);
-        if(other==null)continue;
-        if(!readEnd(origin,body,inbound,edge,auth,capability,false)
-            || !readEnd(other,stored((String)other.get("lot_body")),!inbound,edge,auth,capability,false))continue;
-        emit.accept(new LotReferenceReader.Match((UUID)edge.get("relationship_id"),source,iri,iri,target,
-            (String)other.get("canonical_type")),other);
+        var match=new LotReferenceReader.Match((UUID)edge.get("relationship_id"),source,iri,iri,target,
+            other==null?"":(String)other.get("canonical_type"));
+        if(other==null || !readEnd(origin,body,inbound,edge,auth,capability,false)
+            || !readEnd(other,stored((String)other.get("lot_body")),!inbound,edge,auth,capability,false)){
+          denied.accept(match);
+          continue;
+        }
+        emit.accept(match,other);
       }
       if(edges.size()<block)break;
       seek=(UUID)edges.getLast().get("relationship_id");

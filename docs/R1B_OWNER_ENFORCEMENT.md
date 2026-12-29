@@ -19,6 +19,9 @@ not serialized. The original query size, depth, timeout and cumulative budget
 limits remain in force. Scoped policies must grant the necessary object read and
 geometry read capabilities in addition to the query capability.
 
+Owner filtering on stored relationships, graph queries and related search sets `partial=true` and suppresses the cursor without identifying excluded hits.
+For computed lot links only, a hidden endpoint behaves like a missing one and affects neither `partial` nor pagination (948-04).
+
 `GraphQueryRuntimeTest.httpGraphAndRelatedSearchCannotBypassTargetOrSourcePolicy`
 and `SpatialQueryRuntimeTest.httpSpatialRoutesApplyGeometryAndSourcePolicyBeforeReturningHits`
 exercise all seven HTTP routes with real PostgreSQL/PostGIS fixtures, positive

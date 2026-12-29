@@ -34,24 +34,16 @@ public class RelatedSearchService {
 
     if(lot.isPresent()){
       boolean inbound=plan.direction()==Direction.INBOUND;
-      var matches=lots.links(lot.get(),inbound,null,plan.maxResults(),auth,plan);
-      var hits=matches.stream().limit(plan.maxResults()).map(e->new Hit(e.id(),e.other(inbound),e.type())).toList();
-      return new Result(hits,matches.size()>plan.maxResults(),plan);
+      var page=lots.links(lot.get(),inbound,null,plan.maxResults(),auth,plan);
+      var hits=page.matches().stream().map(e->new Hit(e.id(),e.other(inbound),e.type())).toList();
+      return new Result(hits,page.more(),plan,page.partial());
     }
-    var visible=new ArrayList<Hit>();
-    var guard=new OwnerQueryGuard(db);
-    Hit after=null;
-    while(true){
-      var rows=block(plan,auth,after);
-      var allowed=guard.edges("urban.object.related_search",rows.stream().map(Hit::relationshipId).toList(),auth);
-      for(var hit:rows){
-        if(!Boolean.TRUE.equals(allowed.get(hit.relationshipId())))continue;
-        if(visible.size()==plan.maxResults())return new Result(visible,true,plan);
-        visible.add(hit);
-      }
-      if(rows.size()<=plan.maxResults())return new Result(visible,false,plan);
-      after=rows.getLast();
-    }
+    var rows=block(plan,auth);
+    boolean truncated=rows.size()>plan.maxResults();
+    if(truncated)rows=rows.subList(0,plan.maxResults());
+    var allowed=new OwnerQueryGuard(db).edges("urban.object.related_search",rows.stream().map(Hit::relationshipId).toList(),auth);
+    var visible=rows.stream().filter(hit->Boolean.TRUE.equals(allowed.get(hit.relationshipId()))).toList();
+    return new Result(visible,truncated,plan,visible.size()!=rows.size());
   }
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) LotServing lots;
@@ -90,7 +82,7 @@ public class RelatedSearchService {
     }
   }
 
-  private List<Hit> block(LogicalQueryPlan plan,ServingAuthorizationContext auth,Hit after){
+  private List<Hit> block(LogicalQueryPlan plan,ServingAuthorizationContext auth){
     boolean inbound=plan.direction()==Direction.INBOUND;
     return db.sql("""
         select r.relationship_id,o.urban_object_id object_id,o.canonical_type
@@ -99,15 +91,11 @@ public class RelatedSearchService {
         join ouf_udp.urban_object_record o on o.urban_object_id=r.%s_object_id
         where r.%s_object_id=:anchor and r.relation_iri=:relation and r.status='ACTIVE' and o.status='ACTIVE'
           and o.tenant_id=:tenant and o.canonical_type in (:types) and v.access_label in (:labels)
-          and (cast(:last as uuid) is null or (o.canonical_type,o.urban_object_id,r.relationship_id)>(:type,:id,:last))
         order by o.canonical_type,o.urban_object_id,r.relationship_id limit :limit
         """.formatted(inbound?"source":"target",inbound?"target":"source"))
         .param("anchor",plan.anchorObjectId()).param("relation",plan.relationIri())
         .param("tenant",auth.tenantId()).param("types",plan.targetTypes())
         .param("labels",auth.allowedDataLabels()).param("limit",plan.maxResults()+1)
-        .param("type",after==null?null:after.canonicalType(),java.sql.Types.VARCHAR)
-        .param("id",after==null?null:after.urbanObjectId(),java.sql.Types.OTHER)
-        .param("last",after==null?null:after.relationshipId(),java.sql.Types.OTHER)
         .query((rs,row)->new Hit(rs.getObject("relationship_id",UUID.class),
             rs.getObject("object_id",UUID.class),rs.getString("canonical_type"))).list();
   }

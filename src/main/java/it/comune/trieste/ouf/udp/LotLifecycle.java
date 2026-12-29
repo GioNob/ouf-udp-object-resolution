@@ -440,7 +440,7 @@ final class LotLifecycle {
     versions.apply(db.sql("""
         insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
         select :v,o.urban_object_id,o.canonical_type,
-          ouf_udp.model_body(o.body||coalesce((select shared from ouf_udp.lot_build where visible_hash=:h),'{}'),cast(:cols as jsonb))
+          ouf_udp.retained_body(o.body||coalesce((select shared from ouf_udp.lot_build where visible_hash=:h),'{}'),cast(:cols as jsonb))
           ||jsonb_build_object('lastValidAt',coalesce(o.body->>'lastValidAt',d.payload->>'acquiredAt'))
           ||case when x.labels is null then '{}' else jsonb_build_object('labels',x.labels::jsonb) end
         from (select distinct urban_object_id as id from ouf_udp.lot_kept_object where visible_hash=:v and not reference) m

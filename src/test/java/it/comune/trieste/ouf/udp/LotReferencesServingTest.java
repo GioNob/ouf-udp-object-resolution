@@ -86,7 +86,7 @@ class LotReferencesServingTest {
     assertThatThrownBy(()->lots.relationships(row,true,null,1,auth)).hasMessageContaining("404 NOT_FOUND").hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
   }
 
-  @Test void hiddenRowsDoNotUseUpAPageOrCreateASentinel(){
+  @Test void filteredStoredRelationshipsStopAtThePageBoundary(){
     var db=mock(JdbcClient.class);
     var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
     var result=mock(JdbcClient.ResultQuerySpec.class);
@@ -101,11 +101,63 @@ class LotReferencesServingTest {
     var hidden=edge(B.id(),B.id());
     var shown=edge(C.id(),C.id());
     when(result.listOfRows()).thenReturn(List.of(row),List.of(shown),
-        List.of(row),List.of(hidden,shown),List.of(),List.of(row),List.of(hidden));
+        List.of(row),List.of(hidden,shown),List.of(row),List.of(hidden),
+        List.of(row),List.of(shown,hidden),List.of(row),List.of(hidden,shown));
     var page=service.relationships(A.id(),1,null,auth);
     assertThat(page.items()).hasSize(1);
-    assertThat(service.relationships(A.id(),1,null,auth)).isEqualTo(page);
-    assertThat(service.relationships(A.id(),1,null,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null));
+    assertThat(page.partial()).isFalse();
+    for(int i=0;i<2;i++)assertThat(service.relationships(A.id(),1,null,auth))
+        .isEqualTo(new GovernedServingService.Page<>(List.of(),null,true));
+    var sentinel=service.relationships(A.id(),1,null,auth);
+    assertThat(sentinel.items()).isEqualTo(page.items());
+    assertThat(sentinel.nextCursor()).isNotNull();
+    assertThat(sentinel.partial()).isFalse();
+    assertThat(service.relationships(A.id(),2,null,auth))
+        .isEqualTo(new GovernedServingService.Page<>(page.items(),null,true));
+  }
+
+  @Test void hiddenComputedRowsDoNotUseUpAPageOrCreateASentinel(){
+    var db=mock(JdbcClient.class);
+    var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var result=mock(JdbcClient.ResultQuerySpec.class);
+    when(db.sql(anyString())).thenReturn(sql);
+    when(sql.query()).thenReturn(result);
+    when(result.listOfRows()).thenReturn(List.of());
+    var lots=spy(new LotServing(db));
+    var auth=mock(ServingAuthorizationContext.class);
+    Map<String,Object> row=Map.of("canonical_type","T","urban_object_id",A.id(),"lot_body","{}","status","ACTIVE");
+    doReturn(true).when(lots).readableAnchor(row,auth);
+    doReturn(true).when(lots).live(row,auth);
+    var data=new Memory();
+    var visible=obj("b",3);
+    data.put(A,fields("2;3",null));
+    data.put(visible,fields(null,"3"));
+    try(var readers=mockConstruction(LotReferenceReader.class,(reader,context)->{
+      doAnswer(call->{
+        java.util.function.Consumer<LotReferenceReader.Match> take=call.getArgument(2);
+        var graph=LotReferences.around(A,List.of(new LotReferences.Plan(R,K)),data);
+        for(var e:graph.certain())
+          take.accept(new LotReferenceReader.Match(e.id(),A.id(),"p","q",e.target().id(),"T"));
+        return null;
+      }).when(reader).matches(eq(row),eq(false),any(),any());
+    })){
+      var page=lots.relationships(row,false,null,1,auth);
+      assertThat(page.items()).hasSize(1);
+      assertThat(page.nextCursor()).isNull();
+      assertThat(page.partial()).isFalse();
+      data.put(B,fields(null,"2"));
+      assertThat(lots.relationships(row,false,null,1,auth).nextCursor()).isNotNull();
+      data.hidden.add(B);
+      assertThat(lots.relationships(row,false,null,1,auth)).isEqualTo(page);
+      data.rows.remove(visible);
+      assertThat(lots.relationships(row,false,null,1,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null));
+
+      // The same denial on a stored edge must be reported, even with the engine active.
+      Map<String,Object> target=Map.of("urban_object_id",B.id(),"canonical_type","T","status","ACTIVE","lot_body","{}");
+      doReturn(false).when(lots).readEnd(eq(row),any(),eq(false),anyMap(),eq(auth),anyString(),eq(false));
+      when(result.listOfRows()).thenReturn(List.of(edge(B.id(),B.id())),List.of(target));
+      assertThat(lots.relationships(row,false,null,1,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null,true));
+    }
   }
 
   private static Map<String,Object> edge(UUID id,UUID target){
@@ -153,7 +205,7 @@ class LotReferencesServingTest {
       Map<String,Object> row=Map.of("canonical_type","T","urban_object_id",id,"status","ACTIVE");
       doReturn(Optional.of(row)).when(lots).linkAnchor(id,auth);
       doReturn(true).when(lots).readableAnchor(row,auth);
-      doReturn(List.of(match)).when(lots).links(eq(row),eq(inbound),isNull(),eq(1),eq(auth),any());
+      doReturn(new LotServing.LinkPage(List.of(match),false,false)).when(lots).links(eq(row),eq(inbound),isNull(),eq(1),eq(auth),any());
       var result=search.search(request,auth);
       assertThat(result.hits()).containsExactly(new Hit(match.id(),match.other(inbound),"T"));
       assertThat(result.truncated()).isFalse();

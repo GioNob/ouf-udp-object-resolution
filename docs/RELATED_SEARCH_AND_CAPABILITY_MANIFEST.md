@@ -26,7 +26,7 @@ budget are enforced server-side.
 
 A missing or unreadable anchor yields the same 404. Page parameters are checked
 before object lookup. A readable retirement has an empty relationship page.
-Only authorized distinct edges contribute to a degree, a page or the extra row
+For computed links, only authorized distinct edges contribute to a degree, a page or the extra row
 that establishes truncation. A cursor is an exclusive seek by relationship UUID.
 Each request reads a new repeatable-read snapshot and rechecks authorization.
 Changes between calls can add or remove results. Restart from the first page

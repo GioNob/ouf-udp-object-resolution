@@ -136,7 +136,7 @@ class VisibilityTest {
    * write or check a delivery do it before the publication. The others are the only readings: LotServing asks for the type
    * and the place of an object and takes the history from its view, LotOverview takes the access from lot_visible_object,
    * ConceptLabels goes through original_label, Visibility starts from the approved labels. LotLifecycle filters the
-   * copied body with model_body before publication. Its other statement compares which delivery two copies come from.
+   * copied body with retained_body before publication. Its other statement compares which delivery two copies come from.
    * CsvApplication carries the kept objects into the next version before its publication. OpenDataRows takes from a body
    * only the delivery that an object comes from, to find its row: values and labels still come from the views.
    * A number that grows is a new reading: it must start from lot_visible_object or codelist_visible_object.
@@ -190,6 +190,10 @@ class VisibilityTest {
     var input=migration.substring(migration.indexOf("create view ouf_udp.lot_reference_input"),migration.indexOf("from ouf_udp.lot_object;"));
     assertThat(input).contains("body->'properties'","body->'referenceOriginals'","body->'handoffId'")
         .doesNotContain("columnAccess","labels","body as");
+    var serving=Files.readString(Path.of("src/main/resources/db/lot/V90__reference_visibility.sql"));
+    var posting=serving.substring(serving.indexOf("create or replace view ouf_udp.lot_reference_posting"));
+    assertThat(posting).contains("join ouf_udp.lot_visible_object")
+        .doesNotContain("ouf_udp.lot_object","ouf_udp.lot_reference_input");
   }
 
   static boolean storedLabels(String sql){

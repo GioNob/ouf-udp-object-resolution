@@ -40,8 +40,17 @@ final class LotReferenceReader implements Lookup {
 
   boolean manages(String iri){return inverses.containsKey(iri);}
 
+  // A generation has a primary key on visible_hash. Resolve it once per list
+  // only when evaluating links, never once per row of an ordinary object page.
+  private final Map<String,String> partitionsByHash=new HashMap<>();
+  private String partition(Map<String,Object> row){
+    return partitionsByHash.computeIfAbsent((String)row.get("visible_hash"),hash->
+        lots.db.sql("select partition_id from ouf_udp.lot_generation where visible_hash=:h")
+            .param("h",hash).query(String.class).single());
+  }
+
   private void prepare(Map<String,Object> origin){
-    String list=(String)origin.get("_partition");
+    String list=partition(origin);
     anchor=new Obj(list,(UUID)origin.get("urban_object_id"));
     rows.put(anchor,origin);
     var active=lots.db.sql("""
@@ -76,7 +85,12 @@ final class LotReferenceReader implements Lookup {
         .query(rs->{versions.put(rs.getString(1),rs.getString(2));});
   }
 
-  void matches(Map<String,Object> origin,boolean inbound,Consumer<Match> take){
+  private boolean requestedInbound;
+  private Consumer<Match> deniedStored;
+
+  void matches(Map<String,Object> origin,boolean inbound,Consumer<Match> take,Consumer<Match> denied){
+    requestedInbound=inbound;
+    deniedStored=denied;
     prepare(origin);
     if(indexes.isEmpty())return;
     Consumer<Edge> emit=e->{
@@ -110,11 +124,14 @@ final class LotReferenceReader implements Lookup {
     if(indexes.isEmpty())return;
     for(boolean inbound:List.of(false,true)){
       lots.storedMatches(rows.get(near),inbound,null,BLOCK,auth,capability,this::manages,(m,row)->{
-        var other=new Obj((String)row.get("_partition"),m.other(inbound));
+        var other=new Obj(partition(row),m.other(inbound));
         rows.put(other,row);
         var edge=inbound?new Edge(other,m.relation(),near):new Edge(near,m.relation(),other);
         storedIds.putIfAbsent(edge,m.id());
         graph.add(edge,new Proof("stored:"+m.id(),edge.source(),List.of()));
+      },m->{
+        if(near.equals(anchor) && inbound==requestedInbound && deniedStored!=null)
+          deniedStored.accept(new Match(m.id(),m.source(),m.relation(),inverses.get(m.relation()),m.target(),m.type()));
       },ignored->false);
     }
   }
