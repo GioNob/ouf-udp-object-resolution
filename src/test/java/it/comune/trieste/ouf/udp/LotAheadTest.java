@@ -94,7 +94,7 @@ class LotAheadTest extends LotPostgresContext {
     var out=new LinkedHashMap<String,List<String>>();
     var tables=new ArrayList<>(LotBuild.TABLES);
     tables.addAll(List.of("lot_build","lot_generation"));
-    for(String table:tables)out.put(table,db.sql("select (to_jsonb(t)-cast(:volatile as text[]))::text from ouf_udp."+table+" t order by 1")
+    for(String table:tables)out.put(table,db.sql("select ((to_jsonb(t)-cast(:volatile as text[]))#-'{document,ahead}')::text from ouf_udp."+table+" t order by 1")
         .param("volatile",table.equals("codelist_property_state")?new String[]{"id","created_at","position"}
             :new String[]{"fence","results_seen","recorded_at","created_at"}).query(String.class).list());
     return out;

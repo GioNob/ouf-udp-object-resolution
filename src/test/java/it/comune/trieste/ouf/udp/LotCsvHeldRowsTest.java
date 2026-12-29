@@ -232,8 +232,12 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
   void missingDestinationIsPrivateEvenWithoutCodes(boolean grouped,boolean coded) throws Exception {
     var csv=new CsvLotFixture(runtime,owner.head.partitionKey,coded?3:2,true,(mapping,plan,rows)->{
       reference(mapping,plan,rows);
-      if(!coded)((ObjectNode)rows.get(0)).set(str(mapping.at("/include/1"),"field"),
-          rows.get(1).get(str(mapping.at("/include/0"),"field")));
+      if(!coded){
+        ((ObjectNode)rows.get(0)).set(str(mapping.at("/include/1"),"field"),rows.get(1).get(str(mapping.at("/include/0"),"field")));
+        // What a reference says of its target is the target's own key.
+        for(var leaves:List.of(mapping.get("include"),plan.get("leaves")))
+          ((ObjectNode)leaves.at("/1/target")).set("propertyIri",leaves.at("/0/target/propertyIri"));
+      }
     });
     if(coded)csv.codes(Map.of(2,"!NODE_KEY_MISSING"));
     owner.installOwner(csv,owner.configureOwner());

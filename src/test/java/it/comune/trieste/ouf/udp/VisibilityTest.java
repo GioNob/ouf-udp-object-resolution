@@ -154,7 +154,8 @@ class VisibilityTest {
       Map.entry("LotLifecycle.java",2),
       Map.entry("LotOverview.java",3),
       Map.entry("LotPromotion.java",1),
-      Map.entry("LotServing.java",3),
+      // One of them takes the body from the view and only the state hash from the generation.
+      Map.entry("LotServing.java",4),
       Map.entry("OpenDataRows.java",1),
       Map.entry("Visibility.java",2)));
 
