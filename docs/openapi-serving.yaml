@@ -69,7 +69,16 @@ paths:
   /api/udp/v1/objects/{id}/relationships:
     get: {parameters: [{name: direction, in: query, required: false, schema: {type: string, enum: [OUTBOUND, INBOUND], default: OUTBOUND}}], operationId: readRelationships, x-ouf-capability: urban.relationship.read, x-ouf-max-page-size: 100, x-ouf-mcp-eligible: true, responses: {'200': {description: Authorized edges without hidden degree}}}
   /api/udp/v1/objects/{id}/lineage:
-    get: {operationId: readObjectLineage, x-ouf-capability: lineage.object.read, x-ouf-max-results: 200, x-ouf-mcp-eligible: true, responses: {'200': {description: Redacted lineage}}}
+    get:
+      operationId: readObjectLineage
+      x-ouf-capability: lineage.object.read
+      x-ouf-max-results: 200
+      x-ouf-mcp-eligible: true
+      responses:
+        '200':
+          description: Redacted lineage. When truncated the length is a lower bound on readable results.
+          headers:
+            X-OUF-Truncated: {schema: {type: boolean}}
   /api/udp/v1/graph/neighbors:
     post: {operationId: graphNeighbors, x-ouf-capability: urban.graph.neighbors, x-ouf-max-nodes: 200, x-ouf-max-edges: 500, x-ouf-mcp-eligible: true, responses: {'200': {description: Bounded one-hop adjacency}}}
   /api/udp/v1/graph/traverse:
@@ -114,7 +123,7 @@ components:
         contract: {type: string, const: ouf.published-data.v1}
         publicationRef: {type: string}
         visibleHash: {type: string}
-        count: {type: integer, minimum: 1, maximum: 10000}
+        count: {type: integer, minimum: 1, description: Exact readable roots including retained rows in this generation}
         nextCursor: {type: [string, 'null'], maxLength: 107}
         columns:
           type: array
@@ -188,7 +197,7 @@ components:
         sourceId: {type: string, minLength: 1, maxLength: 200}
         runId: {type: string, format: uuid}
         limit: {type: integer, minimum: 1, maximum: 100, default: 50}
-        afterHandoffId: {type: string, minLength: 1, maxLength: 200}
+        afterHandoffId: {type: string, minLength: 1, maxLength: 200, description: Opaque nextHandoffId from the previous page for this reader and run}
     AcquisitionEvidencePage:
       allOf:
         - {$ref: '#/components/schemas/SearchOutcomePage'}
@@ -198,7 +207,7 @@ components:
             schema: {const: ouf.udp.acquisition-evidence.v1}
             sourceId: {type: string}
             runId: {type: string, format: uuid}
-            nextHandoffId: {type: [string, 'null']}
+            nextHandoffId: {type: [string, 'null'], description: Continue even if items is empty. Null ends the scan.}
             authorization: {type: string, enum: [AUTHORIZED, REDACTED]}
             authorizationDecisionRef: {type: string}
             ingestionAckProven: {const: false}
