@@ -63,7 +63,7 @@ public class MaterializationRecoveryService {
             var checked=review(row);
             return checked.retryEligible() && checked.contractReady()?new Summary(checked):null;
           };
-        },()->false);
+        },window->false);
     return new Page(List.copyOf(page.items()),page.next()==null?null:cursors.encode(page.next(),actor),page.partial());
   }
 

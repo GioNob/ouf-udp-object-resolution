@@ -136,7 +136,6 @@ public class GovernedServingService {
           and (cast(:a as uuid) is null or o.urban_object_id>cast(:a as uuid))
         order by o.urban_object_id limit :l
         """.formatted(columns,publicationJoin);
-    long start=System.nanoTime();
     var scan=AuthorizedPage.<Map<String,Object>,UUID,Projection>scan(size,after,
         size+1,1000,(seek,count)->{
       var query=db.sql(sql).param("t",auth.tenantId()).param("c",type).param("a",seek,Types.OTHER).param("l",count);
@@ -153,7 +152,7 @@ public class GovernedServingService {
       if(item==null)return null;
       UUID revision=row.containsKey("lot_body")?null:(UUID)row.get("current_revision_id");
       return new Projection(item,(UUID)row.get("urban_object_id"),revision);
-    },()->System.nanoTime()-start>=searchMs*1_000_000);
+    },window->window.elapsed()>=searchMs*1_000_000);
     properties(scan.items().stream().filter(p->p.revision!=null).toList(),capability,auth);
     var items=scan.items().stream().map(Projection::item).toList();
     boolean redacted=scan.partial();
@@ -277,9 +276,9 @@ public class GovernedServingService {
       if(current.isPresent())return lots.lineageResult(current.get(),property,auth,continuation);
     }
     object(id,auth);
-    if(auth.allowedDataLabels().isEmpty())return new Lineage(List.of(),false);
     String binding=PageCursor.scope(auth,"lineage",id,property);
     int offset=continuation==null?0:Math.toIntExact(cursors.before(binding,continuation));
+    if(auth.allowedDataLabels().isEmpty())return new Lineage(List.of(),false);
     if(offset<0){
       if(concepts==null)throw new PageCursor.Invalid();
       return concepts.pending(new ArrayList<>(),id,property,auth,null,iri->true,-offset,cursors,binding);
@@ -313,7 +312,7 @@ public class GovernedServingService {
       out.add(item);}
     if(!truncated && !page.partial() && concepts!=null && concepts.v2())
       return concepts.pending(out,id,property,auth,null,iri->true,0,cursors,binding);
-    return new Lineage(out,truncated,page.partial()?cursors.encode(binding,page.next().longValue()):null);
+    return new Lineage(out,truncated,AuthorizedPage.continuation(page,cursors,binding));
   }
   private Map<String,Object> object(UUID id,ServingAuthorizationContext auth){return db.sql("select urban_object_id,canonical_type,status,current_revision_id,revision,redirect_to,(status='RETIRED' and exists(select 1 from ouf_udp.api_source_object a where a.urban_object_id=o.urban_object_id and a.state='RETIRED')) api_retired from ouf_udp.urban_object_record o where urban_object_id=:i and tenant_id=:t").param("i",id).param("t",auth.tenantId()).query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_VISIBLE"));}
   private record Projection(Map<String,Object> item,UUID objectId,UUID revision){}

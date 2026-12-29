@@ -121,6 +121,36 @@ class OpenDataPreviewTest extends OpenDataFixture {
     }
   }
 
+  @Test void timeoutAtHistoryBoundaryOnlyProbesTheFirstCurrentId(){
+    var data=List.of(new Row(id(1),Map.of(TEXT,one("shown"),CODE,one(NS+"a"))));
+    try(var windows=ServingPagesTest.oneBlockPerRequest()){
+      var first=page(data,0,false,OpenDataSelection.Part.OUT);
+      assertThat(first.path("partial").asBoolean()).isTrue();
+      assertThat(loaded.get()).isZero();
+      var end=page(data,0,false,OpenDataSelection.Part.OUT,first.get("nextCursor"));
+      assertThat(end.path("partial").asBoolean()).isFalse();
+      assertThat(end.path("nextCursor").isNull()).isTrue();
+      assertThat(loaded.get()).isOne();
+      var empty=page(List.of(),0,false,OpenDataSelection.Part.OUT);
+      assertThat(empty.path("partial").asBoolean()).isFalse();
+      assertThat(empty.path("nextCursor").isNull()).isTrue();
+    }
+  }
+
+  @Test void timeoutResumesWithTheUnconsumedLookahead(){
+    var data=LongStream.rangeClosed(1,101).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
+    try(var windows=ServingPagesTest.oneBlockPerRequest()){
+      var first=page(data,0,false,FILE);
+      assertThat(first.path("partial").asBoolean()).isTrue();
+      assertThat(first.path("nextCursor").asText()).isNotBlank().doesNotContain(id(101).toString());
+      var end=page(data,101,false,FILE,first.get("nextCursor"));
+      assertThat(end.path("partial").asBoolean()).isFalse();
+      assertThat(end.path("nextCursor").isNull()).isTrue();
+      assertThat(end.at("/items/0/id").asText()).isEqualTo(id(101).toString());
+      assertThat(loaded.get()).isEqualTo(101);
+    }
+  }
+
   @Test void privateWindowBoundaryDoesNotChangePreview(){
     var data=LongStream.rangeClosed(1,10001).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
     assertThat(page(data,0,false,FILE)).isEqualTo(page(List.of(),0,false,FILE));

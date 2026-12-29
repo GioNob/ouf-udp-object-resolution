@@ -11,6 +11,7 @@ import javax.crypto.spec.*;
 /** Authenticated seek positions. The last inspected key may itself be outside the reader's grant.
  * Equal readings give equal tokens: repeated answers can be compared. Authority is checked anew on every request. With no shared key tokens live only in this JVM. */
 final class PageCursor {
+  @org.springframework.web.bind.annotation.ResponseStatus(org.springframework.http.HttpStatus.BAD_REQUEST)
   static final class Invalid extends IllegalArgumentException {
     Invalid(){super("UDP_CURSOR_INVALID");}
   }

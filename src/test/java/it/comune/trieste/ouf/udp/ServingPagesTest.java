@@ -36,7 +36,7 @@ class ServingPagesTest {
       var result=AuthorizedPage.reviews((skip,count)->ids.stream().skip(skip).limit(count).toList(),key->{
         if(!key.equals(ids.getLast()))throw LotServing.invisible();
         return Map.of("objectId",id,"propertyIri","p");
-      },kind);
+      },kind,user,PageCursor.LOCAL,null).items();
       assertThat(result).extracting("id").containsExactly(ids.getLast());
     }
   }
@@ -86,6 +86,40 @@ class ServingPagesTest {
       assertThat(first.partial()).isFalse();
       doReturn(false).when(lots).readableAnchor(origin,user);
       assertThatThrownBy(()->service.relationships(id,1,null,user)).hasMessageContaining("404");
+    }
+  }
+
+  @Test void typedLotPauseDoesNotLoseComputedEdgesRankedOutsideTheIdPrefix(){
+    var lots=spy(new LotServing(db));
+    var search=new RelatedSearchService(db,mock());
+    search.lots=lots;
+    var auth=new ServingAuthorizationContext("HUMAN","a","t",Set.of("urban.object.related_search"),Set.of("OPEN"),"d","c");
+    Map<String,Object> origin=Map.of("urban_object_id",id,"lot_body","{}","canonical_type","T","status","ACTIVE");
+    doReturn(Optional.of(origin)).when(lots).linkAnchor(id,auth);
+    doReturn(true).when(lots).readableAnchor(origin,auth);
+    doReturn(true).when(lots).live(origin,auth);
+    var hidden=java.util.stream.IntStream.rangeClosed(1,65).mapToObj(i->Map.<String,Object>of(
+        "relationship_id",new UUID(0,i),"relation_iri","other","target_object_id",id)).toList();
+    when(result.listOfRows()).thenReturn(hidden,List.of());
+    var request=new RelatedSearchService.Request(id,"T","p",RelatedSearchService.Direction.OUTBOUND,List.of("T"),1);
+    try(var windows=oneBlockPerRequest();
+        var readers=mockConstruction(LotReferenceReader.class,(reader,context)->{
+          doAnswer(call->{
+            var take=call.<java.util.function.Consumer<LotReferenceReader.Match>>getArgument(2);
+            take.accept(new LotReferenceReader.Match(new UUID(0,90),id,"p","q",new UUID(0,2),"T"));
+            take.accept(new LotReferenceReader.Match(new UUID(0,5),id,"p","q",new UUID(0,3),"T"));
+            return null;
+          }).when(reader).matches(eq(origin),eq(false),any(),any());
+        })){
+      var first=search.search(request,auth);
+      assertThat(first.partial()).isTrue();
+      assertThat(first.hits()).extracting("relationshipId").containsExactly(new UUID(0,5));
+      assertThat(first.nextCursor()).isNotBlank().doesNotContain(new UUID(0,64).toString());
+      var end=search.search(request,auth,first.nextCursor());
+      verify(sql).param("after",new UUID(0,64),java.sql.Types.OTHER);
+      assertThat(end.hits()).extracting("relationshipId").containsExactly(new UUID(0,90));
+      assertThat(end.partial()).isFalse();
+      assertThat(end.nextCursor()).isNull();
     }
   }
 
@@ -174,6 +208,51 @@ class ServingPagesTest {
     assertThat(page.get("items").toString()).contains("visible").doesNotContain("secret");
     assertThat(page.get("nextHandoffId")).isNull();
     assertThat(evidence.read(scope,auth)).isEqualTo(page);
+    try(var windows=oneBlockPerRequest()){
+      var batch=new ArrayList<>(Collections.nCopies(100,hidden));
+      batch.add(shown);
+      when(result.listOfRows()).thenReturn(batch,List.of(shown));
+      var paused=evidence.read(scope,auth);
+      assertThat(paused).containsEntry("partial",true);
+      String token=(String)paused.get("nextHandoffId");
+      assertThat(token).isNotBlank().doesNotContain("secret");
+      var end=evidence.read(new AcquisitionEvidenceApi.Query("s",scope.runId(),1,token),auth);
+      verify(sql).param("a","secret",java.sql.Types.VARCHAR);
+      assertThat(end).containsEntry("partial",false).containsEntry("items",page.get("items"));
+    }
+  }
+
+  @Test void acquisitionPropertyPauseResumesInsideTheHandoffBeforePublishingLaterOnes(){
+    var owner=mock(it.comune.trieste.ouf.authorization.OwnerAuthorization.class,RETURNS_DEEP_STUBS);
+    when(owner.decide(anyString(),any()).allowed()).thenReturn(true);
+    when(owner.decide(anyString(),any()).permittedDetailLevel()).thenReturn("TENANT_OPERATIONAL");
+    var auth=new ServingAuthorizationContext("HUMAN","a","t",AcquisitionEvidenceService.CAPABILITIES,
+        Set.of("OPEN"),"d","c",owner);
+    var evidence=spy(new AcquisitionEvidenceService(db,"t"));
+    doReturn(null).when(evidence).pollAfterSeconds(any(),any(),any());
+    var run=UUID.randomUUID();
+    var handoffs=List.of("first","later").stream().map(key->Map.<String,Object>of("handoff_id",key,
+        "urban_object_id",id,"_raw_tenant","t","_labels","[{\"labelId\":\"OPEN\"}]")).toList();
+    var denied=Map.<String,Object>of("_handoff","first","access_label","INVALID");
+    var shown=Map.<String,Object>of("_handoff","first","access_label","OPEN","property_iri","shown");
+    var block=new ArrayList<>(Collections.nCopies(250,denied));
+    block.add(shown);
+    when(result.listOfRows()).thenReturn(handoffs,block,handoffs,List.of(shown));
+    JdbcClient.MappedQuerySpec<String> lookup=mock();
+    when(sql.query(String.class)).thenReturn(lookup);
+    when(lookup.optional()).thenReturn(Optional.of("first"));
+    try(var windows=oneBlockPerRequest()){
+      var first=evidence.read(new AcquisitionEvidenceApi.Query("s",run,2,null),auth);
+      assertThat(first).containsEntry("partial",true);
+      assertThat(first.get("items").toString()).contains("propertiesPartial=true").doesNotContain("later","shown");
+      String token=(String)first.get("nextHandoffId");
+      assertThat(token).hasSize(200);
+      var last=evidence.read(new AcquisitionEvidenceApi.Query("s",run,2,token),auth);
+      verify(sql).param("prior",250);
+      verify(sql).param("resume",true);
+      assertThat(last).containsEntry("partial",false).containsEntry("nextHandoffId",null);
+      assertThat(last.get("items").toString()).contains("shown","later");
+    }
   }
 
   @Test void acquisitionResumesPastTenThousandUnownedCandidates(){
@@ -232,11 +311,87 @@ class ServingPagesTest {
     assertThat(answer.at("/columns/0/values").asLong()).isEqualTo(2);
   }
 
-  @Test void timeStopAndNaturalEndHaveTheSameBodyAndPollingHeader(){
+  static org.mockito.MockedStatic<AuthorizedPage.Window> oneBlockPerRequest(){
+    var windows=mockStatic(AuthorizedPage.Window.class);
+    windows.when(AuthorizedPage.Window::start).thenAnswer(call->{
+      var time=new java.util.concurrent.atomic.AtomicLong();
+      return new AuthorizedPage.Window(()->time.getAndAdd(8_000_000_000L));
+    });
+    return windows;
+  }
+
+  @Test void reviewLimitIsDistinctFromTimeout(){
+    var ids=java.util.stream.IntStream.rangeClosed(1,101).mapToObj(i->new UUID(0,i)).toList();
+    var page=AuthorizedPage.reviews((skip,count)->ids.stream().skip(skip).limit(count).toList(),
+        key->Map.of("objectId",id,"propertyIri","p"),"property",user,PageCursor.LOCAL,null);
+    assertThat(page.items()).hasSize(100);
+    var headers=page.response().getHeaders();
+    assertThat(headers.getFirst("X-OUF-Truncated")).isEqualTo("true");
+    assertThat(headers.getFirst("X-OUF-Partial")).isNull();
+    assertThat(headers.getFirst("X-OUF-Continuation")).isNull();
+  }
+
+  @Test void reviewArraysResumeAtTheFirstUnexaminedId(){
+    var ids=java.util.stream.IntStream.rangeClosed(1,202).mapToObj(i->new UUID(0,i)).toList();
+    AuthorizedPage.Fetch<UUID,Integer> fetch=(offset,count)->ids.stream().skip(offset).limit(count).toList();
+    java.util.function.Function<UUID,Map<String,Object>> card=key->{
+      if(!key.equals(id) && key.getLeastSignificantBits()<=200)throw LotServing.invisible();
+      return Map.of("objectId",id,"propertyIri","p");
+    };
+    try(var windows=oneBlockPerRequest()){
+      for(var kind:List.of("geometry","property")){
+        var seen=new ArrayList<Object>();
+        String token=null;
+        for(int i=0;i<3;i++){
+          var page=AuthorizedPage.reviews(fetch,card,kind,user,PageCursor.LOCAL,token);
+          page.items().forEach(item->seen.add(item.get("id")));
+          var response=page.response();
+          assertThat(response.getStatusCode().value()).isEqualTo(200);
+          var headers=response.getHeaders();
+          assertThat(headers.getFirst("Retry-After")).isNull();
+          assertThat(headers.getFirst("X-OUF-Partial")).isEqualTo(i<2?"true":null);
+          var next=headers.getFirst("X-OUF-Continuation");
+          if(i<2){
+            assertThat(next).isNotBlank().isNotEqualTo(token);
+            assertThatThrownBy(()->AuthorizedPage.reviews(fetch,card,kind,reader("other"),PageCursor.LOCAL,next))
+                .hasMessageContaining("400");
+            assertThatThrownBy(()->AuthorizedPage.reviews(fetch,card,kind,user,PageCursor.LOCAL,next+"A"))
+                .hasMessageContaining("400");
+          }else assertThat(next).isNull();
+          token=next;
+        }
+        assertThat(seen).containsExactly(id,ids.get(200),ids.get(201));
+      }
+    }
+  }
+
+  @Test void deniedRowsAreInvisibleOnCompletionAndSkippedExactlyOnceOnResume(){
+    AuthorizedPage.Fetch<Integer,Integer> fetch=(after,count)->java.util.stream.IntStream
+        .rangeClosed(after+1,Math.min(10004,after+count)).boxed().toList();
+    java.util.function.Function<Integer,Integer> visible=i->i==1 || i>10002?i:null;
+    var baseline=AuthorizedPage.scan(3,0,500,(after,count)->List.of(1,10003,10004),i->i,visible);
+    assertThat(AuthorizedPage.scan(3,0,500,fetch,i->i,visible)).isEqualTo(baseline);
+    try(var windows=oneBlockPerRequest()){
+      var seen=new ArrayList<Integer>();
+      int position=0;
+      for(int i=1;i<=21;i++){
+        var page=AuthorizedPage.scan(3,position,500,fetch,n->n,visible);
+        seen.addAll(page.items());
+        assertThat(page.partial()).isEqualTo(i<=20);
+        if(page.partial()){
+          assertThat(page.next()).isEqualTo(i*500);
+          position=page.next();
+        }else assertThat(page.next()).isNull();
+      }
+      assertThat(seen).isEqualTo(baseline.items());
+    }
+  }
+
+  @Test void timeStopOnlyReturnsInspectedPositionAndNeitherEndRequestsWaiting(){
     var previous=org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
     try{
       for(int shown:List.of(0,2)){
-        for(boolean stopped:List.of(false,true)){
+        for(boolean stopped:List.of(true,false)){
           var response=new org.springframework.mock.web.MockHttpServletResponse();
           org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
               new org.springframework.web.context.request.ServletRequestAttributes(
@@ -245,14 +400,36 @@ class ServingPagesTest {
           var page=AuthorizedPage.<Integer,Integer,Integer>scan(2,0,2,1000,(after,count)->{
             assertThat(after).isLessThan(AuthorizedPage.WORK+2);
             return java.util.stream.IntStream.rangeClosed(after+1,Math.min(end,after+count)).boxed().toList();
-          },i->i,block->i->i<=shown?i:null,()->true);
-          assertThat(page).isEqualTo(new AuthorizedPage<>(shown==0?List.of():List.of(1,2),null,false));
-          assertThat(response.getHeader("Retry-After")).isEqualTo("5");
+          },i->i,block->i->i<=shown?i:null,window->true);
+          assertThat(page).isEqualTo(new AuthorizedPage<>(shown==0?List.of():List.of(1,2),stopped?AuthorizedPage.WORK+2:null,stopped));
+          assertThat(response.getHeader("Retry-After")).isNull();
           assertThat(response.getStatus()).isEqualTo(200);
         }
       }
     }finally{
       org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(previous);
+    }
+  }
+
+  @Test void searchTimeoutReturnsAnActorBoundSeekEvenWhenEveryRowWasDenied(){
+    var denied=new HashMap<>(row(2));
+    denied.put("_unreadable",true);
+    var first=new HashMap<>(row(1));
+    first.put("_unreadable",true);
+    when(result.listOfRows()).thenReturn(List.of(first,denied,row(3)),List.of(row(3)));
+    try(var windows=oneBlockPerRequest()){
+      var page=service.search("T",1,null,user);
+      assertThat(page.partial()).isTrue();
+      assertThat(page.items()).isEmpty();
+      String token=page.nextCursor();
+      assertThat(token).isNotBlank().doesNotContain(new UUID(0,2).toString());
+      assertThatThrownBy(()->service.search("T",1,token,reader("other","OPEN"))).isInstanceOf(PageCursor.Invalid.class);
+      assertThatThrownBy(()->service.search("T",1,token+"A",user)).isInstanceOf(PageCursor.Invalid.class);
+      var last=service.search("T",1,token,user);
+      verify(sql).param("a",new UUID(0,2),java.sql.Types.OTHER);
+      assertThat(last.items()).extracting(item->item.get("urbanObjectId")).containsExactly(new UUID(0,3));
+      assertThat(last.nextCursor()).isNull();
+      assertThat(last.partial()).isFalse();
     }
   }
 
@@ -376,6 +553,14 @@ class ServingPagesTest {
     assertThat(first.edges()).containsExactly(e);
     try(var guards=mockConstruction(OwnerQueryGuard.class,(g,c)->when(g.edges(anyString(),any(),any())).thenReturn(Map.of(id,true)))){
       var denied=new GraphQueryService.Edge(new UUID(0,9),id,"r",new UUID(0,3),1);
+      try(var windows=oneBlockPerRequest()){
+        when(edges.list()).thenReturn(Collections.nCopies(257,denied),List.of(e));
+        var stopped=graph.neighbors(id,List.of("r"),3,1,user);
+        assertThat(stopped.partial()).isTrue();
+        assertThat(stopped.nextCursor()).isNotBlank();
+        assertThat(graph.neighbors(id,List.of("r"),3,1,user,stopped.nextCursor()).edges()).containsExactly(e);
+        verify(sql).param("skip",256);
+      }
       when(edges.list()).thenReturn(List.of(denied,e),List.of(e,denied),List.of(e));
       var only=graph.neighbors(id,List.of("r"),3,1,user);
       assertThat(only).isEqualTo(graph.neighbors(id,List.of("r"),3,1,user))
@@ -395,6 +580,15 @@ class ServingPagesTest {
     assertThat(first.hits()).containsExactly(hit);
     try(var guards=mockConstruction(OwnerQueryGuard.class,(g,c)->when(g.geometries(anyString(),any(),any())).thenReturn(Map.of(id,true)))){
       var denied=new SpatialQueryService.Hit(new UUID(0,9),0.0);
+      try(var windows=oneBlockPerRequest()){
+        when(hits.list()).thenReturn(Collections.nCopies(257,denied),List.of(hit));
+        var stopped=spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user);
+        assertThat(stopped.partial()).isTrue();
+        assertThat(stopped.nextCursor()).isNotBlank();
+        assertThat(spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user,stopped.nextCursor()).hits())
+            .containsExactly(hit);
+        verify(sql).param("skip",256);
+      }
       when(hits.list()).thenReturn(List.of(denied,hit),List.of(hit,denied),List.of(hit));
       var only=spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user);
       assertThat(only).isEqualTo(spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user))

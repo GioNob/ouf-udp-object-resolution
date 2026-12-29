@@ -41,23 +41,35 @@ public class RelatedSearchService {
     budgets.consume(auth, "GRAPH", 1, plan.maxResults(), plan.maxResults(),
         plan.maxResults() * 192L, 2000);
     db.sql("set local statement_timeout='2000ms'").update();
-    if (auth.allowedDataLabels().isEmpty()) return new Result(List.of(), false, plan);
 
     if(lot.isPresent()){
       boolean inbound=plan.direction()==Direction.INBOUND;
-      String binding=PageCursor.scope(auth,"lot-related",plan,lot.get().get("visible_hash"));
-      var page=lots.links(lot.get(),inbound,cursors.uuid(binding,cursor),plan.maxResults(),auth,plan);
+      String binding=PageCursor.scope(auth,"lot-related-v2",plan,lot.get().get("visible_hash"));
+      UUID after;
+      boolean legacy=false;
+      try{after=cursors.uuid(binding,cursor);}
+      catch(PageCursor.Invalid invalid){
+        // Original tokens already delivered all computed matches.
+        binding=PageCursor.scope(auth,"lot-related",plan,lot.get().get("visible_hash"));
+        after=cursors.uuid(binding,cursor);
+        legacy=true;
+      }
+      if(auth.allowedDataLabels().isEmpty())return new Result(List.of(),false,plan);
+      var page=legacy?lots.links(lot.get(),inbound,after,plan.maxResults(),auth,plan,false)
+          :lots.links(lot.get(),inbound,after,plan.maxResults(),auth,plan);
       var hits=page.matches().stream().map(e->new Hit(e.id(),e.other(inbound),e.type())).toList();
-      return new Result(hits,page.more(),plan);
+      return new Result(hits,page.more() && !page.partial(),plan,page.partial(),
+          page.partial()?cursors.encode(binding,page.lastInspected()):null);
     }
     String scope=PageCursor.scope(auth,"related",plan);
     int offset=cursor==null?0:Math.toIntExact(cursors.before(scope,cursor));
+    if(auth.allowedDataLabels().isEmpty())return new Result(List.of(),false,plan);
     var page=AuthorizedPage.<Hit>bounded(plan.maxResults(),offset,(skip,count)->block(plan,auth,skip,count),rows->{
       var allowed=new OwnerQueryGuard(db).edges("urban.object.related_search",rows.stream().map(Hit::relationshipId).toList(),auth);
       return hit->Boolean.TRUE.equals(allowed.get(hit.relationshipId()));
     });
     return new Result(page.items(),page.more(),plan,page.partial(),
-        page.partial()?cursors.encode(scope,page.next().longValue()):null);
+        AuthorizedPage.continuation(page,cursors,scope));
   }
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) LotServing lots;

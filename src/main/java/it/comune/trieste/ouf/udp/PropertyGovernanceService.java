@@ -17,8 +17,17 @@ public class PropertyGovernanceService {
   private final CanonicalMaterializer materializer;
   public PropertyGovernanceService(JdbcClient db,ObjectMapper json,CanonicalMaterializer materializer){this.db=db;this.json=json;this.materializer=materializer;}
 
+  private PageCursor cursors=PageCursor.LOCAL;
+  @org.springframework.beans.factory.annotation.Value(PageCursor.CONFIG)
+  private void cursorKey(String key){cursors=PageCursor.configured(key);}
+
   @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ,timeout=10)
   public List<Map<String,Object>> open(ServingAuthorizationContext auth){
+    return open(auth,null).items();
+  }
+
+  @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ,timeout=10)
+  public AuthorizedPage.Reviews open(ServingAuthorizationContext auth,String continuation){
     auth.require("resolution.issue.read");
     return AuthorizedPage.reviews((skip,count)->db.sql("""
         select i.conflict_id from ouf_udp.property_conflict i
@@ -26,7 +35,7 @@ public class PropertyGovernanceService {
         where i.state='OPEN' and i.evidence_hash is not null and o.tenant_id=:tenant and o.status='ACTIVE'
         order by i.created_at,i.conflict_id limit :count offset :skip
         """).param("tenant",auth.tenantId()).param("count",count).param("skip",skip).query(UUID.class).list(),
-        id->review(id,auth),"property");
+        id->review(id,auth),"property",auth,cursors,continuation);
   }
 
   @Transactional(readOnly=true)

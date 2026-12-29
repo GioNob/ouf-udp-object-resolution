@@ -94,7 +94,7 @@ public class GraphQueryService {
       if(nodes.size()>maxNodes)throw new IllegalArgumentException("UDP_GRAPH_NODE_LIMIT");
     }
     return new GraphResult(List.copyOf(nodes),page.items(),page.more(),plan,page.partial(),
-        page.partial()?cursors.encode(scope,page.next().longValue()):null);
+        AuthorizedPage.continuation(page,cursors,scope));
   }
   private void ensureVisible(UUID start,ServingAuthorizationContext auth){long visible=db.sql("select count(*) from ouf_udp.urban_object_record where urban_object_id=:id and tenant_id=:tenant").param("id",start).param("tenant",auth.tenantId()).query(Long.class).single();if(visible==0)throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_VISIBLE");new OwnerQueryGuard(db).requireObject(start,auth);}
   private List<Edge> queryOneHop(UUID start,List<String> relations,int max,int offset,ServingAuthorizationContext auth){if(auth.allowedDataLabels().isEmpty())return List.of();return db.sql("select r.relationship_id,r.source_object_id,r.relation_iri,r.target_object_id from ouf_udp.urban_relationship r join ouf_udp.relationship_revision v on v.relationship_revision_id=r.current_revision_id join ouf_udp.urban_object_record t on t.urban_object_id=r.target_object_id where r.source_object_id=:s and r.status='ACTIVE' and r.relation_iri in (:r) and v.access_label in (:l) and t.tenant_id=:t order by r.relationship_id limit :m offset :skip").param("skip",offset).param("s",start).param("r",relations).param("l",auth.allowedDataLabels()).param("t",auth.tenantId()).param("m",max).query((rs,n)->new Edge(rs.getObject("relationship_id",UUID.class),rs.getObject("source_object_id",UUID.class),rs.getString("relation_iri"),rs.getObject("target_object_id",UUID.class),1)).list();}

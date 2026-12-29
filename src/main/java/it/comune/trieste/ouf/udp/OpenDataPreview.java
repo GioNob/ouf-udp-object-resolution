@@ -87,7 +87,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
         .findFirst().map(e->new Draft(e,source)).orElse(null);
   }
 
-  // Bind continuation to the first unconsumed visible ID, not its raw rank.
+  // Bind continuation to the first unconsumed ID, not its raw rank.
   private static final int SCAN=100;
   private record Position(boolean history,UUID first){
     String token(PageCursor cursors,String binding){
@@ -117,7 +117,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     Page(Draft draft,String binding,OpenDataSelection selection){
       this.draft=draft;
       this.binding=binding;
-      body=JSON.createObjectNode().put("contract",CONTRACT).put("draftHash",draft.edition().digest()).putNull("nextCursor");
+      body=JSON.createObjectNode().put("contract",CONTRACT).put("draftHash",draft.edition().digest()).putNull("nextCursor").put("partial",false);
       body.set("header",JSON.valueToTree(selection.headers));
       body.putArray("items");
       bytes=LotServing.jsonBytes(body)+103;
@@ -179,12 +179,23 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     var binding=hash(List.of(selector,auth.tenantId(),auth.subject(),edition.toString()));
     var start=Position.start(state.lots.cursors,cursor,binding,part==OpenDataSelection.Part.OUT);
     var page=new Page(draft,binding,selection);
-    var window=new AuthorizedPage.Window();
+    var window=AuthorizedPage.Window.start();
     int offset=start.first==null?0:OpenDataParts.offset(state.db,edition,start.history,start.first);
     boolean historical=start.history;
+    Position resume=null;
     while(true){
       int count=window.count(SCAN);
-      if(count==0)return AuthorizedPage.Window.terminal(page);
+      if(count==0){
+        if(resume==null){
+          // History ended exactly at the deadline. Probe only the next ID.
+          var first=OpenDataParts.page(state.db,edition,0,1);
+          if(first.isEmpty())return page;
+          resume=new Position(false,first.getFirst());
+        }
+        page.body.put("partial",true);
+        page.more(resume);
+        return page;
+      }
       if(historical){
         var lost=OpenDataParts.lost(state.db,edition,offset,count+1);
         var ids=lost.keySet().stream().limit(count).toList();
@@ -202,8 +213,10 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
         if(lost.size()<=count){
           historical=false;
           offset=0;
+          resume=null;
           continue;
         }
+        resume=new Position(true,lost.lastEntry().getKey());
       }else{
         var candidates=OpenDataParts.page(state.db,edition,offset,count+1);
         var ids=candidates.subList(0,Math.min(count,candidates.size()));
@@ -221,7 +234,8 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
           var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
           if(!page.append(new Position(false,row.id()),selection,table,row.id(),proof,OpenDataParts.cells(line,rule,table),result))return page;
         }
-        if(candidates.size()<=count)return AuthorizedPage.Window.terminal(page);
+        if(candidates.size()<=count)return page;
+        resume=new Position(false,candidates.get(count));
         window.advance(count,false);
       }
       offset+=count;

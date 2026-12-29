@@ -15,8 +15,17 @@ public class GeometryGovernanceService {
   private final JdbcClient db;private final ObjectMapper json;
   public GeometryGovernanceService(JdbcClient db,ObjectMapper json){this.db=db;this.json=json;}
 
+  private PageCursor cursors=PageCursor.LOCAL;
+  @org.springframework.beans.factory.annotation.Value(PageCursor.CONFIG)
+  private void cursorKey(String key){cursors=PageCursor.configured(key);}
+
   @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ,timeout=10)
   public List<Map<String,Object>> open(ServingAuthorizationContext auth){
+    return open(auth,null).items();
+  }
+
+  @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ,timeout=10)
+  public AuthorizedPage.Reviews open(ServingAuthorizationContext auth,String continuation){
     auth.require("resolution.issue.read");
     return AuthorizedPage.reviews((skip,count)->db.sql("""
         select i.issue_id from ouf_udp.spatial_resolution_issue i
@@ -24,7 +33,7 @@ public class GeometryGovernanceService {
         where i.state='OPEN' and i.reason_code='SPATIAL_AUTHORITY_CONFLICT' and o.tenant_id=:tenant and o.status='ACTIVE'
         order by i.created_at,i.issue_id limit :count offset :skip
         """).param("tenant",auth.tenantId()).param("count",count).param("skip",skip).query(UUID.class).list(),
-        id->review(id,auth),"geometry");
+        id->review(id,auth),"geometry",auth,cursors,continuation);
   }
 
   @Transactional(readOnly=true) public Map<String,Object> review(UUID issueId,ServingAuthorizationContext auth){

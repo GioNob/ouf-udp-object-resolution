@@ -878,14 +878,23 @@ final class LotServing {
     var page=links(origin,inbound,after,size,auth,null);
     var edges=page.matches();
     String next=page.more()?cursors.encode(PageCursor.scope(auth,"relationships",origin.get("urban_object_id"),inbound),
-        edges.getLast().id()):null;
-    return new GovernedServingService.Page<>(edges.stream().map(e->e.view(inbound)).toList(),next,false);
+        page.lastInspected()):null;
+    return new GovernedServingService.Page<>(edges.stream().map(e->e.view(inbound)).toList(),next,page.partial());
   }
 
-  record LinkPage(List<LotReferenceReader.Match> matches,boolean more,boolean partial){}
+  record LinkPage(List<LotReferenceReader.Match> matches,boolean more,boolean partial,UUID lastInspected){
+    LinkPage(List<LotReferenceReader.Match> matches,boolean more,boolean partial){
+      this(matches,more,partial,matches.isEmpty()?null:matches.getLast().id());
+    }
+  }
 
   LinkPage links(Map<String,Object> origin,boolean inbound,UUID after,int size,
                  ServingAuthorizationContext auth,RelatedSearchService.LogicalQueryPlan plan){
+    return links(origin,inbound,after,size,auth,plan,true);
+  }
+
+  LinkPage links(Map<String,Object> origin,boolean inbound,UUID after,int size,
+                 ServingAuthorizationContext auth,RelatedSearchService.LogicalQueryPlan plan,boolean includeComputed){
     var body=stored((String)origin.get("lot_body"));
     if(plan==null && "RETIRED".equals(origin.get("status")) && readObject(origin,body,auth))return new LinkPage(List.of(),false,false);
     if(!readableAnchor(origin,auth))throw invisible();
@@ -895,25 +904,40 @@ final class LotServing {
             .thenComparing(e->e.id().toString());
     // Computed matches arrive out of order. Keep only the authorized top size+1.
     var page=new TreeSet<LotReferenceReader.Match>(order);
+    // Ranking by type can evict an early ID. Keep a bounded ID prefix too,
+    // so a timeout can advance without skipping any of those evicted hits.
+    var prefix=plan==null?page:new TreeSet<LotReferenceReader.Match>(Comparator.comparing(e->e.id().toString()));
     java.util.function.Consumer<LotReferenceReader.Match> take=e->{
       if(after!=null && e.id().toString().compareTo(after.toString())<=0)return;
       if(plan!=null && (!plan.targetTypes().contains(e.type()) ||
           !(plan.relationIri().equals(e.relation()) || inbound && plan.relationIri().equals(e.inverse()))))return;
       page.add(e);
       if(page.size()>size+1)page.pollLast();
+      if(plan!=null){
+        prefix.add(e);
+        if(prefix.size()>size+1)prefix.pollLast();
+      }
     };
     var reader=references?new LotReferenceReader(this,auth,capability):null;
-    // Legacy typed continuations already included computed hits.
-    if(reader!=null)reader.matches(origin,inbound,plan!=null && after!=null?ignored->{}:take,ignored->{});
-    scanStored(origin,inbound,after,size,auth,capability,new AuthorizedPage.Window(),
+    if(reader!=null)reader.matches(origin,inbound,includeComputed?take:ignored->{},ignored->{});
+    var stopped=scanStored(origin,inbound,after,size,auth,capability,AuthorizedPage.Window.start(),
         iri->(reader==null || !reader.manages(iri)) && (plan==null || plan.relationIri().equals(iri)),
         (match,other)->take.accept(match),ignored->{},
         seek->plan==null && page.size()>size && seek.toString().compareTo(page.last().id().toString())>=0);
     if(!live(origin,auth))throw invisible();
+    if(stopped!=null){
+      // A computed edge beyond the inspected range will be merged on resume.
+      prefix.removeIf(e->e.id().toString().compareTo(stopped.toString())>0);
+      UUID seek=stopped;
+      if(prefix.size()>size){
+        prefix.pollLast();
+        seek=prefix.last().id();
+      }
+      return new LinkPage(prefix.stream().sorted(order).toList(),true,true,seek);
+    }
     boolean more=page.size()>size;
     if(more)page.pollLast();
-    var result=new LinkPage(List.copyOf(page),more,false);
-    return more?result:AuthorizedPage.Window.terminal(result);
+    return new LinkPage(List.copyOf(page),more,false);
   }
 
   void storedMatches(Map<String,Object> origin,boolean inbound,UUID after,int size,ServingAuthorizationContext auth,
@@ -926,7 +950,7 @@ final class LotServing {
     scanStored(origin,inbound,after,size,auth,capability,null,include,emit,denied,enough);
   }
 
-  private void scanStored(Map<String,Object> origin,boolean inbound,UUID after,int size,ServingAuthorizationContext auth,
+  private UUID scanStored(Map<String,Object> origin,boolean inbound,UUID after,int size,ServingAuthorizationContext auth,
                      String capability,AuthorizedPage.Window window,java.util.function.Predicate<String> include,
                      java.util.function.BiConsumer<LotReferenceReader.Match,Map<String,Object>> emit,
                      java.util.function.Consumer<LotReferenceReader.Match> denied,
@@ -936,7 +960,7 @@ final class LotServing {
     int block=Math.max(64,size+1);
     while(true){
       int count=window==null?block:window.count(block);
-      if(count==0)return;
+      if(count==0)return seek;
       var edges=storedEdges(origin,inbound,seek,count+1,auth);
       boolean end=edges.size()<=count;
       if(!end)edges=edges.subList(0,count);
@@ -970,9 +994,9 @@ final class LotServing {
         }
         emit.accept(match,other);
       }
-      if(end)return;
+      if(end)return null;
       seek=(UUID)edges.getLast().get("relationship_id");
-      if(enough.test(seek))return;
+      if(enough.test(seek))return null;
       if(window!=null)window.advance(count,false);
     }
   }
