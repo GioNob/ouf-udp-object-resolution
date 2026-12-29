@@ -253,7 +253,7 @@ class LotGroupPostgresTest extends LotPostgresContext {
     assertThat(db.sql("select count(*) from ouf_udp.lot_visible_object").query(Integer.class).single()).isEqualTo(999);
     assertThat(db.sql("select held_rows from ouf_udp.lot_generation").query(Integer.class).single()).isOne();
     assertThat(db.sql("select code from ouf_udp.lot_rejection where ordinal=417").query(String.class).single()).isEqualTo("UDP_LOT_INVALID");
-    assertThat(lot.send(service(db),groups.getFirst()).body()).isEqualTo(((ObjectNode)body).deepCopy().put("duplicate",true));
+    assertThat(hash(lot.send(service(db),groups.getFirst()).body())).isEqualTo(hash(((ObjectNode)body).deepCopy().put("duplicate",true)));
   }
 
   @Test void aRejectedItemStillHasToMatchTheOriginalManifest() throws Exception {

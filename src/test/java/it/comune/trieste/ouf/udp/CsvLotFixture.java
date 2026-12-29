@@ -311,6 +311,7 @@ final class CsvLotFixture {
     var types=decode(CsvLocalKeyTest.bytes("/contracts/ouf-value-types-v1.json"));
     var readers=index(types.get("readers"),"id");
     var base=index(types.get("baseTypes"),"id");
+    var materialized=new HashSet<String>();
     for(var leaf:mapping.get("include")){
       String field=str(leaf,"field");
       fields.add(field);
@@ -318,9 +319,12 @@ final class CsvLotFixture {
       String iri=str(leaf.get("target"),"propertyIri"),label=str(leaf,"dataAccessLabel");
       String output="CONCEPT".equals(leaf.at("/nativeList/kind").asText())?"concept":str(readers.get(str(leaf,"reader")),"output");
       String datatype=str(base.get(output),"datatype");
-      properties.addObject().put("sourceField",iri).put("propertyIri",iri).put("datatype",datatype)
-          .put("accessLabel",label).putArray("authorityOrder").add(sourceId);
-      policies.addObject().put("scope","PROPERTY").put("target",iri).put("label",label);
+      // A row and a reference to it say the same property, which is materialized once.
+      if(materialized.add(iri)){
+        properties.addObject().put("sourceField",iri).put("propertyIri",iri).put("datatype",datatype)
+            .put("accessLabel",label).putArray("authorityOrder").add(sourceId);
+        policies.addObject().put("scope","PROPERTY").put("target",iri).put("label",label);
+      }
       mappings.addObject().put("sourceField",field).put("targetPropertyIri",iri).set("transform",leaf.get("reader"));
     }
     if(links!=null)policies.addObject().put("scope","RELATIONSHIP").put("target","urn:related")

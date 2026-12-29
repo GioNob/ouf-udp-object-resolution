@@ -220,8 +220,9 @@ class LotWithdrawalTest extends LotPostgresContext {
       start=System.nanoTime();
       hide(ids.subList(0,1));
       System.out.println("LOT_WITHDRAWAL one ms="+(System.nanoTime()-start)/1_000_000);
-      // At once, with the plans chosen when nothing was hidden: a page of objects at most, each against the hidden ones.
-      reading("at once",shared).forEach((name,reads)->assertThat(reads).as(name).isLessThan(before.get(name)+60L*hidden+200));
+      // At once, with the plans chosen when nothing was hidden: a page of objects at most, each against the hidden ones,
+      // plus the final checks of the page, its anchor and its endpoints.
+      reading("at once",shared).forEach((name,reads)->assertThat(reads).as(name).isLessThan(before.get(name)+80L*hidden+200));
       // Then the database counts the new rows by itself.
       db.sql("analyze ouf_udp.lot_hidden").update();
       reading("after",shared).forEach((name,reads)->assertThat(reads).as(name).isLessThan(before.get(name)+4L*hidden+200));

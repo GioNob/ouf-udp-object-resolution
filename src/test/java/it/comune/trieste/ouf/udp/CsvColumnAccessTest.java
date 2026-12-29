@@ -716,13 +716,14 @@ class CsvColumnAccessTest {
       return !CODE.equals(attributes.get("propertyIri")) || !denied.contains(call.getArgument(2).toString());
     });
     assertThat(serving.relationships(a,false,null,10,auth).items()).containsExactly(edge);
-    // This is a stored CSV edge. A denial on either key or the relation filters the page.
+    // This is a stored CSV edge. A denial on either key or the relation filters the page,
+    // which must not tell that something was filtered.
     for(String blocked:List.of("relation",b.get("urban_object_id").toString(),a.get("urban_object_id").toString())){
       denied.clear();
       denied.add(blocked);
       when(db.sql("query").query()).thenReturn(edges,target);
       assertThat(serving.relationships(a,false,null,10,auth)).as(blocked)
-          .isEqualTo(new GovernedServingService.Page<>(List.of(),null,true));
+          .isEqualTo(new GovernedServingService.Page<>(List.of(),null,false));
     }
   }
 

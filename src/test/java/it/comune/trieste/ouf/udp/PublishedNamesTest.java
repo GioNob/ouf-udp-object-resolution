@@ -96,6 +96,7 @@ class PublishedNamesTest {
   static JsonNode read(ConceptLabels labels,ObjectNode request,GovernedServingService service) throws Exception {
     var result=new byte[1][];
     new ApplicationContextRunner().withBean(GovernedServingService.class,()->service)
+        .withBean(ServingSnapshot.class,()->mock(ServingSnapshot.class))
         .withBean(ConceptLabels.class,()->labels)
         .withPropertyValues("ouf.udp.published-data.enabled=true","ouf.udp.links-choice=true",
             "ouf.udp.deferred-visibility.enabled=true","ouf.udp.codelist-v3-enabled=true")

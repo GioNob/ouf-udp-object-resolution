@@ -582,7 +582,8 @@ class LotHeldRowsTest extends LotPostgresContext {
     var receipt=bulk.send(lots.api,bad).body();
     assertThat(receipt.path("rejectionPolicy").asText()).isEqualTo("ouf.lot-quarantine.v1");
     lots.promoted(bulk.id());
-    assertThat(bulk.send(lots.api,bad).body()).isEqualTo(((ObjectNode)receipt).deepCopy().put("duplicate",true));
+    // Stored numbers may return with another Java width. The wire document is the contract.
+    assertThat(hash(bulk.send(lots.api,bad).body())).isEqualTo(hash(((ObjectNode)receipt).deepCopy().put("duplicate",true)));
     var after=visible();
     assertThat(after.get("A-3").id()).isEqualTo(before.get("A-3").id());
     assertThat(after.get("A-3").body()).isEqualTo(before.get("A-3").body());
