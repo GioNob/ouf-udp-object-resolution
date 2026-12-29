@@ -127,10 +127,10 @@ class IamKeysTest {
     at(0);
     check.poll();
     check.requestRefresh();
-    at(299);
+    at(3599);
     check.poll();
     assertThat(count.get()).isOne();
-    at(300);
+    at(3600);
     check.poll();
     assertThat(count.get()).isEqualTo(2);
   }
@@ -158,15 +158,17 @@ class IamKeysTest {
   }
 
   @Test void hoursOfErrorsDoNotDisableChecks(){
+    var elapsed=new AtomicLong();
+    when(clock.instant()).thenAnswer(call->Instant.EPOCH.plusSeconds(elapsed.get()));
     for(int code:new int[]{404,408,425,429,500,501,599}){
       var count=new AtomicInteger();
       var check=new StartupCheck(clock,60,()->{
-        if(count.incrementAndGet()<=150)throw IamKeys.failure(code,List.of("bad"),clock.instant());
+        if(count.incrementAndGet()<=2400)throw IamKeys.failure(code,List.of("bad"),clock.instant());
       });
-      for(int i=0;i<=150;i++){at(i*72L);check.poll();}
+      for(int i=0;i<=2400;i++){elapsed.set(i*72L);check.poll();}
       assertThat(check.result().started()).isTrue();
     }
-    assertThat(IamKeys.failure(429,List.of("999999"),Instant.EPOCH).until).isEqualTo(Instant.EPOCH.plusSeconds(300));
+    assertThat(IamKeys.failure(429,List.of("999999"),Instant.EPOCH).until).isEqualTo(Instant.EPOCH.plusSeconds(999999));
     assertThatThrownBy(()->new IamKeys("broken","udp",clock,null,Duration.ofMinutes(1)))
         .hasMessageContaining("IAM");
   }

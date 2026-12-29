@@ -104,12 +104,18 @@ final class LotRetry {
   }
   static OffsetDateTime next(int attempt,RuntimeException failure,Instant now){
     long base=DELAYS[Math.clamp(attempt-1L,0,DELAYS.length-1)];
-    var after=now.plusMillis(base*1000+ThreadLocalRandom.current().nextLong(base*200+1));
-    if(failure instanceof PublicationAccessFailure remote && remote.retryNotBefore()!=null
-        && after.isBefore(remote.retryNotBefore()))after=remote.retryNotBefore();
-    if(failure instanceof CsvComparison.Wait pause && after.isBefore(now.plusSeconds(pause.seconds)))
-      after=now.plusSeconds(pause.seconds);
+    var after=now.plusMillis(Math.min(900_000L,base*1000+ThreadLocalRandom.current().nextLong(base*200+1)));
+    var floor=retryAfter(failure,now);
+    if(floor!=null && after.isBefore(floor))after=floor;
     return after.atOffset(ZoneOffset.UTC);
+  }
+
+  static Instant retryAfter(RuntimeException failure,Instant now){
+    if(failure instanceof PublicationAccessFailure remote)return remote.retryNotBefore();
+    if(failure instanceof CsvComparison.Wait pause)return now.plusSeconds(pause.seconds);
+    if(failure instanceof ResponseStatusException http)
+      return PublicationAccessFailure.readable(http.getHeaders().getFirst("Retry-After"),now);
+    return null;
   }
 
   // Open data uses the database clock. Spread even a common server deadline across the fleet.
@@ -117,12 +123,12 @@ final class LotRetry {
                                     java.util.random.RandomGenerator random){
     long base=since!=null && !since.isAfter(now.minus(Duration.ofDays(1)))?DELAYS[DELAYS.length-1]:
         DELAYS[Math.clamp(previousFailures,0,DELAYS.length-1)];
-    Instant floor=null;
-    if(failure instanceof PublicationAccessFailure remote)floor=remote.retryNotBefore();
-    if(failure instanceof ResponseStatusException http)
-      floor=PublicationAccessFailure.readable(http.getHeaders().getFirst("Retry-After"),now);
+    var floor=retryAfter(failure,now);
     var due=now.plusSeconds(base);
     if(floor!=null && floor.isAfter(due))due=floor;
-    return due.plusMillis(random.nextLong(base*200+1)).atOffset(ZoneOffset.UTC);
+    // Spread a longer server deadline, but never let local jitter extend the 15 minute interval.
+    var spread=due.plusMillis(random.nextLong(base*200+1));
+    var limit=now.plusSeconds(900);
+    return (due.isAfter(limit) || spread.isBefore(limit)?spread:limit).atOffset(ZoneOffset.UTC);
   }
 }

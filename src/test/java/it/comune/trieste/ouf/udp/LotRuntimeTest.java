@@ -1024,7 +1024,7 @@ class LotRuntimeTest {
         var digest=hash(id.toString());
         var pin=new CodelistRetry.Cause(digest,"READ_ARTIFACT");
         assertThat(store.reserve(id,pin).dispatch()).isTrue();
-        db.sql("update ouf_udp.codelist_recovery_session set started=clock_timestamp()-interval '25 hours' where operation_id=:id")
+        db.sql("update ouf_udp.codelist_recovery_session set started=clock_timestamp()-interval '48 hours' where operation_id=:id")
             .param("id",id).update();
         db.sql("update ouf_udp.codelist_recovery_operation set due=clock_timestamp()-interval '1 second' where id=:id")
             .param("id",id).update();
@@ -1626,7 +1626,7 @@ class LotRuntimeTest {
     assertThat(accept(event,false).duplicate()).isTrue();
     assertThat(db.sql("""
         select c.state='READY' and c.reason='PUBLICATION_UNAVAILABLE' and c.retry_since is not null
-          and c.due between clock_timestamp()+interval '14 minutes' and clock_timestamp()+interval '18 minutes'
+          and c.due between clock_timestamp()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
           and i.reason=c.reason and i.resolved_at is null
         from ouf_udp.lot_candidate c join ouf_udp.lot_issue i on i.candidate_id=c.id
         """).query(Boolean.class).single()).isTrue();
@@ -1865,12 +1865,15 @@ class LotRuntimeTest {
     }
     assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("READY");
     assertThat(count("lot_installation")).isZero();
+    assertThat(db.sql("select issue_opened_at is not null and issue_resolved_at is null from ouf_udp.lot_install_job")
+        .query(Boolean.class).single()).isTrue();
     restart();
     doReturn(healthy).when(owner).lotPublication(BUNDLE);
     gate.installNext();
     gate.installNext();
     assertThat(db.sql("select state from ouf_udp.lot_install_job").query(String.class).single()).isEqualTo("INSTALLED");
     assertThat(count("lot_installation")).isOne();
+    assertThat(db.sql("select issue_resolved_at is not null from ouf_udp.lot_install_job").query(Boolean.class).single()).isTrue();
   }
 
   @Test void outageLongerThanADayDoesNotCloseTheLot(){

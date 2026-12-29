@@ -34,10 +34,7 @@ final class PublicationAccessFailure extends IllegalStateException {
   }
   static PublicationAccessFailure codelist(int status,String after,Instant now){
     if(status==202 || status==408 || status==429 || status>=500 && status<600){
-      // Only positive delta seconds, representable in the durable PostgreSQL due timestamp.
-      if(after==null || !after.matches("[1-9][0-9]{0,12}"))return deferred(null);
-      var due=now.plusSeconds(Long.parseLong(after));
-      return deferred(due.isBefore(POSTGRES_END)?due:null);
+      return deferred(readable(after,now));
     }
     return status(status,after,now);
   }

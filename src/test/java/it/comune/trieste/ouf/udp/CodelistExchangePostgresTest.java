@@ -21,7 +21,7 @@ class CodelistExchangePostgresTest extends LotPostgresContext {
   @Autowired JdbcClient db;
   @Autowired TransactionTemplate tx;
 
-  @Test void restartRespectsPressureAndHourlyProbe()throws Exception{
+  @Test void restartRespectsPressureAndQuarterHourProbe()throws Exception{
     var v=CodelistExchangeTest.vectors().get("MANIFEST_U");
     var q=v.at("/request/body");
     var reply=v.at("/response/body");
@@ -40,7 +40,7 @@ class CodelistExchangePostgresTest extends LotPostgresContext {
     verifyNoMoreInteractions(owner);
     assertEquals(1,db.sql("""
         update ouf_udp.codelist_fetch set due=clock_timestamp()-interval '1 second'
-        where request=cast(:q as jsonb) and state='PROBE' and due>clock_timestamp()+interval '59 minutes'
+        where request=cast(:q as jsonb) and state='PROBE' and due between clock_timestamp()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
         """).param("q",q.toString()).update());
     restart.tick();
     verify(owner,times(2)).codelist(MANIFEST_U,q);
@@ -53,6 +53,10 @@ class CodelistExchangePostgresTest extends LotPostgresContext {
     new CodelistFetch(db,tx,owner).tick();
     assertEquals(reply,restart.get(MANIFEST_U,q,null));
     verify(owner,times(3)).codelist(MANIFEST_U,q);
+    assertEquals("RESOLVED",db.sql("""
+        select i.status from ouf_udp.codelist_fetch f join ouf_udp.codelist_incident i on i.incident_key=f.id
+        where f.request=cast(:q as jsonb)
+        """).param("q",q.toString()).query(String.class).single());
   }
 
   @Test void checkReplaysOneLiveAttestation(@TempDir Path directory)throws Exception{

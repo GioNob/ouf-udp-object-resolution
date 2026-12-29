@@ -110,7 +110,7 @@ final class OpenDataWorker {
       var due=db.sql("""
           select s.id from ouf_udp.lot_partition s join ouf_udp.open_data d on d.partition_id=s.id
           where d.tenant_id=:t and exists(select from ouf_udp.open_data_edition e where e.partition_id=s.id
-            and draft and state in ('READY','COMPUTING') and expires_at<=clock_timestamp())
+            and draft and state='READY' and expires_at<=clock_timestamp())
           order by s.id limit 16 for update of s skip locked
           """).param("t",state.config.tenant()).query(String.class).list();
       for(var p:due)cancel(db,p,true);
@@ -152,7 +152,7 @@ final class OpenDataWorker {
             select j.edition_id from ouf_udp.open_data_job j join ouf_udp.open_data_edition e on e.id=j.edition_id
             join ouf_udp.open_data d on d.partition_id=j.partition_id
             where d.tenant_id=:tenant and j.renew_at<=statement_timestamp() and not j.leased
-              and (not e.draft or e.expires_at>clock_timestamp())
+              and (not e.draft or e.state='COMPUTING' or e.expires_at>clock_timestamp())
               and not exists(select from ouf_udp.open_data_job busy where busy.partition_id=j.partition_id and busy.leased)
             order by (d.urgent and not e.draft and j.attempts=0) desc,
               ((j.attempts>0)=:retry) desc,j.renew_at,j.edition_id
@@ -249,8 +249,10 @@ final class OpenDataWorker {
         // digest of private file contents, counts or generation fingerprints.
         String draftHash=hash(List.of("open-data-edition-v1",e.id().toString()));
         db.sql("""
-            update ouf_udp.open_data_edition set state='READY',draft_hash=:hash where id=:id and state='COMPUTING'
-            """).param("id",e.id()).param("hash",draftHash).update();
+            update ouf_udp.open_data_edition set state='READY',draft_hash=:hash,
+              expires_at=case when draft then clock_timestamp()+:hours*interval '1 hour' end
+            where id=:id and state='COMPUTING'
+            """).param("id",e.id()).param("hash",draftHash).param("hours",state.config.draftHours()).update();
         if(e.draft()){
           var ready=edition(job);
           if(!ready.matches(OpenDataSource.current(state.lots,job.partition(),state.config.tenant())))
@@ -372,8 +374,10 @@ final class OpenDataWorker {
 
   private void refused(Edition e,String code){
     db.sql("""
-        update ouf_udp.open_data_edition set state='READY',code=:code,report='{}',draft_hash=null where id=:id
-        """).param("id",e.id()).param("code",code).update();
+        update ouf_udp.open_data_edition set state='READY',code=:code,report='{}',draft_hash=null,
+          expires_at=case when state='COMPUTING' then clock_timestamp()+:hours*interval '1 hour' else expires_at end
+        where id=:id
+        """).param("id",e.id()).param("code",code).param("hours",state.config.draftHours()).update();
     db.sql("update ouf_udp.open_data_file set obsolete=true where edition_id=:id").param("id",e.id()).update();
     finish(db,e.id());
   }

@@ -30,6 +30,57 @@ class LakeShadowRebuildRuntimeTest {
 
   @Test void humanRollbackIsAtomicAndPreservesBothLocators(){var object=store("rollback","tenant-a");String source=object.locator();var plan=rebuild.plan("RAW",human("tenant-a",Set.of("lake.shadow.plan")));worker.runOnce();var ready=rebuild.get(plan.id(),"tenant-a");var cutover=rebuild.cutover(plan.id(),ready.version(),"activate",human("tenant-a",Set.of("lake.shadow.cutover")));String shadow=db.sql("select locator from ouf_udp.lake_object where lake_object_id=:id").param("id",object.id()).query(String.class).single();var rolled=rebuild.rollback(plan.id(),cutover.version(),"rollback validation",human("tenant-a",Set.of("lake.shadow.rollback")));assertThat(rolled.state()).isEqualTo("ROLLED_BACK");assertThat(db.sql("select locator from ouf_udp.lake_object where lake_object_id=:id").param("id",object.id()).query(String.class).single()).isEqualTo(source);assertThat(db.sql("select previous_locator from ouf_udp.lake_object where lake_object_id=:id").param("id",object.id()).query(String.class).single()).isEqualTo(shadow);assertThat(db.sql("select event_type from ouf_udp.lake_shadow_rebuild_event order by occurred_at").query(String.class).list()).contains("SHADOW_REBUILD_ROLLED_BACK");}
 
+  @Test void lostStorageResumesTheSamePlanAndFencesTheFailedAttempt(){
+    var object=store("wait","tenant-a");
+    var bytes=storage.data.remove(object.locator());
+    var plan=rebuild.plan("RAW",human("tenant-a",Set.of("lake.shadow.plan")));
+    var first=rebuild.claim("first",60).orElseThrow();
+    assertThatThrownBy(()->rebuild.build(first)).hasMessage("UDP_LAKE_OBJECT_MISSING");
+    assertThat(rebuild.get(plan.id(),"tenant-a").state()).isEqualTo("BUILDING");
+    assertThat(worker.runOnce()).isFalse();
+    assertThatThrownBy(()->rebuild.build(first)).hasMessageContaining("LEASE_LOST");
+    db.sql("""
+        update ouf_udp.lake_shadow_rebuild_plan set lease_generation=127,version=version+1,
+          lease_until=transaction_timestamp()-interval '1 second' where plan_id=:id
+        """).param("id",plan.id()).update();
+    for(int attempt=0;attempt<2;attempt++){
+      assertThat(worker.runOnce()).isTrue();
+      assertThat(db.sql("""
+          update ouf_udp.lake_shadow_rebuild_plan set version=version+1,lease_until=transaction_timestamp()-interval '1 second'
+          where plan_id=:id and state='BUILDING' and lease_until between
+            transaction_timestamp()+interval '14 minutes' and transaction_timestamp()+interval '15 minutes'
+          """).param("id",plan.id()).update()).isOne();
+    }
+    assertThat(db.sql("""
+        select count(*) from ouf_udp.lake_shadow_rebuild_event where plan_id=:id and event_type='SHADOW_REBUILD_ISSUE_OPEN'
+        """).param("id",plan.id()).query(Long.class).single()).isOne();
+    storage.data.put(object.locator(),bytes);
+    assertThat(worker.runOnce()).isTrue();
+    var ready=rebuild.get(plan.id(),"tenant-a");
+    assertThat(ready.state()).isEqualTo("READY");
+    assertThat(ready.safeErrorCode()).isNull();
+  }
+
+  @Test void lostPutReplyReconcilesAndDifferentBytesAreNeverOverwritten(){
+    var object=store("lost-put","tenant-a");
+    var plan=rebuild.plan("RAW",human("tenant-a",Set.of("lake.shadow.plan")));
+    String key="shadow/"+plan.id()+"/"+object.id();
+    var written=storage.data.get(object.locator()).clone();
+    storage.data.put(key,written);
+    worker.runOnce();
+    assertThat(rebuild.get(plan.id(),"tenant-a").state()).isEqualTo("READY");
+    assertThat(storage.data.get(key)).isSameAs(written);
+
+    var other=store("different","tenant-b");
+    var second=rebuild.plan("RAW",human("tenant-b",Set.of("lake.shadow.plan")));
+    String collision="shadow/"+second.id()+"/"+other.id();
+    storage.data.put(collision,written);
+    worker.runOnce();
+    assertThat(rebuild.get(second.id(),"tenant-b").state()).isEqualTo("FAILED");
+    assertThat(storage.data.get(collision)).isSameAs(written);
+    assertThat(worker.runOnce()).isFalse();
+  }
+
   @Test void expiredGenerationCannotCheckpointOrEmitFalseFailure(){store("fenced","tenant-a");var plan=rebuild.plan("RAW",human("tenant-a",Set.of("lake.shadow.plan")));var stale=rebuild.claim("stale",60).orElseThrow();db.sql("update ouf_udp.lake_shadow_rebuild_plan set lease_until=transaction_timestamp()-interval '1 second',version=version+1 where plan_id=:id").param("id",plan.id()).update();var current=rebuild.claim("current",60).orElseThrow();assertThat(current.generation()).isGreaterThan(stale.generation());assertThatThrownBy(()->rebuild.build(stale)).hasMessageContaining("LEASE_LOST");assertThat(db.sql("select count(*) from ouf_udp.lake_shadow_rebuild_event where plan_id=:id and event_type='SHADOW_REBUILD_FAILED'").param("id",plan.id()).query(Integer.class).single()).isZero();assertThat(rebuild.build(current).state()).isEqualTo("READY");}
 
   private LakeCatalogRepository.LakeObject store(String value,String tenant){return lake.store(value.getBytes(StandardCharsets.UTF_8),tenant,"source","TYPE","RAW","application/json","ARCHIVAL","OPEN",OffsetDateTime.now().plusDays(30),"corr-"+value);}

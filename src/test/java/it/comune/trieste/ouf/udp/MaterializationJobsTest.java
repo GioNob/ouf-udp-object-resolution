@@ -32,6 +32,19 @@ class MaterializationJobsTest {
     when(statement.query()).thenReturn(rows);
   }
 
+  @Test void aDatabaseTimeoutDuringResolutionDoesNotFailTheHandoff(){
+    when(jobs.claim(anyString(),any())).thenReturn(Optional.of(claim));
+    when(dependencies.beforeAttempt(claim)).thenReturn(true);
+    when(catalog.resolve(anyMap())).thenReturn(new HistoricalContractCatalog.Resolution(List.of(),List.of(),"baseline"));
+    var gate=new MaterializationReferenceGate(catalog,jobs,dependencies);
+    var worker=new ResolutionWorker(jobs,gate,null,null,(bundle,type)->{
+      throw new org.springframework.dao.QueryTimeoutException("temporary");
+    },null);
+    assertThat(worker.executeOne("worker")).contains(claim.handoffId());
+    verify(dependencies).defer(eq(claim),argThat(PublicationAccessFailure::retryable));
+    verify(jobs,never()).fail(any(),any());
+  }
+
   @Test void noCapabilityOrWrongActorIsDeniedBeforeQuery(){
     for(var actor:List.of(new TrustedHumanContext("HUMAN","user","tenant",Set.of(),"d","c"),
         new TrustedHumanContext("SERVICE","user","tenant",Set.of(CAP),"d","c"),
@@ -117,7 +130,7 @@ class MaterializationJobsTest {
     var now=java.time.OffsetDateTime.parse("2026-03-01T10:00:00Z");
     var recovery=new PublicationDependencyRecovery(db,128,86_400_000);
     for(int count:List.of(2,128)){
-      var start=now.minusHours(count==2?25:1);
+      var start=now.minusHours(count==2?48:1);
       when(rows.listOfRows()).thenReturn(List.of(Map.of("dependency_attempts",count,
           "dependency_started_at",start,"observed_at",now)));
       clearInvocations(statement,db);
@@ -127,7 +140,7 @@ class MaterializationJobsTest {
       verify(db).sql(contains("state='PAUSED'"));
       var due=org.mockito.ArgumentCaptor.forClass(java.time.OffsetDateTime.class);
       verify(statement).param(eq("due"),due.capture());
-      assertThat(due.getValue()).isBetween(now.plusSeconds(720),now.plusSeconds(1080));
+      assertThat(due.getValue()).isEqualTo(now.plusSeconds(900));
     }
     when(rows.listOfRows()).thenReturn(List.of());
     clearInvocations(db);

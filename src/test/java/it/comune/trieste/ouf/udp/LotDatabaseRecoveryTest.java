@@ -150,7 +150,7 @@ class LotDatabaseRecoveryTest {
     Map<String,Object> invalid=Map.of("attempts",1,"attestation_ref",UUID.randomUUID(),
         "mapping","{}","expected_hash","expected","candidate_hash","changed");
     when(results.listOfRows()).thenReturn(List.of(invalid)).thenReturn(List.of());
-    when(sql.update()).thenReturn(0).thenThrow(failure).thenReturn(0);
+    when(sql.update()).thenReturn(0,0).thenThrow(failure).thenReturn(0);
     var worker=new LotCompatibility(null,mock(LotContract.class),null,db,null);
     var nanos=new java.util.concurrent.atomic.AtomicLong();
     worker.worker.nanos=nanos::get;
@@ -158,7 +158,7 @@ class LotDatabaseRecoveryTest {
     seconds(nanos,2);
     worker.installNext();
     verify(sql).param("retry",false);
-    verify(sql,times(3)).update();
+    verify(sql,times(5)).update();
     verify(results,times(2)).listOfRows();
   }
 
@@ -211,7 +211,7 @@ class LotDatabaseRecoveryTest {
     var start=OffsetDateTime.now();
     worker.tick();
     if(retry){
-      verify(db).sql(contains("retry_after=:due"));
+      verify(db).sql(contains("retry_after=case when deadline<=now() then greatest(:due,now()+interval '15 minutes') else :due end"));
       verifySecondAttempt(start);
     }else{
       verify(db).sql(contains("state='HELD',reason=:r"));
@@ -261,7 +261,7 @@ class LotDatabaseRecoveryTest {
     verify(sql).param("attempt",2);
     if(retry)verifySecondAttempt(start);
     else verify(sql).param("reason","UDP_LOT_DATA_REJECTED");
-    verify(sql,times(2)).update();
+    verify(sql,times(3)).update();
     gate.installNext();
     verify(results,times(2)).listOfRows();
   }

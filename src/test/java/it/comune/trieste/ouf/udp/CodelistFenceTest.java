@@ -23,7 +23,7 @@ class CodelistFenceTest {
 
   private CodelistRecoveryStore.Ticket ticket(State state){
     return new CodelistRecoveryStore.Ticket(id,7,"scope","incident",
-        new CodelistRetry(state,1,at,128,128,1,at.plusSeconds(3600),file));
+        new CodelistRetry(state,1,at,128,128,1,at.plusSeconds(900),file));
   }
 
   @Test void expiredCompletionCannotQuarantineHealthyWork(){

@@ -60,7 +60,7 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
   @Autowired org.springframework.transaction.support.TransactionTemplate tx;
 
   private void age(UUID id){
-    db.sql("update ouf_udp.codelist_recovery_session set started=clock_timestamp()-interval '25 hours' where operation_id=:id")
+    db.sql("update ouf_udp.codelist_recovery_session set started=clock_timestamp()-interval '48 hours' where operation_id=:id")
         .param("id",id).update();
   }
 
@@ -71,7 +71,7 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
         """).param("id",id).update();
   }
 
-  private void hour(UUID id){
+  private void advanceSlot(UUID id){
     due(id);
     db.sql("update ouf_udp.codelist_probe set due=clock_timestamp()-interval '1 second' where owner_id=:id")
         .param("id",id).update();
@@ -245,15 +245,15 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
     assertTrue(worker.dispatchProbe(sent));
     var wrong=worker.finish(sent,new Cause(hash("index-B"),"READ_ARTIFACT"),null);
     assertEquals(PROBE,wrong.retry().state());
-    hour(id);
+    advanceSlot(id);
     var retry=worker.reserve(id,index);
     assertTrue(worker.dispatchProbe(retry));
     var negative=worker.finish(retry,index,PublicationAccessFailure.network());
     assertEquals(PROBE,negative.retry().state());
-    hour(id);
+    advanceSlot(id);
     var crashed=worker.reserve(id,index);
     assertNull(first.reserve(id,index));
-    hour(id);
+    advanceSlot(id);
     var fresh=first.reserve(id,index);
     assertTrue(first.dispatchProbe(fresh));
     assertFalse(worker.dispatchProbe(crashed));
@@ -305,15 +305,15 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
     var b=store.create("DELTA",ref,hash(ref+"delta"));
     for(var id:java.util.List.of(a,b)){age(id);store.reserve(id,index);due(id);}
     var delayed=store.reserve(a,index);
-    hour(a);
+    advanceSlot(a);
     var fresh=store.reserve(b,index);
     assertFalse(store.dispatchProbe(delayed));
     var before=store.now();
     assertTrue(store.dispatchProbe(fresh));
     assertFalse(store.dispatchProbe(fresh));
     assertFalse(store.dispatchProbe(delayed));
-    assertTrue(db.sql("select due>=:floor from ouf_udp.codelist_probe where owner_id=:id")
-        .param("floor",CodelistRecoveryStore.utc(before.plusSeconds(3600))).param("id",b).query(Boolean.class).single());
+    assertTrue(db.sql("select due between :floor and clock_timestamp()+interval '15 minutes' from ouf_udp.codelist_probe where owner_id=:id")
+        .param("floor",CodelistRecoveryStore.utc(before.plusSeconds(900))).param("id",b).query(Boolean.class).single());
     assertFalse(store.reserve(a,index).dispatch());
   }
 

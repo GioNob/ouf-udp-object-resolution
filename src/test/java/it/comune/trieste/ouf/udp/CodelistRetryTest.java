@@ -9,6 +9,19 @@ import static it.comune.trieste.ouf.udp.CodelistRetry.State.*;
 class CodelistRetryTest {
   private final Instant start=Instant.parse("2026-12-01T00:00:00Z");
   private final Cause index=new Cause("digest-A","READ_ARTIFACT");
+  @Test void crossingBothReportingThresholdsKeepsTheSameIncident(){
+    var now=start.plus(Duration.ofHours(48));
+    var prior=new CodelistRetry(READY,1,start,127,127,0,now,index);
+    var ticket=new CodelistRecoveryStore.Ticket(java.util.UUID.randomUUID(),42,"scope","already-open",prior,true);
+    assertEquals("already-open",ticket.reportingKey(index,now));
+    assertEquals(ticket.key(index),ticket.reportingKey(index,start.plusSeconds(60)));
+  }
+
+  @Test void lotAndVocabularyKeepTheOwnerDelayBeyondTheLocalCeiling(){
+    var wait=new CodelistWait(Duration.ofHours(2));
+    assertEquals(start.plusSeconds(7200),LotRetry.next(128,wait,start).toInstant());
+  }
+
   private CodelistRetry last(){
     return new CodelistRetry(READY,1,start,127,127,0,start,index).reserve(start);
   }
@@ -19,7 +32,7 @@ class CodelistRetryTest {
     var running=new CodelistRetry(READY,1,start,0,0,0,start,index).reserve(start);
     for(int status:new int[]{202,408,429,500,503,599}){
       for(var values:java.util.List.of(java.util.List.<String>of(),java.util.List.of("0"),
-          java.util.List.of("Wed, 02 Dec 2026 00:00:00 GMT"),java.util.List.of("bad"),
+          java.util.List.of("bad"),
           java.util.List.of("1","2"),java.util.List.of("999999999999999999"),java.util.List.of("32000000000000000"),
           java.util.List.of("9999999999999"))){
         var headers=java.net.http.HttpHeaders.of(java.util.Map.of("Retry-After",values,
@@ -38,6 +51,15 @@ class CodelistRetryTest {
     }
   }
 
+  @Test void datedRetryAfterAlsoBindsTheLegacyProbe(){
+    var floor=start.plus(Duration.ofHours(48));
+    var pressure=PublicationAccessFailure.codelist(503,"Thu, 03 Dec 2026 00:00:00 GMT",start);
+    var retry=last().failed(start,index,pressure);
+    assertEquals(floor,retry.due());
+    assertSame(retry,retry.reserve(floor.minusSeconds(1)));
+    assertEquals(PROBING,retry.reserve(floor).state());
+  }
+
   @Test void ownerRefusalsAndProtocolDriftRemainDefinitive(){
     var headers=java.net.http.HttpHeaders.of(java.util.Map.of("Cache-Control",java.util.List.of("no-store"),
         "Retry-After",java.util.List.of("0")),(k,v)->true);
@@ -52,12 +74,12 @@ class CodelistRetryTest {
         CodelistExchange.PROBE_RECHECK.receive(null,202,headers,new byte[0],start));
   }
 
-  @Test void exhaustionStopsOrdinaryWork(){
+  @Test void thresholdSchedulesAnAutomaticProbe(){
     var p=paused();
     assertEquals(PROBE,p.state());
     assertEquals(128,p.total());
-    assertFalse(p.due().isBefore(start.plusSeconds(3600)));
-    assertEquals(p,p.reserve(start.plusSeconds(3599)));
+    assertEquals(start.plusSeconds(900),p.due());
+    assertEquals(p,p.reserve(start.plusSeconds(899)));
   }
   @Test void crashDuring128CannotBook129(){
     var crash=last();
@@ -76,12 +98,12 @@ class CodelistRetryTest {
     assertEquals(RUNNING,other.reserve(tomorrow).state());
     assertEquals(2,expired.reserve(tomorrow).total());
   }
-  @Test void negativeProbeAndCrashedProbeConsumeTheHour(){
+  @Test void negativeAndCrashedProbesRespectTheNextSlot(){
     var p=paused();
     var sent=p.reserve(p.due());
     assertEquals(PROBING,sent.state());
     assertEquals(1,sent.probes());
-    assertEquals(sent,sent.reserve(p.due().plusSeconds(3599)));
+    assertEquals(sent,sent.reserve(p.due().plusSeconds(899)));
     var floor=p.due().plusSeconds(7200);
     var negative=sent.failed(p.due(),index,PublicationAccessFailure.deferred(floor));
     assertEquals(PROBE,negative.state());
@@ -100,13 +122,14 @@ class CodelistRetryTest {
       assertEquals(1,rejected.number());
     }
   }
-  @Test void longOutageRetainsBudgetAndNextSessionAlsoExhausts(){
+  @Test void fortyEightHoursOfProbesThenAutomaticRecovery(){
     var p=paused();
-    for(int hour=1;hour<=48;hour++){
+    for(int tick=1;tick<=192;tick++){
+      assertEquals(start.plusSeconds(900L*tick),p.due());
       var sent=p.reserve(p.due());
       p=sent.failed(p.due(),index,PublicationAccessFailure.network());
       assertEquals(PROBE,p.state());
-      assertEquals(hour,p.probes());
+      assertEquals(tick,p.probes());
       assertEquals(128,p.total());
     }
     var now=p.due();
@@ -119,7 +142,7 @@ class CodelistRetryTest {
     assertEquals(PROBE,next.state());
     assertEquals(256,next.total());
     assertEquals(2,next.number());
-    assertEquals(49,next.probes());
+    assertEquals(193,next.probes());
   }
 
   @Test void revocationAndIntegrityAreTerminal(){
@@ -142,7 +165,7 @@ class CodelistRetryTest {
     assertEquals(PROBING,p.reserve(floor).state());
   }
 
-  @Test void exactSuccessOpensFiniteSessionBeforeWork(){
+  @Test void exactSuccessResumesWorkWithoutLosingHistory(){
     var p=paused();
     var next=p.reserve(p.due()).positive(p.due(),index);
     assertEquals(READY,next.state());

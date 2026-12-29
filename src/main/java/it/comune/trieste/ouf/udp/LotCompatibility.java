@@ -686,13 +686,13 @@ final class LotCompatibility implements CsvOwnerFailures.DatabaseHandler {
         """.formatted(revoked,conflict)).param("reasons",LotRetry.RESUMABLE).update();
     // A long Retry-After can cross the reporting threshold before the next attempt.
     // Mark the same job once, without changing its due time or starting another session.
-    if(contract.linksChoice || versions!=null)db.sql("""
+    db.sql("""
         update ouf_udp.lot_install_job j set issue_opened_at=clock_timestamp()
-        from ouf_udp.lot_install_request r join ouf_udp.lot_attestation a using(attestation_ref)
-        where r.attestation_ref=j.attestation_ref and j.state='READY' and j.issue_opened_at is null
-          and ((:links and r.mapping->'openLinksV1'='true'::jsonb) or jsonb_exists(a.capabilities,'csvAsset'))
-          and j.retry_since is not null and (j.attempts>=128 or j.retry_since<=clock_timestamp()-interval '24 hours')
-        """).param("links",contract.linksChoice).update();
+        where j.state='READY' and j.issue_opened_at is null and j.retry_since is not null
+          and (j.attempts>=128 or j.retry_since<=clock_timestamp()-interval '24 hours')
+          and not exists(select from ouf_udp.codelist_recovery_operation r where r.attestation_ref=j.attestation_ref
+            and r.kind='INSTALL' and r.state in ('READY','RUNNING','PROBE','PROBING'))
+        """).update();
     var work=db.sql("""
         with pending as (
           select j.attestation_ref,a.expires_at<=clock_timestamp() as expired,r.mapping,r.attestations,r.candidate_hash,a.publication_hash,a.bundle_hash,

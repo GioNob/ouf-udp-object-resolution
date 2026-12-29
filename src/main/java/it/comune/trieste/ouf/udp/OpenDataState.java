@@ -80,7 +80,7 @@ final class OpenDataState {
   static List<Edition> editions(JdbcClient db,String partition){
     return db.sql("""
         select * from ouf_udp.open_data_edition where partition_id=:p
-          and (state='PUBLISHED' or state in ('READY','COMPUTING') and (not draft or expires_at>clock_timestamp()))
+          and (state in ('PUBLISHED','COMPUTING') or state='READY' and (not draft or expires_at>clock_timestamp()))
         """).param("p",partition).query((r,i)->new Edition(r.getObject("id",UUID.class),partition,r.getLong("number"),
             LotContract.read(r.getString("rule")),r.getBoolean("draft"),r.getString("state"),r.getString("code"),
             r.getString("base_hash"),r.getString("draft_hash"),r.getLong("read_number"),r.getLong("visibility_number"),
@@ -199,6 +199,8 @@ final class OpenDataState {
     return false;
   }
 
+  // While computing, expires_at only bounds retention if the command is cancelled.
+  // The approval window starts when a result becomes available.
   void enqueue(String partition,long n,JsonNode rule,String base){
     var id=UUID.randomUUID();
     db.sql("""

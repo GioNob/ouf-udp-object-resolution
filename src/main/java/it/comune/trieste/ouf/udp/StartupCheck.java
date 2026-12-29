@@ -83,7 +83,7 @@ final class StartupCheck {
     var now = clock.instant();
     var previous = result;
     due = now.plusSeconds(delay(previous.failures()));
-    retryAfter = hint.isAfter(now.plusSeconds(300)) ? now.plusSeconds(300) : hint;
+    retryAfter = hint;
     result = new Result(state, previous.started(), Math.min(2, previous.failures() + 1));
   }
 

@@ -13,7 +13,6 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.net.http.*;
-import java.time.format.DateTimeFormatter;
 import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jwt.*;
 
@@ -121,17 +120,8 @@ final class IamKeys implements JwtDecoder {
 
   static StartupCheck.Waiting failure(int status, List<String> values, Instant now) {
     if (status == 200) throw new IllegalArgumentException("Expected an IAM error response");
-    Instant until = Instant.MIN;
-    if (values.size() == 1) {
-      String raw = values.getFirst().trim();
-      try {
-        until = raw.matches("[0-9]+")
-            ? now.plusSeconds(Math.min(300, Long.parseLong(raw)))
-            : Instant.from(DateTimeFormatter.RFC_1123_DATE_TIME.parse(raw));
-        if (until.isAfter(now.plusSeconds(300))) until = now.plusSeconds(300);
-      } catch (NumberFormatException | java.time.DateTimeException ignored) { }
-    }
-    return new StartupCheck.Waiting(until);
+    var until=values.size()==1?PublicationAccessFailure.readable(values.getFirst(),now):null;
+    return new StartupCheck.Waiting(until==null?Instant.MIN:until);
   }
 
   // Bound memory even for a chunked proxy error served with a successful status.

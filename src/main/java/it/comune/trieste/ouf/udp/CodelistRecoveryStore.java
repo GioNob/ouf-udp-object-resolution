@@ -13,6 +13,10 @@ record CodelistRecoveryStore(JdbcClient db) {
     Ticket(UUID id,long fence,String scope,String incident,CodelistRetry retry){
       this(id,fence,scope,incident,retry,false);
     }
+    String reportingKey(Cause cause,Instant now){
+      // The age threshold may already have opened this episode before attempt 128.
+      return retry.number()==1 && (!v2 || !retry.exhausted(now))?key(cause):incident;
+    }
     boolean probe(){return retry.state()==PROBING;}
     boolean dispatch(){return probe() || retry.state()==RUNNING;}
     String key(Cause cause){return hash(List.of(scope,cause.operation(),cause.dependency()));}
@@ -118,7 +122,7 @@ record CodelistRecoveryStore(JdbcClient db) {
   boolean dispatchProbe(Ticket ticket){
     return ticket.probe() && active(ticket) && db.sql("""
         update ouf_udp.codelist_probe p set dispatched_at=clock_timestamp(),
-          due=clock_timestamp()+interval '1 hour'
+          due=clock_timestamp()+interval '15 minutes'
         from ouf_udp.codelist_recovery_operation r
         where p.probe_key=:key and p.owner_id=:id and p.owner_fence=:f and p.dispatched_at is null
           and r.id=p.owner_id and r.fence=p.owner_fence and r.lease_until>clock_timestamp()
@@ -129,7 +133,7 @@ record CodelistRecoveryStore(JdbcClient db) {
   // Admission, credentials or lake metadata lookup can delay the actual read.
   void confirmProbe(Ticket ticket){
     if(!active(ticket) || db.sql("""
-        update ouf_udp.codelist_probe p set due=clock_timestamp()+interval '1 hour'
+        update ouf_udp.codelist_probe p set due=clock_timestamp()+interval '15 minutes'
         from ouf_udp.codelist_recovery_operation r
         where p.probe_key=:key and p.owner_id=:id and p.owner_fence=:f and p.dispatched_at is not null
           and r.id=p.owner_id and r.fence=p.owner_fence and r.lease_until>clock_timestamp()
@@ -188,8 +192,7 @@ record CodelistRecoveryStore(JdbcClient db) {
     String incident=ticket.incident;
     boolean reporting=ticket.v2 && next.state()!=INVALID && next.exhausted(now);
     if(reporting || exhausted && prior.state()!=PROBE && prior.state()!=PROBING){
-      if(prior.number()==1 && (!ticket.v2 || !prior.exhausted(now) || prior.attempts()==127))
-        incident=ticket.key(cause);
+      incident=ticket.reportingKey(cause,now);
       db.sql("""
           insert into ouf_udp.codelist_incident(incident_key) values(:key)
           on conflict(incident_key) do update set status='OPEN'

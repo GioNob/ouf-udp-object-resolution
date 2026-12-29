@@ -56,14 +56,13 @@ public class PublishedResolutionLoop {
       }
       var editorialEvidence=RowPropertyProvenance.verify(claim.payload(),profiles.bundle());
       var publishedAt=api?PublishedRuntimeConfiguration.publicationActivatedAt(profiles.bundle()):null;
-      if(work==null)gate.profilesReady(claim);
-      else work.stage("READ_JOB");
+      if(work!=null)work.stage("READ_JOB");
       if(!api)materializer.validatePayload(claim.payload(),profiles.materialization());
       jobs.recordMaterializationType(claim,profiles.canonicalType());
       var active=work;
       tx.executeWithoutResult(status->{
         jobs.lockClaim(claim);
-        if(active!=null)active.complete();
+        if(active!=null)active.complete();else gate.profilesReady(claim);
         db.sql("select pg_advisory_xact_lock(hashtextextended(:key,0))").param("key","resolution:"+profiles.canonicalType()).query().singleRow();
         var state=api?new ApiSourceObjects(db,tenant,claim):null;
         if(api){
@@ -177,7 +176,7 @@ public class PublishedResolutionLoop {
       String code=Objects.toString(failure.getMessage(),"UDP_RESOLUTION_FAILED");
       if(Set.of("UDP_API_BINDING_DRIFT","UDP_SOURCE_EPOCH_CHANGED","UDP_SPATIAL_AUTHORITY_CONFLICT","UDP_API_PUBLICATION_SOURCE_MISMATCH").contains(code))
         jobs.quarantine(claim,code);
-      else if(!"UDP_RESOLUTION_LEASE_LOST".equals(code))jobs.fail(claim,code);
+      else gate.executionFailure(claim,failure);
       LOG.warn("UDP_AUTOMATIC_RESOLUTION_INCOMPLETE");
     }
   }

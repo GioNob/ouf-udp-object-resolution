@@ -267,6 +267,33 @@ class OpenDataPostgresTest extends LotPostgresContext {
         .containsEntry("resolved",resolved);
   }
 
+  @Test void twoDaysOfLostStorageCannotExpireAnUnfinishedDraft() throws Exception {
+    send(event("PREPARE"));
+    unavailable.set(true);
+    run();
+    var edition=db.sql("select edition_id::text from ouf_udp.open_data_job").query(String.class).single();
+    db.sql("update ouf_udp.open_data_edition set expires_at=clock_timestamp()-interval '40 hours' where draft").update();
+    db.sql("""
+        update ouf_udp.open_data_job set retry_since=clock_timestamp()-interval '48 hours',renew_at=clock_timestamp()
+        """).update();
+    worker=restart();
+    worker.expire();
+    assertEditionIssue(edition,false);
+    assertThat(current().at("/draft/status").asText()).isEqualTo("COMPUTING");
+    run();
+    assertThat(db.sql("""
+        update ouf_udp.open_data_job set renew_at=clock_timestamp() where edition_id::text=:id
+          and renew_at between clock_timestamp()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
+        """).param("id",edition).update()).isOne();
+    unavailable.set(false);
+    worker=restart();
+    run();
+    assertEditionIssue(edition,true);
+    assertThat(current().at("/draft/status").asText()).isEqualTo("READY");
+    assertThat(readFile().getStatus()).isEqualTo(404);
+    assertThat(send(event("APPROVE")).at("/state/status").asText()).isEqualTo("ACTIVE");
+  }
+
   @Test void aDayOpensOnceEvenBeforeTheServerAllowsAnotherAttempt() throws Exception {
     approve();
     changed();

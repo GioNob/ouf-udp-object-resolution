@@ -798,7 +798,10 @@ final class LotPromotion {
   private void pause(Claim claim,RuntimeException failure,String reason){
     int overdue=db.sql("""
         with paused as (
-          update ouf_udp.lot_candidate set due=:due,retry_after=:due,reason=:reason,
+          update ouf_udp.lot_candidate set
+            due=case when deadline<=now() then greatest(:due,now()+interval '15 minutes') else :due end,
+            retry_after=case when deadline<=now() then greatest(:due,now()+interval '15 minutes') else :due end,
+            reason=:reason,
             retry_since=coalesce(retry_since,clock_timestamp())
           where id=:id and state='READY' and fence=:f and due>clock_timestamp()
           returning id,reason,attempts>=attempt_limit or deadline<=clock_timestamp() as overdue

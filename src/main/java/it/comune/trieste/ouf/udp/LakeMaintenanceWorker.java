@@ -15,6 +15,19 @@ public class LakeMaintenanceWorker {
 
   @Scheduled(fixedDelayString="${ouf.udp.lake.maintenance.poll-ms:60000}",initialDelayString="${ouf.udp.lake.maintenance.initial-delay-ms:300000}")
   public void poll(){runOnce();}
-  public boolean runOnce(){var claimed=schedules.claim(worker,lease);if(claimed.isEmpty())return false;var claim=claimed.get();try{var scan=lake.reconcile();schedules.succeed(claim,scan);success.increment();}catch(RuntimeException problem){schedules.fail(claim,safeCode(problem));failure.increment();}return true;}
+  public boolean runOnce(){
+    var claimed=schedules.claim(worker,lease);
+    if(claimed.isEmpty())return false;
+    var claim=claimed.get();
+    try{
+      var scan=S3LakeObjectStorageAdapter.ownerStorage(lake::reconcile);
+      schedules.succeed(claim,scan);
+      success.increment();
+    }catch(RuntimeException problem){
+      schedules.fail(claim,safeCode(problem),problem instanceof PublicationAccessFailure remote?remote.retryNotBefore():null);
+      failure.increment();
+    }
+    return true;
+  }
   private static String safeCode(RuntimeException failure){String message=failure.getMessage();return message!=null&&message.matches("UDP_[A-Z0-9_]+")?message:"UDP_LAKE_MAINTENANCE_FAILED";}
 }

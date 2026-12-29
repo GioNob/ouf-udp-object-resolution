@@ -22,7 +22,7 @@ class CodelistRecoveryRuntimeTest {
     for(long base:List.of(5L,15L,60L,300L,900L,900L)){
       var due=LotRetry.next(++attempt,PublicationAccessFailure.network(),start).toInstant();
       assertFalse(due.isBefore(start.plusSeconds(base)));
-      assertFalse(due.isAfter(start.plusMillis(1200*base)));
+      assertFalse(due.isAfter(start.plusMillis(Math.min(900000L,1200*base))));
     }
     var floor=start.plusSeconds(3600);
     var remote=PublicationAccessFailure.status(503,"3600",start,floor);

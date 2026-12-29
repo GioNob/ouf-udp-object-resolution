@@ -47,7 +47,7 @@ class PublicationDependencyRecoveryRuntimeTest {
   assertThat(state()).isEqualTo("PAUSED");assertThat(attempts()).isEqualTo(3);
   assertThat(jobs.claim("new-worker",Duration.ofMinutes(2))).isEmpty();
   due();gate.verify(claim("fourth"));
-  assertThat(db.sql("select next_integrity_check_at-updated_at between interval '720 seconds' and interval '1080 seconds' from ouf_udp.materialization_job").query(Boolean.class).single()).isTrue();
+  assertThat(db.sql("select next_integrity_check_at-updated_at =interval '900 seconds' from ouf_udp.materialization_job").query(Boolean.class).single()).isTrue();
   assertThat(db.sql("select count(*) from ouf_udp.handoff_event where event_type='PUBLICATION_DEPENDENCY_ISSUE_OPEN'").query(Long.class).single()).isOne();
   doReturn(ready()).when(catalog).resolve(anyMap());
   due();var current=claim("restarted");assertThat(gate.verify(current)).isTrue();gate.profilesReady(current);
@@ -57,7 +57,7 @@ class PublicationDependencyRecoveryRuntimeTest {
  @Test void outageBeyondOneDayStillChecksAndRecovers(){
   accept("deadline");when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.network());
   gate.verify(claim("first"));
-  db.sql("update ouf_udp.materialization_job set dependency_started_at=transaction_timestamp()-interval '25 hours',next_integrity_check_at=transaction_timestamp()-interval '1 second'").update();
+  db.sql("update ouf_udp.materialization_job set dependency_started_at=transaction_timestamp()-interval '48 hours',next_integrity_check_at=transaction_timestamp()-interval '1 second'").update();
   assertThat(gate.verify(claim("late"))).isFalse();assertThat(state()).isEqualTo("PAUSED");
   verify(catalog,times(2)).resolve(anyMap());
   assertThat(db.sql("select count(*) from ouf_udp.handoff_event where event_type='PUBLICATION_DEPENDENCY_ISSUE_OPEN'").query(Long.class).single()).isOne();

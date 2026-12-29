@@ -86,7 +86,7 @@ class PublicationAccessFailureTest {
   long[] expected={5000,15000,60000,300000,900000,900000};
   for(int n=1;n<=expected.length;n++){
    assertThat(PublicationDependencyRecovery.delayMillis(n,.8)).isEqualTo((long)(expected[n-1]*.8));
-   assertThat(PublicationDependencyRecovery.delayMillis(n,1.2)).isEqualTo((long)(expected[n-1]*1.2));
+   assertThat(PublicationDependencyRecovery.delayMillis(n,1.2)).isEqualTo(Math.min(900000L,(long)(expected[n-1]*1.2)));
   }
  }
 }

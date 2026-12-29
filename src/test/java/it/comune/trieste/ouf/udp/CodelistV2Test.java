@@ -166,14 +166,15 @@ class CodelistV2Test {
   @Test void longOutageDoesNotResetAttempts(){
     var now=java.time.Instant.EPOCH;
     var state=new CodelistRetry(CodelistRetry.State.READY,1,now,0,0,0,now,null);
-    for(int i=1;i<=180;i++){
+    for(int i=1;i<=200;i++){
       now=state.due();
       var running=state.reserveV2(now);
       state=running.failedV2(now,null,PublicationAccessFailure.network());
       assertEquals(i,state.attempts());
       assertEquals(CodelistRetry.State.READY,state.state());
-      if(i>=5)assertTrue(!state.due().isBefore(now.plusSeconds(900)) && !state.due().isAfter(now.plusSeconds(1080)));
+      if(i>=5)assertEquals(now.plusSeconds(900),state.due());
     }
+    assertTrue(now.isAfter(java.time.Instant.EPOCH.plus(java.time.Duration.ofHours(48))));
     assertTrue(state.exhausted(now));
     assertEquals(CodelistRetry.State.INVALID,state.reserveV2(state.due()).failedV2(state.due(),null,invalid()).state());
   }

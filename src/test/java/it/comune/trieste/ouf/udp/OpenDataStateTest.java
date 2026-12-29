@@ -38,7 +38,8 @@ class OpenDataStateTest {
     for(int failures=0;failures<3000;failures++){
       var due=LotRetry.publication(failures,Instant.EPOCH,PublicationAccessFailure.network(),now,random).toInstant();
       int base=seconds[Math.min(failures,4)];
-      assertThat(due).isBetween(now.plusSeconds(base),now.plusMillis(base*1200L));
+      if(base==900)assertThat(due).isEqualTo(now.plusSeconds(900));
+      else assertThat(due).isBetween(now.plusSeconds(base),now.plusMillis(base*1200L));
       now=due;
     }
     assertThat(now).isAfter(Instant.EPOCH.plus(Duration.ofDays(28)));

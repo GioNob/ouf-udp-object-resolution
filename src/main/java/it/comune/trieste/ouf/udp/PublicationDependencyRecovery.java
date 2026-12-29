@@ -54,11 +54,12 @@ public class PublicationDependencyRecovery {
     }else started=time(row,"dependency_started_at");
     boolean report=attempts>=maximumAttempts||!now.isBefore(started.plusMillis(maximumMillis));
     int step=report?Integer.MAX_VALUE:attempts;
-    var due=now.plusMillis(delayMillis(step,ThreadLocalRandom.current().nextDouble(.8,1.2)));
+    var due=report?now.plusSeconds(900):now.plusMillis(delayMillis(step,ThreadLocalRandom.current().nextDouble(.8,1.2)));
     if(retryAfter!=null && retryAfter.isAfter(due)){
       // Spread workers beyond the admission floor, even when the server delay dominates.
       long spread=delayMillis(step,1.0)/5;
       due=retryAfter.plusMillis(ThreadLocalRandom.current().nextLong(spread+1));
+      if(!retryAfter.isAfter(now.plusSeconds(900)) && due.isAfter(now.plusSeconds(900)))due=now.plusSeconds(900);
     }
     if(missing!=null){
       db.sql("""
@@ -113,6 +114,6 @@ public class PublicationDependencyRecovery {
   static long delayMillis(int attempts,double multiplier){
     if(attempts<1||multiplier<.8||multiplier>1.2)throw new IllegalArgumentException();
     long[] delays={5000,15000,60000,300000,900000};
-    return (long)(delays[Math.min(attempts-1,delays.length-1)]*multiplier);
+    return Math.min(900_000L,(long)(delays[Math.min(attempts-1,delays.length-1)]*multiplier));
   }
 }
