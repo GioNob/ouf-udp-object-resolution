@@ -199,37 +199,38 @@ final class ConceptLabels {
 
   // Only current, authorized, still pending occurrences. Never project sibling fields.
   boolean pending(List<Map<String,Object>> out,UUID object,String property,ServingAuthorizationContext auth,
-               String visible,java.util.function.Predicate<String> canRead){
-    if(!v2() || !"HUMAN".equals(auth.principalType()))return false;
+                  String visible,java.util.function.Predicate<String> canRead){
+    return pending(out,object,property,auth,visible,canRead,0,PageCursor.LOCAL,
+        PageCursor.scope(auth,"pending",object,property,visible)).truncated();
+  }
+
+  GovernedServingService.Lineage pending(List<Map<String,Object>> out,UUID object,String property,ServingAuthorizationContext auth,
+               String visible,java.util.function.Predicate<String> canRead,int offset,PageCursor cursors,String binding){
+    if(!v2() || !"HUMAN".equals(auth.principalType()))return new GovernedServingService.Lineage(out,false);
     int remaining=200-out.size();
     // Two questions with an index each: "is not distinct from" would use none.
     String generation=visible==null?"s.visible_hash is null and cast(:visible as text) is null":"s.visible_hash=:visible";
-    var rows=db.sql("""
-        select s.iri,s.field,s.source_id,s.handoff_id,ouf_udp.original_label(leaf.value->>'dataAccessLabel',s.iri,v.columns) access_label
+    var page=AuthorizedPage.<Map<String,Object>>bounded(remaining,offset,(skip,count)->db.sql("""
+        select s.iri,s.field,s.source_id,s.handoff_id,cell.value->>'original' as original,
+          ouf_udp.original_label(leaf.value->>'dataAccessLabel',s.iri,v.columns) access_label
         from ouf_udp.codelist_current s join ouf_udp.lot_authorized a using(bundle_ref)
         left join ouf_udp.publication_visibility_current v on v.partition_id=s.partition_id
         cross join lateral jsonb_array_elements(a.bundle->'include') leaf
-        where s.tenant_id=:t and s.urban_id=:id and %s
+        cross join lateral jsonb_array_elements(s.context->'originals') cell
+        where s.tenant_id=:t and s.urban_id=:id and %s and cell.value->>'field'=s.field
           and s.proof->>'contract'='ouf.codelist.value.v2' and leaf.value->>'field'=s.field
           and leaf.value#>>'{target,propertyIri}'=s.iri
           and (cast(:property as text) is null or s.iri=:property)
-        order by s.iri,s.handoff_id,s.field limit :limit
+        order by s.iri,s.handoff_id,s.field limit :limit offset :skip
         """.formatted(generation)).param("t",auth.tenantId()).param("id",object).param("visible",visible,java.sql.Types.VARCHAR)
-        .param("property",property,java.sql.Types.VARCHAR).param("limit",remaining+1).query().listOfRows();
-    for(var row:rows.subList(0,Math.min(rows.size(),remaining))){
-      String iri=(String)row.get("iri"),label=(String)row.get("access_label");
-      var scope=Map.of("propertyIri",iri,"sourceRef",(String)row.get("source_id"));
-      if(!readable(auth,object,property,label,scope,canRead))continue;
-      var original=db.sql("""
-          select cell.value->>'original' from ouf_udp.codelist_current s
-          cross join lateral jsonb_array_elements(s.context->'originals') cell
-          where s.tenant_id=:t and s.urban_id=:id and s.handoff_id=:h and s.iri=:property
-            and %s and cell.value->>'field'=s.field
-          """.formatted(generation)).param("t",auth.tenantId()).param("id",object).param("h",row.get("handoff_id"))
-          .param("property",iri).param("visible",visible,java.sql.Types.VARCHAR).query(String.class).optional();
-      original.ifPresent(value->out.add(Map.of("propertyIri",iri,"handoffRef",row.get("handoff_id"),"original",value)));
-    }
-    return rows.size()>remaining;
+        .param("property",property,java.sql.Types.VARCHAR).param("limit",count).param("skip",skip).query().listOfRows(),
+        block->row->{
+          var scope=Map.of("propertyIri",(String)row.get("iri"),"sourceRef",(String)row.get("source_id"));
+          return row.get("original")!=null && readable(auth,object,property,(String)row.get("access_label"),scope,canRead);
+        });
+    for(var row:page.items())out.add(Map.of("propertyIri",row.get("iri"),"handoffRef",row.get("handoff_id"),"original",row.get("original")));
+    // Negative positions distinguish pending originals from the preceding contribution stream.
+    return new GovernedServingService.Lineage(out,page.more(),page.partial()?cursors.encode(binding,-page.next().longValue()):null);
   }
 
   void add(Map<String,Object> labels,Map<String,Object> row,String tenant,String node,String property,Object value){

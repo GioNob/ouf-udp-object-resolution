@@ -112,10 +112,10 @@ final class LotIndex {
   /** The elements with a canonical key, in no order: binding, key and object, then the flags. */
   private static final class Canonicals {
     private static final int WIDTH=11,CHUNK=1_024;
-    private static final long KEYED=1,SCOPED=2,GROUP=4;
+    private static final long KEYED=1,SCOPED=2,GROUP=4,ISOLATE=8;
     private final List<long[]> chunks=new ArrayList<>();
     private int last=CHUNK;
-    synchronized void add(String binding,UUID urban,String key,boolean scoped,boolean group){
+    synchronized void add(String binding,UUID urban,String key,boolean scoped,boolean group,boolean isolate){
       if(last==CHUNK){
         chunks.add(new long[CHUNK*WIDTH]);
         last=0;
@@ -125,7 +125,7 @@ final class LotIndex {
       hash(chunk,at,binding);
       if(key!=null)hash(chunk,at+4,key);
       put(chunk,at+8,urban);
-      chunk[at+10]=(key==null?0:KEYED)|(scoped?SCOPED:0)|(group?GROUP:0);
+      chunk[at+10]=(key==null?0:KEYED)|(scoped?SCOPED:0)|(group?GROUP:0)|(isolate?ISOLATE:0);
     }
     private static void hash(long[] chunk,int at,String hash){
       var half=Digest.of(hash);
@@ -178,7 +178,10 @@ final class LotIndex {
     });
   }
 
-  void canonical(String binding,UUID urban,String key,boolean scoped,boolean group){canonicals.add(binding,urban,key,scoped,group);}
+  void canonical(String binding,UUID urban,String key,boolean scoped,boolean group){canonical(binding,urban,key,scoped,group,false);}
+  void canonical(String binding,UUID urban,String key,boolean scoped,boolean group,boolean isolate){
+    canonicals.add(binding,urban,key,scoped,group,isolate);
+  }
 
   /** Equal rows without a key are told apart by their number, in the order of the file. */
   void occurrence(String content,long ordinal){
@@ -251,7 +254,7 @@ final class LotIndex {
     canonicals.each(true,(chunk,at,keyed,scoped)->{
       if(!keyed)throw new LotGraph.Unresolved("NO_MATCH");
       var key=Canonicals.digest(chunk,at+4);
-      if((hasCodes || versioned) && !keys.contains(key)){
+      if((hasCodes || versioned || (chunk[at+10]&Canonicals.ISOLATE)!=0) && !keys.contains(key)){
         identity(Canonicals.digest(chunk,at),id(chunk,at+8),Kind.OPEN);
         return;
       }

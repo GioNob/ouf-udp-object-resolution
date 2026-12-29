@@ -30,6 +30,30 @@ class LakeShadowRebuildRuntimeTest {
 
   @Test void humanRollbackIsAtomicAndPreservesBothLocators(){var object=store("rollback","tenant-a");String source=object.locator();var plan=rebuild.plan("RAW",human("tenant-a",Set.of("lake.shadow.plan")));worker.runOnce();var ready=rebuild.get(plan.id(),"tenant-a");var cutover=rebuild.cutover(plan.id(),ready.version(),"activate",human("tenant-a",Set.of("lake.shadow.cutover")));String shadow=db.sql("select locator from ouf_udp.lake_object where lake_object_id=:id").param("id",object.id()).query(String.class).single();var rolled=rebuild.rollback(plan.id(),cutover.version(),"rollback validation",human("tenant-a",Set.of("lake.shadow.rollback")));assertThat(rolled.state()).isEqualTo("ROLLED_BACK");assertThat(db.sql("select locator from ouf_udp.lake_object where lake_object_id=:id").param("id",object.id()).query(String.class).single()).isEqualTo(source);assertThat(db.sql("select previous_locator from ouf_udp.lake_object where lake_object_id=:id").param("id",object.id()).query(String.class).single()).isEqualTo(shadow);assertThat(db.sql("select event_type from ouf_udp.lake_shadow_rebuild_event order by occurred_at").query(String.class).list()).contains("SHADOW_REBUILD_ROLLED_BACK");}
 
+  @Test void resumeRepairsLostCheckpointAndCutoverRequiresCurrentBytes(){
+    var a=store("A","tenant-a");
+    var b=store("B","tenant-a");
+    var first=a.id().toString().compareTo(b.id().toString())<0?a:b;
+    var second=first==a?b:a;
+    var plan=rebuild.plan("RAW",human("tenant-a",Set.of("lake.shadow.plan")));
+    var bytes=storage.data.remove(second.locator());
+    assertThat(worker.runOnce()).isTrue();
+    String key="shadow/"+plan.id()+"/"+first.id();
+    assertThat(storage.data.remove(key)).isNotNull();
+    storage.data.put(second.locator(),bytes);
+    db.sql("update ouf_udp.lake_shadow_rebuild_plan set version=version+1,lease_until=now()-interval '1 second' where plan_id=:id")
+        .param("id",plan.id()).update();
+    assertThat(worker.runOnce()).isTrue();
+    var ready=rebuild.get(plan.id(),"tenant-a");
+    assertThat(ready.state()).isEqualTo("READY");
+    assertThat(storage.data.get(key)).isEqualTo(storage.data.get(first.locator()));
+    storage.data.put(key,bytes);
+    assertThatThrownBy(()->rebuild.cutover(plan.id(),ready.version(),"activate",human("tenant-a",Set.of("lake.shadow.cutover"))))
+        .hasMessageContaining("VERIFY_FAILED");
+    assertThat(rebuild.get(plan.id(),"tenant-a").state()).isEqualTo("READY");
+    assertThat(storage.data.get(key)).isSameAs(bytes);
+  }
+
   @Test void lostStorageResumesTheSamePlanAndFencesTheFailedAttempt(){
     var object=store("wait","tenant-a");
     var bytes=storage.data.remove(object.locator());

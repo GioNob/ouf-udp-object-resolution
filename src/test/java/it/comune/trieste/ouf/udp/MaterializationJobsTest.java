@@ -32,6 +32,34 @@ class MaterializationJobsTest {
     when(statement.query()).thenReturn(rows);
   }
 
+  @Test void unstableRegistryPausesInsteadOfQuarantining(){
+    when(dependencies.beforeAttempt(claim)).thenReturn(true);
+    when(catalog.resolve(anyMap())).thenThrow(new SemanticReferenceBatch.Unstable(null));
+    var gate=new MaterializationReferenceGate(catalog,jobs,dependencies);
+    assertThat(gate.verify(claim)).isFalse();
+    verify(dependencies).defer(eq(claim),argThat(PublicationAccessFailure::retryable));
+    verifyNoInteractions(jobs);
+  }
+
+  @Test void catalogOutageCannotLookLikeAnEmptyPage(){
+    var item=candidate();
+    item.putAll(Map.of("state","QUARANTINED","state_version",2L,"attempts",1,"integrity_attempts",1,
+        "intake_state","DURABLE","lake_state","VERIFIED","handoff_id","handoff",
+        "safe_failure_code","UDP_REFERENCE_INTEGRITY_CATALOG_INVALID","binding_snapshot",List.of(),
+        "payload","{\"contractRefs\":{\"bundleRef\":\"b\"}}"));
+    when(rows.listOfRows()).thenReturn(List.of(item),List.of(item),List.of());
+    when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.status(503,"3600",java.time.Instant.now()))
+        .thenReturn(new HistoricalContractCatalog.Resolution(List.of(),List.of(),"baseline"));
+    assertThatThrownBy(()->service.list(1,null,user,r->true)).isInstanceOfSatisfying(
+        ResponseStatusException.class,e->{
+          assertThat(e.getStatusCode().value()).isEqualTo(503);
+          assertThat(e.getReason()).isEqualTo("UDP_MATERIALIZATION_CATALOG_UNAVAILABLE");
+          assertThat(Long.parseLong(e.getHeaders().getFirst("Retry-After"))).isBetween(3599L,3600L);
+        });
+    when(rows.listOfRows()).thenReturn(List.of(item),List.of(item),List.of());
+    assertThat(service.list(1,null,user,r->true).items()).extracting("jobId").containsExactly(item.get("job_id"));
+  }
+
   @Test void aDatabaseTimeoutDuringResolutionDoesNotFailTheHandoff(){
     when(jobs.claim(anyString(),any())).thenReturn(Optional.of(claim));
     when(dependencies.beforeAttempt(claim)).thenReturn(true);
@@ -70,7 +98,7 @@ class MaterializationJobsTest {
     var position=new MaterializationCursor.Position(java.time.Instant.parse("2026-03-01T12:00:00.123456Z"),UUID.randomUUID());
     String token=codec.encode(position,user);
     assertThat(new MaterializationCursor(key).decode(token,user)).isEqualTo(position);
-    assertThat(codec.encode(position,user)).isNotEqualTo(token);
+    assertThat(codec.encode(position,user)).isEqualTo(token);
     for(var actor:List.of(human("other","subject"),human("tenant","other")))
       assertThatThrownBy(()->codec.decode(token,actor)).isInstanceOf(ResponseStatusException.class);
     for(String altered:List.of("",token+"=",token.substring(1),(token.startsWith("A")?"B":"A")+token.substring(1),
@@ -98,26 +126,23 @@ class MaterializationJobsTest {
         }).toList());
     var checked=new java.util.concurrent.atomic.AtomicInteger();
     String cursor=null;
-    for(int page=0;page<=200;page++){
+    for(int page=0;page<=1;page++){
       var result=service.list(50,cursor,user,r->{checked.incrementAndGet();return false;});
       assertThat(result.items()).isEmpty();
       cursor=result.nextCursor();
-      if(page<200)assertThat(cursor).isNotBlank();
+      if(page==0)assertThat(cursor).isNotBlank();
       else assertThat(cursor).isNull();
     }
     assertThat(checked.get()).isEqualTo(10001);
     verifyNoInteractions(catalog);
   }
 
-  @Test void deniedWindowStopsAtFiftyWithoutReadingContracts(){
+  @Test void deniedWindowDoesNotPublishASentinel(){
     var candidates=java.util.stream.IntStream.range(0,51).mapToObj(i->candidate()).toList();
-    when(rows.listOfRows()).thenReturn(candidates);
+    when(rows.listOfRows()).thenReturn(candidates,List.of(candidates.getLast()));
     var checked=new ArrayList<String>();
     var page=service.list(1,null,user,r->{checked.add(r.resourceId());return false;});
-    assertThat(checked).hasSize(50);assertThat(page.items()).isEmpty();assertThat(page.nextCursor()).isNotBlank();
-    when(rows.listOfRows()).thenReturn(List.of());
-    service.list(1,page.nextCursor(),user,r->true);
-    verify(statement).param("job",candidates.get(49).get("job_id"));
+    assertThat(checked).hasSize(51);assertThat(page.items()).isEmpty();assertThat(page.nextCursor()).isNull();
     verifyNoInteractions(catalog);
   }
 
@@ -129,7 +154,7 @@ class MaterializationJobsTest {
           "safe_failure_code","UDP_REFERENCE_INTEGRITY_CATALOG_INVALID",
           "payload","{\"contractRefs\":{\"bundleRef\":\"private\"},\"canonicalPayload\":{\"cell\":\"secret\"}}"));
     }
-    when(rows.listOfRows()).thenReturn(List.of(denied,missing,available),List.of(missing),List.of(),List.of(available),List.of());
+    when(rows.listOfRows()).thenReturn(List.of(denied,missing,available),List.of(missing,available),List.of());
     when(catalog.resolve(anyMap())).thenReturn(new HistoricalContractCatalog.Resolution(List.of(),List.of("missing"),null),
         new HistoricalContractCatalog.Resolution(List.of(),List.of(),"sha256:"+"a".repeat(64)));
     var page=service.list(1,null,user,r->!r.resourceId().equals(denied.get("job_id").toString()));

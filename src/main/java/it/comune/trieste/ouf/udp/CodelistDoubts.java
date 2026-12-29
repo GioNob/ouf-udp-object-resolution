@@ -426,7 +426,7 @@ final class CodelistDoubts {
     }
     var total=authorized.values().stream().reduce(new Counts(0,0),Counts::plus);
     out.put("values",total.values()).put("rows",total.rows());
-    if(authorized.size()>200)out.put("columnsTruncated",true);
+    out.put("columnsTruncated",authorized.size()>200);
     var columns=out.putArray("columns");
     authorized.keySet().stream().sorted(Comparator.<Column>comparingLong(c->authorized.get(c).rows()).reversed()
         .thenComparing(Column::source).thenComparing(Column::field).thenComparing(Column::iri))

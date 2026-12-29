@@ -129,20 +129,27 @@ public class ServingApi {
   @GetMapping("/objects/{id}/relationships") GovernedServingService.Page<Map<String,Object>> relationships(@PathVariable UUID id,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,@RequestParam(defaultValue="OUTBOUND") String direction,HttpServletRequest r){return service.relationships(id,pageSize,cursor,direction,context(r));}
   @GetMapping("/objects/{id}/lineage")
   ResponseEntity<?> lineage(@PathVariable UUID id,HttpServletRequest r){
-    return lineageResponse(service.lineageResult(id,null,context(r)));
+    return lineageResponse(service.lineageResult(id,null,context(r),r.getHeader("X-OUF-Continuation")));
   }
   @GetMapping("/objects/{id}/properties/{property}/lineage")
   ResponseEntity<?> propertyLineage(@PathVariable UUID id,@PathVariable String property,HttpServletRequest r){
-    return lineageResponse(service.lineageResult(id,property,context(r)));
+    return lineageResponse(service.lineageResult(id,property,context(r),r.getHeader("X-OUF-Continuation")));
   }
   private ResponseEntity<?> lineageResponse(GovernedServingService.Lineage result){
-    return ResponseEntity.ok().header("X-OUF-Truncated",Boolean.toString(result.truncated())).body(result.items());
+    var response=ResponseEntity.ok().header("X-OUF-Truncated",Boolean.toString(result.truncated()));
+    if(result.continuation()!=null)response.header("X-OUF-Partial","true").header("X-OUF-Continuation",result.continuation());
+    return response.body(result.items());
   }
   static ServingAuthorizationContext context(HttpServletRequest r){
     for(String h:FORBIDDEN)if(r.getHeader(h)!=null)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_UNTRUSTED_AUTHORIZATION_HEADER");
     try{var owner=it.comune.trieste.ouf.authorization.OwnerAuthorization.bind(r);
       String correlation=r.getAttribute("ouf.correlationId") instanceof String value&&!value.isBlank()?value:UUID.randomUUID().toString();
-      return new ServingAuthorizationContext(owner.principal().actorType().name(),owner.principal().subjectId(),owner.principal().tenantId(),owner.candidates(),Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED"),owner.decisionRef(),correlation,owner);
+      var decision=it.comune.trieste.ouf.authorization.ServletAuthorization.resolve(r).snapshot();
+      var engine=(it.comune.trieste.ouf.authorization.LocalAuthorization)r.getServletContext()
+          .getAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME);
+      return new ServingAuthorizationContext(owner.principal().actorType().name(),owner.principal().subjectId(),owner.principal().tenantId(),owner.candidates(),Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED"),owner.decisionRef(),correlation,owner,()->{
+        if(!RuntimeIntakeAuthorization.activePolicy(engine).sha256().equals(decision.sha256()))throw LotServing.invisible();
+      });
     }catch(SecurityException e){
       if("NO_POLICY_BUNDLE".equals(e.getMessage()) || "STALE_POLICY_BUNDLE".equals(e.getMessage()))
         throw LotServing.policyUnavailable(e.getMessage());

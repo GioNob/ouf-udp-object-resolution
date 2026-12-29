@@ -119,6 +119,21 @@ class IamKeysTest {
     assertThat(keys.ready()).isTrue();
   }
 
+  @Test void restartMakesOneProbeDespiteRepeatedRefreshRequests(){
+    for(int boot=0;boot<2;boot++){
+      var instance=new IamKeys(issuer,"udp",clock,url->{
+        calls.incrementAndGet();
+        throw IamKeys.failure(429,List.of("3600"),clock.instant());
+      },Duration.ofMinutes(15));
+      for(int second=0;second<60;second++){
+        at(boot*60+second);
+        instance.check.poll();
+        instance.check.requestRefresh();
+      }
+      assertThat(calls.get()).isEqualTo(boot+1);
+    }
+  }
+
   @Test void retryAfterIsAFloorEvenForRotation(){
     var count=new AtomicInteger();
     var check=new StartupCheck(clock,60,()->{

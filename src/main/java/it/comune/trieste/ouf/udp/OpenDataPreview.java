@@ -87,18 +87,19 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
         .findFirst().map(e->new Draft(e,source)).orElse(null);
   }
 
-  // A position in the neutral input stream, never an object identifier.
+  // Bind continuation to the first unconsumed visible ID, not its raw rank.
   private static final int SCAN=100;
-  private record Position(boolean history,int offset){
+  private record Position(boolean history,UUID first){
     String token(PageCursor cursors,String binding){
-      return cursors.seal(binding,java.nio.ByteBuffer.allocate(5).put((byte)(history?1:0)).putInt(offset));
+      return cursors.seal(binding,java.nio.ByteBuffer.allocate(17).put((byte)(history?1:0))
+          .putLong(first.getMostSignificantBits()).putLong(first.getLeastSignificantBits()));
     }
 
     static Position start(PageCursor cursors,JsonNode cursor,String binding,boolean history){
-      if(cursor.isNull())return new Position(history,0);
+      if(cursor.isNull())return new Position(history,null);
       check(cursor.isTextual());
-      var data=cursors.open(binding,cursor.textValue(),5);
-      var pos=new Position(data.get()==1,data.getInt());
+      var data=cursors.open(binding,cursor.textValue(),17);
+      var pos=new Position(data.get()==1,new UUID(data.getLong(),data.getLong()));
       check(!pos.history || history);
       return pos;
     }
@@ -164,6 +165,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
           || !proof.allowed.equals(access.visible(state.lots,auth,proof.keys)))throw LotServing.changed();
     });
     if(LotServing.jsonBytes(page.body)>LotServing.PAGE_BYTES)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
+    auth.fresh();
     return page.body;
   }
 
@@ -177,47 +179,61 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     var binding=hash(List.of(selector,auth.tenantId(),auth.subject(),edition.toString()));
     var start=Position.start(state.lots.cursors,cursor,binding,part==OpenDataSelection.Part.OUT);
     var page=new Page(draft,binding,selection);
-    int remaining=SCAN;
-    if(start.history){
-      var lost=OpenDataParts.lost(state.db,edition,start.offset,SCAN+1);
-      var ids=lost.keySet().stream().limit(SCAN).toList();
-      var history=ids.isEmpty()?Map.<UUID,OpenDataAccess>of():OpenDataAccess.history(state,source,edition,ids,lost);
-      int offset=start.offset;
-      for(var id:ids){
-        var at=new Position(true,offset++);
-        var access=history.get(id);
-        if(access==null)continue;
-        var allowed=access.visible(state.lots,auth,selection.chosen);
-        if(allowed==null)continue;
-        page.history.put(id,lost.get(id));
-        if(!page.append(at,selection,table,id,new Proof(access,selection.chosen,allowed),lost.get(id).cells(),null))return page;
+    int remaining=AuthorizedPage.WORK;
+    int offset=start.first==null?0:OpenDataParts.offset(state.db,edition,start.history,start.first);
+    boolean historical=start.history;
+    while(true){
+      int count=Math.min(SCAN,remaining);
+      if(historical){
+        var lost=OpenDataParts.lost(state.db,edition,offset,count+1);
+        var ids=lost.keySet().stream().limit(count).toList();
+        var history=ids.isEmpty()?Map.<UUID,OpenDataAccess>of():OpenDataAccess.history(state,source,edition,ids,lost);
+        for(var id:ids){
+          var access=history.get(id);
+          if(access==null)continue;
+          var allowed=access.visible(state.lots,auth,selection.chosen);
+          if(allowed==null)continue;
+          page.history.put(id,lost.get(id));
+          if(!page.append(new Position(true,id),selection,table,id,new Proof(access,selection.chosen,allowed),
+              lost.get(id).cells(),null))return page;
+        }
+        remaining-=ids.size();
+        if(lost.size()<=count){
+          historical=false;
+          offset=0;
+          continue;
+        }
+        if(remaining==0){
+          page.body.put("partial",true);
+          page.more(new Position(true,lost.lastEntry().getKey()));
+          return page;
+        }
+      }else{
+        var candidates=OpenDataParts.page(state.db,edition,offset,count+1);
+        var ids=candidates.subList(0,Math.min(count,candidates.size()));
+        var access=new HashMap<UUID,OpenDataAccess>();
+        if(!ids.isEmpty())for(var row:rows.rows(source,selection,ids,access)){
+          var evidence=access.get(row.id());
+          // Selection inspects even unselected text and local keys. Asking only
+          // about emitted signals leaks their absence, and the full hash binds all.
+          var keys=selection.inputs(row);
+          var allowed=evidence.visible(state.lots,auth,keys);
+          if(allowed==null || !allowed.containsAll(keys))continue;
+          var result=selection.select(row);
+          if(result.part()!=part)continue;
+          var proof=new Proof(evidence,keys,allowed);
+          var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
+          if(!page.append(new Position(false,row.id()),selection,table,row.id(),proof,OpenDataParts.cells(line,rule,table),result))return page;
+        }
+        if(candidates.size()<=count)return page;
+        remaining-=count;
+        if(remaining==0){
+          page.body.put("partial",true);
+          page.more(new Position(false,candidates.get(count)));
+          return page;
+        }
       }
-      remaining-=ids.size();
-      if(lost.size()>SCAN){
-        page.more(new Position(true,offset));
-        return page;
-      }
-      start=new Position(false,0);
+      offset+=count;
     }
-    var candidates=OpenDataParts.page(state.db,edition,start.offset,remaining+1);
-    var ids=candidates.subList(0,Math.min(remaining,candidates.size()));
-    var access=new HashMap<UUID,OpenDataAccess>();
-    int offset=start.offset;
-    for(var row:rows.rows(source,selection,ids,access)){
-      var at=new Position(false,offset++);
-      var evidence=access.get(row.id());
-      // Selection inspects even unselected text and local keys. Asking only
-      // about emitted signals leaks their absence, and the full hash binds all.
-      var keys=selection.inputs(row);
-      var allowed=evidence.visible(state.lots,auth,keys);
-      if(allowed==null || !allowed.containsAll(keys))continue;
-      var result=selection.select(row);
-      if(result.part()!=part)continue;
-      var proof=new Proof(evidence,keys,allowed);
-      var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
-      if(!page.append(at,selection,table,row.id(),proof,OpenDataParts.cells(line,rule,table),result))return page;
-    }
-    if(candidates.size()>remaining)page.more(new Position(false,offset));
-    return page;
   }
 }

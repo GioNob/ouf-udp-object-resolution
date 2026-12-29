@@ -19,6 +19,8 @@ public class MaterializationReferenceGate {
     }catch(PublicationAccessFailure failure){
       if(failure.retryable())dependencies.defer(claim,failure);else jobs.quarantine(claim,failure.getMessage());
       return false;
+    }catch(SemanticReferenceBatch.Unstable unstable){
+      dependencies.defer(claim,PublicationAccessFailure.network());return false;
     }catch(SemanticReferenceFailure failure){reject(claim,failure);return false;
     }catch(IdentityCategory.Rejected|HistoricalContractCatalog.Revoked e){jobs.quarantine(claim,e.getMessage());return false;
     }catch(IllegalArgumentException e){jobs.quarantine(claim,"UDP_REFERENCE_INTEGRITY_CONTRACT_INVALID",ReferenceFailureEvidence.detail(e));return false;}
@@ -42,6 +44,9 @@ public class MaterializationReferenceGate {
   // Resolution effects and completion commit together. The original claim fence also
   // prevents a lost commit reply from requeueing an already applied handoff.
   void executionFailure(ResolutionRepository.Claim claim,RuntimeException failure){
+    if(failure instanceof SemanticReferenceBatch.Unstable){
+      dependencies.defer(claim,PublicationAccessFailure.network());return;
+    }
     String code=Objects.toString(failure.getMessage(),"UDP_RESOLUTION_FAILED");
     if("UDP_RESOLUTION_LEASE_LOST".equals(code))return;
     if(failure instanceof SecurityException || !CodelistRetry.temporary(failure)

@@ -209,15 +209,20 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
   }
 
   @ParameterizedTest @CsvSource({"false,false","false,true","true,false","true,true"})
-  void missingDestinationIsPrivateAndRequiresACode(boolean grouped,boolean coded) throws Exception {
-    var csv=new CsvLotFixture(runtime,owner.head.partitionKey,coded?3:2,true,LotCsvHeldRowsTest::reference);
+  void missingDestinationIsPrivateEvenWithoutCodes(boolean grouped,boolean coded) throws Exception {
+    var csv=new CsvLotFixture(runtime,owner.head.partitionKey,coded?3:2,true,(mapping,plan,rows)->{
+      reference(mapping,plan,rows);
+      if(!coded)((ObjectNode)rows.get(0)).set(str(mapping.at("/include/1"),"field"),
+          rows.get(1).get(str(mapping.at("/include/0"),"field")));
+    });
     if(coded)csv.codes(Map.of(2,"!NODE_KEY_MISSING"));
     owner.installOwner(csv,owner.configureOwner());
     receive(csv,grouped);
     if(!coded){
-      var claim=Objects.requireNonNull(runtime.worker.claim());
-      assertThatThrownBy(()->runtime.worker.prepare(claim)).isInstanceOf(LotGraph.Unresolved.class).hasMessage("NO_MATCH");
-      invisible();
+      publish();
+      assertThat(db.sql("select count(*) from ouf_udp.lot_object").query(Integer.class).single()).isEqualTo(2);
+      assertThat(db.sql("select count(*) from ouf_udp.lot_edge").query(Integer.class).single()).isOne();
+      assertThat(db.sql("select count(*) from ouf_udp.lot_open_link").query(Integer.class).single()).isOne();
       return;
     }
     publish();

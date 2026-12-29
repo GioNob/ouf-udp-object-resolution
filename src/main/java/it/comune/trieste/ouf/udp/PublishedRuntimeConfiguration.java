@@ -565,7 +565,8 @@ public class PublishedRuntimeConfiguration {
     }
     var delays=response.headers().allValues("Retry-After");
     String retryAfter=delays.size()==1?delays.getFirst():null;
-    boolean throttled=response.statusCode()==429 || response.statusCode()==503;
+    boolean throttled=response.statusCode()==429 || response.statusCode()==503
+        || retryAfter!=null && (response.statusCode()/100==5 || response.statusCode()==408 || response.statusCode()==425);
     java.time.Instant admission;
     try{
       admission=throttled ? pacing.deferral(route,response.headers(),retryAfter,now)
@@ -580,7 +581,7 @@ public class PublishedRuntimeConfiguration {
       throw PublicationAccessFailure.status(response.statusCode(),retryAfter,now,admission);
     if (response.statusCode()!=200 && !(body!=null && Set.of(404,405,413).contains(response.statusCode()))
         && !(legacy && Set.of(404,410).contains(response.statusCode()))) {
-      // The cap belongs only to local route pacing. All durable retries get the full owner deadline.
+      // The owner's admission floor applies to both interactive and durable retries.
       throw PublicationAccessFailure.status(response.statusCode(),retryAfter,now,admission);
     }
     return response;

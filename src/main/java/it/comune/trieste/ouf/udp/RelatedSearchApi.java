@@ -35,7 +35,12 @@ public class RelatedSearchApi implements CsvOwnerFailures.DatabaseHandler {
     alias(query,"anchorTypeCode","anchorType");
     alias(query,"targetTypeCodes","targetTypes");
     alias(query,"limit","maxResults");
-    try{return service.search(json.treeToValue(query,RelatedSearchService.Request.class),ServingApi.context(request));}
+    try{
+      var inputPlan=json.treeToValue(query,RelatedSearchService.Request.class);
+      var auth=ServingApi.context(request);
+      String cursor=request.getHeader("X-OUF-Continuation");
+      return cursor==null?service.search(inputPlan,auth):service.search(inputPlan,auth,cursor);
+    }
     catch(com.fasterxml.jackson.core.JsonProcessingException malformed){
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_RELATED_SEARCH_INPUT_INVALID");
     }

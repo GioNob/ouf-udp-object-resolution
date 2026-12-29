@@ -605,6 +605,28 @@ class LotRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single()).isOne();
   }
 
+  @Test void committedRevocationAfterAnchorInvalidatesPreparedRelationships(){
+    stage();
+    worker.tick();
+    var origin=db.sql("select source_object_id from ouf_udp.lot_edge limit 1").query(UUID.class).single();
+    var lots=org.mockito.Mockito.spy(new LotServing(db));
+    var other=new TransactionTemplate(Objects.requireNonNull(tx.getTransactionManager()));
+    other.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    var revoked=new java.util.concurrent.atomic.AtomicBoolean();
+    doAnswer(call->{
+      var anchor=call.callRealMethod();
+      if(revoked.compareAndSet(false,true))
+        other.executeWithoutResult(status->assertThat(db.sql("update ouf_udp.lot_profile set revoked=true").update()).isPositive());
+      return anchor;
+    }).when(lots).linkAnchor(eq(origin),any());
+    var service=new GovernedServingService(db,JSON,null);
+    org.springframework.test.util.ReflectionTestUtils.setField(service,"lots",lots);
+
+    org.springframework.test.util.ReflectionTestUtils.setField(service,"snapshots",new ServingSnapshot(tx));
+    assertThatThrownBy(()->service.relationships(origin,1,null,LotVisible.READER)).hasMessageContaining("404");
+    assertThat(revoked).isTrue();
+  }
+
   @Test void concurrentReaderCannotSeeAnUncommittedGraphOrFinals() throws Exception {
     stage();
     var claim=worker.claim();

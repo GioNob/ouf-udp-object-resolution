@@ -77,7 +77,7 @@ class GraphQueryRuntimeTest {
       http.perform(routePost(url,json,caps).with(policy(caps,null,null,null,Map.of())))
         .andExpect(status().isOk()).andExpect(content().string(org.hamcrest.Matchers.containsString(b.toString())));
       for(boolean targetDeny:List.of(true,false))http.perform(routePost(url,json,caps).with(policy(caps,targetDeny?"urban.object.read":cap,targetDeny?"object":"relationship",targetDeny?b.toString():null,targetDeny?Map.of():Map.of("sourceRef","graph","jobRef","run"))))
-        .andExpect(status().isOk()).andExpect(jsonPath("$.partial").value(true))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.partial").value(false))
         .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(b.toString()))))
         .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(c.toString()))));
       if(route.equals("related-search"))http.perform(post(url).contentType("application/json").content(json).with(policy(caps,null,null,null,Map.of())))

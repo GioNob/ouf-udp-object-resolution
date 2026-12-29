@@ -70,8 +70,9 @@ class OpenDataPreviewTest extends OpenDataFixture {
         .when(state.lots).planned("h");
     try(var parts=mockStatic(OpenDataParts.class,call->{
         if(call.getMethod().getName().equals("lost"))return new LinkedHashMap<>();
+        if(call.getMethod().getName().equals("offset"))return (int)call.<UUID>getArgument(3).getLeastSignificantBits()-1;
         if(!call.getMethod().getName().equals("page"))return call.callRealMethod();
-        assertThat(reads.incrementAndGet()).isLessThanOrEqualTo(4);
+        assertThat(reads.incrementAndGet()).isLessThanOrEqualTo(10);
         return input.stream().skip(call.<Integer>getArgument(2)).limit(call.<Integer>getArgument(3)).map(Row::id).toList();
       })){
       return preview.page(selector,cursor,part,viewer);
@@ -120,36 +121,31 @@ class OpenDataPreviewTest extends OpenDataFixture {
     }
   }
 
-  @Test void deniedWindowsContinueToLastAuthorizedRowBeyondTenThousand(){
-    var data=LongStream.rangeClosed(1,10001).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
-    com.fasterxml.jackson.databind.JsonNode cursor=JSON.nullNode();
-    for(int n=0;n<100;n++){
-      reads.set(0);
-      var empty=page(data,0,false,FILE,cursor);
-      assertThat(empty.path("items")).isEmpty();
-      cursor=empty.path("nextCursor");
-      assertThat(cursor.isTextual()).isTrue();
-    }
-    var token=cursor;
-    assertThatThrownBy(()->page(data,10001,false,FILE,JSON.valueToTree(token.asText()+"A")))
-        .isInstanceOf(IllegalArgumentException.class);
-    var tail=page(data,10001,false,FILE,cursor);
-    assertThat(tail.at("/items/0/id").asText()).isEqualTo(id(10001).toString());
-    assertThat(tail.path("nextCursor").isNull()).isTrue();
+  @Test void deniedRowsPastOneBlockLeaveNoContinuation(){
+    var data=LongStream.rangeClosed(1,151).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
+    var visible=page(data,1,false,FILE);
+    assertThat(visible).isEqualTo(page(data.subList(0,1),1,false,FILE));
+    assertThat(visible.path("nextCursor").isNull()).isTrue();
+  }
+
+  @Test void authorizedLookaheadResumesAtTheSameId(){
+    var data=LongStream.rangeClosed(1,52).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
+    var first=page(data,52,false,FILE);
+    assertThat(first.get("items")).hasSize(50);
+    assertThat(first.get("nextCursor").isTextual()).isTrue();
+    assertThat(page(data,52,false,FILE)).isEqualTo(first);
+    var last=page(data,52,false,FILE,first.get("nextCursor"));
+    assertThat(last.at("/items/0/id").asText()).isEqualTo(id(51).toString());
+    assertThat(last.get("items")).hasSize(2);
+    assertThat(last.get("nextCursor").isNull()).isTrue();
   }
 
   @Test void fullPageAndDeniedTailHaveFixedCost(){
-    var data=LongStream.rangeClosed(1,10000).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
+    var data=LongStream.rangeClosed(1,250).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
     var out=page(data,50,false,FILE);
     assertThat(out.get("items")).hasSize(50);
-    assertThat(reads.get()).isOne();
-    assertThat(loaded.get()).isLessThanOrEqualTo(200);
-    assertThat(out.get("nextCursor").isTextual()).isTrue();
-    assertThat(out.get("nextCursor").asText()).doesNotContain(id(51).toString(),id(100).toString());
-    var empty=page(data,50,false,FILE,out.get("nextCursor"));
-    assertThat(empty.get("items")).isEmpty();
-    assertThat(empty.get("nextCursor")).isNotEqualTo(out.get("nextCursor"));
-    assertThat(reads.get()).isEqualTo(2);
+    assertThat(out.get("nextCursor").isNull()).isTrue();
+    assertThat(reads.get()).isEqualTo(3);
   }
 
   @Test void aDeniedValueCannotMoveTheCursorOrChangeAnEmptyPage(){

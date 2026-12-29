@@ -85,6 +85,21 @@ class MaterializationRecoveryRuntimeTest {
     assertThat(events()).isZero();
   }
 
+  @Test void catalogOutageHasNoPageOrCursorAndRetriesTheOriginalPosition() throws Exception {
+    var job=fixture("temporarily-unavailable");
+    var engine=scopedPolicy(job,"operator","OPEN","roads");
+    var principal=principal("operator",PrincipalContext.ActorType.HUMAN,Set.of(CAP));
+    when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.status(503,"3600",Instant.now()))
+        .thenReturn(ready(HASH));
+    var failure=http.perform(get(COLLECTION).with(identity(engine,principal)))
+        .andExpect(status().isServiceUnavailable()).andExpect(header().string("Cache-Control","no-store"))
+        .andExpect(content().string("{\"code\":\"UDP_MATERIALIZATION_CATALOG_UNAVAILABLE\"}")).andReturn();
+    assertThat(Long.parseLong(failure.getResponse().getHeader("Retry-After"))).isBetween(3590L,3600L);
+    http.perform(get(COLLECTION).with(identity(engine,principal))).andExpect(status().isOk())
+        .andExpect(jsonPath("$.items[0].jobId").value(job.toString()));
+    assertThat(events()).isZero();
+  }
+
   @Test void orderedSeekSurvivesRemovedAnchorRejectsTamperingAndSeparatesTenants(){
     UUID last=fixture("last"),first=fixture("first"),middle=fixture("middle");
     db.sql("update ouf_udp.materialization_job set created_at='2026-01-01'::timestamptz "

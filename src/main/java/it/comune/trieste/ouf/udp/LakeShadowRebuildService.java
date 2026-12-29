@@ -43,31 +43,11 @@ public class LakeShadowRebuildService {
       for(var entry:entries){
         renew(claim);
         UUID object=(UUID)entry.get("lake_object_id");
-        String hash=String.valueOf(entry.get("source_hash")),shadow="shadow/"+planId+"/"+object;
-        if("VERIFIED".equals(db.sql("select state from ouf_udp.lake_shadow_rebuild_entry where plan_id=:plan and lake_object_id=:object")
-            .param("plan",planId).param("object",object).query(String.class).single()))continue;
-        long size=((Number)entry.get("source_size_bytes")).longValue();
-        // Reconcile a lost PUT reply at the same immutable destination before sending any bytes.
-        var proof=storage.prove(shadow);
-        if(proof.isEmpty()){
-          byte[] content=S3LakeObjectStorageAdapter.ownerStorage(()->storage.read(String.valueOf(entry.get("source_locator"))));
-          if(size!=content.length || !hash.equals(RuntimeLakeApi.hash(content)))
-            throw new IllegalStateException("UDP_LAKE_SHADOW_VERIFY_FAILED");
-          renew(claim);
-          var put=S3LakeObjectStorageAdapter.ownerStorage(()->storage.put(shadow,content,"application/octet-stream",hash));
-          if(!put.durable())throw PublicationAccessFailure.network();
-          if(!hash.equals(put.contentHash()))
-            throw new IllegalStateException("UDP_LAKE_SHADOW_VERIFY_FAILED");
-          proof=storage.prove(shadow);
-        }
-        var head=proof.orElseThrow(()->new IllegalStateException("UDP_LAKE_SHADOW_MISSING"));
-        if(!head.durable())throw PublicationAccessFailure.network();
-        if(!hash.equals(head.contentHash()) || size!=head.sizeBytes())
-          throw new IllegalStateException("UDP_LAKE_SHADOW_VERIFY_FAILED");
+        String shadow=proveCopy(planId,entry,()->renew(claim));
         int checkpoint=db.sql("""
             update ouf_udp.lake_shadow_rebuild_entry e set state='VERIFIED',shadow_locator=:shadow,
               verified_at=transaction_timestamp(),verified_generation=:generation
-            where plan_id=:plan and lake_object_id=:object and state='PENDING'
+            where plan_id=:plan and lake_object_id=:object and state in ('PENDING','VERIFIED')
               and exists(select from ouf_udp.lake_shadow_rebuild_plan p where p.plan_id=e.plan_id
                 and p.state='BUILDING' and p.lease_owner=:worker and p.lease_generation=:generation
                 and p.safe_error_code is null and p.lease_until>clock_timestamp())
@@ -78,7 +58,7 @@ public class LakeShadowRebuildService {
       renew(claim);
       List<Map<String,Object>> verified=db.sql("select lake_object_id,source_hash content_hash,source_size_bytes logical_size_bytes from ouf_udp.lake_shadow_rebuild_entry where plan_id=:id and state='VERIFIED' order by lake_object_id").param("id",planId).query().listOfRows();
       String shadowDigest=digest(verified);
-      int ready=db.sql("update ouf_udp.lake_shadow_rebuild_plan set state='READY',version=version+1,verified_object_count=expected_object_count,shadow_digest=:digest,completed_at=transaction_timestamp(),lease_owner=null,lease_until=null where plan_id=:id and state='BUILDING' and lease_owner=:worker and lease_generation=:generation and safe_error_code is null and lease_until>transaction_timestamp() and (select count(*) from ouf_udp.lake_shadow_rebuild_entry where plan_id=:id and state='VERIFIED')=expected_object_count and baseline_digest=:digest").param("digest",shadowDigest).param("id",planId).param("worker",claim.worker()).param("generation",claim.generation()).update();
+      int ready=db.sql("update ouf_udp.lake_shadow_rebuild_plan set state='READY',version=version+1,verified_object_count=expected_object_count,shadow_digest=:digest,completed_at=transaction_timestamp(),lease_owner=null,lease_until=null where plan_id=:id and state='BUILDING' and lease_owner=:worker and lease_generation=:generation and safe_error_code is null and lease_until>transaction_timestamp() and (select count(*) from ouf_udp.lake_shadow_rebuild_entry where plan_id=:id and state='VERIFIED' and verified_generation=:generation)=expected_object_count and baseline_digest=:digest").param("digest",shadowDigest).param("id",planId).param("worker",claim.worker()).param("generation",claim.generation()).update();
       if(ready!=1)throw new IllegalStateException("UDP_LAKE_SHADOW_VALIDATION_FAILED");
       event(planId,"SHADOW_REBUILD_READY","SERVICE_IDENTITY",claim.worker(),"",claim.correlation(),Map.of("verified",entries.size()));
       return getUnscoped(planId);
@@ -118,7 +98,88 @@ public class LakeShadowRebuildService {
 
   private void renew(BuildClaim claim){int renewed=db.sql("update ouf_udp.lake_shadow_rebuild_plan set lease_until=transaction_timestamp()+(:lease*interval '1 second'),version=version+1 where plan_id=:id and state='BUILDING' and lease_owner=:worker and lease_generation=:generation and safe_error_code is null and lease_until>transaction_timestamp()").param("lease",claim.leaseSeconds()).param("id",claim.planId()).param("worker",claim.worker()).param("generation",claim.generation()).update();if(renewed!=1)throw new IllegalStateException("UDP_LAKE_SHADOW_LEASE_LOST");}
 
-  @Transactional public Plan cutover(UUID planId,long expectedVersion,String reason,TrustedHumanContext actor){actor.require("lake.shadow.cutover");if(reason==null||reason.isBlank())throw new IllegalArgumentException("UDP_REASON_REQUIRED");Plan plan=get(planId,actor.tenantId());if(!"READY".equals(plan.state())||plan.version()!=expectedVersion)throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LAKE_SHADOW_VERSION_CONFLICT");List<Map<String,Object>> entries=db.sql("select e.lake_object_id,e.source_locator,e.shadow_locator,e.source_hash,o.locator current_locator,o.content_hash current_hash,o.state,o.state_version from ouf_udp.lake_shadow_rebuild_entry e join ouf_udp.lake_object o on o.lake_object_id=e.lake_object_id where e.plan_id=:id and e.state='VERIFIED' and o.tenant_id=:tenant order by e.lake_object_id for update of o").param("id",planId).param("tenant",actor.tenantId()).query().listOfRows();if(entries.size()!=plan.expectedObjectCount())throw new IllegalStateException("UDP_LAKE_SHADOW_REFERENCE_GATE_FAILED");for(var entry:entries){if(!Objects.equals(entry.get("source_locator"),entry.get("current_locator"))||!Objects.equals(entry.get("source_hash"),entry.get("current_hash"))||!Set.of("VERIFIED","COMPACTED","COLD").contains(String.valueOf(entry.get("state"))))throw new IllegalStateException("UDP_LAKE_SHADOW_REFERENCE_GATE_FAILED");int n=db.sql("update ouf_udp.lake_object set previous_locator=locator,locator=:shadow,state_version=state_version+1 where lake_object_id=:object and locator=:source and content_hash=:hash and state_version=:version").param("shadow",entry.get("shadow_locator")).param("object",entry.get("lake_object_id")).param("source",entry.get("source_locator")).param("hash",entry.get("source_hash")).param("version",entry.get("state_version")).update();if(n!=1)throw new IllegalStateException("UDP_LAKE_SHADOW_REFERENCE_GATE_FAILED");db.sql("update ouf_udp.lake_shadow_rebuild_entry set state='CUTOVER' where plan_id=:plan and lake_object_id=:object and state='VERIFIED'").param("plan",planId).param("object",entry.get("lake_object_id")).update();}int done=db.sql("update ouf_udp.lake_shadow_rebuild_plan set state='CUTOVER',version=version+1,cutover_at=transaction_timestamp(),cutover_by_subject=:subject,authorization_decision_ref=:decision,reason=:reason where plan_id=:id and tenant_id=:tenant and state='READY' and version=:version").param("subject",actor.subject()).param("decision",actor.authorizationDecisionRef()).param("reason",reason).param("id",planId).param("tenant",actor.tenantId()).param("version",expectedVersion).update();if(done!=1)throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LAKE_SHADOW_VERSION_CONFLICT");event(planId,"SHADOW_REBUILD_CUTOVER",actor.actorType(),actor.subject(),actor.authorizationDecisionRef(),actor.correlationId(),Map.of("reason",reason,"objectCount",entries.size()));return get(planId,actor.tenantId());}
+  private String proveCopy(UUID planId,Map<String,Object> entry,Runnable fence){
+    String shadow="shadow/"+planId+"/"+entry.get("lake_object_id");
+    String hash=(String)entry.get("source_hash");
+    long size=((Number)entry.get("source_size_bytes")).longValue();
+    // Reconcile a lost PUT reply at the same immutable destination before sending any bytes.
+    var proof=storage.prove(shadow);
+    if(proof.isEmpty()){
+      byte[] content=S3LakeObjectStorageAdapter.ownerStorage(()->storage.read(String.valueOf(entry.get("source_locator"))));
+      if(size!=content.length || !hash.equals(RuntimeLakeApi.hash(content)))
+        throw new IllegalStateException("UDP_LAKE_SHADOW_VERIFY_FAILED");
+      fence.run();
+      var put=S3LakeObjectStorageAdapter.ownerStorage(()->storage.put(shadow,content,"application/octet-stream",hash));
+      if(!put.durable())throw PublicationAccessFailure.network();
+      if(!hash.equals(put.contentHash()))
+        throw new IllegalStateException("UDP_LAKE_SHADOW_VERIFY_FAILED");
+      proof=storage.prove(shadow);
+    }
+    var head=proof.orElseThrow(()->new IllegalStateException("UDP_LAKE_SHADOW_MISSING"));
+    if(!head.durable())throw PublicationAccessFailure.network();
+    if(!hash.equals(head.contentHash()) || size!=head.sizeBytes())
+      throw new IllegalStateException("UDP_LAKE_SHADOW_VERIFY_FAILED");
+    return shadow;
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  private org.springframework.transaction.support.TransactionTemplate transactions;
+
+  private List<Map<String,Object>> verifiedEntries(UUID plan,String tenant,long version,boolean lock){
+    return db.sql("""
+        select e.lake_object_id,e.source_locator,e.source_hash,e.source_size_bytes,e.shadow_locator,e.verified_generation,
+          o.locator current_locator,o.content_hash current_hash,o.logical_size_bytes current_size,o.state,o.state_version
+        from ouf_udp.lake_shadow_rebuild_plan p join ouf_udp.lake_shadow_rebuild_entry e using(plan_id)
+          join ouf_udp.lake_object o using(lake_object_id)
+        where p.plan_id=:plan and p.tenant_id=:tenant and p.version=:version and p.state='READY'
+          and e.state='VERIFIED' and e.verified_generation=p.lease_generation and o.tenant_id=:tenant
+        order by e.lake_object_id
+        """+(lock?" for update of p,e,o":""))
+        .param("plan",plan).param("version",version).param("tenant",tenant).query().listOfRows();
+  }
+
+  @Transactional(propagation=org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+  public Plan cutover(UUID planId,long expectedVersion,String reason,TrustedHumanContext actor){
+    actor.require("lake.shadow.cutover");
+    if(reason==null||reason.isBlank())throw new IllegalArgumentException("UDP_REASON_REQUIRED");
+    Plan plan=get(planId,actor.tenantId());
+    if(!"READY".equals(plan.state())||plan.version()!=expectedVersion)
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LAKE_SHADOW_VERSION_CONFLICT");
+    requireStorage();
+    var entries=verifiedEntries(planId,actor.tenantId(),expectedVersion,false);
+    if(entries.size()!=plan.expectedObjectCount())throw new IllegalStateException("UDP_LAKE_SHADOW_REFERENCE_GATE_FAILED");
+    for(var entry:entries){
+      if(!Objects.equals(entry.get("source_locator"),entry.get("current_locator"))
+          || !Objects.equals(entry.get("source_hash"),entry.get("current_hash"))
+          || !Objects.equals(entry.get("source_size_bytes"),entry.get("current_size"))
+          || !Set.of("VERIFIED","COMPACTED","COLD").contains(String.valueOf(entry.get("state"))))
+        throw new IllegalStateException("UDP_LAKE_SHADOW_REFERENCE_GATE_FAILED");
+      if(!proveCopy(planId,entry,()->{}).equals(entry.get("shadow_locator")))
+        throw new IllegalStateException("UDP_LAKE_SHADOW_VERIFY_FAILED");
+    }
+    return transactions.execute(status->{
+      if(!entries.equals(verifiedEntries(planId,actor.tenantId(),expectedVersion,true)))
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LAKE_SHADOW_VERSION_CONFLICT");
+      int changed=db.sql("""
+          update ouf_udp.lake_object o set previous_locator=o.locator,locator=e.shadow_locator,state_version=o.state_version+1
+          from ouf_udp.lake_shadow_rebuild_entry e where e.plan_id=:id and e.state='VERIFIED'
+            and o.lake_object_id=e.lake_object_id and o.locator=e.source_locator and o.content_hash=e.source_hash
+          """).param("id",planId).update();
+      if(changed!=entries.size() || changed!=db.sql("""
+          update ouf_udp.lake_shadow_rebuild_entry set state='CUTOVER' where plan_id=:id and state='VERIFIED'
+          """).param("id",planId).update())throw new IllegalStateException("UDP_LAKE_SHADOW_REFERENCE_GATE_FAILED");
+      int done=db.sql("""
+          update ouf_udp.lake_shadow_rebuild_plan set state='CUTOVER',version=version+1,cutover_at=transaction_timestamp(),
+            cutover_by_subject=:subject,authorization_decision_ref=:decision,reason=:reason
+          where plan_id=:id and tenant_id=:tenant and state='READY' and version=:version
+          """).param("subject",actor.subject()).param("decision",actor.authorizationDecisionRef()).param("reason",reason)
+          .param("id",planId).param("tenant",actor.tenantId()).param("version",expectedVersion).update();
+      if(done!=1)throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LAKE_SHADOW_VERSION_CONFLICT");
+      event(planId,"SHADOW_REBUILD_CUTOVER",actor.actorType(),actor.subject(),actor.authorizationDecisionRef(),
+          actor.correlationId(),Map.of("reason",reason,"objectCount",entries.size()));
+      return get(planId,actor.tenantId());
+    });
+  }
 
   @Transactional public Plan rollback(UUID planId,long expectedVersion,String reason,TrustedHumanContext actor){actor.require("lake.shadow.rollback");if(reason==null||reason.isBlank())throw new IllegalArgumentException("UDP_REASON_REQUIRED");Plan plan=get(planId,actor.tenantId());if(!"CUTOVER".equals(plan.state())||plan.version()!=expectedVersion)throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LAKE_SHADOW_VERSION_CONFLICT");List<Map<String,Object>> entries=db.sql("select e.lake_object_id,e.source_locator,e.shadow_locator,o.locator current_locator,o.previous_locator,o.state_version from ouf_udp.lake_shadow_rebuild_entry e join ouf_udp.lake_object o on o.lake_object_id=e.lake_object_id where e.plan_id=:id and e.state='CUTOVER' and o.tenant_id=:tenant order by e.lake_object_id for update of o").param("id",planId).param("tenant",actor.tenantId()).query().listOfRows();if(entries.size()!=plan.expectedObjectCount())throw new IllegalStateException("UDP_LAKE_SHADOW_ROLLBACK_GATE_FAILED");for(var entry:entries){if(!Objects.equals(entry.get("shadow_locator"),entry.get("current_locator"))||!Objects.equals(entry.get("source_locator"),entry.get("previous_locator")))throw new IllegalStateException("UDP_LAKE_SHADOW_ROLLBACK_GATE_FAILED");int n=db.sql("update ouf_udp.lake_object set locator=:source,previous_locator=:shadow,state_version=state_version+1 where lake_object_id=:object and locator=:shadow and previous_locator=:source and state_version=:version").param("source",entry.get("source_locator")).param("shadow",entry.get("shadow_locator")).param("object",entry.get("lake_object_id")).param("version",entry.get("state_version")).update();if(n!=1)throw new IllegalStateException("UDP_LAKE_SHADOW_ROLLBACK_GATE_FAILED");db.sql("update ouf_udp.lake_shadow_rebuild_entry set state='ROLLED_BACK' where plan_id=:plan and lake_object_id=:object and state='CUTOVER'").param("plan",planId).param("object",entry.get("lake_object_id")).update();}int done=db.sql("update ouf_udp.lake_shadow_rebuild_plan set state='ROLLED_BACK',version=version+1,rolled_back_at=transaction_timestamp(),rolled_back_by_subject=:subject,authorization_decision_ref=:decision,reason=:reason where plan_id=:id and tenant_id=:tenant and state='CUTOVER' and version=:version").param("subject",actor.subject()).param("decision",actor.authorizationDecisionRef()).param("reason",reason).param("id",planId).param("tenant",actor.tenantId()).param("version",expectedVersion).update();if(done!=1)throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LAKE_SHADOW_VERSION_CONFLICT");event(planId,"SHADOW_REBUILD_ROLLED_BACK",actor.actorType(),actor.subject(),actor.authorizationDecisionRef(),actor.correlationId(),Map.of("reason",reason,"objectCount",entries.size()));return get(planId,actor.tenantId());}
 

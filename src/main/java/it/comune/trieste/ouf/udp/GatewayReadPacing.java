@@ -12,7 +12,7 @@ final class GatewayReadPacing {
   private volatile long maxDelayMs = 60_000;
   private volatile long jitterMs = 1_000;
 
-  /** Installation parameters: upper bound of a server-requested deferral and its jitter. */
+  /** Installation parameters: upper bound of an estimated quota delay and its jitter. */
   void configure(long maxDelayMs, long jitterMs) {
     if (maxDelayMs < 1 || jitterMs < 0) throw new IllegalArgumentException("UDP_GATEWAY_RETRY_CONFIG_INVALID");
     this.maxDelayMs = maxDelayMs;
@@ -76,14 +76,15 @@ final class GatewayReadPacing {
 
   /**
    * Admission after a 429 or 503: Retry-After first, then X-RateLimit-Reset (APISIX limit-count sends
-   * no Retry-After), otherwise null so the configured durable pacing applies. Capped, with jitter.
+   * no Retry-After), otherwise null so the configured durable pacing applies. Only quota estimates are capped.
    */
   synchronized Instant deferral(Route route, HttpHeaders headers, String retryAfter, Instant now) {
     Instant base = PublicationAccessFailure.readable(retryAfter, now);
-    if (base == null) base = quota(headers, now);
+    boolean ownerFloor=base!=null;
+    if (!ownerFloor) base = quota(headers, now);
     if (base == null) return null;
     Instant cap = now.plusMillis(maxDelayMs);
-    if (base.isAfter(cap)) base = cap;
+    if (!ownerFloor && base.isAfter(cap)) base = cap;
     long window = Math.max(0, Duration.between(now, base).toMillis());
     long spread = Math.min(jitterMs, Math.max(1, window / 10));
     base = base.plusMillis(java.util.concurrent.ThreadLocalRandom.current().nextLong(spread + 1));

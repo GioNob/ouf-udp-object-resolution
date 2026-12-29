@@ -25,10 +25,21 @@ public class TrustedHumanApi {
   @PostMapping("/split/plans") IdentityGovernanceService.Plan planSplit(@RequestBody SplitPlanRequest body,HttpServletRequest request){return service.planSplit(body.originalObjectId(),body.successorObjectIds(),body.bindingAllocations(),trusted(request));}
   @PostMapping("/split/plans/{id}/execute") IdentityGovernanceService.Plan executeSplit(@PathVariable UUID id,@RequestBody ExecuteRequest body,@RequestHeader("Idempotency-Key") String key,HttpServletRequest request){return service.executeSplit(id,body.expectedVersion(),body.reason(),key,trusted(request));}
   @PostMapping("/resolution/issues/{id}/decisions") void decideIssue(@PathVariable UUID id,@RequestBody IssueDecisionRequest body,HttpServletRequest request){service.decideResolutionIssue(id,body.expectedVersion(),body.action(),body.reason(),body.targetUrbanObjectId(),trusted(request));}
-  @GetMapping("/resolution/issues/package") ResolutionReviewPackageService.PackageView reviewPackage(HttpServletRequest request){return packages.prepare(resolutionPackageActor(request,"resolution.issue.read"));}
+  @GetMapping("/resolution/issues/package") ResolutionReviewPackageService.PackageView reviewPackage(HttpServletRequest request){return freshPackage(request);}
   /** MCP reads use a separately authorized delegated HUMAN request and cannot commit decisions. */
   @PostMapping("/internal/resolution/issues/package") ResolutionReviewPackageService.PackageView delegatedReviewPackage(HttpServletRequest request){
-    return packages.prepare(resolutionPackageActor(request,"resolution.issue.read"));
+    return freshPackage(request);
+  }
+  private ResolutionReviewPackageService.PackageView freshPackage(HttpServletRequest request){
+    var actor=resolutionPackageActor(request,"resolution.issue.read");
+    var view=packages.prepare(actor);
+    var engine=(it.comune.trieste.ouf.authorization.LocalAuthorization)request.getServletContext()
+        .getAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME);
+    if(!RuntimeIntakeAuthorization.activePolicy(engine).sha256().equals(
+        it.comune.trieste.ouf.authorization.ServletAuthorization.resolve(request).snapshot().sha256()))
+      throw new SecurityException("UDP_AUTHORIZATION_DENIED");
+    resolutionPackageActor(request,"resolution.issue.read");
+    return view;
   }
   @PostMapping("/resolution/issues/package/confirm") ResolutionReviewPackageService.Confirmation confirmReviewPackage(@RequestBody PackageConfirmationRequest body,HttpServletRequest request){
     try{return packages.confirm(body.snapshotHash(),body.choices(),resolutionPackageActor(request,"resolution.match.approve"));}
@@ -39,7 +50,7 @@ public class TrustedHumanApi {
           ?error.getMessage():"UDP_REVIEW_REQUEST_INVALID";
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,code);
     }}
-  @GetMapping("/objects/{id}/identity") Map<String,Object> identity(@PathVariable UUID id,HttpServletRequest request){TrustedHumanContext actor=trusted(request);actor.require("urban.object.read");return service.resolveIdentity(id);}
+  @GetMapping("/objects/{id}/identity") Map<String,Object> identity(@PathVariable UUID id,HttpServletRequest request){TrustedHumanContext actor=trusted(request);actor.require("urban.object.read");return service.resolveIdentity(id,ServingApi.context(request));}
   @GetMapping("/plans/{id}") IdentityGovernanceService.Plan plan(@PathVariable UUID id,HttpServletRequest request){TrustedHumanContext actor=trusted(request);actor.require("resolution.issue.read");return service.getPlan(id,actor);}
   @PostMapping("/identity/preflight") GovernedIdentityPreflight.Attestation prepareIdentity(
       @RequestBody IdentityPreflightRequest body,HttpServletRequest request){

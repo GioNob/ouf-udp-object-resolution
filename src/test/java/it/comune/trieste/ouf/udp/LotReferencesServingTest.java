@@ -138,23 +138,10 @@ class LotReferencesServingTest {
     var page=service.relationships(A.id(),1,null,auth);
     assertThat(page.items()).hasSize(1);
     assertThat(page.partial()).isFalse();
-    var empty=service.relationships(A.id(),1,null,auth);
-    assertThat(empty.items()).isEmpty();
-    assertThat(empty.partial()).isTrue();
-    assertThat(empty.nextCursor()).isNotBlank();
-    assertThat(service.relationships(A.id(),1,null,auth))
-        .isEqualTo(new GovernedServingService.Page<>(List.of(),null,true));
-    var sentinel=service.relationships(A.id(),1,null,auth);
-    assertThat(sentinel.items()).isEqualTo(page.items());
-    assertThat(sentinel.nextCursor()).isNotNull();
-    assertThat(sentinel.partial()).isFalse();
-    assertThat(service.relationships(A.id(),2,null,auth))
-        .isEqualTo(new GovernedServingService.Page<>(page.items(),null,true));
-    when(result.listOfRows()).thenReturn(List.of(row),List.of(shown));
-    assertThatThrownBy(()->service.relationships(A.id(),1,empty.nextCursor(),"INBOUND",auth))
-        .hasMessageContaining("CURSOR_INVALID");
-    assertThat(service.relationships(A.id(),1,empty.nextCursor(),auth)).isEqualTo(page);
-    verify(sql).param("a",B.id(),java.sql.Types.OTHER);
+    assertThat(service.relationships(A.id(),1,null,auth)).isEqualTo(page);
+    assertThat(service.relationships(A.id(),1,null,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null));
+    assertThat(service.relationships(A.id(),1,null,auth)).isEqualTo(page);
+    assertThat(service.relationships(A.id(),2,null,auth)).isEqualTo(page);
   }
 
   @Test void hiddenComputedRowsDoNotUseUpAPageOrCreateASentinel(){
@@ -193,11 +180,11 @@ class LotReferencesServingTest {
       data.rows.remove(visible);
       assertThat(lots.relationships(row,false,null,1,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null));
 
-      // The same denial on a stored edge must be reported, even with the engine active.
+      // Stored and computed denials have identical public behavior.
       Map<String,Object> target=Map.of("urban_object_id",B.id(),"canonical_type","T","status","ACTIVE","lot_body","{}");
       doReturn(false).when(lots).readEnd(eq(row),any(),eq(false),anyMap(),eq(auth),anyString(),eq(false));
       when(result.listOfRows()).thenReturn(List.of(edge(B.id(),B.id())),List.of(target));
-      assertThat(lots.relationships(row,false,null,1,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null,true));
+      assertThat(lots.relationships(row,false,null,1,auth)).isEqualTo(new GovernedServingService.Page<>(List.of(),null,false));
     }
   }
 
@@ -254,7 +241,15 @@ class LotReferencesServingTest {
       var page=lots.relationships(row,inbound,null,1,auth);
       assertThat(page.items()).containsExactly(match.view(inbound));
       assertThat(page.nextCursor()).isNull();
+      UUID checkpoint=new UUID(0,10000);
+      doReturn(new LotServing.LinkPage(List.of(),true,true,checkpoint)).when(lots).links(eq(row),eq(inbound),isNull(),eq(1),eq(auth),any());
+      doReturn(new LotServing.LinkPage(List.of(match),false,false)).when(lots).links(eq(row),eq(inbound),eq(checkpoint),eq(1),eq(auth),any());
+      var partial=search.search(request,auth);
+      assertThat(partial.partial()).isTrue();
+      assertThat(partial.truncated()).isFalse();
+      assertThat(partial.nextCursor()).isNotBlank();
+      assertThat(search.search(request,auth,partial.nextCursor())).isEqualTo(result);
     }
-    verify(budgets,times(2)).consume(auth,"GRAPH",1,1,1,192L,2000);
+    verify(budgets,times(6)).consume(auth,"GRAPH",1,1,1,192L,2000);
   }
 }

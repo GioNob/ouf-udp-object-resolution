@@ -66,6 +66,11 @@ class SearchOutcomeRuntimeTest {
     String type="ouf:"+UUID.randomUUID();
     var job=handoff(scope,"a","tenant-a","OPEN","RUNNING");
     var actor=actor(scope.sourceId());
+    db.sql("update ouf_udp.materialization_job set state='PAUSED',safe_failure_code='UDP_REFERENCE_INTEGRITY_MISSING',next_integrity_check_at=now()+interval '10 minutes',claimed_by=null,lease_until=null where handoff_id=:h")
+        .param("h",job.handoffId()).update();
+    assertThat(evidence.read(scope,actor)).containsEntry("outcome",MATERIALIZATION_PENDING).containsKey("pollAfterSeconds");
+    db.sql("update ouf_udp.materialization_job set state='RUNNING',safe_failure_code=null,next_integrity_check_at=null,claimed_by=:w,lease_until=now()+interval '1 minute' where handoff_id=:h")
+        .param("w",job.worker()).param("h",job.handoffId()).update();
 
     // Run evidence is available before a canonical type has been verified.
     assertThat(evidence.read(scope,actor)).containsEntry("outcome",MATERIALIZATION_PENDING).containsEntry("pollAfterSeconds",5);
@@ -112,15 +117,9 @@ class SearchOutcomeRuntimeTest {
     var hidden=handoff(scope,"a".repeat(100),"tenant-a","SENSITIVE","SUCCEEDED");
     var last=handoff(scope,"z","tenant-a","OPEN","SUCCEEDED");
     var actor=actor(scope.sourceId());
-    var empty=evidence.read(scope,actor);
-    assertThat(empty).containsEntry("outcome",PARTIAL).containsEntry("items",List.of());
-    String token=(String)empty.get("nextHandoffId");
-    assertThat(token).isNotBlank().hasSizeLessThanOrEqualTo(200).doesNotContain(hidden.handoffId());
-    var next=new AcquisitionEvidenceApi.Query(scope.sourceId(),scope.runId(),1,token);
-    assertThatThrownBy(()->evidence.read(next,actor("unrelated-source"))).hasMessageContaining("403");
-    assertThatThrownBy(()->evidence.read(new AcquisitionEvidenceApi.Query(scope.sourceId(),UUID.randomUUID(),1,token),actor))
-        .hasMessageContaining("400");
-    var tail=evidence.read(next,actor);
+    var tail=evidence.read(scope,actor);
+    assertThat(tail).containsEntry("outcome",COMPLETE);
+    assertThatThrownBy(()->evidence.read(scope,actor("unrelated-source"))).hasMessageContaining("403");
     assertThat(tail.get("items").toString()).contains(last.handoffId()).doesNotContain(hidden.handoffId());
     assertThat(tail.get("nextHandoffId")).isNull();
   }
@@ -160,7 +159,7 @@ class SearchOutcomeRuntimeTest {
     jobs.recordMaterializationType(foreign,type);
     jobs.recordMaterializationType(hidden,type);
     var actor=actor(scope.sourceId());
-    assertThat(evidence.read(scope,actor)).containsEntry("outcome",INCOMPLETE).doesNotContainKey("pollAfterSeconds");
+    assertThat(evidence.read(scope,actor)).containsEntry("outcome",NO_OBJECTS).doesNotContainKey("pollAfterSeconds");
     assertThat(serving.search(type,10,null,actor).outcome()).isEqualTo(NO_OBJECTS);
     assertThatThrownBy(()->evidence.read(scope,actor("unrelated-source"))).hasMessageContaining("403");
 

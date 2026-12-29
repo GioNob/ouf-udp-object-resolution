@@ -22,13 +22,18 @@ public class AcquisitionEvidenceService {
   @Value(PageCursor.CONFIG) private void cursorKey(String key){cursors=PageCursor.configured(key);}
   private final JdbcClient db;private final String installationTenant;
   public AcquisitionEvidenceService(JdbcClient db,@Value("${ouf.udp.lake.tenant-id:}")String tenant){this.db=db;this.installationTenant=tenant;}
-  @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ,timeout=10)
+  @org.springframework.beans.factory.annotation.Autowired private ServingSnapshot snapshots;
   public Map<String,Object> read(AcquisitionEvidenceApi.Query q,ServingAuthorizationContext actor){
+    return ServingSnapshot.read(snapshots,actor,true,()->page(q,actor));
+  }
+
+  private Map<String,Object> page(AcquisitionEvidenceApi.Query q,ServingAuthorizationContext actor){
     if(installationTenant.isBlank()||!installationTenant.equals(actor.tenantId()))throw denied();
     require(q,actor,null,"OPEN",Map.of());
     String scope=PageCursor.scope(actor,"acquisition",q.sourceId(),q.runId());
-    String after=position(q,scope);
-    var rows=db.sql("""
+    var start=position(q,scope);
+    String after=start.id;
+    var page=AuthorizedPage.<Map<String,Object>,String,Map<String,Object>>scan(q.limit(),after,100,(seek,count)->db.sql("""
       select h.handoff_id,h.ingestion_run_id,h.state intake_state,h.content_hash,h.received_at,h.processed_at,h.failure_code,
         h.receipt_ref _receipt,h.payload_json->>'lineageId' lineage_id,
         h.payload_json->'dataAccessLabels' _labels,
@@ -50,61 +55,111 @@ public class AcquisitionEvidenceService {
         left join ouf_udp.materialization_observation o using(handoff_id)
         left join ouf_udp.urban_object_record u on u.urban_object_id=o.urban_object_id
         left join ouf_udp.lake_object raw on raw.lake_object_id=h.raw_lake_object_id
-      where h.source_id=:s and h.ingestion_run_id=:r and (cast(:a as text) is null or h.handoff_id>cast(:a as text))
+      where h.source_id=:s and h.ingestion_run_id=:r and (cast(:a as text) is null or h.handoff_id>cast(:a as text)
+        or (:resume and h.handoff_id=cast(:a as text)))
       order by h.handoff_id limit :n
-      """).param("tenant",actor.tenantId()).param("s",q.sourceId()).param("r",q.runId().toString()).param("a",after,Types.VARCHAR).param("n",q.limit()+1).query().listOfRows();
-    boolean more=rows.size()>q.limit();if(more)rows=rows.subList(0,q.limit());
-    var items=new ArrayList<Map<String,Object>>();boolean redacted=false,propertiesTruncated=false,blocked=false;
-    var redactionReasons=new TreeSet<String>();
-    for(var row:rows){
-      // Historical intake has no tenant column. Use retained RAW ownership and/or the observed object,
-      // reject disagreement, and never treat installation configuration alone as row ownership.
-      Object rawTenant=row.get("_raw_tenant"),objectTenant=row.get("_object_tenant");
-      if(rawTenant==null&&objectTenant==null||rawTenant!=null&&!actor.tenantId().equals(rawTenant)
-          ||objectTenant!=null&&!actor.tenantId().equals(objectTenant)){
-        redacted=true;redactionReasons.add("RETAINED_TENANT_NOT_VERIFIED");continue;
-      }
-      String hidden=labelRedactionReason(q,actor,row);
-      if(hidden!=null){redacted=true;redactionReasons.add(hidden);continue;}
+      """).param("tenant",actor.tenantId()).param("s",q.sourceId()).param("r",q.runId().toString()).param("resume",start.skip>0 && start.id.equals(seek))
+        .param("a",seek,Types.VARCHAR).param("n",count).query().listOfRows(),
+        row->(String)row.get("handoff_id"),row->{
+      var raw=row.get("_raw_tenant");
+      var observed=row.get("_object_tenant");
+      if(raw==null && observed==null || raw!=null && !actor.tenantId().equals(raw)
+          || observed!=null && !actor.tenantId().equals(observed))return null;
+      if(labelRedactionReason(q,actor,row)!=null)return null;
       UUID object=(UUID)row.get("urban_object_id");
-      if(object!=null&&!permitted(q,actor,object,"OPEN",Map.of())){redacted=true;redactionReasons.add("OBJECT_NOT_AUTHORIZED");continue;}
+      if(object!=null && !permitted(q,actor,object,"OPEN",Map.of()))return null;
+      return row;
+    });
+    var items=new ArrayList<Map<String,Object>>();
+    boolean blocked=false;
+    for(var row:page.items()){
       var item=new LinkedHashMap<>(row);item.remove("_labels");item.remove("_object_tenant");item.remove("_raw_tenant");
       Object receipt=item.remove("_receipt");if(receipt instanceof String s&&!s.isBlank()&&s.length()<=4096)item.put("receiptHash",hash(s));
       item.put("durableIntakeRecorded",receipt instanceof String s&&!s.isBlank());
       item.put("materializationObserved",row.get("observation_id")!=null&&row.get("revision_id")!=null);
       String jobState=(String)row.get("job_state");
       blocked|="FAILED".equals(row.get("intake_state"))||"FAILED".equals(jobState)||"QUARANTINED".equals(jobState)||"PAUSED".equals(jobState);
-      var properties=db.sql("""
+      item.put("properties",new ArrayList<Map<String,Object>>());
+      item.put("propertiesTruncated",false);
+      items.add(item);
+    }
+    var resume=properties(q,actor,items,start);
+    boolean propertiesTruncated=items.stream().anyMatch(i->Boolean.TRUE.equals(i.get("propertiesTruncated")));
+    String cursor=resume!=null?resume.token(cursors,scope):page.next()==null?null:token(scope,page.next());
+    Integer pollAfter=cursor==null?pollAfterSeconds(null,q,actor):null;
+    require(q,actor,null,"OPEN",Map.of());
+    var out=new LinkedHashMap<String,Object>();out.put("schema","ouf.udp.acquisition-evidence.v1");out.put("sourceId",q.sourceId());out.put("runId",q.runId());out.put("items",items);
+    out.put("nextHandoffId",cursor);
+    out.put("redactionReasons",List.of());
+    out.put("partial",cursor!=null||propertiesTruncated);out.put("authorization","AUTHORIZED");
+    out.put("outcome",SearchOutcome.forPage(cursor!=null,propertiesTruncated||blocked,pollAfter,items.isEmpty()&&q.afterHandoffId()==null));
+    if(pollAfter!=null)out.put("pollAfterSeconds",pollAfter);
+    out.put("authorizationDecisionRef",actor.owner().decisionRef());out.put("ingestionAckProven",false);return out;
+  }
+  // Expand contributions for the whole page. A denied property neither consumes
+  // a public slot nor changes the item's truncation bit.
+  @SuppressWarnings("unchecked")
+  private Position properties(AcquisitionEvidenceApi.Query q,ServingAuthorizationContext actor,List<Map<String,Object>> items,Position start){
+    var pending=new HashMap<String,Map<String,Object>>();
+    for(var item:items)if(item.get("urban_object_id")!=null)pending.put((String)item.get("handoff_id"),item);
+    for(int skip=0;!pending.isEmpty() && skip<AuthorizedPage.WORK;skip+=250){
+      var rows=db.sql("""
+          select o.handoff_id as _handoff,p.* from ouf_udp.materialization_observation o
+          cross join lateral (
         select c.contribution_id,c.property_iri,c.access_label,c.value_hash,
           c.provenance_json->>'lineageRef' lineage_ref,
           c.provenance_json->>'ingestionRunId' provenance_run_id,
           c.provenance_json#>>'{contractRefs,bundleRef}' bundle_ref,
           case when c.value_json='null'::jsonb then 'NULL' when c.value_json='""'::jsonb then 'EMPTY_STRING'
             when jsonb_typeof(c.value_json)='string' and btrim(c.value_json#>>'{}')='' then 'WHITESPACE_ONLY' else 'VALUE' end value_state,
-          exists(select 1 from ouf_udp.property_value v where v.contribution_id=c.contribution_id and v.revision_id=:revision) selected_in_observed_revision,
+          exists(select 1 from ouf_udp.property_value v where v.contribution_id=c.contribution_id and v.revision_id=o.revision_id) selected_in_observed_revision,
           exists(select 1 from ouf_udp.property_value v join ouf_udp.urban_object_record current_object on current_object.current_revision_id=v.revision_id
-            where v.contribution_id=c.contribution_id and current_object.urban_object_id=:object) selected_in_current_revision
+            where v.contribution_id=c.contribution_id and current_object.urban_object_id=o.urban_object_id) selected_in_current_revision
         from ouf_udp.property_contribution_record c join ouf_udp.urban_object_record u using(urban_object_id)
-        where c.handoff_id=:h and u.tenant_id=:t and c.source_id=:s and c.urban_object_id=:object
-        order by c.property_iri,c.contribution_id limit 201
-        """).param("h",row.get("handoff_id")).param("t",actor.tenantId()).param("s",q.sourceId())
-        .param("object",object,Types.OTHER).param("revision",row.get("revision_id"),Types.OTHER).query().listOfRows();
-      boolean truncated=properties.size()>200;if(truncated){properties=properties.subList(0,200);propertiesTruncated=true;}
-      var visible=new ArrayList<Map<String,Object>>();
-      for(var p:properties){if(permitted(q,actor,object,String.valueOf(p.get("access_label")),Map.of("propertyIri",String.valueOf(p.get("property_iri")))))visible.add(p);else {redacted=true;redactionReasons.add("PROPERTY_NOT_AUTHORIZED");}}
-      item.put("properties",visible);item.put("propertiesTruncated",truncated);items.add(item);
+            where c.handoff_id=o.handoff_id and u.tenant_id=:t and c.source_id=:s and c.urban_object_id=o.urban_object_id
+            order by c.property_iri,c.contribution_id limit 251 offset (:skip+case when o.handoff_id=:resume then :prior else 0 end)
+          ) p where o.handoff_id in (:ids)
+          order by o.handoff_id,p.property_iri,p.contribution_id
+          """).param("skip",skip).param("resume",start.id,Types.VARCHAR).param("prior",start.skip)
+          .param("ids",pending.keySet()).param("t",actor.tenantId()).param("s",q.sourceId())
+          .query().listOfRows();
+      var counts=new HashMap<String,Integer>();
+      for(var row:rows){
+        String id=(String)row.get("_handoff");
+        var item=pending.get(id);
+        if(item==null || counts.merge(id,1,Integer::sum)>250)continue;
+        if(!permitted(q,actor,(UUID)item.get("urban_object_id"),(String)row.get("access_label"),
+            Map.of("propertyIri",String.valueOf(row.get("property_iri")))))continue;
+        var list=(List<Map<String,Object>>)item.get("properties");
+        if(list.size()==200){
+          item.put("propertiesTruncated",true);
+          pending.remove(id);
+        }else{
+          var property=new LinkedHashMap<>(row);
+          property.remove("_handoff");
+          list.add(property);
+        }
+      }
+      pending.keySet().removeIf(id->counts.getOrDefault(id,0)<=250);
     }
-    String cursor=more?token(scope,(String)rows.getLast().get("handoff_id")):null;
-    Integer pollAfter=cursor==null?pollAfterSeconds(null,q,actor):null;
-    require(q,actor,null,"OPEN",Map.of());
-    var out=new LinkedHashMap<String,Object>();out.put("schema","ouf.udp.acquisition-evidence.v1");out.put("sourceId",q.sourceId());out.put("runId",q.runId());out.put("items",items);
-    out.put("nextHandoffId",cursor);
-    out.put("redactionReasons",List.copyOf(redactionReasons));
-    out.put("partial",more||redacted||propertiesTruncated);out.put("authorization",redacted?"REDACTED":"AUTHORIZED");
-    out.put("outcome",SearchOutcome.forPage(cursor!=null,redacted||propertiesTruncated||blocked,pollAfter,items.isEmpty()&&q.afterHandoffId()==null));
-    if(pollAfter!=null)out.put("pollAfterSeconds",pollAfter);
-    out.put("authorizationDecisionRef",actor.owner().decisionRef());out.put("ingestionAckProven",false);return out;
+    for(int i=0;i<items.size();i++){
+      var item=items.get(i);
+      var id=(String)item.get("handoff_id");
+      if(!pending.containsKey(id))continue;
+      item.put("propertiesPartial",true);
+      items.subList(i+1,items.size()).clear();
+      return new Position(id,Math.addExact(id.equals(start.id)?start.skip:0,AuthorizedPage.WORK));
+    }
+    return null;
   }
+
+  private record Position(String id,int skip){
+    String token(PageCursor cursors,String scope){
+      return cursors.seal(scope,java.nio.ByteBuffer.allocate(122).put((byte)-2)
+          .put(HexFormat.of().parseHex(hash(id).substring(7))).putInt(skip));
+    }
+  }
+
   // Keep the 200-byte MCP limit without disclosing even the length of a denied handoff.
   // Long historical IDs use a scoped lookup in the same read snapshot.
   private String token(String scope,String id){
@@ -115,20 +170,21 @@ public class AcquisitionEvidenceService {
     return cursors.seal(scope,data);
   }
 
-  private String position(AcquisitionEvidenceApi.Query q,String scope){
-    if(q.afterHandoffId()==null)return null;
+  private Position position(AcquisitionEvidenceApi.Query q,String scope){
+    if(q.afterHandoffId()==null)return new Position(null,0);
     java.nio.ByteBuffer data;
     try{data=cursors.open(scope,q.afterHandoffId(),122);}
     catch(PageCursor.Invalid invalid){throw AcquisitionEvidenceApi.invalid();}
     int size=data.get();
-    if(size>=0)return new String(data.array(),1,size,java.nio.charset.StandardCharsets.UTF_8);
+    if(size>=0)return new Position(new String(data.array(),1,size,java.nio.charset.StandardCharsets.UTF_8),0);
     byte[] digest=new byte[32];
     data.get(digest);
-    return db.sql("""
+    var id=db.sql("""
         select handoff_id from ouf_udp.handoff_intake where source_id=:s and ingestion_run_id=:r
           and sha256(convert_to(handoff_id,'UTF8'))=:digest
         """).param("s",q.sourceId()).param("r",q.runId().toString()).param("digest",digest)
         .query(String.class).optional().orElseThrow(AcquisitionEvidenceApi::invalid);
+    return new Position(id,size==-2?data.getInt():0);
   }
 
   /** The probe is scoped either to the requested run or to a verified canonical type. */
@@ -136,6 +192,7 @@ public class AcquisitionEvidenceService {
     if(installationTenant.isBlank()||!installationTenant.equals(actor.tenantId())||
         actor.owner()==null||!actor.capabilities().containsAll(CAPABILITIES))return null;
     // The durable receipt, tenant and job state are read from the same snapshot as the page.
+    var page=AuthorizedPage.<Map<String,Object>>bounded(1,0,(skip,count)->{
     var query=db.sql("""
         select h.source_id,h.ingestion_run_id,h.payload_json->'dataAccessLabels' _labels,
           least(3600,greatest(5,ceil(extract(epoch from coalesce(j.next_integrity_check_at,j.api_provenance_dispatch_at,j.api_delta_dispatch_at)-transaction_timestamp()))))::int poll_after
@@ -144,9 +201,9 @@ public class AcquisitionEvidenceService {
         where raw.tenant_id=:tenant and raw.tier='RAW' and raw.source_id=h.source_id and raw.type_code=h.type_code
           and h.state in ('DURABLE','PROCESSING') and btrim(h.receipt_ref)<>''
           and (j.state in ('READY','RUNNING','ROW_READY','ROW_RUNNING') and (j.safe_failure_code is null
-              or j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID'))
+              or j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID','UDP_REFERENCE_INTEGRITY_MISSING'))
             or (j.state in ('PAUSED','ROW_PAUSED') and coalesce(j.next_integrity_check_at,j.api_provenance_dispatch_at,j.api_delta_dispatch_at) is not null
-            and j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID'))
+            and j.safe_failure_code in ('UDP_PUBLICATION_UNAVAILABLE','UDP_GEOMETRY_NOT_YET_VALID','UDP_REFERENCE_INTEGRITY_MISSING'))
             or (j.api_semantics and j.state in ('PAUSED','ROW_PAUSED') and j.safe_failure_code is null and not exists(select 1
               from ouf_udp.api_source_block b where b.source_id=h.source_id and b.tenant_id=coalesce(j.api_tenant_id,:tenant))
               and not """+OCCURRENCE_BLOCK+"""
@@ -159,24 +216,24 @@ public class AcquisitionEvidenceService {
         """:"""
         h.source_id=:source and h.ingestion_run_id=:run
         """)+"""
-        order by coalesce(j.next_integrity_check_at,j.api_provenance_dispatch_at,j.api_delta_dispatch_at) nulls first,h.handoff_id limit 100
+        order by coalesce(j.next_integrity_check_at,j.api_provenance_dispatch_at,j.api_delta_dispatch_at) nulls first,h.handoff_id limit :count offset :skip
         """).param("tenant",actor.tenantId());
     var scoped=scope==null?query.param("type",canonicalType):
       query.param("source",scope.sourceId()).param("run",scope.runId().toString());
-    for(var row:scoped.query().listOfRows()){
+    return scoped.param("count",count).param("skip",skip).query().listOfRows();
+    },block->row->{
       var run=scope;
       if(run==null){
         try{run=new AcquisitionEvidenceApi.Query((String)row.get("source_id"),
           UUID.fromString((String)row.get("ingestion_run_id")),1,null);}
-        catch(IllegalArgumentException|ResponseStatusException historical){continue;}
-        if(!run.runId().toString().equals(row.get("ingestion_run_id")))continue;
+        catch(IllegalArgumentException|ResponseStatusException historical){return false;}
+        if(!run.runId().toString().equals(row.get("ingestion_run_id")))return false;
       }
       if(scope==null&&!actor.permits("urban.object.search","object",null,"OPEN",
-          Map.of("canonicalType",canonicalType,"sourceRef",run.sourceId(),"jobRef",run.runId().toString())))continue;
-      if(permitted(run,actor,null,"OPEN",Map.of())&&labelRedactionReason(run,actor,row)==null)
-        return (Integer)row.get("poll_after");
-    }
-    return null;
+          Map.of("canonicalType",canonicalType,"sourceRef",run.sourceId(),"jobRef",run.runId().toString())))return false;
+      return permitted(run,actor,null,"OPEN",Map.of())&&labelRedactionReason(run,actor,row)==null;
+    });
+    return page.items().isEmpty()?null:(Integer)page.items().getFirst().get("poll_after");
   }
 
   // Fixed diagnostic categories only: never serialize denied labels, row IDs or counts.
@@ -199,7 +256,9 @@ public class AcquisitionEvidenceService {
     if(actor.owner()==null||!Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED").contains(label))return false;
     var attrs=new HashMap<>(extra);attrs.put("module","UDP");attrs.put("sourceRef",q.sourceId());attrs.put("jobRef",q.runId().toString());attrs.put("detailLevel","TENANT_OPERATIONAL");attrs.put("dataAccessLabel",label);attrs.put("requiresDataAccessLabel","true");
     var resource=new ResourceContext(object==null?"operational":"object",object==null?q.runId().toString():object.toString(),actor.tenantId(),null,attrs);
-    return CAPABILITIES.stream().allMatch(cap->{var d=actor.owner().decide(cap,resource);return d.allowed()&&"TENANT_OPERATIONAL".equals(d.permittedDetailLevel());});
+    boolean allowed=CAPABILITIES.stream().allMatch(cap->{var d=actor.owner().decide(cap,resource);return d.allowed()&&"TENANT_OPERATIONAL".equals(d.permittedDetailLevel());});
+    if(allowed && ServingSnapshot.preparing())ServingSnapshot.check(()->require(q,actor,object,label,extra));
+    return allowed;
   }
   static String hash(String value){try{return "sha256:"+HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));}catch(java.security.NoSuchAlgorithmException impossible){throw new IllegalStateException(impossible);}}
   static ResponseStatusException denied(){return new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_ACQUISITION_NOT_AUTHORIZED");}

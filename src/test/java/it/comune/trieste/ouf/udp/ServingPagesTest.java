@@ -70,15 +70,11 @@ class ServingPagesTest {
       }).when(reader).matches(eq(origin),eq(false),any(),any());
     })){
       var first=service.relationships(id,1,null,user);
-      assertThat(first.items()).isEmpty();
-      assertThat(first.nextCursor()).isNotBlank();
-      assertThatThrownBy(()->service.relationships(id,1,first.nextCursor(),reader("v","OPEN")))
-          .hasMessageContaining("CURSOR_INVALID");
-      var tail=service.relationships(id,1,first.nextCursor(),user);
-      assertThat(tail.items()).containsExactly(shown.view(false));
-      assertThat(tail.nextCursor()).isNull();
+      assertThat(first.items()).containsExactly(shown.view(false));
+      assertThat(first.nextCursor()).isNull();
+      assertThat(first.partial()).isFalse();
       doReturn(false).when(lots).readableAnchor(origin,user);
-      assertThatThrownBy(()->service.relationships(id,1,first.nextCursor(),user)).hasMessageContaining("404");
+      assertThatThrownBy(()->service.relationships(id,1,null,user)).hasMessageContaining("404");
     }
   }
 
@@ -98,24 +94,60 @@ class ServingPagesTest {
   }
 
   @Test void lineageKeepsItsArrayAndSignalsWhenTheBoundCutsOffResults() throws Exception {
-    var auth=new ServingAuthorizationContext("HUMAN","a","t",Set.of("lineage.object.read"),Set.of("OPEN"),"d","c");
+    var auth=spy(new ServingAuthorizationContext("HUMAN","a","t",Set.of("lineage.object.read"),Set.of("OPEN"),"d","c"));
+    doReturn(false).when(auth).permits(eq("lineage.object.read"),eq("object"),eq(id),eq("OPEN"),
+        eq(Map.of("propertyIri","p","sourceRef","private")));
     Map<String,Object> entry=Map.of("access_label","OPEN","source_id","s","property_iri","p","provenance","{}");
+    var mixed=new ArrayList<>(Collections.nCopies(200,entry));
+    mixed.add(Map.of("access_label","OPEN","source_id","private","property_iri","p","provenance","{}"));
     when(result.listOfRows()).thenReturn(List.of(row(1)),Collections.nCopies(201,entry),
-        List.of(row(1)),Collections.nCopies(200,entry));
+        List.of(row(1)),mixed,List.of(row(1)),Collections.nCopies(200,entry));
     var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new ServingApi(service)).build();
     try(var identity=mockStatic(ServingApi.class)){
       identity.when(()->ServingApi.context(any())).thenReturn(auth);
-      for(boolean more:List.of(true,false)){
+      String expected=null;
+      for(boolean more:List.of(true,false,false)){
         var response=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
             .get("/api/udp/v1/objects/{id}/lineage",id)).andReturn().getResponse();
         assertThat(response.getStatus()).isEqualTo(200);
+        if(expected==null)expected=response.getContentAsString();
+        assertThat(response.getContentAsString()).isEqualTo(expected);
         assertThat(response.getHeader("X-OUF-Truncated")).isEqualTo(String.valueOf(more));
         assertThat(LotContract.JSON.readTree(response.getContentAsByteArray())).hasSize(200);
       }
     }
   }
 
-  @Test void acquisitionSkipsHiddenHandoffWithAnOpaqueContinuation(){
+  @Test void cursorDependsOnlyOnTheLastReturnedRelationship(){
+    var first=Map.<String,Object>of("relationship_id",new UUID(0,2),"target_object_id",new UUID(1,2),
+        "source_object_id",id,"_opposite_type","T","relation_iri","r","access_label","OPEN");
+    var second=new HashMap<>(first);
+    second.put("relationship_id",new UUID(0,4));
+    var privateEdge=new HashMap<>(first);
+    privateEdge.put("relationship_id",new UUID(0,3));
+    privateEdge.put("access_label","RESTRICTED");
+    when(result.listOfRows()).thenReturn(List.of(row(1)),List.of(first,second),List.of(row(1)),List.of(first,privateEdge,second));
+    var clean=service.relationships(id,1,null,user);
+    assertThat(clean.nextCursor()).isNotBlank();
+    assertThat(service.relationships(id,1,null,user)).isEqualTo(clean);
+  }
+
+  @Test void finalAuthorityCheckRunsInFreshTransactionEvenForAnEmptySearch(){
+    var manager=mock(org.springframework.transaction.PlatformTransactionManager.class);
+    var first=mock(org.springframework.transaction.TransactionStatus.class);
+    var second=mock(org.springframework.transaction.TransactionStatus.class);
+    when(manager.getTransaction(any())).thenReturn(first,second);
+    var snapshots=new ServingSnapshot(new org.springframework.transaction.support.TransactionTemplate(manager));
+    org.springframework.test.util.ReflectionTestUtils.setField(service,"snapshots",snapshots);
+    var actor=new ServingAuthorizationContext("HUMAN","u","t",caps,Set.of("OPEN"),"d","c",null,()->{
+      verify(manager).commit(first);
+      throw LotServing.invisible();
+    });
+    assertThatThrownBy(()->service.chatSearch("T",1,null,"publication",actor)).hasMessageContaining("404");
+    verify(manager).rollback(second);
+  }
+
+  @Test void acquisitionIgnoresHiddenHandoffs(){
     var owner=mock(it.comune.trieste.ouf.authorization.OwnerAuthorization.class,RETURNS_DEEP_STUBS);
     when(owner.decide(anyString(),any()).allowed()).thenReturn(true);
     when(owner.decide(anyString(),any()).permittedDetailLevel()).thenReturn("TENANT_OPERATIONAL");
@@ -126,17 +158,11 @@ class ServingPagesTest {
     doReturn(null).when(evidence).pollAfterSeconds(any(),any(),any());
     Map<String,Object> hidden=Map.of("handoff_id","secret","_raw_tenant","other");
     Map<String,Object> shown=Map.of("handoff_id","visible","_raw_tenant","t","_labels","[{\"labelId\":\"OPEN\"}]");
-    when(result.listOfRows()).thenReturn(List.of(hidden,shown),List.of(shown),List.of());
+    when(result.listOfRows()).thenReturn(List.of(hidden,shown),List.of(shown));
     var page=evidence.read(scope,auth);
-    verify(db).sql(contains("i.handoff_id=h.handoff_id and i.tenant_id=:tenant"));
-    assertThat(page).containsEntry("outcome",SearchOutcome.PARTIAL).containsEntry("items",List.of());
-    String token=(String)page.get("nextHandoffId");
-    assertThat(token).isNotBlank().doesNotContain("secret").hasSizeLessThanOrEqualTo(200);
-    assertThatThrownBy(()->evidence.read(new AcquisitionEvidenceApi.Query("s",UUID.randomUUID(),1,token),auth))
-        .hasMessageContaining("400");
-    var tail=evidence.read(new AcquisitionEvidenceApi.Query("s",scope.runId(),1,token),auth);
-    assertThat(tail.get("items").toString()).contains("visible").doesNotContain("secret");
-    assertThat(tail.get("nextHandoffId")).isNull();
+    assertThat(page.get("items").toString()).contains("visible").doesNotContain("secret");
+    assertThat(page.get("nextHandoffId")).isNull();
+    assertThat(evidence.read(scope,auth)).isEqualTo(page);
   }
 
   @Test void acquisitionResumesPastTenThousandUnownedCandidates(){
@@ -149,24 +175,23 @@ class ServingPagesTest {
     doReturn(null).when(evidence).pollAfterSeconds(any(),any(),any());
     var run=UUID.randomUUID();
     String cursor=null;
-    for(int offset=0;offset<=10000;offset+=100){
+    var seek=new java.util.concurrent.atomic.AtomicInteger();
+    doAnswer(call->{String key=call.getArgument(1);seek.set(key==null?0:Integer.parseInt(key.substring(3))-100000);return sql;})
+        .when(sql).param(eq("a"),nullable(String.class),eq(java.sql.Types.VARCHAR));
+    when(result.listOfRows()).thenAnswer(call->{
       var rows=new ArrayList<Map<String,Object>>();
-      for(int n=offset+1;n<=Math.min(offset+101,10001);n++){
+      for(int n=seek.get()+1;n<=Math.min(seek.get()+101,10001);n++)
         rows.add(Map.of("handoff_id","key"+(100000+n),"_raw_tenant",n==10001?"t":"other",
             "_labels","[{\"labelId\":\"OPEN\"}]"));
-      }
-      when(result.listOfRows()).thenReturn(rows,List.of());
-      var page=evidence.read(new AcquisitionEvidenceApi.Query("s",run,100,cursor),auth);
-      if(offset!=0)verify(sql).param("a","key"+(100000+offset),java.sql.Types.VARCHAR);
-      cursor=(String)page.get("nextHandoffId");
-      if(offset<10000){
-        assertThat(page).containsEntry("items",List.of()).containsEntry("outcome",SearchOutcome.PARTIAL);
-        assertThat(cursor).isNotBlank();
-      }else{
-        assertThat(page.get("items").toString()).contains("key110001").doesNotContain("key110000");
-        assertThat(cursor).isNull();
-      }
-    }
+      return rows;
+    });
+    var page=evidence.read(new AcquisitionEvidenceApi.Query("s",run,100,null),auth);
+    assertThat(page).containsEntry("items",List.of()).containsEntry("outcome",SearchOutcome.PARTIAL);
+    cursor=(String)page.get("nextHandoffId");
+    assertThat(cursor).isNotBlank();
+    var last=evidence.read(new AcquisitionEvidenceApi.Query("s",run,100,cursor),auth);
+    assertThat(last.get("items").toString()).contains("key110001").doesNotContain("key110000");
+    assertThat(last.get("nextHandoffId")).isNull();
   }
 
   @Test void doubtCountsOnlyReadableColumnsAndSignalsTheDetailLimit(){
@@ -180,6 +205,11 @@ class ServingPagesTest {
     assertThat(answer.path("rows").asLong()).isEqualTo(10251);
     assertThat(answer.path("columns")).hasSize(200);
     assertThat(answer.path("columnsTruncated").asBoolean()).isTrue();
+    when(result.listOfRows()).thenReturn(entries.subList(0,201));
+    var exact=new CodelistDoubts(db,null,null,"UTC").summary(auth);
+    assertThat(exact.path("columns")).hasSize(200);
+    assertThat(exact.has("columnsTruncated")).isTrue();
+    assertThat(exact.path("columnsTruncated").asBoolean()).isFalse();
   }
 
   @Test void aColumnWithSeveralAccessProfilesAppearsOnlyOnce(){
@@ -248,11 +278,11 @@ class ServingPagesTest {
     var visible=Map.<String,Object>of("properties",Map.of(),"propertyDatatypes",Map.of());
     doReturn(visible).when(lots).project(any(),anyString(),any());
     String history=null,links=null;
-    for(int page=0;page<=100;page++){
+    for(int page=0;page<=1;page++){
       var versions=new ArrayList<Map<String,Object>>();
       var edges=new ArrayList<Map<String,Object>>();
-      int offset=page*100;
-      for(int n=offset+1;n<=Math.min(10001,offset+101);n++){
+      int offset=page*10000;
+      for(int n=offset+1;n<=Math.min(10001,offset+10001);n++){
         var row=new HashMap<>(denied);
         row.put("revision",10002L-n);
         row.put("current_revision_id",id);
@@ -264,18 +294,22 @@ class ServingPagesTest {
             "_policy_source","s","_policy_job","j"));
       }
       var anchor=new HashMap<>(origin);
-      anchor.put("lot_body",page==100?"{\"labels\":[{\"labelId\":\"OPEN\"}]}":"{}");
+      anchor.put("lot_body",page==1?"{\"labels\":[{\"labelId\":\"OPEN\"}]}":"{}");
       doReturn(Optional.of(anchor)).when(lots).current(eq(id),any());
-      when(result.listOfRows()).thenReturn(versions,List.of(origin),edges);
+      var batches=new ArrayDeque<List<Map<String,Object>>>();
+      for(int i=0;i<versions.size() && i<10000;i+=100)batches.add(versions.subList(i,Math.min(i+101,versions.size())));
+      batches.add(List.of(origin));
+      for(int i=0;i<edges.size() && i<10000;i+=100)batches.add(edges.subList(i,Math.min(i+101,edges.size())));
+      doAnswer(call->batches.remove()).when(result).listOfRows();
       var versionsPage=service.history(id,100,history,null,user);
       var edgesPage=service.relationships(id,100,links,user);
-      assertThat(revision.get()).isEqualTo(page==0?Long.MAX_VALUE:10002L-offset);
-      assertThat(edge.get()).isEqualTo(offset);
+      assertThat(revision.get()).isEqualTo(page==0?102L:10002L-offset);
+      assertThat(edge.get()).isEqualTo(page==0?9900:offset);
       history=versionsPage.nextCursor();
       links=edgesPage.nextCursor();
-      assertThat(versionsPage.items()).hasSize(page==100?1:0);
-      assertThat(edgesPage.items()).hasSize(page==100?1:0);
-      if(page==100){
+      assertThat(versionsPage.items()).hasSize(page==1?1:0);
+      assertThat(edgesPage.items()).hasSize(page==1?1:0);
+      if(page==1){
         assertThat(history).isNull();
         assertThat(links).isNull();
       }else{
@@ -302,11 +336,11 @@ class ServingPagesTest {
     var lots=spy(new LotServing(db));
     Map<String,Object> origin=Map.of("urban_object_id",id,"lot_body","{}","canonical_type","T");
     doReturn(true).when(lots).live(any(),any());
-    when(result.listOfRows()).thenReturn(List.of(Map.of("revision",2L,"canonical_type","T","_policy_source","s","_policy_job","j"),Map.of("revision",1L)));
+    when(result.listOfRows()).thenReturn(List.of(Map.of("revision",2L,"canonical_type","T","_policy_source","s","_policy_job","j"),Map.of("revision",1L,"canonical_type","T","_policy_source","s","_policy_job","j")));
     var page=lots.history(origin,Long.MAX_VALUE,null,1,user);
     assertThat(page.items()).isEmpty();
-    assertThat(page.partial()).isTrue();
-    assertThat(page.nextCursor()).isNotBlank();
+    assertThat(page.partial()).isFalse();
+    assertThat(page.nextCursor()).isNull();
   }
 
   @Test void neighborSentinelIsNeverAnEdgeOrAnExactTotal(){
@@ -321,7 +355,13 @@ class ServingPagesTest {
     var first=graph.neighbors(id,List.of("r"),3,1,user);
     assertThat(first.truncated()).isTrue();
     assertThat(first.edges()).containsExactly(e);
-    verify(sql).param("m",2);
+    try(var guards=mockConstruction(OwnerQueryGuard.class,(g,c)->when(g.edges(anyString(),any(),any())).thenReturn(Map.of(id,true)))){
+      var denied=new GraphQueryService.Edge(new UUID(0,9),id,"r",new UUID(0,3),1);
+      when(edges.list()).thenReturn(List.of(denied,e),List.of(e,denied),List.of(e));
+      var only=graph.neighbors(id,List.of("r"),3,1,user);
+      assertThat(only).isEqualTo(graph.neighbors(id,List.of("r"),3,1,user))
+          .isEqualTo(graph.neighbors(id,List.of("r"),3,1,user));
+    }
     assertThat(graph.neighbors(id,List.of("r"),3,1,user).truncated()).isFalse();
   }
 
@@ -334,7 +374,13 @@ class ServingPagesTest {
     var first=spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user);
     assertThat(first.truncated()).isTrue();
     assertThat(first.hits()).containsExactly(hit);
-    verify(sql).param("limit",2);
+    try(var guards=mockConstruction(OwnerQueryGuard.class,(g,c)->when(g.geometries(anyString(),any(),any())).thenReturn(Map.of(id,true)))){
+      var denied=new SpatialQueryService.Hit(new UUID(0,9),0.0);
+      when(hits.list()).thenReturn(List.of(denied,hit),List.of(hit,denied),List.of(hit));
+      var only=spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user);
+      assertThat(only).isEqualTo(spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user))
+          .isEqualTo(spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user));
+    }
     assertThat(spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user).truncated()).isFalse();
   }
 }

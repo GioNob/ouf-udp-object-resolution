@@ -324,12 +324,16 @@ final class LotGraph {
   }
 
   // Only an explicitly scoped key, re-attested on this publication, can cross the lot boundary.
+  private boolean isolate(JsonNode projection){
+    return csv && "QUARANTINE_RELATION".equals(projection.path("onNoMatch").asText());
+  }
+
   private Contribution reconcile(Contribution c){
     var p=projections.get(c.type());
     var step=nodes.get(str(p,"node")).get("path").get(p.get("step").intValue()-1);
     var k=key(p,step,c.record(),c.position().indices());
     if(step.has("recordGroup")){
-      if((hasCodes || versioned) && k!=null && !recordTargets.containsKey(k)){
+      if((hasCodes || versioned || isolate(p)) && k!=null && !recordTargets.containsKey(k)){
         openAliases.add(c.handoff());
         return c;
       }
@@ -780,7 +784,7 @@ final class LotGraph {
     var k=key(p,step,parent.record(),indices);
     UUID target=child==null?null:child.urban();
     if(k!=null){
-      if((hasCodes || versioned) && step.has("recordGroup") && !known(k)){
+      if((hasCodes || versioned || isolate(p)) && step.has("recordGroup") && !known(k)){
         check(child==null || openAlias(child));
         // The registry can also resolve this reference to a kept root, after both delivery paths meet.
         if(versioned)return;
@@ -889,7 +893,7 @@ final class LotGraph {
     }
     complete(input.size());
     var ordered=new ArrayList<>(input);
-    if(!prepared && hasCodes)prepareIdentities(ordered);
+    if(!prepared && (hasCodes || csv))prepareIdentities(ordered);
     else if(!prepared)canonicalize(ordered);
     contributions(ordered);
     if(!hasCodes)csvKeys.values().forEach(tuples->check(minimal(tuples)));
@@ -1158,7 +1162,7 @@ final class LotGraph {
     if(!"CANONICAL_KEY".equals(str(p,"resolutionStrategy")))return;
     var step=nodes.get(str(p,"node")).get("path").get(p.get("step").intValue()-1);
     var k=key(p,step,c.record(),c.position().indices());
-    lot.canonical(c.binding(),c.urban(),k==null?null:digest(k),step.has("identityScope"),step.has("recordGroup"));
+    lot.canonical(c.binding(),c.urban(),k==null?null:digest(k),step.has("identityScope"),step.has("recordGroup"),isolate(p));
   }
 
   // The keys another partition may own, also when this lot sends no element for them.

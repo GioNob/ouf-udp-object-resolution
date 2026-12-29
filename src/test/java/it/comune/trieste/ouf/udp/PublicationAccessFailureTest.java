@@ -71,6 +71,11 @@ class PublicationAccessFailureTest {
   // Retry-After comes first when present.
   var first=new GatewayReadPacing();first.configure(60_000,0);
   assertThat(first.deferral(GatewayReadPacing.Route.BATCH,apisix,"5",now)).isEqualTo(now.plusSeconds(5));
+  assertThat(first.deferral(GatewayReadPacing.Route.BATCH,apisix,"3600",now)).isEqualTo(now.plusSeconds(3600));
+  try(var ignored=GatewayReadPacing.recovery(()->now.plusSeconds(3590),()->{})){
+    assertThatThrownBy(()->first.before(GatewayReadPacing.Route.BATCH,0))
+        .isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryNotBefore()).isEqualTo(now.plusSeconds(3600)));
+  }
   // A long window is capped by the installation parameter.
   var capped=new GatewayReadPacing();capped.configure(10_000,0);
   var longWindow=h.apply(java.util.Map.of("X-RateLimit-Remaining",java.util.List.of("0"),"X-RateLimit-Reset",java.util.List.of("120")));

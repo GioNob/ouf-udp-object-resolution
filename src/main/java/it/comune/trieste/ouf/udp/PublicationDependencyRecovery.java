@@ -18,6 +18,20 @@ public class PublicationDependencyRecovery {
     if(attempts<1||attempts>128||millis<1||millis>86400000)throw new IllegalArgumentException("UDP_PUBLICATION_RECOVERY_CONFIG_INVALID");
     this.db=db;this.maximumAttempts=attempts;this.maximumMillis=millis;
   }
+  // Reporting has its own clock. Never acquire a claim or move the owner's retry floor.
+  @org.springframework.scheduling.annotation.Scheduled(fixedDelay=60000,initialDelay=60000)
+  @Transactional public void reportOverdue(){
+    db.sql("""
+        with due as (
+          select j.* from ouf_udp.materialization_job j
+          where state in ('PAUSED','ROW_PAUSED') and dependency_episode_id is not null
+            and dependency_started_at<=transaction_timestamp()-(:ms * interval '1 millisecond')
+            and not exists(select from ouf_udp.handoff_event e where e.event_id=j.dependency_episode_id)
+          order by dependency_started_at,job_id limit 256 for update of j skip locked
+        )
+        """+ISSUE+" from due on conflict(event_id) do nothing").param("ms",maximumMillis).update();
+  }
+
   @Transactional public boolean beforeAttempt(ResolutionRepository.Claim claim){
     var row=lock(claim);
     if(row.get("dependency_started_at")==null)return true;
@@ -87,15 +101,15 @@ public class PublicationDependencyRecovery {
     if(rows.size()!=1)throw new IllegalStateException("UDP_RESOLUTION_LEASE_LOST");
     return rows.getFirst();
   }
-  private void openIssue(ResolutionRepository.Claim claim){
-    // The episode survives lease changes. Its OPEN marker is active while the job references it.
-    db.sql("""
+  private static final String ISSUE="""
         insert into ouf_udp.handoff_event(event_id,handoff_id,event_type,safe_detail)
         select dependency_episode_id,handoff_id,'PUBLICATION_DEPENDENCY_ISSUE_OPEN',
           jsonb_build_object('episodeId',dependency_episode_id,'attempts',dependency_attempts,
             'startedAt',dependency_started_at,'safeFailureCode',safe_failure_code)
-        from ouf_udp.materialization_job where job_id=:j on conflict(event_id) do nothing
-        """).param("j",claim.jobId()).update();
+        """;
+  private void openIssue(ResolutionRepository.Claim claim){
+    db.sql(ISSUE+" from ouf_udp.materialization_job where job_id=:j on conflict(event_id) do nothing")
+        .param("j",claim.jobId()).update();
   }
   private void event(ResolutionRepository.Claim claim,String type,int attempts){
     db.sql("""

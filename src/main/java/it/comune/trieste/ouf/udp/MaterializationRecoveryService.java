@@ -46,7 +46,28 @@ public class MaterializationRecoveryService {
     if(limit<1||limit>MAX_PAGE)
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_MATERIALIZATION_LIMIT_INVALID");
     var after=cursor==null?null:cursors.decode(cursor,actor);
-    // Bound the expensive owner and live contract checks even on a sparse page.
+    var page=AuthorizedPage.<Map<String,Object>,MaterializationCursor.Position,Summary>scan(
+        limit,after,MAX_PAGE,(seek,count)->candidates(tenant,seek,count),
+        row->new MaterializationCursor.Position(((java.sql.Timestamp)row.get("created_at")).toInstant(),(UUID)row.get("job_id")),
+        block->{
+          var authorized=new HashMap<UUID,ResourceContext>();
+          for(var row:block){
+            var scope=resource(row,tenant);
+            if(allowed.test(scope))authorized.put((UUID)row.get("job_id"),scope);
+          }
+          var reviews=authorized.isEmpty()?Map.<UUID,Map<String,Object>>of():loadBlock(authorized.keySet(),tenant,false);
+          return candidate->{
+            var id=(UUID)candidate.get("job_id");
+            var row=reviews.get(id);
+            if(row==null || !resource(row,tenant).equals(authorized.get(id)))return null;
+            var checked=review(row);
+            return checked.retryEligible() && checked.contractReady()?new Summary(checked):null;
+          };
+        },()->false);
+    return new Page(List.copyOf(page.items()),page.next()==null?null:cursors.encode(page.next(),actor),page.partial());
+  }
+
+  private List<Map<String,Object>> candidates(String tenant,MaterializationCursor.Position after,int count){
     var query=db.sql("""
         select j.created_at,j.job_id,h.source_id,h.type_code,h.ingestion_run_id,l.access_label
         from ouf_udp.materialization_job j
@@ -58,30 +79,9 @@ public class MaterializationRecoveryService {
           and l.source_id=h.source_id and l.type_code=h.type_code and l.state in ('VERIFIED','COMPACTED','COLD')
         """+(after==null?"":" and (j.created_at,j.job_id)>(:created,:job)")
         +" order by j.created_at,j.job_id limit :windowSize")
-        .param("codes",REASONS.keySet()).param("tenant",tenant).param("windowSize",MAX_PAGE+1);
+        .param("codes",REASONS.keySet()).param("tenant",tenant).param("windowSize",count);
     if(after!=null)query.param("created",java.sql.Timestamp.from(after.createdAt())).param("job",after.jobId());
-    var candidates=query.query().listOfRows();
-    var items=new ArrayList<Summary>();
-    MaterializationCursor.Position last=null;
-    for(int i=0;i<candidates.size();i++){
-      if(items.size()==limit||i==MAX_PAGE)
-        return new Page(List.copyOf(items),cursors.encode(last,actor));
-      var candidate=candidates.get(i);
-      var id=(UUID)candidate.get("job_id");
-      last=new MaterializationCursor.Position(((java.sql.Timestamp)candidate.get("created_at")).toInstant(),id);
-      var scope=resource(candidate,tenant);
-      if(!allowed.test(scope))continue;
-      Map<String,Object> row;
-      try{row=load(id,tenant,false);}
-      catch(ResponseStatusException gone){
-        if(gone.getStatusCode().value()==404)continue;
-        throw gone;
-      }
-      if(!scope.equals(resource(row,tenant)))continue;
-      var review=review(row);
-      if(review.retryEligible()&&review.contractReady())items.add(new Summary(review));
-    }
-    return new Page(List.copyOf(items),null);
+    return query.query().listOfRows();
   }
 
   public Review review(UUID jobId,TrustedHumanContext actor,Consumer<ResourceContext> authorize){
@@ -162,6 +162,12 @@ public class MaterializationRecoveryService {
 
   private Map<String,Object> load(UUID id,String tenant,boolean lock){
     if(id==null||tenant==null||tenant.isBlank())throw new SecurityException("UDP_MATERIALIZATION_RECOVERY_TENANT_REQUIRED");
+    var row=loadBlock(Set.of(id),tenant,lock).get(id);
+    if(row==null)throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_MATERIALIZATION_JOB_NOT_FOUND");
+    return row;
+  }
+
+  private Map<UUID,Map<String,Object>> loadBlock(Set<UUID> ids,String tenant,boolean lock){
     List<Map<String,Object>> rows=db.sql("select j.job_id,j.handoff_id,regexp_replace(j.state,'^ROW_','') state,j.state_version,j.attempts,"
         +"j.integrity_attempts,j.integrity_baseline_hash,coalesce(j.api_provenance_quarantine_code,j.safe_failure_code) safe_failure_code,j.claimed_by,j.lease_until,"
         +"h.state intake_state,h.payload_json#>>'{contractRefs,bundleRef}' bundle_ref,h.ingestion_run_id,h.source_id,h.type_code,h.source_object_id,h.content_hash,h.payload_json::text payload,"
@@ -180,29 +186,36 @@ public class MaterializationRecoveryService {
         +"order by hd.decided_at desc,hd.decision_id desc limit 1) hd on true where d.handoff_id=h.handoff_id),'[]'::jsonb)::text identity_review_snapshot "
         +"from ouf_udp.materialization_job j join ouf_udp.handoff_intake h on h.handoff_id=j.handoff_id "
         +"join ouf_udp.lake_object l on l.lake_object_id=h.raw_lake_object_id "
-        +"where j.job_id=:id and l.tenant_id=:tenant and l.tier='RAW' "
+        +"where j.job_id in (:ids) and l.tenant_id=:tenant and l.tier='RAW' "
         +"and l.source_id=h.source_id and l.type_code=h.type_code"+(lock?" for update of j,h,l":""))
-        .param("id",id).param("tenant",tenant).query().listOfRows();
-    if(rows.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_MATERIALIZATION_JOB_NOT_FOUND");
-    var row=new LinkedHashMap<>(rows.getFirst());
-    if(lock)GovernedIdentityScopeLock.lockBinding(db,row.get("source_id"),row.get("type_code"),row.get("source_object_id"));
-    var binding=db.sql("""
-        select b.urban_object_id,b.xmin::text binding_version,o.revision,o.current_revision_id,o.status,b.state,o.tenant_id,o.canonical_type,
+        .param("ids",ids).param("tenant",tenant).query().listOfRows();
+    var result=new HashMap<UUID,Map<String,Object>>();
+    for(var source:rows){
+      var row=new LinkedHashMap<>(source);
+      if(lock)GovernedIdentityScopeLock.lockBinding(db,row.get("source_id"),row.get("type_code"),row.get("source_object_id"));
+      row.put("binding_snapshot",List.of());
+      result.put((UUID)row.get("job_id"),row);
+    }
+    if(result.isEmpty())return result;
+    var bindings=db.sql("""
+        select j.job_id,b.urban_object_id,b.xmin::text binding_version,o.revision,o.current_revision_id,o.status,b.state,o.tenant_id,o.canonical_type,
                exists(select 1 from ouf_udp.handoff_property_profile p
-                      where p.canonical_type=o.canonical_type and p.bundle_ref=:bundle
+                      where p.canonical_type=o.canonical_type and p.bundle_ref=(h.payload_json#>>'{contractRefs,bundleRef}')
                       and p.handoff_id=b.first_handoff_id)
                or exists(select 1 from ouf_udp.object_revision r join ouf_udp.resolution_decision d on d.handoff_id=r.source_handoff_id
-                         where r.urban_object_id=o.urban_object_id and r.bundle_ref=:bundle and d.handoff_id=b.first_handoff_id
+                         where r.urban_object_id=o.urban_object_id and r.bundle_ref=(h.payload_json#>>'{contractRefs,bundleRef}') and d.handoff_id=b.first_handoff_id
                            and (jsonb_exists(d.evidence_refs,'scope:canonical-type:'||o.canonical_type)
                                 or d.evidence_refs->0->>'canonicalClass'=o.canonical_type)) same_profile
         from ouf_udp.source_binding b join ouf_udp.urban_object_record o using(urban_object_id)
-        where b.source_id=:s and b.type_code=:t and b.source_object_id=:o
-        """+(lock?" for update of b,o":""))
-        .param("bundle",row.get("bundle_ref"),java.sql.Types.VARCHAR)
-        .param("s",row.get("source_id")).param("t",row.get("type_code")).param("o",row.get("source_object_id"))
-        .query().listOfRows();
-    row.put("binding_snapshot",binding);
-    return row;
+        join ouf_udp.handoff_intake h on h.source_id=b.source_id and h.type_code=b.type_code and h.source_object_id=b.source_object_id
+        join ouf_udp.materialization_job j on j.handoff_id=h.handoff_id
+        where j.job_id in (:ids)
+        """+(lock?" for update of b,o":"")).param("ids",result.keySet()).query().listOfRows();
+    for(var binding:bindings){
+      var snapshot=new LinkedHashMap<>(binding);
+      result.get(snapshot.remove("job_id")).put("binding_snapshot",List.of(snapshot));
+    }
+    return result;
   }
 
   @SuppressWarnings("unchecked")
@@ -243,8 +256,16 @@ public class MaterializationRecoveryService {
           }else check="MISSING";
         }
       }catch(SemanticReferenceFailure rejected){check=rejected.getMessage();referenceFailure=rejected.detail;}
+      catch(SemanticReferenceBatch.Unstable unstable){throw new Unavailable(null);}
+      catch(PublicationAccessFailure failure){
+        if(failure.retryable())throw new Unavailable(failure.retryNotBefore());
+        check=failure.getMessage();
+      }
       catch(IllegalArgumentException invalid){check="CONTRACT_INVALID";}
-      catch(IllegalStateException unavailable){check="CATALOG_UNAVAILABLE";}
+      catch(IllegalStateException unavailable){
+        if("UDP_HISTORICAL_BASELINE_INVALID".equals(unavailable.getMessage()))check="CATALOG_INVALID";
+        else throw new Unavailable(null);
+      }
     }
     Map<String,Object> snapshot=new TreeMap<>();
     for(String key:List.of("job_id","handoff_id","state","state_version","attempts","integrity_attempts",
@@ -316,7 +337,22 @@ public class MaterializationRecoveryService {
   private static ResponseStatusException conflict(String code){return new ResponseStatusException(HttpStatus.CONFLICT,code);}
   private static ResponseStatusException badRequest(){return new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_MATERIALIZATION_RETRY_REQUEST_INVALID");}
   public record Request(UUID operationId,Long expectedVersion,String expectedSnapshotHash,String reason){}
-  public record Page(List<Summary> items,String nextCursor){}
+  static final class Unavailable extends ResponseStatusException {
+    final long seconds;
+    Unavailable(java.time.Instant due){
+      super(HttpStatus.SERVICE_UNAVAILABLE,"UDP_MATERIALIZATION_CATALOG_UNAVAILABLE");
+      var wait=due==null?java.time.Duration.ofSeconds(5):java.time.Duration.between(GatewayReadPacing.now(),due);
+      seconds=Math.max(1,wait.getSeconds()+(wait.getNano()==0?0:1));
+    }
+    @Override public org.springframework.http.HttpHeaders getHeaders(){
+      var headers=new org.springframework.http.HttpHeaders();
+      headers.set("Retry-After",Long.toString(seconds));
+      headers.setCacheControl("no-store");
+      return headers;
+    }
+  }
+  public record Page(List<Summary> items,String nextCursor,
+      @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT) boolean partial){}
   public record Summary(UUID jobId,String handoffId,String ingestionRunId,String sourceId,String state,long stateVersion,
       String intakeState,String safeFailureCode,boolean retryEligible,boolean contractReady,String contractCheck,
       String verifiedBaselineHash,String snapshotHash,int attempts,int integrityAttempts,String reason){

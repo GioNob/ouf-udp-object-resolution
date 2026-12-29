@@ -168,6 +168,20 @@ final class OpenDataParts {
     return out;
   }
 
+  static int offset(JdbcClient db,UUID edition,boolean history,UUID first){
+    if(history)return db.sql("""
+        select count(*) from ouf_udp.open_data_excluded
+        where edition_id=:e and not found and evidence is not null and urban_object_id<:id
+        """).param("e",edition).param("id",first).query(Integer.class).single();
+    return db.sql("""
+        with target as (select block_no from ouf_udp.open_data_part where edition_id=:e and :id=any(ids))
+        select block_no*:size+count(*) filter(where id<:id)
+        from ouf_udp.open_data_part join target using(block_no) cross join unnest(ids) id
+        where edition_id=:e group by block_no
+        """).param("e",edition).param("id",first).param("size",TOGETHER).query(Integer.class).optional()
+        .orElseThrow(LotServing::changed);
+  }
+
   // Two adjacent blocks at most. The offset is local to the first block.
   static List<UUID> page(JdbcClient db,UUID edition,int offset,int limit){
     if(limit<1 || limit>TOGETHER)throw new IllegalArgumentException();

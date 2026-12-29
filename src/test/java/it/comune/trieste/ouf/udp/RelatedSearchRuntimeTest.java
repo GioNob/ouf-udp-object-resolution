@@ -171,7 +171,7 @@ class RelatedSearchRuntimeTest {
     var result = related.search(relatedRequest(anchor, 10), ownerAuth);
     assertThat(result.hits()).extracting(RelatedSearchService.Hit::urbanObjectId)
         .containsExactlyInAnyOrder(open, anonymous);
-    assertThat(result.partial()).isTrue();
+    assertThat(result.partial()).isFalse();
     assertThat(result.hits().getFirst()).isEqualTo(limited.hits().getFirst());
     assertThat(result.hits()).hasSize(2);
     assertThat(result.truncated()).isFalse();

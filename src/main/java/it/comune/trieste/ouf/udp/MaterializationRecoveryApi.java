@@ -12,6 +12,11 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 public class MaterializationRecoveryApi {
   private final MaterializationRecoveryService recovery;
   public MaterializationRecoveryApi(MaterializationRecoveryService recovery){this.recovery=recovery;}
+  @ExceptionHandler(MaterializationRecoveryService.Unavailable.class)
+  org.springframework.http.ResponseEntity<?> unavailable(MaterializationRecoveryService.Unavailable failure){
+    return org.springframework.http.ResponseEntity.status(503).headers(failure.getHeaders())
+        .body(java.util.Map.of("code",failure.getReason()));
+  }
   @GetMapping
   MaterializationRecoveryService.Page list(@RequestParam(defaultValue="20") int limit,
       @RequestParam(required=false) String cursor,HttpServletRequest request){

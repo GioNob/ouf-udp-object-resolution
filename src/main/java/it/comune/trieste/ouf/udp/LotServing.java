@@ -68,7 +68,9 @@ final class LotServing {
       select urban_object_id,canonical_type,revision_id as current_revision_id,seq as revision,
         'ACTIVE' as status,source_id as _policy_source,run_id as _policy_job,
         body::text as lot_body,visible_hash,recorded_at,bundle_ref,binding.owned as _csv_owner,
-        model.successor as _model,model.inputs as _inputs%s
+        model.successor as _model,model.inputs as _inputs,
+        (select pv.state_hash from ouf_udp.lot_generation g join ouf_udp.publication_visibility_current pv using(partition_id)
+          where g.visible_hash=v.visible_hash) as _visibility%s
       from ouf_udp.codelist_visible_object v
       left join lateral (select coalesce(m.successor,'') successor,
         case when m.pins->'inputs' is not null then ouf_udp.model_inputs(v.visible_hash,m.pins->'inputs',m.columns)::text end inputs
@@ -111,8 +113,10 @@ final class LotServing {
     // A denied endpoint must not even consult the file owner's policy. A failure
     // of that policy still suspends the entire result for eligible OWNER rows.
     if(links)rows=rows.stream().filter(row->!ownerRow(row) || eligible(row,auth)).toList();
-    if(rows.stream().noneMatch(LotServing::ownerRow) || csvRule(auth.tenantId()))return rows;
-    return rows.stream().filter(row->!ownerRow(row)).toList();
+    if(rows.stream().anyMatch(LotServing::ownerRow) && !csvRule(auth.tenantId()))
+      rows=rows.stream().filter(row->!ownerRow(row)).toList();
+    rows.forEach(row->ServingSnapshot.generation(this,row));
+    return rows;
   }
 
   private boolean eligible(Map<String,Object> row,ServingAuthorizationContext auth){
@@ -457,7 +461,9 @@ final class LotServing {
         select e.urban_id urban_object_id,prior.canonical_type,e.revision_id current_revision_id,e.seq revision,
           'RETIRED' status,live.source_id _policy_source,now.lot->>'ingestionRunId' _policy_job,
           jsonb_build_object('properties','{}'::jsonb,'labels',e.labels)::text lot_body,
-          live.visible_hash,e.recorded_at,now.bundle_ref,false _csv_owner
+          live.visible_hash,e.recorded_at,now.bundle_ref,false _csv_owner,
+          (select v.state_hash from ouf_udp.publication_visibility_current v where v.partition_id=live.partition_id) as _visibility,
+          (select coalesce(m.successor,'') from ouf_udp.lot_model m where m.bundle_ref=now.bundle_ref) as _model
         from latest e join ouf_udp.lot_current live on live.partition_id=e.partition_id
         join ouf_udp.lot_candidate now on now.id=live.candidate_id
         cross join lateral (select o.canonical_type from ouf_udp.lot_object o
@@ -469,7 +475,8 @@ final class LotServing {
             and denied.reason in ('REVOKED','TERMINAL_DISCARD'))
           and not exists(select from ouf_udp.urban_object_record o where o.tenant_id=:t and o.urban_object_id=:id and o.status='ACTIVE')
           and not exists(select from ouf_udp.lot_visible_object o where o.tenant_id=:t and o.urban_object_id=:id)
-        """).param("id",id).param("t",auth.tenantId()).query().listOfRows().stream().findFirst();
+        """).param("id",id).param("t",auth.tenantId()).query().listOfRows().stream().findFirst()
+        .map(row->{ServingSnapshot.generation(this,row);return row;});
   }
 
   /** The first objects of a type, with the generations in place that hold them.
@@ -515,6 +522,14 @@ final class LotServing {
             """,auth,q->q.param("type",type).param("publication",publication,Types.VARCHAR)
             .param("ids",ids.stream().map(Map.Entry::getKey).toArray(UUID[]::new))
             .param("places",ids.stream().flatMap(e->Arrays.stream(e.getValue())).distinct().toArray(String[]::new))));
+        if(ServingSnapshot.preparing()){
+          // Missing generations must count against the same budget as denied ordinary objects.
+          var available=new HashSet<UUID>();
+          for(var row:found)available.add((UUID)row.get("urban_object_id"));
+          for(var place:ids)if(!available.contains(place.getKey()))
+            found.add(Map.of("urban_object_id",place.getKey(),"_unreadable",true));
+          found.sort(Comparator.comparing(row->row.get("urban_object_id").toString()));
+        }
         after=ids.getLast().getKey();
       }
       if(ids.size()<size || found.size()>=limit)return found.subList(0,Math.min(limit,found.size()));
@@ -553,6 +568,7 @@ final class LotServing {
 
   boolean live(Map<String,Object> row,ServingAuthorizationContext auth){
     if(!"HUMAN".equals(auth.principalType()))return false;
+    if(ServingSnapshot.known(this,row))return true;
     var owner=db.sql("""
         select exists(select from ouf_udp.lot_candidate c join ouf_udp.lot_attestation a using(bundle_ref)
           where c.id=g.candidate_id and a.tenant_id=g.tenant_id and a.source_id=g.source_id
@@ -769,7 +785,7 @@ final class LotServing {
     var body=stored((String)current.get("lot_body"));
     if(body.has("columnAccess") && (!live(current,auth) || !visible(current,body,auth,"urban.object.history.read")))
       throw invisible();
-    var rows=db.sql("""
+    var page=AuthorizedPage.<Map<String,Object>,Long,Map<String,Object>>scan(size,before,100,(seek,count)->db.sql("""
         with versions as (
           select o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,o.revision,g.seq,'ACTIVE' as status,
             live.visible_hash,o.recorded_at,o.body::text as lot_body,p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job
@@ -798,25 +814,22 @@ final class LotServing {
         order by revision desc limit :limit
         """).param("h",current.get("visible_hash")).param("t",auth.tenantId()).param("bundle",current.get("bundle_ref"))
         .param("id",current.get("urban_object_id")).param("type",current.get("canonical_type"))
-        .param("before",before).param("asOf",asOf,Types.TIMESTAMP_WITH_TIMEZONE)
-        .param("limit",size+1).query().listOfRows();
-    var items=new ArrayList<Map<String,Object>>();
-    for(var row:rows.subList(0,Math.min(size,rows.size()))){
+        .param("before",seek).param("asOf",asOf,Types.TIMESTAMP_WITH_TIMEZONE)
+        .param("limit",count).query().listOfRows(),
+        row->((Number)row.get("revision")).longValue(),row->{
       // History is already restricted to the current bundle.
       if(current.get("_inputs")!=null)row.put("_inputs",current.get("_inputs"));
       if(!body.has("columnAccess") && !allowed(row,body.path("labels"),auth,"urban.object.history.read","object",
-          row.get("urban_object_id"),Map.of("canonicalType",row.get("canonical_type").toString())))continue;
+          row.get("urban_object_id"),Map.of("canonicalType",row.get("canonical_type").toString())))return null;
       var view=project(row,"urban.object.history.read",auth);
-      if(view==null)continue;
-      items.add(Map.of("revision_id",row.get("current_revision_id"),"revision_no",row.get("revision"),
+      if(view==null)return null;
+      return Map.of("revision_id",row.get("current_revision_id"),"revision_no",row.get("revision"),
           "status",row.get("status"),"recorded_at",row.get("recorded_at"),"properties",view.get("properties"),
-          "propertyDatatypes",view.get("propertyDatatypes")));
-    }
-    boolean partial=items.size()!=Math.min(rows.size(),size);
-    String next=rows.size()>size?cursors.encode(PageCursor.scope(auth,"history",current.get("urban_object_id"),String.valueOf(asOf)),
-        ((Number)rows.get(size-1).get("revision")).longValue()):null;
+          "propertyDatatypes",view.get("propertyDatatypes"));
+    });
+    String next=page.next()==null?null:cursors.encode(PageCursor.scope(auth,"history",current.get("urban_object_id"),String.valueOf(asOf)),page.next());
     if(!live(current,auth))throw invisible();
-    return new GovernedServingService.Page<>(items,next,partial);
+    return new GovernedServingService.Page<>(page.items(),next,page.partial());
   }
 
   List<Map<String,Object>> lineage(Map<String,Object> origin,String property,ServingAuthorizationContext auth){
@@ -824,6 +837,10 @@ final class LotServing {
   }
 
   GovernedServingService.Lineage lineageResult(Map<String,Object> origin,String property,ServingAuthorizationContext auth){
+    return lineageResult(origin,property,auth,null);
+  }
+
+  GovernedServingService.Lineage lineageResult(Map<String,Object> origin,String property,ServingAuthorizationContext auth,String continuation){
     String cap=property==null?"lineage.object.read":"lineage.property.read";
     var object=stored((String)origin.get("lot_body"));
     boolean columns=object.has("columnAccess");
@@ -831,8 +848,10 @@ final class LotServing {
     var id=origin.get("urban_object_id");
     var result=new ArrayList<Map<String,Object>>();
     boolean truncated=false;
+    String binding=PageCursor.scope(auth,"lot-lineage",id,property,origin.get("visible_hash"));
+    int offset=continuation==null?0:Math.toIntExact(cursors.before(binding,continuation));
     var names=new TreeSet<String>();
-    object.get("properties").fieldNames().forEachRemaining(names::add);
+    if(offset==0)object.get("properties").fieldNames().forEachRemaining(names::add);
     for(String iri:names){
       if(property!=null && !property.equals(iri))continue;
       if(columns){
@@ -841,16 +860,17 @@ final class LotServing {
       if(result.size()==200){truncated=true;break;}
       result.add(Map.of("propertyIri",iri,"lineageRef",str(object,"lineageId"),"handoffRef",str(object,"handoffId")));
     }
-    if(concepts!=null && concepts.v2() && object.has("conceptStatus")){
-      truncated|=concepts.pending(result,(UUID)id,property,auth,(String)origin.get("visible_hash"),iri->{
+    var page=new GovernedServingService.Lineage(result,truncated);
+    if(!truncated && concepts!=null && concepts.v2() && object.has("conceptStatus")){
+      page=concepts.pending(result,(UUID)id,property,auth,(String)origin.get("visible_hash"),iri->{
         if(origin.get("_model")!=null && !object.path("conceptStatus").has(iri))return false;
         if(columns)return readable(origin,object,auth,cap,iri) && readable(origin,object,auth,"lineage.raw.read",iri);
         var scope=Map.of("propertyIri",iri,"revisionRef",origin.get("current_revision_id").toString());
         return permits(origin,auth,cap,"object",id,scope) && permits(origin,auth,"lineage.raw.read","object",id,scope);
-      });
+      },-offset,cursors,binding);
     }
     if((ownerRow(origin) || columns || origin.get("_model")!=null) && !live(origin,auth))throw invisible();
-    return new GovernedServingService.Lineage(result,truncated);
+    return page;
   }
 
   GovernedServingService.Page<Map<String,Object>> relationships(Map<String,Object> origin,boolean inbound,
@@ -877,28 +897,28 @@ final class LotServing {
     Comparator<LotReferenceReader.Match> order=plan==null?Comparator.comparing(e->e.id().toString()):
         Comparator.comparing(LotReferenceReader.Match::type).thenComparing(e->e.other(inbound).toString())
             .thenComparing(e->e.id().toString());
-    // A denied stored edge occupies its original slot. A hidden computed match
-    // never reaches this merge. Neither the sentinel nor later rows mark this page.
-    var page=new TreeMap<LotReferenceReader.Match,Boolean>(order);
-    java.util.function.BiConsumer<LotReferenceReader.Match,Boolean> take=(e,allowed)->{
+    // Computed matches arrive out of order. Keep only the authorized top size+1.
+    var page=new TreeSet<LotReferenceReader.Match>(order);
+    java.util.function.Consumer<LotReferenceReader.Match> take=e->{
       if(after!=null && e.id().toString().compareTo(after.toString())<=0)return;
       if(plan!=null && (!plan.targetTypes().contains(e.type()) ||
           !(plan.relationIri().equals(e.relation()) || inbound && plan.relationIri().equals(e.inverse()))))return;
-      page.put(e,allowed);
-      if(page.size()>size+1)page.pollLastEntry();
+      page.add(e);
+      if(page.size()>size+1)page.pollLast();
     };
     var reader=references?new LotReferenceReader(this,auth,capability):null;
-    if(reader!=null)reader.matches(origin,inbound,e->take.accept(e,true),e->take.accept(e,false));
-    storedMatches(origin,inbound,after,size,auth,capability,
+    // A typed search ranks by type, not edge ID. Its exceptional continuation
+    // resumes stored edges only. Computed hits have already been returned.
+    if(reader!=null)reader.matches(origin,inbound,plan!=null && after!=null?ignored->{}:take,ignored->{});
+    var stopped=scanStored(origin,inbound,after,size,auth,capability,AuthorizedPage.WORK,
         iri->(reader==null || !reader.manages(iri)) && (plan==null || plan.relationIri().equals(iri)),
-        (match,other)->take.accept(match,true),match->take.accept(match,false),
-        seek->plan==null && page.size()>size && seek.toString().compareTo(page.lastKey().id().toString())>=0);
+        (match,other)->take.accept(match),ignored->{},
+        seek->plan==null && page.size()>size && seek.toString().compareTo(page.last().id().toString())>=0);
     if(!live(origin,auth))throw invisible();
+    if(stopped!=null && plan==null)page.removeIf(e->e.id().toString().compareTo(stopped.toString())>0);
     boolean more=page.size()>size;
-    if(more)page.pollLastEntry();
-    UUID last=more?page.lastKey().id():null;
-    boolean partial=page.values().removeIf(allowed->!allowed);
-    return new LinkPage(List.copyOf(page.keySet()),more,partial,last);
+    if(more)page.pollLast();
+    return new LinkPage(List.copyOf(page),more || stopped!=null,!more && stopped!=null,more?page.last().id():stopped);
   }
 
   void storedMatches(Map<String,Object> origin,boolean inbound,UUID after,int size,ServingAuthorizationContext auth,
@@ -906,11 +926,22 @@ final class LotServing {
                      java.util.function.BiConsumer<LotReferenceReader.Match,Map<String,Object>> emit,
                      java.util.function.Consumer<LotReferenceReader.Match> denied,
                      java.util.function.Predicate<UUID> enough){
+    scanStored(origin,inbound,after,size,auth,capability,Integer.MAX_VALUE,include,emit,denied,enough);
+  }
+
+  private UUID scanStored(Map<String,Object> origin,boolean inbound,UUID after,int size,ServingAuthorizationContext auth,
+                     String capability,int left,java.util.function.Predicate<String> include,
+                     java.util.function.BiConsumer<LotReferenceReader.Match,Map<String,Object>> emit,
+                     java.util.function.Consumer<LotReferenceReader.Match> denied,
+                     java.util.function.Predicate<UUID> enough){
     var body=stored((String)origin.get("lot_body"));
     UUID seek=after;
-    int block=Math.max(32,size+1);
+    int block=Math.max(64,size+1);
     while(true){
-      var edges=storedEdges(origin,inbound,seek,block,auth);
+      int count=Math.min(block,left);
+      var edges=storedEdges(origin,inbound,seek,count+1,auth);
+      boolean end=edges.size()<=count;
+      if(!end)edges=edges.subList(0,count);
       // Resolve the block through the active object view. A retirement is never
       // an endpoint. Never fall back to history for a hidden or missing object.
       String oppositeId=inbound?"source_object_id":"target_object_id";
@@ -941,9 +972,11 @@ final class LotServing {
         }
         emit.accept(match,other);
       }
-      if(edges.size()<block)break;
+      if(end)return null;
       seek=(UUID)edges.getLast().get("relationship_id");
-      if(enough.test(seek))break;
+      if(enough.test(seek))return null;
+      left-=count;
+      if(left==0)return seek;
     }
   }
 

@@ -208,12 +208,15 @@ public class HandoffIntakeService {
     return Map.of("schema","ouf.udp-handoff-outcomes.v1","items",items,"hasMore",more,
         "nextAfter",items.isEmpty()?after:items.getLast().get("position"));
   }
-  @org.springframework.transaction.annotation.Transactional(readOnly=true,
-      isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  @org.springframework.beans.factory.annotation.Autowired private ServingSnapshot snapshots;
   public Map<String,Object> handoff(String id){
+    return ServingSnapshot.read(snapshots,null,true,()->handoffView(id));
+  }
+
+  private Map<String,Object> handoffView(String id){
     if(deferred && id.matches("api:[0-9a-f]{64}")){
       var lot=db.sql("""
-          select d.handoff_id,d.source_id,d.payload->>'ingestionRunId' as ingestion_run_id,
+          select d.candidate_id as _candidate,d.handoff_id,d.source_id,d.payload->>'ingestionRunId' as ingestion_run_id,
             d.payload->>'ingestionId' as ingestion_id,d.item->>'typeCode' as type_code,
             d.item->>'sourceObjectId' as source_object_id,d.payload->>'contentHash' as content_hash,
             d.receipt::text as receipt_ref,case when d.state='HELD' then 'QUARANTINED'
@@ -225,6 +228,14 @@ public class HandoffIntakeService {
           """).param("h",id).param("t",tenantId).query().listOfRows();
       if(!lot.isEmpty()){
         var result=new LinkedHashMap<>(lot.getFirst());
+        var candidate=result.remove("_candidate");
+        ServingSnapshot.check(()->{
+          boolean visible=db.sql("""
+              select exists(select from ouf_udp.lot_readable_delivery d join ouf_udp.lot_observation o using(candidate_id,handoff_id)
+                where d.candidate_id=:candidate and d.handoff_id=:id and d.tenant_id=:tenant)
+              """).param("candidate",candidate).param("id",id).param("tenant",tenantId).query(Boolean.class).single();
+          if(!visible)throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_HANDOFF_NOT_FOUND");
+        });
         if(result.get("outcome")==null)result.remove("outcome");
         // Why this row alone was not applied. A failure code would stop the whole lot in Ingestion.
         if(result.get("row_reason")==null)result.remove("row_reason");
