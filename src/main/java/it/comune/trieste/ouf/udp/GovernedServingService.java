@@ -180,8 +180,10 @@ public class GovernedServingService {
     return new SearchPage(items.subList(0,fits),encode(items.get(fits-1).get("urbanObjectId").toString()),
         false,SearchOutcome.PARTIAL,null,page.publicationRef());
   }
-  @Transactional public Page<Map<String,Object>> relationships(UUID id,int requested,String cursor,ServingAuthorizationContext auth){return relationships(id,requested,cursor,"OUTBOUND",auth);}
-  @Transactional public Page<Map<String,Object>> relationships(UUID id,int requested,String cursor,String direction,ServingAuthorizationContext auth){
+  @Transactional(isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  public Page<Map<String,Object>> relationships(UUID id,int requested,String cursor,ServingAuthorizationContext auth){return relationships(id,requested,cursor,"OUTBOUND",auth);}
+  @Transactional(isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  public Page<Map<String,Object>> relationships(UUID id,int requested,String cursor,String direction,ServingAuthorizationContext auth){
     if(!Set.of("OUTBOUND","INBOUND").contains(direction))throw new IllegalArgumentException("UDP_RELATION_DIRECTION_INVALID");boolean inbound="INBOUND".equals(direction);
     String endpoint=inbound?"r.source_object_id":"r.target_object_id",anchor=inbound?"r.target_object_id":"r.source_object_id";
     auth.require("urban.relationship.read");

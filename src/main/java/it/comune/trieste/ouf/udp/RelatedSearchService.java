@@ -23,12 +23,21 @@ public class RelatedSearchService {
   public Result search(Request request, ServingAuthorizationContext auth) {
     auth.require("urban.object.related_search");
     LogicalQueryPlan plan = translate(request);
-    ensureVisibleAnchor(plan, auth);
+    var lot=lots==null?Optional.<Map<String,Object>>empty():lots.current(plan.anchorObjectId(),auth);
+    if(lot.isEmpty())ensureVisibleAnchor(plan, auth);
+    else if(!plan.anchorType().equals(lot.get().get("canonical_type")) || !lots.readableAnchor(lot.get(),auth))
+      throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_RELATED_SEARCH_ANCHOR_NOT_VISIBLE");
     budgets.consume(auth, "GRAPH", 1, plan.maxResults(), plan.maxResults(),
         plan.maxResults() * 192L, 2000);
     db.sql("set local statement_timeout='2000ms'").update();
     if (auth.allowedDataLabels().isEmpty()) return new Result(List.of(), false, plan);
 
+    if(lot.isPresent()){
+      boolean inbound=plan.direction()==Direction.INBOUND;
+      var matches=lots.links(lot.get(),inbound,null,plan.maxResults(),auth,plan);
+      var hits=matches.stream().limit(plan.maxResults()).map(e->new Hit(e.id(),e.other(inbound),e.type())).toList();
+      return new Result(hits,matches.size()>plan.maxResults(),plan);
+    }
     List<Hit> rows = switch (plan.direction()) {
       case OUTBOUND -> outbound(plan, auth);
       case INBOUND -> inbound(plan, auth);

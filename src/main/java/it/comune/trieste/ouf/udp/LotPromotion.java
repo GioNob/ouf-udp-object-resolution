@@ -38,6 +38,7 @@ final class LotPromotion {
   private static final long RENEWAL=java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
   private static final long RESUME_PAUSE=java.util.concurrent.TimeUnit.MINUTES.toNanos(1);
   final LotWorkerCycle worker=new LotWorkerCycle(LotPromotion.class);
+  private final LotWorkerCycle referenceWorker=new LotWorkerCycle(LotReferenceInstallation.class);
   private volatile Long resumeFailedAt;
 
   LotPromotion(JdbcClient db,TransactionTemplate tx,LotContract contract,PublishedRuntimeConfiguration publications,
@@ -77,6 +78,7 @@ final class LotPromotion {
 
   /** One lot at a time in each process. */
   void tick(){
+    referenceWorker.run(()->new LotReferenceInstallation(db,tx).advance());
     worker.run(this::promoteNext);
   }
 
@@ -657,6 +659,8 @@ final class LotPromotion {
     if(pub!=null)prepared.version().compose(db,visible,event.at("/lot/baseVisibleHash").textValue(),pub);
     else if(csv)CsvRowNumber.assign(db,key,event);
     prepared.lifecycle().publish(db,key,visible);
+    LotReferenceInstallation.publish(db,key,visible,prepared.built(),
+        pub!=null && prepared.version().version.at("/confirmedCounts/kept").asInt()>0 || !csv);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
     if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);

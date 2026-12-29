@@ -1,0 +1,89 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.LotReferences.*;
+import static it.comune.trieste.ouf.udp.LotReferencesTest.*;
+import static it.comune.trieste.ouf.udp.LotReferenceInstallation.*;
+import static org.assertj.core.api.Assertions.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+
+class LotReferencesIndexTest {
+  static ObjectNode spec(){
+    return (ObjectNode)read("""
+        {"tenant":"e","id":"r","version":1,"typeVersion":1,
+         "rule":{"attiva":true,"da":"a","a":{"elenco":"b","tipo":"T","chiave":"K"},
+             "relazione":"p","inversa":"q","verso":"diretto","colonne":["x"],"separatore":";",
+             "segnaposto":["??"],"provenienza":"ouf","max_a":0},
+         "declaration":{"tipo":"T","chiavi":{"K":{"campi":["k"],"confronto":"normalizzato"}}}}
+        """);
+  }
+
+  @Test void resumeEveryPageAndNeverReuseACursorForADifferentGeneration(){
+    var versions=read("{\"b\":\"1\",\"a\":\"2\"}");
+    var changed=read("{\"a\":\"3\",\"b\":\"1\"}");
+    var steps=List.of(new Page("a",null),new Page("a",A.id()),new Page("b",null),new Page("b",B.id()));
+    var point=new Checkpoint(null,null,null);
+    for(int n=0;n<steps.size();n++){
+      assertThat(point.next(versions)).contains(steps.get(n));
+      var restored=JSON.convertValue(JSON.valueToTree(point),Checkpoint.class);
+      assertThat(restored.next(versions)).isEqualTo(point.next(versions));
+      assertThat(restored.next(changed)).contains(steps.getFirst());
+      assertThat(restored.next(JSON.createObjectNode())).isEmpty();
+      var page=steps.get(n);
+      point=new Checkpoint(versions,page.list(),n%2==0?steps.get(n+1).after():null);
+    }
+    assertThat(point.next(versions)).isEmpty();
+    assertThat(point.next(changed)).contains(steps.getFirst());
+  }
+
+  @Test void cursorReplayAndDefinitionReplacement(){
+    var spec=spec();
+    var index=LotReferenceIndex.parse(spec);
+    var pending=new LinkedHashSet<LotReferenceIndex.Posting>();
+    var batch=List.of(fields("01; 01;??;02",null),fields("02",null),fields("03",null));
+    for(int crash=0;crash<=batch.size();crash++){
+      pending.clear();
+      for(int part=0;part<crash;part++)index.post("a",obj("a",part).id(),batch.get(part),pending::add);
+      var resumed=LotReferenceIndex.parse(read(spec.toString()));
+      for(int part=Math.max(0,crash-1);part<batch.size();part++)
+        resumed.post("a",obj("a",part).id(),batch.get(part),pending::add);
+      assertThat(pending).hasSize(5);
+    }
+    assertThat(index.plan().rule().maxOut()).isZero();
+    assertThat(index.plan().offer(fields(null,"a/b"))).isEqualTo(List.of("AB"));
+    spec.put("version",2);
+    ((ObjectNode)spec.get("rule")).put("verso","inverso").put("provenienza","ontopia").put("relazione","new");
+    var next=LotReferenceIndex.parse(spec);
+    assertThat(next.id()).isNotEqualTo(index.id());
+    assertThat(next.plan().rule().edge(A,B)).isEqualTo(new Edge(B,"new",A));
+    spec.remove("declaration");
+    assertThat(LotReferenceIndex.parse(spec).plan().citations(batch.getFirst())).hasSize(3).allMatch(t->t.key()==null);
+    ((ObjectNode)spec.get("rule")).put("attiva",false);
+    assertThat(LotReferenceIndex.parse(spec).plan()).isNull();
+  }
+
+  @Test void changingOneOfOneHundredThousandKeysTouchesOnlyItsFiveReferences(){
+    var index=LotReferenceIndex.parse(spec());
+    var waiting=new HashMap<List<String>,List<UUID>>();
+    for(int i=0;i<500_000;i++){
+      index.post("a",obj("a",i).id(),fields(""+(i%100_000),null),
+          p->waiting.computeIfAbsent(p.key(),k->new ArrayList<>()).add(p.origin()));
+    }
+    long start=System.nanoTime();
+    int[] count={0};
+    for(int i=0;i<100_000;i++){
+      index.post("b",obj("b",i).id(),fields(null,""+i),p->{
+        for(var origin:waiting.get(p.key())){
+          var selected=index.plan().resolve(null,List.of(new Obj("b",p.origin()))).target();
+          if(selected!=null && origin.getLeastSignificantBits()%100_000==selected.id().getLeastSignificantBits())count[0]++;
+        }
+      });
+    }
+    assertThat(count[0]).isEqualTo(500_000);
+    assertThat(System.nanoTime()-start).isLessThan(60_000_000_000L);
+    assertThat(waiting.get(index.plan().offer(fields(null,"0")))).hasSize(5);
+    assertThat(waiting.get(index.plan().offer(fields(null,"Z")))).isNull();
+  }
+}

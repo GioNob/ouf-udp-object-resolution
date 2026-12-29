@@ -490,7 +490,7 @@ final class LotServing {
     }
   }
 
-  private boolean permits(Map<String,Object> row,ServingAuthorizationContext auth,String capability,
+  boolean permits(Map<String,Object> row,ServingAuthorizationContext auth,String capability,
                                  String kind,Object id,Map<String,String> scope){
     if(!live(row,auth))return false;
     var labels=stored((String)row.get("lot_body")).path("labels");
@@ -814,14 +814,84 @@ final class LotServing {
 
   GovernedServingService.Page<Map<String,Object>> relationships(Map<String,Object> origin,boolean inbound,
       UUID after,int size,ServingAuthorizationContext auth){
-    var id=origin.get("urban_object_id");
+    var edges=links(origin,inbound,after,size,auth,null);
+    String next=edges.size()>size?cursor(edges.get(size-1).id()):null;
+    return new GovernedServingService.Page<>(edges.stream().limit(size).map(e->e.view(inbound)).toList(),next);
+  }
+
+  List<LotReferenceReader.Match> links(Map<String,Object> origin,boolean inbound,UUID after,int size,
+                                       ServingAuthorizationContext auth,RelatedSearchService.LogicalQueryPlan plan){
     var body=stored((String)origin.get("lot_body"));
-    boolean columns=body.has("columnAccess");
-    if(columns){
-      if(!live(origin,auth) || !visible(origin,body,auth,"urban.object.read"))throw invisible();
-    }else if(!permits(origin,auth,"urban.object.read","object",id,Map.of()))throw new SecurityException("UDP_AUTHORIZATION_DENIED");
+    if(!readableAnchor(origin,auth))throw invisible();
+    String capability=plan==null?"urban.relationship.read":"urban.object.related_search";
+    var calculated=new LotReferenceReader(this,auth,capability).matches(origin,inbound);
+    var keys=new HashSet<List<Object>>();
+    for(var e:calculated)keys.add(List.of(e.source(),e.relation(),e.target()));
+    Comparator<LotReferenceReader.Match> order=plan==null?Comparator.comparing(e->e.id().toString()):
+        Comparator.comparing(LotReferenceReader.Match::type).thenComparing(e->e.other(inbound).toString())
+            .thenComparing(e->e.id().toString());
+    // Keep only the first authorized page plus one sentinel. A denied row
+    // changes neither the cursor nor the partial/truncated indicators.
+    var page=new TreeSet<>(order);
+    java.util.function.Consumer<LotReferenceReader.Match> take=e->{
+      if(after!=null && e.id().toString().compareTo(after.toString())<=0)return;
+      if(plan!=null && (!plan.targetTypes().contains(e.type()) ||
+          !(plan.relationIri().equals(e.relation()) || inbound && plan.relationIri().equals(e.inverse()))))return;
+      page.add(e);
+      if(page.size()>size+1)page.pollLast();
+    };
+    calculated.forEach(take);
+    UUID seek=after;
+    int block=Math.max(32,size+1);
+    while(true){
+      var edges=storedEdges(origin,inbound,seek,block,auth);
+      for(var edge:edges){
+        var source=(UUID)edge.get("source_object_id");
+        var target=(UUID)edge.get("target_object_id");
+        String iri=(String)edge.get("relation_iri");
+        if(keys.contains(List.of(source,iri,target)) || plan!=null && !plan.relationIri().equals(iri))continue;
+        var opposite=current(inbound?source:target,auth).filter(row->"ACTIVE".equals(row.get("status")));
+        if(opposite.isEmpty())continue;
+        var other=opposite.get();
+        if(!readEnd(origin,body,inbound,edge,auth,capability,false)
+            || !readEnd(other,stored((String)other.get("lot_body")),!inbound,edge,auth,capability,false))continue;
+        take.accept(new LotReferenceReader.Match((UUID)edge.get("relationship_id"),source,iri,iri,target,
+            (String)other.get("canonical_type")));
+      }
+      if(edges.size()<block)break;
+      seek=(UUID)edges.getLast().get("relationship_id");
+      if(plan==null && page.size()>size && seek.toString().compareTo(page.last().id().toString())>=0)break;
+    }
+    if(!live(origin,auth))throw invisible();
+    return List.copyOf(page);
+  }
+
+  boolean readableAnchor(Map<String,Object> row,ServingAuthorizationContext auth){
+    return "ACTIVE".equals(row.get("status")) && readObject(row,stored((String)row.get("lot_body")),auth);
+  }
+
+  private boolean readObject(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth){
+    if(body.has("lastValidAt") || row.get("_model") instanceof String successor && !successor.isEmpty())
+      return project(row,"urban.object.read",auth)!=null;
+    if(body.has("columnAccess"))return live(row,auth) && visible(row,body,auth,"urban.object.read");
+    return permits(row,auth,"urban.object.read","object",row.get("urban_object_id"),
+        Map.of("canonicalType",row.get("canonical_type").toString()));
+  }
+
+  boolean readEnd(Map<String,Object> row,JsonNode body,boolean inbound,Map<String,Object> edge,
+                  ServingAuthorizationContext auth,String capability,boolean reference){
+    if(!row.get("urban_object_id").equals(edge.get(inbound?"target_object_id":"source_object_id"))
+        || !readObject(row,body,auth))return false;
+    if(body.has("columnAccess"))return endpoint(row,body,inbound?"target":"source",edge,auth,capability,reference);
+    var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
+        "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
+    return permits(row,auth,capability,"relationship",edge.get("relationship_id"),scope);
+  }
+
+  private List<Map<String,Object>> storedEdges(Map<String,Object> origin,boolean inbound,UUID after,int size,
+                                                ServingAuthorizationContext auth){
     String anchor=inbound?"target_object_id":"source_object_id";
-    var edges=db.sql("""
+    return db.sql("""
         select e.relationship_id,e.source_object_id,e.relation_iri,e.target_object_id from (
         select e.* from (
           select relationship_id,source_object_id,relation_iri,target_object_id,visible_hash as other from ouf_udp.lot_edge where visible_hash=:h
@@ -845,31 +915,7 @@ final class LotServing {
               and not jsonb_exists(ouf_udp.model_allowed(m.links,v.links),e.relation_iri))
         order by e.relationship_id limit :lim
         """.formatted(anchor,inbound?"source_object_id":"target_object_id")).param("h",origin.get("visible_hash")).param("tenant",auth.tenantId())
-        .param("id",id).param("after",after,Types.OTHER).param("lim",size+1).query().listOfRows();
-    boolean more=edges.size()>size;
-    var visible=new ArrayList<Map<String,Object>>();
-    for(var edge:edges.subList(0,Math.min(size,edges.size()))){
-      var other=edge.get(inbound?"source_object_id":"target_object_id");
-      var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
-          "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
-      var target=current((UUID)other,auth).filter(row->!"RETIRED".equals(row.get("status")));
-      if(columns){
-        if(target.isEmpty())continue;
-        var opposite=target.get();
-        var otherBody=stored((String)opposite.get("lot_body"));
-        if(authorizedEdge(origin,body,opposite,otherBody,inbound,edge,auth)
-            && live(origin,auth) && live(opposite,auth))visible.add(edge);
-        continue;
-      }
-      if(target.isPresent() && permits(target.get(),auth,"urban.object.read","object",other,Map.of())
-          && permits(target.get(),auth,"urban.relationship.read","relationship",edge.get("relationship_id"),scope)
-          && permits(origin,auth,"urban.relationship.read","relationship",edge.get("relationship_id"),scope))
-        visible.add(edge);
-    }
-    boolean partial=visible.size()!=Math.min(size,edges.size());
-    String next=more&&!partial?cursor(visible.getLast().get("relationship_id")):null;
-    if((ownerRow(origin) || columns || origin.get("_model")!=null) && !live(origin,auth))throw invisible();
-    return new GovernedServingService.Page<>(visible,next,partial);
+        .param("id",origin.get("urban_object_id")).param("after",after,Types.OTHER).param("lim",size).query().listOfRows();
   }
 
   static boolean open(JsonNode body,String relation){
@@ -902,13 +948,6 @@ final class LotServing {
         && joined(origin,body,other,otherBody,inbound,edge,auth);
   }
 
-  // Bulk readers fence the pinned generation (including its dependencies) once after evaluation.
-  boolean authorizedEdge(Map<String,Object> origin,JsonNode body,Map<String,Object> other,JsonNode otherBody,
-                         boolean inbound,Map<String,Object> edge,ServingAuthorizationContext auth){
-    return visible(origin,body,auth,"urban.object.read") && visible(other,otherBody,auth,"urban.object.read")
-        && joined(origin,body,other,otherBody,inbound,edge,auth);
-  }
-
   private boolean joined(Map<String,Object> origin,JsonNode body,Map<String,Object> other,JsonNode otherBody,
                          boolean inbound,Map<String,Object> edge,ServingAuthorizationContext auth){
     return origin.get("urban_object_id").equals(edge.get(inbound?"target_object_id":"source_object_id"))
@@ -918,17 +957,27 @@ final class LotServing {
   }
 
   boolean endpoint(Map<String,Object> row,JsonNode body,String side,Map<String,Object> edge,ServingAuthorizationContext auth){
+    return endpoint(row,body,side,edge,auth,"urban.relationship.read",false);
+  }
+
+  private boolean endpoint(Map<String,Object> row,JsonNode body,String side,Map<String,Object> edge,ServingAuthorizationContext auth,
+                           String capability,boolean reference){
     var scope=Map.of("sourceObjectRef",edge.get("source_object_id").toString(),
         "targetObjectRef",edge.get("target_object_id").toString(),"relationIri",edge.get("relation_iri").toString());
     var rule=body.path("columnAccess").path("relations").path(scope.get("relationIri"));
-    String label=rule.path("label").textValue();
-    if(!(CsvColumnAccess.RESTRICTED.equals(label) || linksChoice && "OPEN".equals(label)) || !rule.path(side).isArray())return false;
-    for(var input:rule.get(side))if(!readable(row,body,auth,"urban.object.read",input.asText()))return false;
+    // A cross-file rule with no publication decision starts restricted.
+    // An existing mapping always imposes its own side's inputs as well.
+    String label=CsvColumnAccess.RESTRICTED;
+    if(!reference || !rule.isMissingNode()){
+      label=rule.path("label").textValue();
+      if(!(CsvColumnAccess.RESTRICTED.equals(label) || linksChoice && "OPEN".equals(label)) || !rule.path(side).isArray())return false;
+      for(var input:rule.get(side))if(!readable(row,body,auth,"urban.object.read",input.asText()))return false;
+    }
     var attributes=new HashMap<>(scope);
     attributes.put("sourceRef",row.get("_policy_source").toString());
     attributes.put("jobRef",row.get("_policy_job").toString());
     attributes.put("revisionRef",row.get("current_revision_id").toString());
-    return auth.permits("urban.relationship.read","relationship",edge.get("relationship_id"),
+    return auth.permits(capability,"relationship",edge.get("relationship_id"),
         label,attributes);
   }
 }

@@ -92,6 +92,7 @@ class LotRuntimeTest {
   }
 
   void setupPending(LotHead head,boolean renewCheck) throws Exception {
+    db.sql("truncate ouf_udp.lot_reference_definition,ouf_udp.lot_reference_decision,ouf_udp.lot_reference_install").update();
     db.sql("truncate ouf_udp.lot_object,ouf_udp.lot_edge,ouf_udp.lot_stable_key,ouf_udp.lot_external_edge,ouf_udp.codelist_property_state,ouf_udp.codelist_recheck,ouf_udp.lot_profile,ouf_udp.lot_partition,ouf_udp.lot_attestation,ouf_udp.lot_authority_event,ouf_udp.lot_authority_late,ouf_udp.lot_authority_fault,ouf_udp.lot_control,ouf_udp.lot_v62,ouf_udp.lot_stream_fault cascade").update();
     contract=new LotContract(validator);
     intake=new LotIntake(db,tx,nativeIntake,contract);
@@ -626,6 +627,97 @@ class LotRuntimeTest {
     new LotPromotion(db,tx,contract,owner,nativeIntake,materializer).tick();
     assertThat(current()).isOne();
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
+  }
+
+  @Test void referencePublicationLateRuleAndDecisionShareOneVisibleGeneration(){
+    stage();
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    String list=claim.scope().partition();
+    var doc=prepared.document().deepCopy();
+    var objects=doc.get("objects");
+    var ids=objects.fieldNames();
+    String who=ids.next(),cited=ids.next();
+    ((ObjectNode)objects.get(who).get("properties")).put("x"," 01 ;??;02");
+    ((ObjectNode)objects.get(cited).get("properties")).put("k","01");
+    var type=str(objects.get(cited),"classIri");
+    var spec=LotReferencesIndexTest.spec();
+    var rule=(ObjectNode)spec.path("rule");
+    rule.put("da",list).remove("max_a");
+    ((ObjectNode)rule.get("a")).put("elenco",list).put("tipo",type);
+    ((ObjectNode)spec.path("declaration")).put("tipo",type);
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      db.sql("""
+          insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+          values(:t,'regola','r',1,cast(:rule as jsonb),'d'),(:t,'tipo',:list,1,cast(:type as jsonb),'d')
+          """).param("t",TENANT).param("rule",rule.toString()).param("list",list)
+          .param("type",spec.get("declaration").toString()).update();
+      new LotReferenceInstallation(db,tx).advance();
+      worker.publish(claim,new LotPromotion.Prepared(doc,prepared.items(),HistoricalContractCatalog.hash(doc.toString()),
+          prepared.proof(),prepared.renewal(),null,prepared.lifecycle(),prepared.version()));
+      var lots=new LotServing(db);
+      var auth=LotVisible.READER;
+      var a=lots.current(UUID.fromString(who),auth).orElseThrow();
+      var b=lots.current(UUID.fromString(cited),auth).orElseThrow();
+      assertThat(lots.relationships(a,false,null,10,auth).items()).anyMatch(e->"p".equals(e.get("relation_iri")));
+      assertThat(lots.relationships(b,true,null,10,auth).items()).anyMatch(e->"q".equals(e.get("relation_iri")));
+      rule.put("provenienza","ontopia").put("relazione","p2").put("verso","inverso");
+      db.sql("""
+          insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+          values(:t,'regola','r',3,cast(:rule as jsonb),'d3'),(:t,'regola','r',2,cast(:old as jsonb),'d2')
+          """).param("t",TENANT).param("rule",rule.toString()).param("old",rule.deepCopy().put("attiva",false).toString()).update();
+      new LotReferenceInstallation(db,tx).advance();
+      assertThat(lots.relationships(a,false,null,10,auth).items()).noneMatch(e->"p".equals(e.get("relation_iri")));
+      assertThat(lots.relationships(b,false,null,10,auth).items()).anyMatch(e->"p2".equals(e.get("relation_iri")));
+      db.sql("""
+          insert into ouf_udp.lot_reference_decision(tenant_id,rule_id,origin_list,origin,original,version,actor,decision_ref)
+          values(:t,'r',:list,:who,'[" 01 "]',2,'a','d')
+          """).param("t",TENANT).param("list",list).param("who",UUID.fromString(who)).update();
+      assertThat(lots.relationships(b,false,null,10,auth).items()).noneMatch(e->"p2".equals(e.get("relation_iri")));
+    });
+  }
+
+  @Test void concurrentInstallationFencesLateWorkerAndResumesWithoutReplayingCommittedPages() throws Exception {
+    stage();
+    worker.tick();
+    var list=LotIntake.Scope.of(event.get("lot")).partition();
+    var rule=(ObjectNode)LotReferencesIndexTest.spec().get("rule");
+    rule.put("da",list);
+    ((ObjectNode)rule.path("a")).put("elenco",list);
+    String insert="""
+        insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+        values(:t,'regola','r',:v,cast(:rule as jsonb),'d')
+        """;
+    db.sql(insert).param("t",TENANT).param("v",1).param("rule",rule.toString()).update();
+    var reached=new java.util.concurrent.CountDownLatch(1);
+    var release=new java.util.concurrent.CountDownLatch(1);
+    var delayed=BulkLot.tapped(db,sql->{
+      if(sql.contains("pg_try_advisory_xact_lock(")){
+        reached.countDown();
+        try{assertThat(release.await(30,java.util.concurrent.TimeUnit.SECONDS)).isTrue();}
+        catch(InterruptedException stopped){throw new AssertionError(stopped);}
+      }
+    });
+    try(var pool=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()){
+      var first=pool.submit(()->new LotReferenceInstallation(delayed,tx).advance());
+      try{
+        assertThat(reached.await(30,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(db.sql("select last_list from ouf_udp.lot_reference_install where active is null")
+            .query(String.class).single()).isEqualTo(list);
+        // Simulate the death of the process that claimed the switch. No data page is repeated.
+        db.sql("update ouf_udp.lot_reference_install set due=clock_timestamp() where rule_id='r'").update();
+        new LotReferenceInstallation(BulkLot.tapped(db,sql->{
+          if(sql.contains("select o.urban_object_id::text,(o.body->'properties')"))throw new AssertionError("page replay");
+        }),tx).advance();
+        db.sql(insert).param("t",TENANT).param("v",2).param("rule",rule.put("attiva",false).toString()).update();
+        new LotReferenceInstallation(db,tx).advance();
+      }finally{release.countDown();}
+      first.get();
+    }
+    assertThat(db.sql("select active->>'version' from ouf_udp.lot_reference_install where pending is null")
+        .query(String.class).single()).isEqualTo("2");
+    assertThat(LotReferenceIndex.active(db,TENANT,list)).isEmpty();
   }
 
   private record Suspended(UUID from,UUID to,String iri,JsonNode request){}

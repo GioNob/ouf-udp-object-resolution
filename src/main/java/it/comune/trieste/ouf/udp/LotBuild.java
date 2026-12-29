@@ -51,7 +51,7 @@ final class LotBuild {
   }
   /** How a lot still arriving is followed. @param workers threads until its last group, then all the others too */
   record Arrivals(int workers,java.time.Duration idle){}
-  record Built(String visible,String inputs,long fence,LotLifecycle lifecycle,boolean retired){}
+  record Built(String visible,String inputs,long fence,LotLifecycle lifecycle,boolean retired,List<LotReferenceIndex> references){}
   /** @param from the place of its first element among those of the lot @param bytes what its texts take */
   private record Part(long from,Handoffs handoffs,long bytes){
     // The order of the elements is fixed: the ends and the number tell which they are.
@@ -125,6 +125,7 @@ final class LotBuild {
   private final CodelistPendingRepository pending;
   private final LotElements elements;
   private final LotIntake.Scope key;
+  private List<LotReferenceIndex> references=List.of();
   private final long fence;
   private final int workers,size;
   private final Function<JsonNode,LakeCatalogRepository.LakeObject> originals;
@@ -233,7 +234,9 @@ final class LotBuild {
     });
     var shared=elements.shared();
     // Parts of another size would write again the rows of those already there.
-    String originalInputs=hash(List.of(VERSION,lifecycle.digest(),String.valueOf(size),key.ref(),hash(elements.publication),shared,identities.toString(),links.toString()));
+    references=LotReferenceIndex.active(db,key.tenant(),key.partition());
+    String originalInputs=hash(List.of(VERSION,lifecycle.digest(),String.valueOf(size),key.ref(),hash(elements.publication),shared,identities.toString(),links.toString(),
+        references.stream().map(LotReferenceIndex::id).toList()));
     String inputs=elements.version==null?originalInputs:hash(List.of(originalInputs,elements.version.candidate));
     if(begin(inputs,shared))return built(inputs,lifecycle);
     // Only for who still has something to write.
@@ -299,7 +302,7 @@ final class LotBuild {
 
   private Built built(String inputs,LotLifecycle lifecycle){
     // Files have no source deletion events.
-    return new Built(visible,inputs,fence,lifecycle,elements.csv && LotLifecycle.forbidden(db,key));
+    return new Built(visible,inputs,fence,lifecycle,elements.csv && LotLifecycle.forbidden(db,key),references);
   }
 
   // --- Reading ---
@@ -680,6 +683,11 @@ final class LotBuild {
         .param("type",objects.values().stream().map(o->str(o,"classIri")).toArray(String[]::new))
         .param("body",objects.values().stream().map(JsonNode::toString).toArray(String[]::new))
         .param("class",Arrays.stream(ids).map(id->classes==null?null:classes.of(id)).toArray(String[]::new)).query(String.class).list();
+    if(!references.isEmpty()){
+      var fresh=new LinkedHashMap<String,JsonNode>();
+      added.forEach(id->fresh.put(id,objects.get(id)));
+      LotReferenceIndex.write(db,key.partition(),visible,references,fresh);
+    }
     if(classes!=null)added.forEach(classes::add);
     var lists=graph.localLists();
     if(!lists.isEmpty())db.sql("""

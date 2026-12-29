@@ -481,7 +481,7 @@ final class LotLifecycle {
     if(base.columns()==null)versions.apply(db.sql("""
         insert into ouf_udp.lot_open_link(visible_hash,origin,relation_iri,direction,key_hash,link_hash)
         select :v,l.origin,l.relation_iri,l.direction,l.key_hash,l.link_hash from ouf_udp.lot_open_link l
-        where l.visible_hash=:h and l.origin in (
+        where l.visible_hash=:h and l.plan is null and l.origin in (
           select urban_object_id from ouf_udp.lot_kept_object where visible_hash=:v and not reference)
         on conflict do nothing
         """)).update();
