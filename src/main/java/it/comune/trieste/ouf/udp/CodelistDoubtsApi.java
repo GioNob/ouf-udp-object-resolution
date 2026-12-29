@@ -22,8 +22,9 @@ final class CodelistDoubtsApi {
     return answer(()->{
       var q=body(request,Set.of("contract"),Set.of("listId","page"));
       malformed(q.has("listId")==q.has("page"));
-      return doubts.read(ServingApi.context(request),q.has("listId")?uuid(q.get("listId")):null,
-          q.has("page")?page(q.get("page")):null);
+      var auth=ServingApi.context(request);
+      return auth.release(doubts.read(auth,q.has("listId")?uuid(q.get("listId")):null,
+          q.has("page")?page(q.get("page")):null));
     });
   }
 
@@ -50,8 +51,8 @@ final class CodelistDoubtsApi {
       var q=json(request);
       fields(q,Set.of("view"),Set.of());
       malformed(Set.of("NOTICE","SUMMARY").contains(q.get("view").asText()));
-      return q.get("view").asText().equals("NOTICE")?doubts.notice(ServingApi.context(request))
-          :doubts.summary(ServingApi.context(request));
+      var auth=ServingApi.context(request);
+      return auth.release(q.get("view").asText().equals("NOTICE")?doubts.notice(auth):doubts.summary(auth));
     });
   }
 

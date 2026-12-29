@@ -919,4 +919,19 @@ class LotHeldRowsTest extends LotPostgresContext {
   private JsonNode lot1(){
     return read(db.sql("select c.lot::text from ouf_udp.lot_candidate c join ouf_udp.lot_generation g on g.candidate_id=c.id").query(String.class).single());
   }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void retiredObjectRemainsReadableAcrossCompatibleApproval(boolean grouped) throws Exception {
+    first(grouped);
+    trackOriginal();
+    var id=visible().get("A-3").id();
+    publish(2,grouped,Held.NONE,row("A-1",5),row("A-2",5),gone("A-3",6));
+    var serving=LotHeadPostgresTest.serving(db);
+    for(boolean successor:List.of(false,true)){
+      if(successor)approve(successor(4));
+      var retired=serving.current(id,LotVisible.READER).orElseThrow();
+      assertThat(serving.project(retired,"urban.object.read",LotVisible.READER)).containsEntry("status","RETIRED");
+      assertThat(serving.relationships(retired,false,null,10,LotVisible.READER).items()).isEmpty();
+    }
+  }
 }

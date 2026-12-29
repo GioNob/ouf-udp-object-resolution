@@ -77,13 +77,17 @@ final class PageCursor {
 
   String seal(String scope,ByteBuffer data){return seal(scope.getBytes(StandardCharsets.UTF_8),data.array());}
   ByteBuffer open(String scope,String token,int size){return open(scope.getBytes(StandardCharsets.UTF_8),token,size);}
+  static ByteBuffer put(java.nio.ByteBuffer buffer,UUID id){
+    return buffer.putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits());
+  }
+  static UUID take(ByteBuffer buffer){return new UUID(buffer.getLong(),buffer.getLong());}
   String encode(String scope,UUID id){
-    return seal(scope,ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits()));
+    return seal(scope,put(ByteBuffer.allocate(16),id));
   }
   UUID uuid(String scope,String token){
     if(token==null)return null;
     var b=open(scope,token,16);
-    return new UUID(b.getLong(),b.getLong());
+    return take(b);
   }
   String encode(String scope,long revision){return seal(scope,ByteBuffer.allocate(8).putLong(revision));}
   long before(String scope,String token){return token==null?Long.MAX_VALUE:open(scope,token,8).getLong();}

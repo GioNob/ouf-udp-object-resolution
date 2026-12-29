@@ -31,14 +31,14 @@ public class TrustedHumanApi {
     return freshPackage(request);
   }
   private ResolutionReviewPackageService.PackageView freshPackage(HttpServletRequest request){
-    var actor=resolutionPackageActor(request,"resolution.issue.read");
+    var auth=ServingApi.context(request);
+    var actor=resolutionPackageActor(request,"resolution.issue.read",auth);
     var view=packages.prepare(actor);
-    var engine=(it.comune.trieste.ouf.authorization.LocalAuthorization)request.getServletContext()
-        .getAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME);
-    if(!RuntimeIntakeAuthorization.activePolicy(engine).sha256().equals(
-        it.comune.trieste.ouf.authorization.ServletAuthorization.resolve(request).snapshot().sha256()))
+    try{auth.fresh();}
+    catch(ResponseStatusException error){
+      if(error.getStatusCode().value()!=404)throw error;
       throw new SecurityException("UDP_AUTHORIZATION_DENIED");
-    resolutionPackageActor(request,"resolution.issue.read");
+    }
     return view;
   }
   @PostMapping("/resolution/issues/package/confirm") ResolutionReviewPackageService.Confirmation confirmReviewPackage(@RequestBody PackageConfirmationRequest body,HttpServletRequest request){
@@ -75,21 +75,26 @@ public class TrustedHumanApi {
    * A future narrower review must classify/filter each issue before releasing it.
    */
   static TrustedHumanContext resolutionPackageActor(HttpServletRequest request,String capability){
+    return resolutionPackageActor(request,capability,null);
+  }
+  private static TrustedHumanContext resolutionPackageActor(HttpServletRequest request,String capability,ServingAuthorizationContext read){
     if(!Set.of("resolution.issue.read","resolution.match.approve").contains(capability))
       throw new IllegalArgumentException("UDP_REVIEW_CAPABILITY_INVALID");
     for(String h:FORBIDDEN_HEADERS)if(request.getHeader(h)!=null)
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_UNTRUSTED_ACTOR_HEADER");
-    var owner=OwnerAuthorization.bind(request);
+    var owner=read==null?OwnerAuthorization.bind(request):read.owner();
     if(owner.principal().actorType()!=PrincipalContext.ActorType.HUMAN)
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_REVIEW_HUMAN_REQUIRED");
     String tenant=owner.principal().tenantId();
     // Full review is intentionally stricter than a single labelled serving read.
     for(String label:List.of("ANONYMOUS","OPEN","PERSONAL","RESTRICTED","SENSITIVE"))
       for(String detail:List.of("PUBLIC_OPERATIONAL","TENANT_OPERATIONAL",
-          "RESTRICTED_OPERATIONAL","SECURITY_SENSITIVE"))
-        owner.require(capability,new ResourceContext("resolution-issues",null,tenant,null,
+          "RESTRICTED_OPERATIONAL","SECURITY_SENSITIVE")){
+        var resource=new ResourceContext("resolution-issues",null,tenant,null,
             Map.of("module","UDP","requiresDataAccessLabel","true",
-                "dataAccessLabel",label,"detailLevel",detail)));
+                "dataAccessLabel",label,"detailLevel",detail));
+        if(read==null)owner.require(capability,resource);else read.requireRead(capability,resource);
+      }
     String correlation=request.getAttribute("ouf.correlationId") instanceof String value&&!value.isBlank()
         ?value:UUID.randomUUID().toString();
     return new TrustedHumanContext("HUMAN",owner.principal().subjectId(),tenant,

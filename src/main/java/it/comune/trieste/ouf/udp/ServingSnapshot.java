@@ -9,7 +9,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** Prepare first, release the snapshot and only then validate the evidence.
  * No nested connection is needed while holding the preparation connection. */
 @Component
-final class ServingSnapshot {
+public final class ServingSnapshot {
   private final TransactionTemplate prepare,fresh;
   ServingSnapshot(TransactionTemplate base){
     var manager=Objects.requireNonNull(base.getTransactionManager());
@@ -29,20 +29,10 @@ final class ServingSnapshot {
     final Map<LotServing,Map<String,Version>> generations=new HashMap<>();
     final Map<LotServing,Set<Endpoint>> endpoints=new HashMap<>();
     final Set<LotServing> owners=new HashSet<>();
-    final Set<Grant> grants=new LinkedHashSet<>();
     final List<Runnable> checks=new ArrayList<>();
   }
   private record Version(String model,String visibility){}
   private record Endpoint(String generation,UUID object){}
-  private record Grant(ServingAuthorizationContext auth,String capability,String type,Object id,String label,
-                       Map<String,String> scope){}
-
-  static void granted(ServingAuthorizationContext auth,String capability,String type,Object id,String label,
-                      Map<String,String> scope){
-    var evidence=active.get();
-    if(evidence!=null)evidence.grants.add(new Grant(auth,capability,type,id,label,Map.copyOf(scope)));
-  }
-
   static void check(Runnable check){
     var evidence=active.get();
     if(evidence!=null)evidence.checks.add(check);
@@ -79,8 +69,6 @@ final class ServingSnapshot {
       finally{active.remove();}
     });
     snapshots.fresh.executeWithoutResult(status->{
-      for(var grant:evidence.grants)
-        if(!grant.auth.permits(grant.capability,grant.type,grant.id,grant.label,grant.scope))throw LotServing.invisible();
       evidence.checks.forEach(Runnable::run);
       evidence.owners.forEach(lots->lots.requireReader(auth.tenantId()));
       evidence.generations.forEach((lots,expected)->{

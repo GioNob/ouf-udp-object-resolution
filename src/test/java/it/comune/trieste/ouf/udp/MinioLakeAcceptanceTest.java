@@ -14,7 +14,7 @@ import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 
-@SpringBootTest
+@SpringBootTest(properties="spring.flyway.locations=classpath:db/migration,classpath:db/lot")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class MinioLakeAcceptanceTest {
   private static final String BUCKET="ouf-udp-acceptance";
@@ -22,13 +22,17 @@ class MinioLakeAcceptanceTest {
   @Autowired S3Client s3;@Autowired S3LakeObjectStorageAdapter storage;@Autowired LakeLifecycleService lake;@Autowired LakeCatalogRepository catalog;@Autowired LakeShadowRebuildService rebuild;@Autowired JdbcClient db;
 
   @BeforeAll void bucket(){if(s3.listBuckets().buckets().stream().noneMatch(b->BUCKET.equals(b.name())))s3.createBucket(CreateBucketRequest.builder().bucket(BUCKET).build());}
-  @BeforeEach void clean(){for(S3Object object:s3.listObjectsV2(ListObjectsV2Request.builder().bucket(BUCKET).build()).contents())s3.deleteObject(DeleteObjectRequest.builder().bucket(BUCKET).key(object.key()).build());db.sql("truncate table ouf_udp.lake_shadow_rebuild_event,ouf_udp.lake_shadow_rebuild_entry,ouf_udp.lake_shadow_rebuild_plan,ouf_udp.storage_reconciliation_finding,ouf_udp.compaction_manifest_entry,ouf_udp.compaction_manifest,ouf_udp.lake_object_event,ouf_udp.lake_object restart identity cascade").update();}
+  @Autowired it.comune.trieste.ouf.authorization.LocalAuthorization policy;
+  private it.comune.trieste.ouf.authorization.PrincipalContext principal;
+  @BeforeEach void clean(){
+    principal=LakeCutoverAuthorityTest.install(policy,"tenant-minio","acceptance-operator",false);
+    for(S3Object object:s3.listObjectsV2(ListObjectsV2Request.builder().bucket(BUCKET).build()).contents())s3.deleteObject(DeleteObjectRequest.builder().bucket(BUCKET).key(object.key()).build());db.sql("truncate table ouf_udp.lake_shadow_rebuild_event,ouf_udp.lake_shadow_rebuild_entry,ouf_udp.lake_shadow_rebuild_plan,ouf_udp.storage_reconciliation_finding,ouf_udp.compaction_manifest_entry,ouf_udp.compaction_manifest,ouf_udp.lake_object_event,ouf_udp.lake_object restart identity cascade").update();}
 
   @Test void realSdkRoundTripPreservesDurabilityMetadataAndInventory(){byte[] content="minio-round-trip".getBytes(StandardCharsets.UTF_8);String hash=hash(content);var put=storage.put("acceptance/round-trip",content,"application/json",hash);assertThat(put.durable()).isTrue();assertThat(put.contentHash()).isEqualTo(hash);assertThat(storage.head(put.locator())).contains(put);assertThat(storage.read(put.locator())).isEqualTo(content);assertThat(storage.inventory()).extracting(LakeObjectStoragePort.StoredObject::locator).containsExactly("acceptance/round-trip");storage.delete(put.locator());assertThat(storage.head(put.locator())).isEmpty();}
 
   @Test void realStorageFaultsAreDetectedWithoutDeletingOrphanEvidence(){var object=store("source","tenant-minio");byte[] tampered="tampered".getBytes(StandardCharsets.UTF_8);s3.putObject(PutObjectRequest.builder().bucket(BUCKET).key(object.locator()).metadata(Map.of("ouf-content-hash",hash(tampered))).build(),RequestBody.fromBytes(tampered));byte[] orphan="orphan".getBytes(StandardCharsets.UTF_8);storage.put("lake/orphan-acceptance",orphan,"application/octet-stream",hash(orphan));var scan=lake.reconcile();assertThat(scan.checksumMismatch()).isEqualTo(1);assertThat(scan.orphan()).isEqualTo(1);assertThat(catalog.get(object.id()).state()).isEqualTo("QUARANTINED");assertThat(storage.head("lake/orphan-acceptance")).isPresent();}
 
-  @Test void realStorageShadowRebuildVerifiesAndCutsOverPhysicalLocator(){var object=store("shadow","tenant-minio");String original=object.locator();var plan=rebuild.plan("RAW",human("tenant-minio","lake.shadow.plan"));var claim=rebuild.claim("minio-worker",300).orElseThrow();var ready=rebuild.build(claim);assertThat(ready.state()).isEqualTo("READY");assertThat(ready.shadowDigest()).isEqualTo(ready.baselineDigest());var cutover=rebuild.cutover(plan.id(),ready.version(),"MinIO acceptance verified",human("tenant-minio","lake.shadow.cutover"));assertThat(cutover.state()).isEqualTo("CUTOVER");var current=catalog.get(object.id());assertThat(current.id()).isEqualTo(object.id());assertThat(current.previousLocator()).isEqualTo(original);assertThat(current.locator()).startsWith("shadow/"+plan.id());assertThat(storage.head(current.locator())).isPresent();assertThat(storage.head(original)).isPresent();}
+  @Test void realStorageShadowRebuildVerifiesAndCutsOverPhysicalLocator(){var object=store("shadow","tenant-minio");String original=object.locator();var plan=rebuild.plan("RAW",human("tenant-minio","lake.shadow.plan"));var claim=rebuild.claim("minio-worker",300).orElseThrow();var ready=rebuild.build(claim);assertThat(ready.state()).isEqualTo("READY");assertThat(ready.shadowDigest()).isEqualTo(ready.baselineDigest());var cutover=rebuild.cutover(plan.id(),ready.version(),"MinIO acceptance verified",human("tenant-minio","lake.shadow.cutover"),principal);assertThat(cutover.state()).isEqualTo("CUTOVER");var current=catalog.get(object.id());assertThat(current.id()).isEqualTo(object.id());assertThat(current.previousLocator()).isEqualTo(original);assertThat(current.locator()).startsWith("shadow/"+plan.id());assertThat(storage.head(current.locator())).isPresent();assertThat(storage.head(original)).isPresent();}
 
   /** Gives its bytes one block at a time and remembers how far storage has read. */
   private static java.io.InputStream body(byte[] content,int failAt){

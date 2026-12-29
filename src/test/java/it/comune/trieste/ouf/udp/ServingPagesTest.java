@@ -30,10 +30,16 @@ class ServingPagesTest {
     return Map.of("urban_object_id",new UUID(0,n),"canonical_type","T","revision",1);
   }
 
+  private static AuthorizedPage.Fetch<AuthorizedPage.ReviewKey,AuthorizedPage.ReviewKey> reviews(List<UUID> ids){
+    var created=java.sql.Timestamp.from(java.time.Instant.parse("2026-03-01T12:00:00.123456Z"));
+    return (after,count)->ids.stream().filter(id->after==null||id.compareTo(after.id())>0).limit(count)
+        .map(id->new AuthorizedPage.ReviewKey(created,id)).toList();
+  }
+
   @Test void deniedReviewWindowDoesNotConsumeCardSlots(){
     var ids=java.util.stream.IntStream.rangeClosed(1,101).mapToObj(i->new UUID(0,i)).toList();
     for(var kind:List.of("geometry","property")){
-      var result=AuthorizedPage.reviews((skip,count)->ids.stream().skip(skip).limit(count).toList(),key->{
+      var result=AuthorizedPage.reviews(reviews(ids),key->{
         if(!key.equals(ids.getLast()))throw LotServing.invisible();
         return Map.of("objectId",id,"propertyIri","p");
       },kind,user,PageCursor.LOCAL,null).items();
@@ -322,7 +328,7 @@ class ServingPagesTest {
 
   @Test void reviewLimitIsDistinctFromTimeout(){
     var ids=java.util.stream.IntStream.rangeClosed(1,101).mapToObj(i->new UUID(0,i)).toList();
-    var page=AuthorizedPage.reviews((skip,count)->ids.stream().skip(skip).limit(count).toList(),
+    var page=AuthorizedPage.reviews(reviews(ids),
         key->Map.of("objectId",id,"propertyIri","p"),"property",user,PageCursor.LOCAL,null);
     assertThat(page.items()).hasSize(100);
     var headers=page.response().getHeaders();
@@ -333,7 +339,7 @@ class ServingPagesTest {
 
   @Test void reviewArraysResumeAtTheFirstUnexaminedId(){
     var ids=java.util.stream.IntStream.rangeClosed(1,202).mapToObj(i->new UUID(0,i)).toList();
-    AuthorizedPage.Fetch<UUID,Integer> fetch=(offset,count)->ids.stream().skip(offset).limit(count).toList();
+    var fetch=reviews(ids);
     java.util.function.Function<UUID,Map<String,Object>> card=key->{
       if(!key.equals(id) && key.getLeastSignificantBits()<=200)throw LotServing.invisible();
       return Map.of("objectId",id,"propertyIri","p");
@@ -559,7 +565,7 @@ class ServingPagesTest {
         assertThat(stopped.partial()).isTrue();
         assertThat(stopped.nextCursor()).isNotBlank();
         assertThat(graph.neighbors(id,List.of("r"),3,1,user,stopped.nextCursor()).edges()).containsExactly(e);
-        verify(sql).param("skip",256);
+        verify(sql).param("after",denied.relationshipId(),java.sql.Types.OTHER);
       }
       when(edges.list()).thenReturn(List.of(denied,e),List.of(e,denied),List.of(e));
       var only=graph.neighbors(id,List.of("r"),3,1,user);
@@ -587,7 +593,7 @@ class ServingPagesTest {
         assertThat(stopped.nextCursor()).isNotBlank();
         assertThat(spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user,stopped.nextCursor()).hits())
             .containsExactly(hit);
-        verify(sql).param("skip",256);
+        verify(sql).param("after",denied.urbanObjectId(),java.sql.Types.OTHER);
       }
       when(hits.list()).thenReturn(List.of(denied,hit),List.of(hit,denied),List.of(hit));
       var only=spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user);
@@ -595,5 +601,169 @@ class ServingPagesTest {
           .isEqualTo(spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user));
     }
     assertThat(spatial.envelope("WITHIN",1,1,1.01,1.01,"EPSG:4326","T",1,user).truncated()).isFalse();
+  }
+
+  @Test void interruptedPendingProbeKeepsMonitoring(){
+    var owner=mock(it.comune.trieste.ouf.authorization.OwnerAuthorization.class,RETURNS_DEEP_STUBS);
+    when(owner.decide(anyString(),any()).allowed()).thenReturn(true);
+    when(owner.decide(anyString(),any()).permittedDetailLevel()).thenReturn("TENANT_OPERATIONAL");
+    var actor=new ServingAuthorizationContext("HUMAN","a","t",AcquisitionEvidenceService.CAPABILITIES,
+        Set.of("OPEN"),"d","c",owner);
+    var scope=new AcquisitionEvidenceApi.Query("s",UUID.randomUUID(),1,null);
+    var evidence=new AcquisitionEvidenceService(db,"t");
+    var batch=new ArrayList<>(Collections.nCopies(256,Map.<String,Object>of("_labels","[]")));
+    batch.add(Map.of("_labels","[{\"labelId\":\"OPEN\"}]","poll_after",30));
+    when(result.listOfRows()).thenReturn(batch,batch,List.of(batch.getLast()));
+    try(var windows=oneBlockPerRequest()){
+      var poll=evidence.pollAfterSeconds(null,scope,actor);
+      assertThat(SearchOutcome.forPage(false,false,poll,true)).isEqualTo(SearchOutcome.MATERIALIZATION_PENDING);
+    }
+    assertThat(evidence.pollAfterSeconds(null,scope,actor)).isEqualTo(30);
+  }
+
+  @Test void fullAcquisitionChecksPropertiesOnlyOnce(){
+    var owner=mock(it.comune.trieste.ouf.authorization.OwnerAuthorization.class,withSettings().stubOnly());
+    var decision=mock(it.comune.trieste.ouf.authorization.AuthorizationPolicy.AuthorizationDecision.class,withSettings().stubOnly());
+    when(decision.allowed()).thenReturn(true);
+    when(decision.permittedDetailLevel()).thenReturn("TENANT_OPERATIONAL");
+    var calls=new java.util.concurrent.atomic.AtomicInteger();
+    when(owner.decide(anyString(),any())).thenAnswer(c->{
+      if(c.<it.comune.trieste.ouf.authorization.ResourceContext>getArgument(1).attributes().containsKey("propertyIri"))calls.incrementAndGet();
+      return decision;
+    });
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,"a","HUMAN",AcquisitionEvidenceService.CAPABILITIES);
+    var verified=ServingApi.context(request);
+    var actor=new ServingAuthorizationContext("HUMAN","a","tenant-a",AcquisitionEvidenceService.CAPABILITIES,
+        Set.of("OPEN"),"d","c",owner,verified.checkPolicy());
+    var evidence=new AcquisitionEvidenceService(db,"tenant-a");
+    var tx=new org.springframework.transaction.support.TransactionTemplate(mock(org.springframework.transaction.PlatformTransactionManager.class));
+    org.springframework.test.util.ReflectionTestUtils.setField(evidence,"snapshots",new ServingSnapshot(tx));
+    var rows=new ArrayList<Map<String,Object>>();
+    var values=new ArrayList<Map<String,Object>>();
+    for(int n=0;n<100;n++){
+      rows.add(Map.of("handoff_id","key"+n,"urban_object_id",new UUID(0,n),"_raw_tenant","tenant-a","_labels","[{\"labelId\":\"OPEN\"}]"));
+      for(int p=0;p<200;p++)values.add(Map.of("_handoff","key"+n,"property_iri","p"+p,"access_label","OPEN"));
+    }
+    when(result.listOfRows()).thenReturn(rows,values,List.of());
+    var answer=evidence.read(new AcquisitionEvidenceApi.Query("s",UUID.randomUUID(),100,null),actor);
+    assertThat((List<?>)answer.get("items")).hasSize(100);
+    assertThat(calls.get()).isEqualTo(60000);
+  }
+
+  @Test void compatibleSuccessorKeepsAuthorizedRetirementOnly(){
+    var row=new HashMap<>(row(1));
+    row.putAll(Map.of("status","RETIRED","_model","successor","current_revision_id",id,
+        "_policy_source","s","_policy_job","j","lot_body","{\"properties\":{},\"labels\":[{\"labelId\":\"OPEN\"}]}"));
+    var lots=spy(new LotServing(db));
+    doReturn(true).when(lots).live(any(),any());
+    assertThat(lots.project(row,"urban.object.read",user)).containsEntry("status","RETIRED");
+    assertThat(lots.relationships(row,false,null,10,user).items()).isEmpty();
+    assertThat(lots.project(row,"urban.object.read",reader("other"))).isNull();
+    row.put("status","ACTIVE");
+    assertThat(lots.project(row,"urban.object.read",user)).isNull();
+  }
+
+  @Test void closingAnEarlierReviewDoesNotHideTheLastOne(){
+    for(String kind:List.of("property","geometry")){
+      var ids=new ArrayList<>(java.util.stream.IntStream.rangeClosed(1,101).mapToObj(i->new UUID(0,i)).toList());
+      var fetch=reviews(ids);
+      java.util.function.Function<UUID,Map<String,Object>> card=key->{
+        if(!key.equals(ids.getLast()))throw LotServing.invisible();
+        return Map.of("objectId",id,"propertyIri","p");
+      };
+      try(var windows=oneBlockPerRequest()){
+        var first=AuthorizedPage.reviews(fetch,card,kind,user,PageCursor.LOCAL,null);
+        assertThat(first.continuation()).isNotBlank();
+        ids.removeFirst();
+        var last=AuthorizedPage.reviews(fetch,card,kind,user,PageCursor.LOCAL,first.continuation());
+        assertThat(last.items()).extracting("id").containsExactly(ids.getLast());
+      }
+    }
+  }
+
+  @Test void relatedContinuationUsesTheWholeTypeObjectAndRelationshipKey(){
+    JdbcClient.MappedQuerySpec<Long> count=mock();
+    when(sql.query(Long.class)).thenReturn(count);
+    when(count.single()).thenReturn(1L);
+    var actor=new ServingAuthorizationContext("HUMAN","a","t",Set.of("urban.object.related_search"),Set.of("OPEN"),"d","c");
+    var service=new RelatedSearchService(db,mock());
+    var request=new RelatedSearchService.Request(id,"T","r",RelatedSearchService.Direction.OUTBOUND,List.of("B","A"),1);
+    JdbcClient.MappedQuerySpec<RelatedSearchService.Hit> hits=mock();
+    when(sql.query(org.mockito.ArgumentMatchers.<RowMapper<RelatedSearchService.Hit>>any())).thenReturn(hits);
+    var hidden=new RelatedSearchService.Hit(new UUID(0,40),new UUID(0,22),"B");
+    var next=new RelatedSearchService.Hit(new UUID(0,41),hidden.urbanObjectId(),"B");
+    when(hits.list()).thenReturn(Collections.nCopies(257,hidden),List.of(next));
+    try(var guards=mockConstruction(OwnerQueryGuard.class,(g,c)->{
+      when(g.object(any(),any(),anyString())).thenReturn(true);
+      when(g.edges(anyString(),any(),any())).thenReturn(Map.of(next.relationshipId(),true));
+    });var windows=oneBlockPerRequest()){
+      var first=service.search(request,actor);
+      assertThat(first.partial()).isTrue();
+      assertThat(service.search(request,actor,first.nextCursor()).hits()).containsExactly(next);
+      verify(sql).param("kind","B",java.sql.Types.VARCHAR);
+      verify(sql).param("object",hidden.urbanObjectId(),java.sql.Types.OTHER);
+      verify(sql).param("edge",hidden.relationshipId(),java.sql.Types.OTHER);
+    }
+  }
+
+  @Test void nearbyContinuationPreservesTiesAndFullDistancePrecision(){
+    JdbcClient.MappedQuerySpec<Long> count=mock();
+    when(sql.query(Long.class)).thenReturn(count);
+    when(count.single()).thenReturn(1L);
+    var actor=new ServingAuthorizationContext("HUMAN","a","t",Set.of("urban.spatial.nearby"),Set.of("OPEN"),"d","c");
+    var service=new SpatialQueryService(db,mock());
+    JdbcClient.MappedQuerySpec<SpatialQueryService.Hit> hits=mock();
+    when(sql.query(org.mockito.ArgumentMatchers.<RowMapper<SpatialQueryService.Hit>>any())).thenReturn(hits);
+    var hidden=new SpatialQueryService.Hit(new UUID(0,11),Math.nextUp(34.56));
+    var next=new SpatialQueryService.Hit(new UUID(0,12),hidden.distanceMeters());
+    when(hits.list()).thenReturn(Collections.nCopies(257,hidden),List.of(next));
+    try(var guards=mockConstruction(OwnerQueryGuard.class,(g,c)->
+        when(g.geometries(anyString(),any(),any())).thenReturn(Map.of(next.urbanObjectId(),true)));
+        var windows=oneBlockPerRequest()){
+      var first=service.nearby(id,"T",100,1,actor);
+      assertThat(first.partial()).isTrue();
+      assertThat(service.nearby(id,"T",100,1,actor,first.nextCursor()).hits()).containsExactly(next);
+      verify(sql).param("distance",hidden.distanceMeters());
+      verify(sql).param("after",hidden.urbanObjectId(),java.sql.Types.OTHER);
+    }
+  }
+
+  @Test void recursiveContinuationRetainsDistinctPathsToTheSameLastEdge()throws Exception{
+    JdbcClient.MappedQuerySpec<Long> count=mock();
+    when(sql.query(Long.class)).thenReturn(count);
+    when(count.single()).thenReturn(1L);
+    var graph=new GraphQueryService(db,mock(),mock());
+    var via=new UUID[]{new UUID(0,20),new UUID(0,30)};
+    var other=new UUID[]{new UUID(0,21),via[1]};
+    var sequence=new java.util.concurrent.atomic.AtomicInteger();
+    doAnswer(c->{
+      boolean initial=sequence.getAndIncrement()==0;
+      RowMapper<?> mapper=c.getArgument(0);
+      var rs=mock(java.sql.ResultSet.class);
+      var array=mock(java.sql.Array.class);
+      when(rs.getArray(6)).thenReturn(array);
+      when(array.getArray()).thenReturn(initial?via:other);
+      when(rs.getObject(1,UUID.class)).thenReturn(new UUID(0,2));
+      when(rs.getObject(3,UUID.class)).thenReturn(new UUID(0,3));
+      when(rs.getObject(4,UUID.class)).thenReturn(via[1]);
+      when(rs.getInt(5)).thenReturn(2);
+      var row=mapper.mapRow(rs,0);
+      JdbcClient.MappedQuerySpec<Object> paths=mock();
+      when(paths.list()).thenReturn(Collections.nCopies(initial?257:1,row));
+      return paths;
+    }).when(sql).query(any(RowMapper.class));
+    var purpose=CapabilityRouter.TraversalPurpose.RECURSIVE_HIERARCHY;
+    try(var guards=mockConstruction(OwnerQueryGuard.class,(g,c)->
+        when(g.edges(anyString(),any(),any())).thenReturn(Map.of(other[0],true,other[1],true)));
+        var windows=oneBlockPerRequest()){
+      var first=graph.traverse(id,List.of("r"),2,3,1,purpose,user);
+      assertThat(first.partial()).isTrue();
+      assertThat(graph.traverse(id,List.of("r"),2,3,1,purpose,user,first.nextCursor()).edges())
+          .extracting("relationshipId").containsExactly(via[1]);
+      verify(sql).param("via",via);
+      verify(sql).param("level",2);
+      verify(sql).param("edge",via[1],java.sql.Types.OTHER);
+    }
   }
 }

@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.udp;
 
+import static org.mockito.Mockito.*;
 import static org.assertj.core.api.Assertions.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -69,11 +70,18 @@ class PublicationAccessFailureTest {
   var due=pacing.deferral(GatewayReadPacing.Route.BATCH,apisix,null,now);
   assertThat(due).isBetween(now.plusMillis(2500),now.plusMillis(2500+250));
   // Retry-After comes first when present.
+  var store=mock(ReadDeadlines.class);
+  var saved=new java.util.HashMap<String,Instant>();
+  when(store.load(anyString())).thenAnswer(c->saved.getOrDefault(c.getArgument(0),Instant.MIN));
+  when(store.extend(anyString(),any())).thenAnswer(c->saved.merge(c.getArgument(0),c.getArgument(1),GatewayReadPacing::later));
   var first=new GatewayReadPacing();first.configure(60_000,0);
+  first.persist(store,"catalog");
   assertThat(first.deferral(GatewayReadPacing.Route.BATCH,apisix,"5",now)).isEqualTo(now.plusSeconds(5));
   assertThat(first.deferral(GatewayReadPacing.Route.BATCH,apisix,"3600",now)).isEqualTo(now.plusSeconds(3600));
-  try(var ignored=GatewayReadPacing.recovery(()->now.plusSeconds(3590),()->{})){
-    assertThatThrownBy(()->first.before(GatewayReadPacing.Route.BATCH,0))
+  var restart=new GatewayReadPacing();
+  restart.persist(store,"catalog");
+   try(var ignored=GatewayReadPacing.recovery(()->now.plusSeconds(3590),()->{})){
+    assertThatThrownBy(()->restart.before(GatewayReadPacing.Route.BATCH,0))
         .isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryNotBefore()).isEqualTo(now.plusSeconds(3600)));
   }
   // A long window is capped by the installation parameter.
@@ -93,5 +101,22 @@ class PublicationAccessFailureTest {
    assertThat(PublicationDependencyRecovery.delayMillis(n,.8)).isEqualTo((long)(expected[n-1]*.8));
    assertThat(PublicationDependencyRecovery.delayMillis(n,1.2)).isEqualTo(Math.min(900000L,(long)(expected[n-1]*1.2)));
   }
+ }
+
+ @Test void failedWriteIsReconciledBeforeAnyNewDispatch(){
+   var now=Instant.parse("2026-01-01T00:00:00Z");
+   var store=mock(ReadDeadlines.class);
+   var route=GatewayReadPacing.Route.PUBLICATION;
+   var pacing=new GatewayReadPacing();
+   pacing.persist(store,"catalog");
+   pacing.configure(60_000,0);
+   when(store.extend(anyString(),any())).thenThrow(new IllegalStateException()).thenAnswer(c->c.getArgument(1));
+   try(var ignored=GatewayReadPacing.recovery(()->now,()->{})){
+     assertThatThrownBy(()->pacing.deferral(route,null,"7200",now)).isInstanceOfSatisfying(
+         PublicationAccessFailure.class,e->assertThat(e.retryNotBefore()).isEqualTo(now.plusSeconds(7200)));
+     assertThatThrownBy(()->pacing.before(route,0)).isInstanceOfSatisfying(
+         PublicationAccessFailure.class,e->assertThat(e.retryNotBefore()).isEqualTo(now.plusSeconds(7200)));
+     verify(store,times(2)).extend(anyString(),eq(now.plusSeconds(7200)));
+   }
  }
 }

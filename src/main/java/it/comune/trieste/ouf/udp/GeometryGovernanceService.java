@@ -27,12 +27,16 @@ public class GeometryGovernanceService {
   @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ,timeout=10)
   public AuthorizedPage.Reviews open(ServingAuthorizationContext auth,String continuation){
     auth.require("resolution.issue.read");
-    return AuthorizedPage.reviews((skip,count)->db.sql("""
-        select i.issue_id from ouf_udp.spatial_resolution_issue i
+    return AuthorizedPage.reviews((after,count)->db.sql("""
+        select i.created_at,i.issue_id from ouf_udp.spatial_resolution_issue i
         join ouf_udp.urban_object_record o on o.urban_object_id=i.source_object_id
         where i.state='OPEN' and i.reason_code='SPATIAL_AUTHORITY_CONFLICT' and o.tenant_id=:tenant and o.status='ACTIVE'
-        order by i.created_at,i.issue_id limit :count offset :skip
-        """).param("tenant",auth.tenantId()).param("count",count).param("skip",skip).query(UUID.class).list(),
+          and (cast(:created as timestamptz) is null or (i.created_at,i.issue_id)>(:created,:id))
+        order by i.created_at,i.issue_id limit :count
+        """).param("tenant",auth.tenantId()).param("count",count)
+        .param("created",after==null?null:after.created(),java.sql.Types.TIMESTAMP)
+        .param("id",after==null?null:after.id(),java.sql.Types.OTHER)
+        .query((rs,n)->new AuthorizedPage.ReviewKey(rs.getTimestamp(1),rs.getObject(2,UUID.class))).list(),
         id->review(id,auth),"geometry",auth,cursors,continuation);
   }
 

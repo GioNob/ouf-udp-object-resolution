@@ -739,7 +739,8 @@ final class LotServing {
     if(!capability.equals("urban.object.search"))out.put("revisionId",revision);
     out.put("properties",properties);
     out.put("propertyDatatypes",datatypes);
-    if(row.get("_model") instanceof String successor && !successor.isEmpty() && properties.isEmpty())return null;
+    if(row.get("_model") instanceof String successor && !successor.isEmpty() && properties.isEmpty()
+        && !"RETIRED".equals(row.get("status")))return null;
     if(body.hasNonNull("lastValidAt")){
       if(properties.isEmpty())return null;
       out.put("warning","Oggetto non aggiornato");
