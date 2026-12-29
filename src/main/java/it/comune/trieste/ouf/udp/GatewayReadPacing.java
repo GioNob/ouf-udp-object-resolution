@@ -87,7 +87,9 @@ final class GatewayReadPacing {
       }
       Duration delay=Duration.between(now,due);
       // Interactive reads have no job lease. Return long admission delays to the caller.
-      if ((leaseUntil.get()==null && delay.compareTo(EXCHANGE_TIMEOUT)>0) || TransactionSynchronizationManager.isActualTransactionActive())
+      if ((leaseUntil.get()==null && delay.compareTo(EXCHANGE_TIMEOUT)>0)
+          || delay.compareTo(Duration.ofNanos(OwnerDeadline.remaining()))>=0
+          || TransactionSynchronizationManager.isActualTransactionActive())
         throw PublicationAccessFailure.deferred(due);
       try { Thread.sleep(delay); }
       catch (InterruptedException interrupted) {

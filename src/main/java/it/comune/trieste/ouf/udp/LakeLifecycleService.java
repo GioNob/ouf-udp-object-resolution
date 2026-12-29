@@ -62,7 +62,9 @@ public class LakeLifecycleService {
   private static void putOnce(LakeObjectStoragePort port,LakeCatalogRepository.LakeObject object,byte[] content){
     if(port.head(object.locator()).isPresent())return;
     try{
-      port.prepareRaw(object.locator(),content,object.mediaType(),object.hash()).start().get(16,TimeUnit.SECONDS);
+      var request=port.prepareRaw(object.locator(),content,object.mediaType(),object.hash());
+      OwnerDeadline.check();
+      request.start().get(OwnerDeadline.nanos(16),TimeUnit.NANOSECONDS);
     }catch(InterruptedException stopped){
       Thread.currentThread().interrupt();
       throw PublicationAccessFailure.network();
@@ -149,7 +151,7 @@ public class LakeLifecycleService {
         }
         return runs.client.dispatch(proof,authorize,request::start);
       });
-      pending.get(16,TimeUnit.SECONDS);
+      pending.get(OwnerDeadline.nanos(16),TimeUnit.NANOSECONDS);
       return null;
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();

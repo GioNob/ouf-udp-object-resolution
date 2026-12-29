@@ -96,12 +96,14 @@ final class LotGroupIntake {
 
   private <T> T write(Function<TransactionStatus,T> work){
     try{
-      return tx.execute(status->{
+      return OwnerDeadline.limit(tx).execute(status->{
         db.sql("set local lock_timeout='5s'").update();
         // Everything here is looked for by its key. A connection keeps the plan of a foreign key: made while the table is
         // small it would read the whole table, for each element, also when it has grown.
         db.sql("set local enable_seqscan=off").update();
-        return work.apply(status);
+        T result=work.apply(status);
+        OwnerDeadline.check();
+        return result;
       });
     }catch(org.springframework.dao.DataAccessException failure){
       // Our own checks missed a value the database refuses. The same bytes would be refused forever.

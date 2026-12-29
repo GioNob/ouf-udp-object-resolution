@@ -7,6 +7,21 @@ import java.util.*;
 
 /** Request-local proof. Only a change of bundle or a time boundary requires replay. */
 final class ReadPolicy implements Runnable {
+  static final class Denied extends SecurityException {
+    static final String CODE="UDP_READ_NOT_AUTHORIZED";
+  }
+  private ObjectSearchReceiptFilter.Route route;
+  private Need admission;
+  boolean mediated(){return route!=null;}
+
+  void admission(ObjectSearchReceiptFilter.Route route){
+    this.route=route;
+    // Scoped reads admit candidates only. Their grants apply to individual sources and columns.
+    if(!route.scoped()){
+      admission=new Need(route.requiredScopes,new ResourceContext("capability",null,principal.tenantId(),null,Map.of()),null);
+      needs.add(admission);
+    }
+  }
   private record Need(Set<String> capabilities,ResourceContext resource,String detail){}
   private final Set<Need> needs=new LinkedHashSet<>();
   private final LocalAuthorization engine;
@@ -52,20 +67,28 @@ final class ReadPolicy implements Runnable {
   }
 
   @Override public void run(){
-    boolean permitted=true;
+    Need refused=null;
+    boolean lostAdmission=false;
     try{
       var current=RuntimeIntakeAuthorization.activePolicy(engine);
       if(current.sha256().equals(pinned.sha256()) && stable(current,started))return;
       var since=clock.instant();
       long startNanos=System.nanoTime();
       var operations=new HashMap<String,String>();
-      for(var c:current.bundle().capabilities())operations.put(c.capabilityId(),c.operation());
+      var candidates=new HashSet<String>();
+      for(var c:current.bundle().capabilities()){
+        operations.put(c.capabilityId(),c.operation());
+        // Repeat OwnerAuthorization.candidates against the new snapshot, even for an empty answer.
+        if(route!=null && route.scoped() && c.allowedActors().contains(principal.actorType())
+            && principal.scopes().contains(c.requiredScope()))candidates.add(c.capabilityId());
+      }
+      lostAdmission=route!=null && route.scoped() && !candidates.containsAll(route.requiredScopes);
       outer:for(var need:needs){
         if(System.nanoTime()-startNanos>=1_000_000_000L)throw unavailable();
         for(String cap:need.capabilities){
           var decision=engine.evaluate(current,principal,need.resource,cap,operations.getOrDefault(cap,"UNDECLARED"));
           if(!decision.allowed() || need.detail!=null && !need.detail.equals(decision.permittedDetailLevel())){
-            permitted=false;
+            refused=need;
             break outer;
           }
         }
@@ -73,7 +96,8 @@ final class ReadPolicy implements Runnable {
       if(!current.sha256().equals(RuntimeIntakeAuthorization.activePolicy(engine).sha256()) || !stable(current,since))
         throw unavailable();
     }catch(RuntimeException unverified){throw unavailable();}
-    if(!permitted)throw LotServing.invisible();
+    if(lostAdmission || refused!=null && refused==admission)throw route.denial();
+    if(refused!=null)throw LotServing.invisible();
   }
 
   static org.springframework.web.server.ResponseStatusException unavailable(){

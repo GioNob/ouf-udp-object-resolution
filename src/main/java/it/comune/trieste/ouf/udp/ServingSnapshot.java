@@ -10,7 +10,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * No nested connection is needed while holding the preparation connection. */
 @Component
 public final class ServingSnapshot {
-  private final TransactionTemplate prepare,fresh;
+  private final TransactionTemplate prepare,fresh,committed;
   ServingSnapshot(TransactionTemplate base){
     var manager=Objects.requireNonNull(base.getTransactionManager());
     prepare=new TransactionTemplate(manager);
@@ -22,6 +22,14 @@ public final class ServingSnapshot {
     fresh.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     fresh.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     fresh.setTimeout(10);
+    committed=new TransactionTemplate(manager,fresh);
+    committed.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
+  }
+
+  // Single-pass reads retain READ COMMITTED and the 10 s cap, reduced by time already spent in admission.
+  static <T> T committed(ServingSnapshot snapshots,Supplier<T> work){
+    if(snapshots==null)return work.get();
+    return OwnerDeadline.limit(snapshots.committed).execute(status->work.get());
   }
 
   private static final ThreadLocal<Evidence> active=new ThreadLocal<>();
@@ -63,12 +71,12 @@ public final class ServingSnapshot {
     var evidence=new Evidence();
     var transaction=new TransactionTemplate(snapshots.prepare.getTransactionManager(),snapshots.prepare);
     transaction.setReadOnly(readOnly);
-    T result=transaction.execute(status->{
+    T result=OwnerDeadline.limit(transaction).execute(status->{
       active.set(evidence);
       try{return work.get();}
       finally{active.remove();}
     });
-    snapshots.fresh.executeWithoutResult(status->{
+    OwnerDeadline.limit(snapshots.fresh).executeWithoutResult(status->{
       evidence.checks.forEach(Runnable::run);
       evidence.owners.forEach(lots->lots.requireReader(auth.tenantId()));
       evidence.generations.forEach((lots,expected)->{

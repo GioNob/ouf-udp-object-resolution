@@ -21,11 +21,12 @@ record AuthorizedPage<T,K>(List<T> items,K next,boolean partial){
     static Window start(){return new Window(System::nanoTime);}
     Window(LongSupplier nanos){this.nanos=nanos;started=nanos.getAsLong();}
 
-    long remaining(){return 8_000_000_000L-elapsed();}
+    long remaining(){return Math.min(8_000_000_000L-elapsed(),OwnerDeadline.remaining()-2_000_000_000L);}
     long elapsed(){return nanos.getAsLong()-started;}
 
     int count(int block){
-      if(advanced && (elapsed()>=8_000_000_000L || Thread.currentThread().isInterrupted()))return 0;
+      OwnerDeadline.check();
+      if(advanced && (remaining()<=0 || Thread.currentThread().isInterrupted()))return 0;
       return Math.min(left,block);
     }
 

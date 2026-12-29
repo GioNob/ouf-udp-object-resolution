@@ -526,7 +526,7 @@ public class PublishedRuntimeConfiguration {
 
     String credential=codes!=null?codelistCredential(codes):csv?csvCredential(csvScope):gatewayCredential();
     URI endpoint=codes==null ? gateway : codelistGateway;
-    var builder=HttpRequest.newBuilder(endpoint.resolve(path)).timeout(Duration.ofSeconds(4))
+    var builder=HttpRequest.newBuilder(endpoint.resolve(path)).timeout(OwnerDeadline.limit(4))
         .header("Authorization","Bearer "+credential);
     var request=body==null ? builder.GET().build() : builder.header("Content-Type","application/json")
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
@@ -536,7 +536,8 @@ public class PublishedRuntimeConfiguration {
         ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
     HttpResponse<byte[]> response;
-    try{response=pending.get(5,TimeUnit.SECONDS);}
+    try{response=pending.get(OwnerDeadline.nanos(5),TimeUnit.NANOSECONDS);}
+    catch(PublicationAccessFailure expired){pending.cancel(true);throw expired;}
     catch(TimeoutException failure){pending.cancel(true);throw PublicationAccessFailure.network();}
     catch(InterruptedException failure){pending.cancel(true);Thread.currentThread().interrupt();throw PublicationAccessFailure.network();}
     catch(ExecutionException failure){

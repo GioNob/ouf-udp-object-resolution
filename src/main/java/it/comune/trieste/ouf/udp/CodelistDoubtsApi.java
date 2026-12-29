@@ -52,7 +52,7 @@ final class CodelistDoubtsApi {
       fields(q,Set.of("view"),Set.of());
       malformed(Set.of("NOTICE","SUMMARY").contains(q.get("view").asText()));
       var auth=ServingApi.context(request);
-      return auth.release(q.get("view").asText().equals("NOTICE")?doubts.notice(auth):doubts.summary(auth));
+      return doubts.count(auth,q.get("view").asText().equals("NOTICE"));
     });
   }
 
@@ -61,6 +61,7 @@ final class CodelistDoubtsApi {
     var failure=HttpStatus.SERVICE_UNAVAILABLE;
     String code="UDP_DOUBTS_UNAVAILABLE";
     try{return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(action.run());}
+    catch(ReadPolicy.Denied denied){failure=HttpStatus.FORBIDDEN;code=ReadPolicy.Denied.CODE;}
     catch(SecurityException denied){failure=HttpStatus.FORBIDDEN;code="UDP_AUTHORIZATION_DENIED";}
     catch(ResponseStatusException known){
       if(known.getStatusCode().is4xxClientError()){

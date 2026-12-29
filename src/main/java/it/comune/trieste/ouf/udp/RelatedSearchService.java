@@ -4,7 +4,6 @@ import java.util.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
@@ -74,16 +73,17 @@ public class RelatedSearchService {
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) LotServing lots;
 
-  @Transactional(isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED,readOnly=true,timeout=10)
   public com.fasterxml.jackson.databind.JsonNode csvCount(com.fasterxml.jackson.databind.JsonNode selector,ServingAuthorizationContext auth){
     auth.require("urban.object.related_search");
     if(lots==null || !lots.linksChoice || !"HUMAN".equals(auth.principalType()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-    budgets.consume(auth,"GRAPH",1,0,0,64,2000);
-    db.sql("set local statement_timeout='2000ms'").update();
-    var answer=lots.relatedCount(selector,auth);
-    auth.fresh();
-    return answer;
+    return ServingSnapshot.committed(snapshots,()->{
+      budgets.consume(auth,"GRAPH",1,0,0,64,2000);
+      db.sql("set local statement_timeout='2000ms'").update();
+      var answer=lots.relatedCount(selector,auth);
+      auth.fresh();
+      return answer;
+    });
   }
 
   LogicalQueryPlan translate(Request request) {

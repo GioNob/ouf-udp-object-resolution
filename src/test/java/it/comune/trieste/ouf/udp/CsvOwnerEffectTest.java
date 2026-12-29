@@ -224,6 +224,40 @@ class CsvOwnerEffectTest {
           e->assertThat(e.getStatusCode().value()).isEqualTo(403));
   }
 
+  @Test void deadlineAfterDispatchLeavesTheSameLocatorForReconciliation()throws Exception{
+    var time=new java.util.concurrent.atomic.AtomicLong();
+    var filter=new OwnerResponseFilter(time::get);
+    var request=new org.springframework.mock.web.MockHttpServletRequest("POST",RuntimeLakeApi.PATH);
+    var response=new org.springframework.mock.web.MockHttpServletResponse();
+    var pending=new CompletableFuture<Void>();
+    when(storage.prepareRaw(eq("saved"),any(),any(),any())).thenReturn(()->{
+      time.set(TimeUnit.SECONDS.toNanos(30));
+      return pending;
+    });
+    filter.doFilter(request,response,(req,out)->lake.finishRaw(staged,bytes,runs,proof,()->{}));
+    assertThat(response.getStatus()).isEqualTo(503);
+    assertThat(response.getHeader("Retry-After")).isEqualTo("5");
+    pending.complete(null);
+    verify(storage).head("saved");
+    verify(storage,never()).read(any());
+    verify(catalog,never()).transition(any(),anyLong(),any(),any(),any(),any(),any(),any());
+
+    when(clock.millis()).thenReturn(now+3600000);
+    when(storage.head("saved")).thenReturn(Optional.of(new LakeObjectStoragePort.StoredObject("saved",digest,2,true)));
+    when(storage.read("saved")).thenReturn(bytes);
+    var verified=mock(LakeCatalogRepository.LakeObject.class);
+    when(verified.state()).thenReturn("VERIFIED");
+    when(catalog.transition(eq(staged.id()),anyLong(),eq("STAGED"),eq("DURABLE"),any(),any(),any(),any()))
+        .thenReturn(verified);
+    var retry=new org.springframework.mock.web.MockHttpServletResponse();
+    filter.doFilter(request,retry,(req,out)->{
+      var renewed=client.run("tenant","source",run,RAW);
+      assertThat(lake.finishRaw(staged,bytes,runs,renewed,()->{})).isSameAs(verified);
+    });
+    assertThat(retry.getStatus()).isEqualTo(200);
+    verify(storage,times(1)).prepareRaw(any(),any(),any(),any());
+  }
+
   @Test void successfulPutOutlivingProofDoesNotAuthorizeAnotherRead(){
     when(storage.prepareRaw(any(),any(),any(),any())).thenReturn(()->{
       when(clock.millis()).thenReturn(proof.until());

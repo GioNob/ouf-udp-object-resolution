@@ -12,6 +12,10 @@ import software.amazon.awssdk.services.s3.model.*;
 @ConditionalOnExpression("'${ouf.udp.lake.s3.bucket:}'.length() > 0")
 public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
   private static final String HASH="ouf-content-hash";
+  private static void limit(software.amazon.awssdk.awscore.AwsRequest.Builder request,int seconds){
+    if(OwnerDeadline.current.get()!=null)
+      request.overrideConfiguration(c->c.apiCallTimeout(OwnerDeadline.limit(seconds)));
+  }
   private final S3Client s3;private final String bucket;
   public S3LakeObjectStorageAdapter(S3Client s3,@Value("${ouf.udp.lake.s3.bucket}") String bucket){this.s3=s3;this.bucket=bucket;}
   @org.springframework.beans.factory.annotation.Autowired
@@ -29,9 +33,13 @@ public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
   @Override public void putOriginal(String key,java.io.InputStream body,long size,String media,String hash){
     var sum=Base64.getEncoder().encodeToString(HexFormat.of().parseHex(hash.substring(7)));
     var request=PutObjectRequest.builder().bucket(bucket).key(key).contentType(media).contentLength(size)
-        .metadata(Map.of(HASH,hash)).checksumSHA256(sum).ifNoneMatch("*").build();
+        .metadata(Map.of(HASH,hash)).checksumSHA256(sum).ifNoneMatch("*");
     original(()->{
-      try{return originalClient.getObject().putObject(request,RequestBody.fromInputStream(body,size));}
+      try{
+        var client=originalClient.getObject();
+        limit(request,S3LakeConfiguration.ORIGINAL_SECONDS);
+        return client.putObject(request.build(),RequestBody.fromInputStream(body,size));
+      }
       catch(S3Exception collision){
         if(collision.statusCode()==412)return null;
         throw collision;
@@ -43,7 +51,10 @@ public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
     return original(()->{
       try{
         var client=originalClient.getObject();
-        var head=client.headObject(r->r.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED));
+        var head=client.headObject(r->{
+          r.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED);
+          limit(r,S3LakeConfiguration.ORIGINAL_SECONDS);
+        });
         String sum=head.checksumSHA256();
         String hash=sum!=null && sum.matches("[A-Za-z0-9+/]{43}=")
             ?"sha256:"+HexFormat.of().formatHex(Base64.getDecoder().decode(sum)):digest(client,key);
@@ -63,7 +74,10 @@ public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
 
   // Storage without checksums: read the bytes back, a block at a time.
   private String digest(S3Client client,String key){
-    try(var body=new java.security.DigestInputStream(client.getObject(r->r.bucket(bucket).key(key)),
+    try(var body=new java.security.DigestInputStream(client.getObject(r->{
+          r.bucket(bucket).key(key);
+          limit(r,S3LakeConfiguration.ORIGINAL_SECONDS);
+        }),
         java.security.MessageDigest.getInstance("SHA-256"))){
       body.transferTo(java.io.OutputStream.nullOutputStream());
       return "sha256:"+HexFormat.of().formatHex(body.getMessageDigest().digest());
@@ -89,7 +103,9 @@ public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
     var body=software.amazon.awssdk.core.async.AsyncRequestBody.fromBytes(content);
     return ()->{
       try{
-        return client.putObject(request,body).handle((response,error)->{
+        var put=request.toBuilder();
+        limit(put,15);
+        return client.putObject(put.build(),body).handle((response,error)->{
           if(error==null)return null;
           Throwable cause=unwrap(error);
           // Conditional collision: require full metadata and byte verification below.
@@ -127,9 +143,28 @@ public class S3LakeObjectStorageAdapter implements LakeObjectStoragePort {
         return PublicationAccessFailure.network();
     return PublicationAccessFailure.invalid();
   }
-  public StoredObject put(String key,byte[] content,String mediaType,String expectedHash){s3.putObject(PutObjectRequest.builder().bucket(bucket).key(key).contentType(mediaType).contentLength((long)content.length).metadata(Map.of(HASH,expectedHash)).build(),RequestBody.fromBytes(content));return head(key).orElseThrow(()->new IllegalStateException("UDP_LAKE_OBJECT_MISSING_AFTER_PUT"));}
-  public Optional<StoredObject> head(String key){try{HeadObjectResponse h=s3.headObject(HeadObjectRequest.builder().bucket(bucket).key(key).build());String hash=h.metadata().get(HASH);return Optional.of(new StoredObject(key,hash,h.contentLength(),hash!=null&&!hash.isBlank()));}catch(NoSuchKeyException e){return Optional.empty();}catch(S3Exception e){if(e.statusCode()==404)return Optional.empty();throw e;}}
-  public byte[] read(String key){return s3.getObjectAsBytes(GetObjectRequest.builder().bucket(bucket).key(key).build()).asByteArray();}
+  public StoredObject put(String key,byte[] content,String mediaType,String expectedHash){
+    var request=PutObjectRequest.builder().bucket(bucket).key(key).contentType(mediaType)
+        .contentLength((long)content.length).metadata(Map.of(HASH,expectedHash));
+    limit(request,30);
+    s3.putObject(request.build(),RequestBody.fromBytes(content));
+    return head(key).orElseThrow(()->new IllegalStateException("UDP_LAKE_OBJECT_MISSING_AFTER_PUT"));
+  }
+  public Optional<StoredObject> head(String key){
+    var request=HeadObjectRequest.builder().bucket(bucket).key(key);
+    limit(request,30);
+    try{
+      var h=s3.headObject(request.build());
+      String hash=h.metadata().get(HASH);
+      return Optional.of(new StoredObject(key,hash,h.contentLength(),hash!=null&&!hash.isBlank()));
+    }catch(NoSuchKeyException e){return Optional.empty();}
+    catch(S3Exception e){if(e.statusCode()==404)return Optional.empty();throw e;}
+  }
+  public byte[] read(String key){
+    var request=GetObjectRequest.builder().bucket(bucket).key(key);
+    limit(request,30);
+    return s3.getObjectAsBytes(request.build()).asByteArray();
+  }
   public Collection<StoredObject> inventory(){List<StoredObject> result=new ArrayList<>();String token=null;do{ListObjectsV2Response page=s3.listObjectsV2(ListObjectsV2Request.builder().bucket(bucket).continuationToken(token).build());for(S3Object o:page.contents())head(o.key()).ifPresent(result::add);token=page.nextContinuationToken();}while(token!=null);return result;}
   public void delete(String key){s3.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key).build());}
 }

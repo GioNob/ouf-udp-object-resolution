@@ -145,7 +145,7 @@ final class LakeOriginals {
 
   private <T> T write(Part part,CsvOwnerClient.Proof proof,Runnable authorize,Supplier<T> effect){
     if(proof!=null)return runs.original(proof,authorize,effect);
-    return tx.execute(status->{
+    return OwnerDeadline.limit(tx).execute(status->{
       ApiQuarantineService.lockSource(db,part.tenant(),part.source());
       // The runs of an owner's source need the owner's live grant.
       if(db.sql("""
@@ -153,7 +153,9 @@ final class LakeOriginals {
             and capabilities->>'sourceBinding'='OWNER')
           """).param("t",part.tenant()).param("s",part.source()).query(Boolean.class).single())throw LotHead.denied();
       authorize.run();
-      return effect.get();
+      T result=effect.get();
+      OwnerDeadline.check();
+      return result;
     });
   }
 

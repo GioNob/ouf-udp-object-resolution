@@ -13,6 +13,15 @@ import org.springframework.web.server.ResponseStatusException;
 public class AcquisitionEvidenceApi {
   private final AcquisitionEvidenceService service;
   public AcquisitionEvidenceApi(AcquisitionEvidenceService service){this.service=service;}
+  static final class Denied extends ResponseStatusException {
+    static final String CODE="UDP_ACQUISITION_NOT_AUTHORIZED";
+    Denied(){super(HttpStatus.FORBIDDEN,CODE);}
+  }
+
+  @ExceptionHandler(Denied.class)
+  @ResponseStatus(HttpStatus.FORBIDDEN)
+  Map<String,String> denied(){return Map.of("code",Denied.CODE);}
+
   @PostMapping(value="/acquisition",consumes="application/json",produces="application/json")
   public Map<String,Object> read(@RequestBody(required=false) byte[] raw,HttpServletRequest request){
     ObjectSearchReceiptFilter.requireVerifiedReceipt(request,ObjectSearchReceiptFilter.ACQUISITION_PATH);

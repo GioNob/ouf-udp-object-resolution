@@ -397,6 +397,10 @@ final class CodelistDoubts {
     });
   }
 
+  ObjectNode count(ServingAuthorizationContext auth,boolean daily){
+    return OwnerDeadline.limit(tx).execute(status->auth.release(daily?notice(auth):summary(auth)));
+  }
+
   /** Column titles and numbers only: this is the one answer a chat may read. */
   ObjectNode summary(ServingAuthorizationContext auth){
     var access=new Access(auth,COUNT);

@@ -74,12 +74,13 @@ public class ServingApi {
   @RestController
   @ConditionalOnProperty(name="ouf.udp.published-data.enabled",havingValue="true")
   static class Published implements CsvOwnerFailures.DatabaseHandler {
+    static final String PATH="/api/udp/v1/objects/published";
     private final GovernedServingService service;
     @org.springframework.beans.factory.annotation.Value("${ouf.udp.links-choice:false}") boolean linksChoice;
     @org.springframework.beans.factory.annotation.Autowired(required=false) ConceptLabels concepts;
     Published(GovernedServingService service){this.service=service;}
 
-    @PostMapping("/api/udp/v1/objects/published")
+    @PostMapping(PATH)
     ResponseEntity<?> published(HttpServletRequest request) throws java.io.IOException {
       JsonNode body;
       try{
@@ -146,16 +147,22 @@ public class ServingApi {
   }
   static ServingAuthorizationContext context(HttpServletRequest r){
     for(String h:FORBIDDEN)if(r.getHeader(h)!=null)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_UNTRUSTED_AUTHORIZATION_HEADER");
+    var admitted=ObjectSearchReceiptFilter.admitted(r);
     try{var owner=it.comune.trieste.ouf.authorization.OwnerAuthorization.bind(r);
       String correlation=r.getAttribute("ouf.correlationId") instanceof String value&&!value.isBlank()?value:UUID.randomUUID().toString();
       var decision=it.comune.trieste.ouf.authorization.ServletAuthorization.resolve(r).snapshot();
       var engine=(it.comune.trieste.ouf.authorization.LocalAuthorization)r.getServletContext()
           .getAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME);
-      return new ServingAuthorizationContext(owner.principal().actorType().name(),owner.principal().subjectId(),owner.principal().tenantId(),owner.candidates(),Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED"),owner.decisionRef(),correlation,owner,new ReadPolicy(engine,owner.principal(),decision));
+      var proof=new ReadPolicy(engine,owner.principal(),decision);
+      if(admitted!=null)proof.admission(admitted);
+      return new ServingAuthorizationContext(owner.principal().actorType().name(),owner.principal().subjectId(),owner.principal().tenantId(),owner.candidates(),Set.of("OPEN","ANONYMOUS","PERSONAL","SENSITIVE","RESTRICTED"),owner.decisionRef(),correlation,owner,proof);
     }catch(SecurityException e){
       if("NO_POLICY_BUNDLE".equals(e.getMessage()) || "STALE_POLICY_BUNDLE".equals(e.getMessage()))
         throw LotServing.policyUnavailable(e.getMessage());
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,e.getMessage());
+    }catch(RuntimeException verification){
+      if(admitted!=null)throw ReadPolicy.unavailable();
+      throw verification;
     }
   }
 }

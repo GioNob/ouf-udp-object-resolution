@@ -10,7 +10,7 @@ public record ServingAuthorizationContext(String principalType,String subject,St
   }
   public ServingAuthorizationContext(String type,String subject,String tenant,Set<String> caps,Set<String> labels,String ref,String correlation){this(type,subject,tenant,caps,labels,ref,correlation,null);}
   public ServingAuthorizationContext{capabilities=Set.copyOf(capabilities);allowedDataLabels=Set.copyOf(allowedDataLabels);}
-  void fresh(){checkPolicy.run();}
+  void fresh(){OwnerDeadline.check();checkPolicy.run();}
   <T> T release(T result){fresh();return result;}
   public void require(String capability){if(!capabilities.contains(capability)||authorizationDecisionRef==null||authorizationDecisionRef.isBlank())throw new SecurityException("UDP_AUTHORIZATION_DENIED");}
   public boolean permits(String label){return owner==null&&allowedDataLabels.contains(label);}
@@ -26,8 +26,13 @@ public record ServingAuthorizationContext(String principalType,String subject,St
     return allowed;
   }
   AuthorizationPolicy.AuthorizationDecision decide(String capability,ResourceContext resource){
+    OwnerDeadline.check();
     try{return owner.decide(capability,resource);}
-    catch(SecurityException stale){throw ReadPolicy.unavailable();}
+    catch(SecurityException unavailable){throw ReadPolicy.unavailable();}
+    catch(RuntimeException unavailable){
+      if(checkPolicy instanceof ReadPolicy proof && proof.mediated())throw ReadPolicy.unavailable();
+      throw unavailable;
+    }
   }
   void granted(Set<String> caps,ResourceContext resource,String detail){
     if(checkPolicy instanceof ReadPolicy proof)proof.granted(caps,resource,detail);

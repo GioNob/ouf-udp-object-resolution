@@ -34,7 +34,7 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
   static final String DOUBTS_HEADER = "X-OUF-UDP-Codelist-Doubts-Receipt";
   private static final String VERIFIED_RECEIPT = ObjectSearchReceiptFilter.class.getName() + ".verifiedReceipt";
 
-  private enum Route {
+  enum Route {
     SEARCH(PATH, "urban.object.search"),
     RELATED(RELATED_PATH, "urban.object.related_search"),
     ACQUISITION(ACQUISITION_PATH, "urban.acquisition.read", ACQUISITION_HEADER,
@@ -44,6 +44,10 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
 
     final String path, capability, header, purpose, domain;
     final Set<String> requiredScopes;
+
+    boolean scoped(){return this==ACQUISITION || this==DOUBTS;}
+    RuntimeException denial(){return this==ACQUISITION?new AcquisitionEvidenceApi.Denied():new ReadPolicy.Denied();}
+    String denialCode(){return this==ACQUISITION?AcquisitionEvidenceApi.Denied.CODE:ReadPolicy.Denied.CODE;}
 
     Route(String path, String capability) {
       this(path, capability, HEADER, "udp-object-search-owner", "ouf-udp-search-owner-v1.", Set.of(capability));
@@ -98,7 +102,7 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
     }
     if(!"POST".equals(req.getMethod())){res.sendError(405);return;}
     // Both decide each source and column in their service, so admission asks only that the permission exists.
-    boolean strict = route == Route.ACQUISITION || route == Route.DOUBTS;
+    boolean strict = route.scoped();
     if(strict&&(req.getQueryString()!=null||req.getContentType()==null||!req.getContentType().split(";",2)[0].trim().equalsIgnoreCase("application/json"))){res.sendError(400);return;}
     String tenant=env.getProperty("ouf.udp.search.tenant-id","");
     String issuer=env.getProperty("ouf.udp.search.issuer","");
@@ -111,7 +115,7 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
       String secret=Files.readString(Path.of(file),StandardCharsets.US_ASCII).strip();
       if(!secret.matches("[a-fA-F0-9]{64}"))throw new IllegalStateException();
       key=secret.getBytes(StandardCharsets.US_ASCII);
-    }catch(Exception e){res.sendError(503,"UDP_SEARCH_IDENTITY_UNAVAILABLE");return;}
+    }catch(Exception e){unavailable(res);return;}
     byte[] body=req.getInputStream().readNBytes(65537);
     if(body.length>65536){res.sendError(413);return;}
     HttpServletRequest wrapped;
@@ -124,13 +128,14 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
       Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(key,"HmacSHA256"));
       if(!MessageDigest.isEqual(mac.doFinal((route.domain+parts[0]).getBytes(StandardCharsets.US_ASCII)),Base64.getUrlDecoder().decode(parts[1])))throw new SecurityException();
       JsonNode receipt=json.readTree(Base64.getUrlDecoder().decode(parts[0]));
+      if(receipt==null || !receipt.isObject())throw new SecurityException();
       if(strict){
         var known=Set.of("v","purpose","method","path","bodyHash","capability","iat","exp","issuer","audience","workload","subject","tenant","client","acr","roles","scope","requestHash","correlationId");
         for(var names=receipt.fieldNames();names.hasNext();)if(!known.contains(names.next()))throw new SecurityException();
         var encoder=Base64.getUrlEncoder().withoutPadding();for(String part:parts)if(!encoder.encodeToString(Base64.getUrlDecoder().decode(part)).equals(part))throw new SecurityException();
       }
       long now=clock.instant().getEpochSecond();
-      if(!receipt.isObject()||!receipt.path("v").isIntegralNumber()||receipt.path("v").asInt()!=1||!receipt.path("iat").isIntegralNumber()||!receipt.path("exp").isIntegralNumber())throw new SecurityException();
+      if(!receipt.path("v").isIntegralNumber()||receipt.path("v").asInt()!=1||!receipt.path("iat").isIntegralNumber()||!receipt.path("exp").isIntegralNumber())throw new SecurityException();
       long issued=receipt.path("iat").asLong(),expires=receipt.path("exp").asLong();
       // C-RS: controlla i limiti prima dell'aritmetica long, anche per interi JSON arbitrari.
       if (route == Route.RELATED && (!receipt.path("v").canConvertToInt()
@@ -152,19 +157,49 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
         @Override public BufferedReader getReader(){return new BufferedReader(new InputStreamReader(getInputStream(),StandardCharsets.UTF_8));}
       };
       wrapped.setAttribute("ouf.correlationId",correlation);
-      // Per-object and property decisions run in the route's service after admission.
+    }catch(GeneralSecurityException | ProviderException unavailable){
+      unavailable(res);return;
+    }catch(SecurityException | IllegalArgumentException | com.fasterxml.jackson.core.JsonProcessingException invalid){
+      res.sendError(403,"INVALID_UDP_SEARCH_RECEIPT_OR_POLICY");return;
+    }catch(Exception failure){unavailable(res);return;}
+
+    // Only an actual decision on a current bundle is a policy refusal.
+    boolean admitted;
+    try{
+      var engine=(LocalAuthorization)req.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+      var active=RuntimeIntakeAuthorization.activePolicy(engine);
       var owner = OwnerAuthorization.bind(wrapped);
-      if (strict) {
-        if (!owner.candidates().containsAll(route.requiredScopes)) throw new SecurityException();
-      } else {
-        owner.require(route.capability, new ResourceContext("capability", null, tenant, null, Map.of()));
+      admitted=strict ? owner.candidates().containsAll(route.requiredScopes)
+          : owner.decide(route.capability,new ResourceContext("capability",null,tenant,null,Map.of())).allowed();
+      if(!owner.decisionRef().equals(active.bundle().bundleId()+":"+active.bundle().version())
+          || !active.sha256().equals(RuntimeIntakeAuthorization.activePolicy(engine).sha256())){
+        unavailable(res);return;
       }
-    }catch(Exception e){res.sendError(403,"INVALID_UDP_SEARCH_RECEIPT_OR_POLICY");return;}
+    }catch(RuntimeException failure){unavailable(res);return;}
+    if(!admitted){
+      res.setStatus(403);
+      res.setHeader("Cache-Control","no-store");
+      res.setContentType("application/json");
+      json.writeValue(res.getOutputStream(),Map.of("code",route.denialCode()));
+      return;
+    }
     if(route==Route.SEARCH || route==Route.RELATED)wrapped.setAttribute(VERIFIED_BODY,body);
     wrapped.setAttribute(VERIFIED_RECEIPT, route.path);
     chain.doFilter(wrapped,res);
   }
   private static final String VERIFIED_BODY=ObjectSearchReceiptFilter.class.getName()+".body";
+
+  private static void unavailable(HttpServletResponse response)throws IOException{
+    response.setHeader("Retry-After","5");
+    response.setHeader("Cache-Control","no-store");
+    response.sendError(503,"UDP_SEARCH_IDENTITY_UNAVAILABLE");
+  }
+
+  static Route admitted(HttpServletRequest request){
+    var path=request.getAttribute(VERIFIED_RECEIPT);
+    for(var route:Route.values())if(route.path.equals(path))return route;
+    return null;
+  }
 
   static boolean matchesCsvBody(HttpServletRequest request,JsonNode parsed){
     if(!(request.getAttribute(VERIFIED_BODY) instanceof byte[] bytes)

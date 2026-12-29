@@ -5,7 +5,6 @@ import it.comune.trieste.ouf.authorization.ResourceContext;
 import java.sql.Types;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.*;
@@ -268,5 +267,5 @@ public class AcquisitionEvidenceService {
     return allowed;
   }
   static String hash(String value){try{return "sha256:"+HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));}catch(java.security.NoSuchAlgorithmException impossible){throw new IllegalStateException(impossible);}}
-  static ResponseStatusException denied(){return new ResponseStatusException(HttpStatus.FORBIDDEN,"UDP_ACQUISITION_NOT_AUTHORIZED");}
+  static ResponseStatusException denied(){return new AcquisitionEvidenceApi.Denied();}
 }

@@ -107,6 +107,7 @@ final class CsvOwnerClient {
 
   // Coalesce simultaneous deliveries without holding a monitor over a network call.
   Proof run(String tenant,String source,String run,Operation operation){
+    OwnerDeadline.check();
     var key=new Key(tenant,source,run,operation);
     var scope=new Run(tenant,run);
     CompletableFuture<Proof> pending;
@@ -154,7 +155,7 @@ final class CsvOwnerClient {
       }
     }
     try{
-      var proof=pending.get(11,TimeUnit.SECONDS);
+      var proof=pending.get(OwnerDeadline.nanos(11),TimeUnit.NANOSECONDS);
       return switch(state(proof)){
         case DENIED -> throw PublicationAccessFailure.invalid();
         case EXPIRED,EVICTED -> throw PublicationAccessFailure.network();
@@ -232,6 +233,7 @@ final class CsvOwnerClient {
       case EXPIRED,EVICTED -> throw pending!=null?pending:PublicationAccessFailure.network();
       case CURRENT -> {}
     }
+    OwnerDeadline.check();
   }
 
   // The only non-transactional mutation is dispatch. Never wait for its response here.

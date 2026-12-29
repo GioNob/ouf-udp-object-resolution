@@ -9,8 +9,6 @@ import java.util.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Isolation;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
@@ -87,24 +85,21 @@ public class GovernedServingService {
   }
 
   // READ COMMITTED permits a final freshness check after policy evaluation.
-  @Transactional(isolation=Isolation.READ_COMMITTED,readOnly=true,timeout=10)
   public LotServing.CsvReceipt csvReceipt(com.fasterxml.jackson.databind.JsonNode selector,ServingAuthorizationContext auth){
     auth.require("urban.object.search");
     if(lots==null || !"HUMAN".equals(auth.principalType()))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-    return lots.csvReceipt(selector,auth);
+    return ServingSnapshot.committed(snapshots,()->lots.csvReceipt(selector,auth));
   }
 
-  @Transactional(isolation=Isolation.READ_COMMITTED,readOnly=true,timeout=10)
   public LotServing.PublishedPage published(com.fasterxml.jackson.databind.JsonNode selector,ServingAuthorizationContext auth){
     auth.require("urban.object.search");
     if(lots==null || !"HUMAN".equals(auth.principalType()))throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-    return lots.published(selector,auth);
+    return ServingSnapshot.committed(snapshots,()->lots.published(selector,auth));
   }
 
-  @Transactional(isolation=Isolation.READ_COMMITTED,readOnly=true,timeout=10)
   public com.fasterxml.jackson.databind.JsonNode publishedV2(com.fasterxml.jackson.databind.JsonNode selector,ServingAuthorizationContext auth){
     if(lots==null)throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-    return lots.publishedV2(selector,auth);
+    return ServingSnapshot.committed(snapshots,()->lots.publishedV2(selector,auth));
   }
 
   private SearchPage searchPage(String type,int requested,String cursor,String publicationRef,

@@ -51,7 +51,7 @@ final class CsvRunAuthority {
   <T> T original(Proof proof,Runnable authorize,Supplier<T> effect){
     var key=proof.key();
     if(key.operation()!=Operation.RAW)throw LotHead.denied();
-    return tx.execute(status->{
+    return OwnerDeadline.limit(tx).execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
       client.protectCommit(proof,authorize);
       authorize.run();
@@ -70,7 +70,7 @@ final class CsvRunAuthority {
   private <T> T raw(Proof proof,String type,Runnable authorize,Function<JsonNode,T> effect,boolean write){
     var key=proof.key();
     if(key.operation()!=Operation.RAW)throw LotHead.denied();
-    return tx.execute(status->{
+    return OwnerDeadline.limit(tx).execute(status->{
       ApiQuarantineService.lockSource(db,key.tenant(),key.source());
       if(write)client.protectCommit(proof,authorize);
       else client.checkCurrent(proof);

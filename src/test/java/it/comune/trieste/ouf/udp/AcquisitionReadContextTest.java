@@ -11,6 +11,7 @@ class AcquisitionReadContextTest {
         "--spring.datasource.password=unused","--spring.datasource.hikari.initialization-fail-timeout=-1")){
       assertThat(app.getBean(AcquisitionEvidenceService.class)).isNotNull();
       assertThat(app.getBean(ServingSnapshot.class)).isNotNull();
+      assertThat(app.getBean(OwnerResponseFilter.class)).isNotNull();
       assertThat(app.getBeansOfType(ResolutionWorker.class)).isEmpty();
       assertThat(app.getBeansOfType(LakeShadowRebuildWorker.class)).isEmpty();
     }

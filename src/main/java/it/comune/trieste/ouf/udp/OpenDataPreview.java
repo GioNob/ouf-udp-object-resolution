@@ -146,7 +146,14 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
   }
 
   ObjectNode page(JsonNode selector,JsonNode cursor,OpenDataSelection.Part part,ServingAuthorizationContext auth){
-    var page=rows.snapshot.execute(status->scan(selector,cursor,part,auth));
+    var page=OwnerDeadline.limit(rows.snapshot).execute(status->scan(selector,cursor,part,auth));
+    // Validate outside the preparation snapshot against the current draft and current permissions.
+    var fresh=new org.springframework.transaction.support.TransactionTemplate(rows.snapshot.getTransactionManager(),rows.snapshot);
+    fresh.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+    return OwnerDeadline.limit(fresh).execute(status->verify(selector,auth,page));
+  }
+
+  private ObjectNode verify(JsonNode selector,ServingAuthorizationContext auth,Page page){
     var draft=current(selector,auth);
     if(!draft.edition().id().equals(page.draft.edition().id())
         || !draft.source().generation().equals(page.draft.source().generation()))throw LotServing.changed();
