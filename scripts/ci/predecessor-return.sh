@@ -125,6 +125,7 @@ start(){
     sleep 1
   done
   echo "Readiness failed for $sha" >&2
+  docker logs --tail 200 udp-return-app 2>&1 | grep -E "ERROR|WARN|Caused by|Exception|FAILED" | tail -n 30 | cut -c1-500 >&2 || true
   return 1
 }
 stop(){ docker stop -t 60 udp-return-app >/dev/null && docker rm udp-return-app >/dev/null; }
