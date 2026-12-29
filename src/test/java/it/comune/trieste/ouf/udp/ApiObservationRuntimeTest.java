@@ -834,15 +834,19 @@ class ApiObservationRuntimeTest {
   }
 
   @Test void failureAfterMaterializationRollsBackIdentityAndProgress(){
-    var gate=mock(MaterializationReferenceGate.class);
-    when(gate.verify(any())).thenReturn(true);
+    var waits=mock(PublicationDependencyRecovery.class);
+    var gate=spy(new MaterializationReferenceGate(mock(HistoricalContractCatalog.class),jobs,waits));
+    doReturn(true).when(gate).verify(any());
+    doNothing().when(gate).profilesReady(any());
     var edges=mock(RelationshipReconciliation.class);
     doThrow(new IllegalStateException("UDP_TEST_FAILURE")).when(edges).accept(anyString(),any(),anyMap(),any());
     loop=new PublishedResolutionLoop(jobs,config,gate,resolver,canonical,spatial,db,tx,edges);
     org.springframework.test.util.ReflectionTestUtils.setField(loop,"tenant","default");
     var row=envelope("registry","EVENT",1,null,false,"v1","a",1,1);
     intake.accept(row);loop.tick();
-    assertThat(intake.handoff((String)row.get("handoffId"))).containsEntry("state","FAILED").doesNotContainKey("outcome");
+    assertThat(intake.handoff((String)row.get("handoffId"))).containsEntry("state","DURABLE").doesNotContainKey("outcome");
+    // An unknown failure proves nothing about the data: the job waits, reported, and nothing is half written.
+    verify(waits).defer(any(),any());
     for(String table:List.of("urban_object_record","source_binding","api_source_object","property_contribution","object_revision","api_handoff_outcome"))
       assertThat(db.sql("select count(*) from ouf_udp."+table).query(Integer.class).single()).as(table).isZero();
   }
