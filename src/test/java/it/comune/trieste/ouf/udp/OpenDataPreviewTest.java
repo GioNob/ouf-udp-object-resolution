@@ -18,8 +18,8 @@ class OpenDataPreviewTest extends OpenDataFixture {
   final OpenDataRows rows=spy(new OpenDataRows(new TransactionTemplate(mock(PlatformTransactionManager.class)),state,null,null,null));
   final OpenDataPreview preview=spy(new OpenDataPreview(rows));
   final ServingAuthorizationContext viewer=new ServingAuthorizationContext("HUMAN","a","t",
-      Set.of("urban.object.search"),Set.of("OPEN"),"d","c");
-  final OpenDataTable schema=table(Map.of(TEXT,STRING,CODE,CONTROLLED));
+      Set.of("urban.object.search","urban.object.read","urban.relationship.read"),Set.of("OPEN"),"d","c");
+  final OpenDataTable schema=table(Map.of(TEXT,STRING,CODE,CONTROLLED,LINK,STRING));
   final ObjectNode request=draft(TEXT,CODE);
   final AtomicInteger reads=new AtomicInteger();
   final AtomicInteger loaded=new AtomicInteger();
@@ -43,12 +43,19 @@ class OpenDataPreviewTest extends OpenDataFixture {
       loaded.addAndGet(ids.size());
       return ids.stream().map(id->{
         int i=(int)id.getLeastSignificantBits();
-        var body=JSON.createObjectNode();
-        body.putObject("properties").put(TEXT.iri(),"shown").put(CODE.iri(),"value");
+        var body=JSON.createObjectNode().put("typeCode","T");
+        var properties=body.putObject("properties");
+        var row=input.get(i-1);
+        if(row.values().containsKey(LINK)){
+          if(row.values().get(TEXT).getFirst().read()!=null)properties.put(TEXT.iri(),"shown");
+        }else properties.put(TEXT.iri(),"shown").put(CODE.iri(),"value");
         var columns=body.putObject("columnAccess");
         columns.putObject("inputs").putArray(TEXT.iri());
         ((ObjectNode)columns.get("inputs")).putArray(CODE.iri());
+        ((ObjectNode)columns.get("inputs")).putArray(LINK.iri());
+        columns.putObject("relations").putObject(RELATION).put("label","OPEN");
         columns.putObject("labels").put(TEXT.iri(),i<=visible?"OPEN":"RESTRICTED")
+            .put(LINK.iri(),denyCode?"RESTRICTED":"OPEN")
             .put(CODE.iri(),denyCode || i>visible?"RESTRICTED":"OPEN");
         var vertex=new OpenDataAccess.Vertex(Map.of("urban_object_id",id,"current_revision_id",id,
             "visible_hash","h","canonical_type","T","_policy_source","s","_policy_job","j"),body);
@@ -56,7 +63,11 @@ class OpenDataPreviewTest extends OpenDataFixture {
         return input.get(i-1);
       }).toList();
     }).when(rows).rows(eq(source),any(),anyList(),anyMap());
-    doReturn(new LotServing.Planned("T",Map.of("T",Set.of(TEXT.iri(),CODE.iri())))).when(state.lots).planned("h");
+    state.lots.linksChoice=true;
+    var child=JSON.createObjectNode().put("parent","record");
+    child.putArray("path").addObject().put("propertyIri",RELATION);
+    doReturn(new LotServing.Planned("T",Map.of("T",Set.of(TEXT.iri(),CODE.iri())),Map.of(LINK.node(),child)))
+        .when(state.lots).planned("h");
     try(var parts=mockStatic(OpenDataParts.class,call->{
         if(call.getMethod().getName().equals("lost"))return new LinkedHashMap<>();
         if(!call.getMethod().getName().equals("page"))return call.callRealMethod();
@@ -80,6 +91,18 @@ class OpenDataPreviewTest extends OpenDataFixture {
       assertThat(out.toString()).doesNotContain(id(1).toString(),result.valueHash());
       assertThat(out.get("nextCursor").isNull()).isTrue();
     }
+  }
+
+  @Test void aCompletelyEmptyRowIsPresentOnlyWithAccessToBothColumns(){
+    request.setAll(draft(TEXT,LINK));
+    var empty=List.of(new Cell("",null));
+    var row=new Row(id(1),Map.of(TEXT,empty,LINK,empty));
+    var items=page(List.of(row),1,false,FILE).get("items");
+    assertThat(items).hasSize(1);
+    assertThat(items.at("/0/values")).isEqualTo(read("[\"\",\"\"]"));
+    var denied=page(List.of(row),1,true,FILE);
+    assertThat(denied.get("items")).isEmpty();
+    assertThat(denied.toString()).doesNotContain(id(1).toString());
   }
 
   @Test void hiddenSignalInputsAreRequiredEvenWhenNoSignalFired(){

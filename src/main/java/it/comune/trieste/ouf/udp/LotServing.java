@@ -568,12 +568,18 @@ final class LotServing {
   // Authorize their IRIs from the frozen mapping even when absent from properties.
   static boolean readable(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,
                                   String capability,String property){
+    return readableColumn(row,body,auth,capability,property,null);
+  }
+
+  // An absent linked cell has a column in the source row, but no target identity.
+  static boolean readableColumn(Map<String,Object> row,JsonNode body,ServingAuthorizationContext auth,
+                                String capability,String property,String node){
     var access=body.path("columnAccess");
     var pending=new ArrayDeque<String>();
     boolean scoped=access.has("byNode");
     String start=property;
     if(scoped){
-      String node=access.path("nodesByType").path(body.path("typeCode").asText()).textValue();
+      if(node==null)node=access.path("nodesByType").path(body.path("typeCode").asText()).textValue();
       if(node==null)return false;
       start=access.path("byNode").path(node).path(property).textValue();
       if(start==null || !property.equals(access.path("properties").path(start).textValue()))return false;
@@ -612,7 +618,8 @@ final class LotServing {
   }
 
   /** @param rowType the type of the rows of the file @param own the properties that the plan gives to each type */
-  record Planned(String rowType,Map<String,Set<String>> own){
+  record Planned(String rowType,Map<String,Set<String>> own,Map<String,JsonNode> nodes){
+    Planned(String rowType,Map<String,Set<String>> own){this(rowType,own,Map.of());}
     Set<String> of(String type){return own.getOrDefault(type,Set.of());}
     static Planned of(JsonNode plan){
       if(!"CSV".equals(plan.path("mode").textValue()))return new Planned(null,Map.of());
@@ -629,7 +636,7 @@ final class LotServing {
         if(step==0 || step!=path.size() || path.get(step-1).has("recordGroup") || row.equals(str(projection,"typeCode")))continue;
         own.computeIfAbsent(str(projection,"typeCode"),k->new TreeSet<>()).addAll(byNode.getOrDefault(str(projection,"node"),Set.of()));
       }
-      return new Planned(row,own);
+      return new Planned(row,own,nodes);
     }
   }
   private final Map<String,Planned> planned=new java.util.concurrent.ConcurrentHashMap<>();

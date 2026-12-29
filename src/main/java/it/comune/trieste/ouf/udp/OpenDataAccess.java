@@ -100,13 +100,14 @@ final class OpenDataAccess {
     // Publication of a teller determines whether its cells appear on this
     // row. Its classification uses its own inputs, never a recursive link.
     for(var entry:tellers.entrySet()){
-      var allowed=entry.getKey().own(lots,viewer,entry.getValue());
+      var allowed=entry.getKey().own(lots,viewer,entry.getValue(),false);
       if(allowed==null || !allowed.containsAll(entry.getValue()))return null;
     }
-    return own(lots,viewer,requested);
+    return own(lots,viewer,requested,historical);
   }
 
-  private Set<Key> own(LotServing lots,ServingAuthorizationContext viewer,Collection<Key> requested){
+  // Absence can satisfy an input check, but can never authorize replay of a saved value.
+  private Set<Key> own(LotServing lots,ServingAuthorizationContext viewer,Collection<Key> requested,boolean replay){
     if(historical && LotServing.ownerRow(root.row()))lots.requireReader(viewer.tenantId());
     if(!lots.visible(root.row(),root.body(),viewer,SEARCH)
         || historical && !lots.visible(root.row(),root.body(),viewer,HISTORY))return null;
@@ -128,13 +129,44 @@ final class OpenDataAccess {
     }
     var allowed=new HashSet<Key>();
     for(var key:requested){
-      if(denied.contains(key.node()) || !owners.containsKey(key.node()))continue;
-      if(owners.get(key.node()).stream().allMatch(v->LotServing.property(v.row(),v.body(),viewer,SEARCH,key.iri())
-          && (!historical || v.body().path("properties").hasNonNull(key.iri())
-              && LotServing.property(v.row(),v.body(),viewer,HISTORY,key.iri()))
+      if(denied.contains(key.node()))continue;
+      var targets=owners.get(key.node());
+      if(targets==null){
+        if(!replay && absentColumn(lots,viewer,key,denied))allowed.add(key);
+        continue;
+      }
+      if(targets.stream().allMatch(v->LotServing.property(v.row(),v.body(),viewer,SEARCH,key.iri())
+          && (!replay || v.body().path("properties").hasNonNull(key.iri()))
+          && (!historical || LotServing.property(v.row(),v.body(),viewer,HISTORY,key.iri()))
           && ("record".equals(key.node()) || LotServing.readable(v.row(),v.body(),viewer,"urban.object.read",key.iri()))))
         allowed.add(key);
     }
     return allowed;
+  }
+
+  private boolean absentColumn(LotServing lots,ServingAuthorizationContext viewer,Key key,Set<String> denied){
+    var row=root.row();
+    var body=root.body();
+    for(String capability:List.of(SEARCH,"urban.object.read"))
+      if(!LotServing.readableColumn(row,body,viewer,capability,key.iri(),key.node()))return false;
+    if(historical && !LotServing.readableColumn(row,body,viewer,HISTORY,key.iri(),key.node()))return false;
+    // No edge to authorize. Check the relationship policies of the pinned path,
+    // including ancestors that may have been denied before reaching this node.
+    var nodes=lots.planned((String)row.get("visible_hash")).nodes();
+    var seen=new HashSet<String>();
+    for(String id=key.node();!"record".equals(id);){
+      var node=nodes.get(id);
+      if(node==null || denied.contains(id) || !seen.add(id) || node.path("path").isEmpty())return false;
+      for(var hop:node.get("path")){
+        String iri=str(hop,"propertyIri");
+        String label=body.path("columnAccess").path("relations").path(iri).path("label").asText("");
+        if(!(CsvColumnAccess.RESTRICTED.equals(label) || lots.linksChoice && "OPEN".equals(label))
+            || !viewer.permits("urban.relationship.read","relationship",null,label,Map.of("relationIri",iri,
+                "sourceRef",row.get("_policy_source").toString(),"jobRef",row.get("_policy_job").toString(),
+                "revisionRef",root.revision().toString())))return false;
+      }
+      id=str(node,"parent");
+    }
+    return true;
   }
 }
