@@ -56,6 +56,10 @@ left join ouf_udp.lot_dependency z on z.visible_hash=s.visible_hash and z.urban_
 
 -- Only a fully prepared batch may be attached to a published generation.
 -- The reservation belongs to lot_candidate. Reacquisition reuses completed pages.
+create table ouf_udp.lot_reference_epoch (
+  visible_hash text primary key references ouf_udp.lot_generation,
+  revision bigint not null
+);
 create table ouf_udp.lot_reference_batch (
   batch text primary key, candidate_id text not null references ouf_udp.lot_candidate,
   fresh int not null default 0, last_kept uuid, complete boolean not null default false
@@ -65,7 +69,8 @@ create table ouf_udp.lot_reference_staged (
   batch text not null references ouf_udp.lot_reference_batch,
   origin uuid not null, handoff text not null, plan text not null, offered boolean not null,
   original jsonb, canonical jsonb, key_hash text not null, link_hash bytea not null,
-  primary key(batch,link_hash)
+  projected jsonb,
+  primary key(batch,link_hash,handoff)
 );
 create index lot_staged_object on ouf_udp.lot_reference_staged(batch,plan,offered,origin);
 create index lot_staged_key on ouf_udp.lot_reference_staged(batch,plan,offered,key_hash,origin);

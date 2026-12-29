@@ -1,0 +1,157 @@
+package it.comune.trieste.ouf.udp;
+
+import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.OpenDataSelection.Part.FILE;
+import static it.comune.trieste.ouf.udp.OpenDataTable.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
+import org.junit.jupiter.api.Test;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+class OpenDataPreviewTest extends OpenDataFixture {
+  final OpenDataState state=new OpenDataState(spy(new LotServing(null)),CONFIG);
+  final OpenDataRows rows=spy(new OpenDataRows(new TransactionTemplate(mock(PlatformTransactionManager.class)),state,null,null,null));
+  final OpenDataPreview preview=spy(new OpenDataPreview(rows));
+  final ServingAuthorizationContext viewer=new ServingAuthorizationContext("HUMAN","a","t",
+      Set.of("urban.object.search"),Set.of("OPEN"),"d","c");
+  final OpenDataTable schema=table(Map.of(TEXT,STRING,CODE,CONTROLLED));
+  final ObjectNode request=draft(TEXT,CODE);
+  final AtomicInteger reads=new AtomicInteger();
+  final AtomicInteger loaded=new AtomicInteger();
+
+  private ObjectNode page(List<Row> input,int visible,boolean denyCode,OpenDataSelection.Part part){
+    return page(input,visible,denyCode,part,JSON.nullNode());
+  }
+
+  private ObjectNode page(List<Row> input,int visible,boolean denyCode,OpenDataSelection.Part part,
+                          com.fasterxml.jackson.databind.JsonNode cursor){
+    var selector=JSON.createObjectNode().put("part",part.name());
+    var source=mock(OpenDataSource.class);
+    when(source.generation()).thenReturn(new LotServing.Generation("lot",1,"h",input.size(),"shown",0,0,null));
+    var edition=new OpenDataState.Edition(id(0),"partition",1,request,true,"READY",null,"base","draft",1,1,"p","m",null,null);
+    doReturn(new OpenDataPreview.Draft(edition,source)).when(preview).current(selector,viewer);
+    doReturn(schema).when(rows).table(source);
+    doNothing().when(rows).verify(eq(source),anyMap());
+    doAnswer(call->{
+      List<UUID> ids=call.getArgument(2);
+      Map<UUID,OpenDataAccess> access=call.getArgument(3);
+      loaded.addAndGet(ids.size());
+      return ids.stream().map(id->{
+        int i=(int)id.getLeastSignificantBits();
+        var body=JSON.createObjectNode();
+        body.putObject("properties").put(TEXT.iri(),"shown").put(CODE.iri(),"value");
+        var columns=body.putObject("columnAccess");
+        columns.putObject("inputs").putArray(TEXT.iri());
+        ((ObjectNode)columns.get("inputs")).putArray(CODE.iri());
+        columns.putObject("labels").put(TEXT.iri(),i<=visible?"OPEN":"RESTRICTED")
+            .put(CODE.iri(),denyCode || i>visible?"RESTRICTED":"OPEN");
+        var vertex=new OpenDataAccess.Vertex(Map.of("urban_object_id",id,"current_revision_id",id,
+            "visible_hash","h","canonical_type","T","_policy_source","s","_policy_job","j"),body);
+        access.put(id,new OpenDataAccess(vertex,false));
+        return input.get(i-1);
+      }).toList();
+    }).when(rows).rows(eq(source),any(),anyList(),anyMap());
+    doReturn(new LotServing.Planned("T",Map.of("T",Set.of(TEXT.iri(),CODE.iri())))).when(state.lots).planned("h");
+    try(var parts=mockStatic(OpenDataParts.class,call->{
+        if(call.getMethod().getName().equals("lost"))return new LinkedHashMap<>();
+        if(!call.getMethod().getName().equals("page"))return call.callRealMethod();
+        assertThat(reads.incrementAndGet()).isLessThanOrEqualTo(4);
+        return input.stream().skip(call.<Integer>getArgument(2)).limit(call.<Integer>getArgument(3)).map(Row::id).toList();
+      })){
+      return preview.page(selector,cursor,part,viewer);
+    }
+  }
+
+  @Test void deniedCriterionCannotLocateTheRowInAnyPart(){
+    var c=((ObjectNode)request.get("person")).put("answer","SOME_ROWS").withArray("rowCriteria")
+        .addObject().put("node",CODE.node()).put("iri",CODE.iri());
+    c.putArray("known").add(NS+"a");
+    c.putArray("out").add(NS+"b");
+    for(String code:List.of("b","a","c")){
+      var row=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one(NS+code)));
+      var result=new OpenDataSelection(rule(request),schema,CONFIG).select(row);
+      var out=page(List.of(row),1,true,result.part());
+      assertThat(out.get("items")).isEmpty();
+      assertThat(out.toString()).doesNotContain(id(1).toString(),result.valueHash());
+      assertThat(out.get("nextCursor").isNull()).isTrue();
+    }
+  }
+
+  @Test void hiddenSignalInputsAreRequiredEvenWhenNoSignalFired(){
+    var row=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one(NS+"a")));
+    assertThat(page(List.of(row),1,true,FILE).get("items")).isEmpty();
+  }
+
+  @Test void aLocalKeyIsNotAnAuthorizedPropertyOrAPublicFingerprint(){
+    for(String local:List.of("ordinary","00012345")){
+      var row=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one(NS+"a")),Map.of("local",local));
+      var result=new OpenDataSelection(rule(request),schema,CONFIG).select(row);
+      var response=page(List.of(row),1,false,result.part());
+      assertThat(response.get("items")).isEmpty();
+      assertThat(response.toString()).doesNotContain(local,result.valueHash());
+    }
+  }
+
+  @Test void fullPageAndDeniedTailHaveFixedCost(){
+    var data=LongStream.rangeClosed(1,10000).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
+    var out=page(data,50,false,FILE);
+    assertThat(out.get("items")).hasSize(50);
+    assertThat(reads.get()).isOne();
+    assertThat(loaded.get()).isLessThanOrEqualTo(200);
+    assertThat(out.get("nextCursor").isTextual()).isTrue();
+    assertThat(out.get("nextCursor").asText()).doesNotContain(id(51).toString(),id(100).toString());
+    var empty=page(data,50,false,FILE,out.get("nextCursor"));
+    assertThat(empty.get("items")).isEmpty();
+    assertThat(empty.get("nextCursor")).isNotEqualTo(out.get("nextCursor"));
+    assertThat(reads.get()).isEqualTo(2);
+  }
+
+  @Test void aDeniedValueCannotMoveTheCursorOrChangeAnEmptyPage(){
+    var left=LongStream.rangeClosed(1,101).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
+    var right=new ArrayList<>(left);
+    right.set(0,new Row(id(1),Map.of(TEXT,one("shown"),CODE,one("person@example.invalid"))));
+    for(var part:OpenDataSelection.Part.values()){
+      reads.set(0);
+      assertThat(page(left,101,true,part)).isEqualTo(page(right,101,true,part));
+    }
+  }
+
+  @Test void lostAuthorityAfterTheSnapshotCancelsThePage(){
+    var selector=JSON.createObjectNode().put("part","OUT");
+    var source=mock(OpenDataSource.class);
+    when(source.generation()).thenReturn(new LotServing.Generation("lot",1,"h",0,"shown",0,0,null));
+    var edition=new OpenDataState.Edition(id(0),"partition",1,request,true,"READY",null,"base","draft",1,1,"p","m",null,null);
+    doReturn(new OpenDataPreview.Draft(edition,source)).when(preview).current(selector,viewer);
+    doReturn(schema).when(rows).table(source);
+    var lost=new LinkedHashMap<UUID,OpenDataParts.Lost>();
+    lost.put(id(1),new OpenDataParts.Lost(JSON.createArrayNode(),JSON.createObjectNode()));
+    var evidence=mock(OpenDataAccess.class);
+    when(evidence.visible(any(),any(),any())).thenReturn(Set.of(TEXT));
+    try(var parts=mockStatic(OpenDataParts.class,call->switch(call.getMethod().getName()){
+          case "lost" -> lost;
+          case "page" -> List.of();
+          default -> call.callRealMethod();
+        });var history=mockStatic(OpenDataAccess.class)){
+      history.when(()->OpenDataAccess.history(eq(state),eq(source),eq(id(0)),eq(List.of(id(1))),eq(lost)))
+          .thenReturn(Map.of(id(1),evidence),Map.of());
+      assertThatThrownBy(()->preview.page(selector,JSON.nullNode(),OpenDataSelection.Part.OUT,viewer))
+          .hasMessageContaining("409");
+      history.verify(()->OpenDataAccess.history(eq(state),eq(source),eq(id(0)),eq(List.of(id(1))),eq(lost)),times(2));
+    }
+  }
+
+  @Test void draftSummaryDoesNotExposePrivateAggregates(){
+    var report=read("""
+        {"rows":9,"notIncluded":3,"toDecide":1,"signals":[{"signal":"EMAIL"}],"unique":[1],"unread":[1],"files":[{"hash":"private"}]}
+        """);
+    var edition=new OpenDataState.Edition(id(0),"p",1,request,true,"READY",null,"base","draft",1,1,"p","m",report,null);
+    var summary=edition.summary();
+    for(String key:List.of("rows","notIncluded","toDecide"))assertThat(summary.path(key).isNumber()).isFalse();
+    for(String key:List.of("signals","unique","unread","files"))assertThat(summary.path(key).size()).isZero();
+  }
+}

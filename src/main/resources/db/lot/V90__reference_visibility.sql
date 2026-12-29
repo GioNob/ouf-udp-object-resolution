@@ -1,5 +1,20 @@
 set local lock_timeout='30s';
 
+-- A preview seeks in source order across all parts. A change to a hidden
+-- criterion must not change the page boundaries of any part.
+alter table ouf_udp.open_data_part add column block_no integer;
+-- Drafts already open at migration used independent chunks per part.
+-- Repack the UUIDs only, preserving all classifications and edition IDs.
+create temporary table preview_blocks on commit drop as
+  select edition_id,part,((row_number() over(partition by edition_id order by id)-1)/1000)::integer block_no,id
+  from ouf_udp.open_data_part cross join unnest(ids) id;
+delete from ouf_udp.open_data_part where block_no is null;
+insert into ouf_udp.open_data_part(edition_id,part,block_no,last_id,ids)
+  select edition_id,part,block_no,(array_agg(id order by id desc))[1],array_agg(id order by id)
+  from preview_blocks group by edition_id,part,block_no;
+alter table ouf_udp.open_data_part alter column block_no set not null;
+create index open_data_part_block on ouf_udp.open_data_part(edition_id,block_no);
+
 -- Both the current and historical views call model_body, even without a model.
 -- Source lexemes belong to the index only. Never return them in a read projection.
 create or replace function ouf_udp.model_body(body jsonb,allowed jsonb) returns jsonb
@@ -45,7 +60,9 @@ $$;
 create view ouf_udp.open_data_excluded_history with (security_barrier=true) as
 select x.edition_id,x.urban_object_id as root,x.partition_id,p.tenant_id,
        o.urban_object_id,o.canonical_type,o.revision_id as current_revision_id,g.visible_hash,
-       p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job,o.body
+       p.source_id as _policy_source,c.lot->>'ingestionRunId' as _policy_job,o.body,
+       exists(select from ouf_udp.lot_attestation a where a.bundle_ref=c.bundle_ref and a.tenant_id=p.tenant_id
+           and a.source_id=p.source_id and a.capabilities->>'sourceBinding'='OWNER') as _csv_owner
 from ouf_udp.open_data_excluded x
 join ouf_udp.lot_generation g on g.visible_hash=x.evidence->>'generation' and g.partition_id=x.partition_id
 join ouf_udp.lot_candidate c on c.id=g.candidate_id and c.state='PROMOTED'
@@ -66,4 +83,10 @@ union all
 select p.visible_hash,s.origin,s.plan,s.offered,s.original,s.canonical,s.key_hash,s.link_hash
 from ouf_udp.lot_reference_publication p join ouf_udp.lot_reference_staged s using(batch)
 join ouf_udp.lot_visible_object o on o.visible_hash=p.visible_hash and o.urban_object_id=s.origin
-  and o.body->>'handoffId'=s.handoff;
+  and o.body->>'handoffId'=s.handoff
+where s.projected is null or (
+  exists(select from ouf_udp.codelist_visible_object v
+    where v.visible_hash=p.visible_hash and v.urban_object_id=s.origin and (v.body->'properties') @> s.projected)
+  and not exists(select from ouf_udp.lot_open_link l
+    where l.visible_hash=p.visible_hash and l.link_hash=s.link_hash)
+);

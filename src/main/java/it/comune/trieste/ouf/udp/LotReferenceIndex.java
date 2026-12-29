@@ -147,8 +147,8 @@ record LotReferenceIndex(String id,Plan plan) {
 
   private void flush(JdbcClient db,String visible,JsonNode batch,boolean stage){
     String insert=stage?"""
-        insert into ouf_udp.lot_reference_staged(batch,origin,handoff,key_hash,link_hash,plan,offered,original,canonical)
-        select :h,x.origin,x.handoff,
+        insert into ouf_udp.lot_reference_staged(batch,origin,handoff,projected,key_hash,link_hash,plan,offered,original,canonical)
+        select :h,x.origin,x.handoff,x.required,
         """:"""
         insert into ouf_udp.lot_open_link(visible_hash,origin,relation_iri,direction,projected,key_hash,link_hash,
           plan,offered,original,canonical)
@@ -177,14 +177,15 @@ record LotReferenceIndex(String id,Plan plan) {
         """).param("h",visible).param("after",after,Types.OTHER).param("limit",BLOCK)
         .query(rs->{objects.put(rs.getString(1),LotServing.stored(rs.getString(2)));});
     write(db,list,visible,indexes,objects);
-    projected(db,list,visible,indexes,objects.keySet().stream().map(UUID::fromString).toList());
+    projected(db,list,visible,indexes,objects.keySet().stream().map(UUID::fromString).toList(),null);
     return objects.size()<BLOCK?null:UUID.fromString(objects.lastEntry().getKey());
   }
 
   // Serialize publication of new inputs with a page of a pending installation.
   // Either its page sees the projection or the writer sees the pending plan.
+  static final String INPUT_LOCK="hashtextextended('lot-reference-input/'||:h,0)";
   private static void lockInputs(JdbcClient db,String visible){
-    db.sql("select pg_advisory_xact_lock(hashtextextended('lot-reference-input/'||:h,0))")
+    db.sql("select pg_advisory_xact_lock("+INPUT_LOCK+")")
         .param("h",visible).query().singleRow();
   }
 
@@ -192,7 +193,13 @@ record LotReferenceIndex(String id,Plan plan) {
     if(ids.isEmpty())return;
     lockInputs(db,visible);
     var scope=db.sql("select tenant_id,partition_id from ouf_udp.lot_current where visible_hash=:h")
-        .param("h",visible).query().singleRow();
+        .param("h",visible).query().listOfRows().stream().findFirst().orElseThrow(LotHead::denied);
+    // Serialize the change of the immutable input set with a successor's
+    // composition. A recovery that lost the generation rolls back with it.
+    db.sql("""
+        insert into ouf_udp.lot_reference_epoch as e(visible_hash,revision) values(:h,1)
+        on conflict(visible_hash) do update set revision=e.revision+1
+        """).param("h",visible).update();
     String tenant=(String)scope.get("tenant_id"),list=(String)scope.get("partition_id");
     // One snapshot: activation can move a plan from pending to active at any time.
     var indexes=new ArrayList<LotReferenceIndex>();
@@ -209,25 +216,10 @@ record LotReferenceIndex(String id,Plan plan) {
             if(!rs.getBoolean(2))throw invalid;
           }
         });
-    projected(db,list,visible,indexes,List.copyOf(ids));
+    projected(db,list,visible,indexes,List.copyOf(ids),null);
   }
 
-  static void carried(JdbcClient db,String list,String visible,List<LotReferenceIndex> indexes){
-    if(indexes.isEmpty())return;
-    UUID after=null;
-    while(true){
-      var ids=db.sql("""
-          select distinct urban_object_id from ouf_udp.codelist_projection
-          where visible_hash=:h and (cast(:after as uuid) is null or urban_object_id>:after)
-          order by urban_object_id limit :limit
-          """).param("h",visible).param("after",after,Types.OTHER).param("limit",BLOCK).query(UUID.class).list();
-      projected(db,list,visible,indexes,ids);
-      if(ids.size()<BLOCK)return;
-      after=ids.getLast();
-    }
-  }
-
-  private static void projected(JdbcClient db,String list,String visible,List<LotReferenceIndex> indexes,List<UUID> ids){
+  static void projected(JdbcClient db,String list,String visible,List<LotReferenceIndex> indexes,List<UUID> ids,String batch){
     if(indexes.isEmpty())return;
     for(int start=0;start<ids.size();start+=BLOCK){
       var objects=new LinkedHashMap<String,JsonNode>();
@@ -244,7 +236,7 @@ record LotReferenceIndex(String id,Plan plan) {
             input.set("projections",LotServing.stored(rs.getString(3)));
             objects.put(rs.getString(1),input);
           });
-      write(db,list,visible,indexes,objects);
+      write(db,list,batch==null?visible:batch,indexes,objects,batch!=null);
     }
   }
 }

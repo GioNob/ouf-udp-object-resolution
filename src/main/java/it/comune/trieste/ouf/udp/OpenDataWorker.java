@@ -245,8 +245,9 @@ final class OpenDataWorker {
       for(var file:files)upload(job,file,spool.rewind(file.format()));
       tx.executeWithoutResult(status->{
         var e=locked(job);
-        var report=computed.report();
-        String draftHash=hash(List.of(job.id().toString(),e.rule(),report,computed.source().generation().shown()));
+        // A random edition is sealed once. Its external selector must not be a
+        // digest of private file contents, counts or generation fingerprints.
+        String draftHash=hash(List.of("open-data-edition-v1",e.id().toString()));
         db.sql("""
             update ouf_udp.open_data_edition set state='READY',draft_hash=:hash where id=:id and state='COMPUTING'
             """).param("id",e.id()).param("hash",draftHash).update();

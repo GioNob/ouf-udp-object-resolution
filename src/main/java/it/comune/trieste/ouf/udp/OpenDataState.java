@@ -69,9 +69,10 @@ final class OpenDataState {
     ObjectNode summary(){
       var out=JSON.createObjectNode().put("number",number).put("status",code==null?state:"REFUSED")
           .put("draftHash",digest).put("code",code);
-      for(String key:List.of("rows","notIncluded","toDecide"))out.put(key,report.path(key).asLong());
-      for(String key:List.of("files","signals","unique","unread"))
-        out.set(key,report.has(key)?report.get(key):JSON.createArrayNode());
+      // This control response has no viewer, hence no row or history grants.
+      // Keep aggregate evidence private for publication and threshold checks.
+      for(String key:List.of("rows","notIncluded","toDecide"))out.putNull(key);
+      for(String key:List.of("files","signals","unique","unread"))out.putArray(key);
       return out;
     }
   }
@@ -90,6 +91,8 @@ final class OpenDataState {
     var now=head(db,data.partition());
     var out=now.json(withdrawn).put("bundleRef",data.ref()).putNull("draft").putNull("published");
     out.set("waiting",now.waiting());
+    if(now.waiting().path("rows").asLong()>0)
+      out.putObject("waiting").put("code",str(now.waiting(),"code")).putNull("rows");
     for(var e:editions(db,data.partition())){
       if(e.published()!=null){
         var report=e.report();
@@ -101,7 +104,7 @@ final class OpenDataState {
         out.set("draft",e.summary());
         // The person must know before approving, also when no automatic edition has had the time or the state to say it.
         long unknown=e.ready() && e.code()==null?OpenDataParts.unknown(db,data.partition(),e.id()):0;
-        if(unknown>0)out.set("waiting",waiting("EXCLUDED_ROWS_UNKNOWN",unknown));
+        if(unknown>0)out.putObject("waiting").put("code","EXCLUDED_ROWS_UNKNOWN").putNull("rows");
       }
     }
     return out;

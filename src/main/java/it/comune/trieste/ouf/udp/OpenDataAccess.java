@@ -17,7 +17,9 @@ final class OpenDataAccess {
           "source_object_id",step.inverse()?to:from,"target_object_id",step.inverse()?from:to);
     }
   }
-  record Pins(String generation,Map<UUID,UUID> revisions,List<Hop> hops){}
+  record Teller(UUID root,List<Hop> hops,Set<Key> inputs){}
+  record Pins(String generation,Map<UUID,UUID> revisions,List<Hop> hops,List<Teller> tellers){}
+  private final Map<OpenDataAccess,Set<Key>> tellers=new LinkedHashMap<>();
   private final Vertex root;
   private final Map<UUID,Vertex> vertices=new HashMap<>();
   private final List<Hop> hops=new ArrayList<>();
@@ -37,7 +39,25 @@ final class OpenDataAccess {
   Pins pins(){
     var revisions=new HashMap<UUID,UUID>();
     vertices.forEach((id,v)->revisions.put(id,v.revision()));
-    return new Pins((String)root.row().get("visible_hash"),revisions,hops);
+    var required=new ArrayList<Teller>();
+    tellers.forEach((access,inputs)->{
+      access.vertices.forEach((id,v)->revisions.put(id,v.revision()));
+      required.add(new Teller(access.root.id(),access.hops,inputs));
+    });
+    return new Pins((String)root.row().get("visible_hash"),revisions,hops,required);
+  }
+
+  void dependsOn(OpenDataAccess teller,Set<Key> inputs){
+    if(teller!=this)tellers.put(teller,inputs);
+  }
+
+  boolean sameEvidence(OpenDataAccess other){
+    return this==other || historical==other.historical && vertices.equals(other.vertices) && pins().equals(other.pins());
+  }
+
+  void collect(Map<UUID,Vertex> batch){
+    batch.putAll(vertices);
+    for(var teller:tellers.keySet())batch.putAll(teller.vertices);
   }
 
   static Map<UUID,OpenDataAccess> history(OpenDataState state,OpenDataSource source,UUID edition,
@@ -45,7 +65,7 @@ final class OpenDataAccess {
     var found=new HashMap<UUID,Map<UUID,Vertex>>();
     state.db.sql("""
         select root,urban_object_id,canonical_type,current_revision_id,visible_hash,
-          _policy_source,_policy_job,body::text lot_body from ouf_udp.open_data_excluded_history
+          _policy_source,_policy_job,_csv_owner,body::text lot_body from ouf_udp.open_data_excluded_history
         where edition_id=:edition and partition_id=:partition and tenant_id=:tenant and root=any(:ids)
         """).param("edition",edition).param("partition",source.data().partition()).param("tenant",source.tenant())
         .param("ids",ids.toArray(UUID[]::new)).query().listOfRows().forEach(row->{
@@ -59,6 +79,15 @@ final class OpenDataAccess {
       var access=new OpenDataAccess(vertices.get(id),true);
       access.vertices.putAll(vertices);
       access.hops.addAll(pins.hops());
+      if(pins.tellers()==null)return;
+      for(var t:pins.tellers()){
+        if(!vertices.containsKey(t.root()))return;
+        var teller=new OpenDataAccess(vertices.get(t.root()),true);
+        teller.vertices.putAll(vertices);
+        teller.hops.addAll(t.hops());
+        access.dependsOn(teller,t.inputs());
+      }
+      if(!access.pins().equals(pins))return;
       result.put(id,access);
     });
     return result;
@@ -68,6 +97,17 @@ final class OpenDataAccess {
 
   /** Both cells and signals require the property and every step leading to it. */
   Set<Key> visible(LotServing lots,ServingAuthorizationContext viewer,Collection<Key> requested){
+    // Publication of a teller determines whether its cells appear on this
+    // row. Its classification uses its own inputs, never a recursive link.
+    for(var entry:tellers.entrySet()){
+      var allowed=entry.getKey().own(lots,viewer,entry.getValue());
+      if(allowed==null || !allowed.containsAll(entry.getValue()))return null;
+    }
+    return own(lots,viewer,requested);
+  }
+
+  private Set<Key> own(LotServing lots,ServingAuthorizationContext viewer,Collection<Key> requested){
+    if(historical && LotServing.ownerRow(root.row()))lots.requireReader(viewer.tenantId());
     if(!lots.visible(root.row(),root.body(),viewer,SEARCH)
         || historical && !lots.visible(root.row(),root.body(),viewer,HISTORY))return null;
     var reachable=new HashSet<OpenDataTable.End>();

@@ -32,6 +32,20 @@ class OpenDataAccessTest {
     }
   }
 
+  @Test void denyAHiddenInputOfTheRowThatControlsALinkWithoutFollowingCycles(){
+    var first=new OpenDataAccess(vertex(),false);
+    var second=new OpenDataAccess(vertex(),false);
+    first.dependsOn(second,Set.of(open,closed));
+    second.dependsOn(first,Set.of(open));
+    var viewer=new ServingAuthorizationContext("HUMAN","a","t",Set.of("urban.object.search"),Set.of("OPEN"),"d","c");
+    var lots=new LotServing(null);
+    assertThat(first.visible(lots,viewer,List.of(open))).isNull();
+    assertThat(second.visible(lots,viewer,List.of(open))).containsExactly(open);
+    var pins=first.pins();
+    assertThat(pins.revisions()).hasSize(2);
+    assertThat(JSON.convertValue(JSON.valueToTree(pins),OpenDataAccess.Pins.class)).isEqualTo(pins);
+  }
+
   @Test void lostRequiresHistoryAndEveryHopAndPinsOnlyIdentities(){
     var root=vertex();
     var linked=vertex();

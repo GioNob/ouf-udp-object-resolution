@@ -51,7 +51,14 @@ final class LotPromotion {
   }
 
   record Claim(Scope scope,long fence,int attempt,JsonNode bundle,JsonNode event,boolean owner,boolean bulk){}
-  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof,LotRecheck renewal,LotBuild.Built built,LotLifecycle lifecycle,CsvApplication version){}
+  record Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof,
+                  LotRecheck renewal,LotBuild.Built built,LotLifecycle lifecycle,CsvApplication version,String referenceInputs){
+    Prepared(JsonNode document,List<LotGraph.Contribution> items,String documentHash,CsvOwnerClient.Proof proof,
+             LotRecheck renewal,LotBuild.Built built,LotLifecycle lifecycle,CsvApplication version){
+      this(document,items,documentHash,proof,renewal,built,lifecycle,version,
+          built==null?LotReferencePreparation.inputs(document):built.inputs());
+    }
+  }
 
   // Not the thread of the scheduler: a large lot lasts minutes, and the other periodic work must go on.
   private final java.util.concurrent.ExecutorService thread=java.util.concurrent.Executors.newSingleThreadExecutor(
@@ -429,7 +436,7 @@ final class LotPromotion {
     if(claim.bulk() && permission!=null)runs.client.forget(permission);
     var proof=claim.owner()?runs.promotion(claim.event().get("lot"),permission):null;
     keep(claim);
-    return new Prepared(document,items,digest,proof,renewal,built,lifecycle,version);
+    return new Prepared(document,items,digest,proof,renewal,built,lifecycle,version,inputs.referenceInputs());
   }
 
   private CsvOwnerClient.Proof current(JsonNode event,CsvOwnerClient.Proof permission){
@@ -655,12 +662,15 @@ final class LotPromotion {
     boolean csv="CSV".equals(claim.bundle().at("/source/mode").asText());
     long seq=event.at("/lot/sequenceNo").longValue();
     String visible=LotBuild.visible(event);
+    // Pin rules and predecessor projections before composing their successor.
+    var references=new LotReferencePreparation(db,tx);
+    var batch=references.fence(claim,prepared);
     if(claim.bulk())publishBuild(claim,prepared.built());
     else write(claim,prepared,visible,serialized);
     if(pub!=null)prepared.version().compose(db,visible,event.at("/lot/baseVisibleHash").textValue(),pub);
     else if(csv)CsvRowNumber.assign(db,key,event);
     prepared.lifecycle().publish(db,key,visible);
-    new LotReferencePreparation(db,tx).publish(claim,prepared,visible);
+    references.publish(claim,batch,visible);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
     if(claim.owner())runs.verify(prepared.proof(),event.get("lot"),CsvOwnerClient.Operation.PROMOTE);

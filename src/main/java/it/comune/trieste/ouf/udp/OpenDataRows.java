@@ -75,8 +75,7 @@ final class OpenDataRows {
       final Map<UUID,Boolean> published=new HashMap<>();
       @Override public boolean hasNext(){
         if(!end && !current.hasNext()){
-          var page=page(source,selection,after,parts);
-          published(source,selection,page,published);
+          var page=page(source,selection,after,parts,published);
           end=page.size()<state.lots.roots;
           if(!page.isEmpty())after=page.getLast().id();
           current=page.stream().map(row->reachable(row,published)).iterator();
@@ -107,7 +106,15 @@ final class OpenDataRows {
     return result;
   }
 
-  private List<Row> page(OpenDataSource source,OpenDataSelection selection,UUID after,OpenDataParts parts){
+  // A projection may lose its own authority while the root generation stays
+  // current. Compare all used vertices in one fresh read, including tellers.
+  void verify(OpenDataSource source,Map<UUID,Vertex> used){
+    if(!used.isEmpty() && !vertices(source.generation().visibleHash(),used.keySet()).equals(used))
+      throw LotServing.changed();
+  }
+
+  private List<Row> page(OpenDataSource source,OpenDataSelection selection,UUID after,OpenDataParts parts,
+                         Map<UUID,Boolean> published){
     var h=source.generation().visibleHash();
     var ids=state.db.sql("""
         select urban_object_id from ouf_udp.open_data_root where visible_hash=:h and type_code=:type
@@ -122,6 +129,7 @@ final class OpenDataRows {
       if(choice!=null && !choice.publish())access.put(id,null);
     }
     var page=load(source,selection,ids,access);
+    published(source,selection,page,published,access);
     access.forEach((id,proof)->parts.remember(id,proof.pins()));
     return page;
   }
@@ -132,7 +140,7 @@ final class OpenDataRows {
     ids.forEach(id->access.put(id,null));
     var page=load(source,selection,ids,access);
     var published=new HashMap<UUID,Boolean>();
-    published(source,selection,page,published);
+    published(source,selection,page,published,access);
     return page.stream().map(row->reachable(row,published)).toList();
   }
 
@@ -140,16 +148,33 @@ final class OpenDataRows {
   /** A link may lead to another row of the table, or to an object that only another row describes: it leaves
    * only if that row leaves too. The decision on a row looks at all its cells and never at those of others,
    * so one more reading is enough. */
-  private void published(OpenDataSource source,OpenDataSelection selection,List<Row> page,Map<UUID,Boolean> known){
+  private void published(OpenDataSource source,OpenDataSelection selection,List<Row> page,Map<UUID,Boolean> known,
+                         Map<UUID,OpenDataAccess> access){
     var others=new LinkedHashSet<UUID>();
-    for(var row:page)for(var link:row.links())if(link.teller()!=null)others.add(link.teller());
+    var needed=new HashMap<UUID,Set<OpenDataAccess>>();
+    for(var row:page)for(var link:row.links())if(link.teller()!=null){
+      others.add(link.teller());
+      if(access.containsKey(row.id()))needed.computeIfAbsent(link.teller(),k->new HashSet<>()).add(access.get(row.id()));
+    }
     if(known.size()>KNOWN)known.clear();
-    for(var row:page)if(others.contains(row.id()))known.computeIfAbsent(row.id(),id->file(selection,row));
+    for(var row:page)if(others.contains(row.id())){
+      known.computeIfAbsent(row.id(),id->file(selection,row));
+      if(access.containsKey(row.id()) && needed.containsKey(row.id()))
+        for(var proof:needed.remove(row.id()))proof.dependsOn(access.get(row.id()),selection.inputs(row));
+    }
     others.removeAll(known.keySet());
+    // A cached yes/no cannot authorize a preview or a future historical read.
+    others.addAll(needed.keySet());
     var ids=List.copyOf(others);
-    for(int i=0;i<ids.size();i+=state.lots.roots)
-      for(var row:load(source,selection,ids.subList(i,Math.min(i+state.lots.roots,ids.size())),null))
+    for(int i=0;i<ids.size();i+=state.lots.roots){
+      var batch=ids.subList(i,Math.min(i+state.lots.roots,ids.size()));
+      var evidence=new HashMap<UUID,OpenDataAccess>();
+      for(var id:batch)if(needed.containsKey(id))evidence.put(id,null);
+      for(var row:load(source,selection,batch,evidence)){
         known.put(row.id(),file(selection,row));
+        for(var proof:needed.getOrDefault(row.id(),Set.of()))proof.dependsOn(evidence.get(row.id()),selection.inputs(row));
+      }
+    }
   }
   private static boolean file(OpenDataSelection selection,Row row){
     return selection.select(row).part()==OpenDataSelection.Part.FILE;

@@ -618,6 +618,93 @@ class LotHeldRowsTest extends LotPostgresContext {
     publish(4,grouped,Held.NONE,row("A-1",4),row("A-2",4),row("A-3",4));
     assertThat(decided()).isEmpty();
   }
+  @Test void carriedReferencePagesResumeBeforeTheFinalAttestation() throws Exception {
+    first(false);
+    String old=lots.current(),iri="urn:fixture:decided";
+    var kept=visible().get("A-3").id();
+    addDecision(kept,iri);
+    addDecision(visible().get("A-1").id(),iri);
+    // Two pages of predecessor inputs. The padding has no surviving handoff.
+    db.sql("""
+        insert into ouf_udp.lot_object(visible_hash,urban_object_id,canonical_type,body)
+        select :h,gen_random_uuid(),'fixture',jsonb_build_object('handoffId','fixture-'||i,'properties','{}'::jsonb)
+        from generate_series(1,2000) i
+        """).param("h",old).update();
+    var lot=lot(2,Held.of("A-3"),row("A-1",2),row("A-2",2));
+    lots.receive(lot.outcome(),lot.deliveries(),false);
+    var scope=LotIntake.Scope.of(lot.outcome().get("lot"));
+    var spec=LotReferencesIndexTest.spec();
+    ((ObjectNode)spec.get("rule")).put("da",scope.partition()).putArray("colonne").add(iri);
+    db.sql("insert into ouf_udp.lot_reference_install(tenant_id,rule_id,active) values(:t,'r',cast(:spec as jsonb))")
+        .param("t",TENANT).param("spec",spec.toString()).update();
+    db.sql("update ouf_udp.lot_candidate set retry_since=clock_timestamp()-interval '30 hours' where id=:id")
+        .param("id",scope.id()).update();
+    runtime.event.set("outcomeHash",lot.outcome().get("outcomeHash"));
+    runtime.recheck("APPROVED");
+    var pages=new java.util.concurrent.atomic.AtomicInteger();
+    // Charge 31 seconds to each completed projection page, without sleeping
+    // in the database transaction. Even one after resolve exceeds the TTL.
+    var elapsed=new java.util.concurrent.atomic.AtomicLong();
+    var asked=new java.util.concurrent.atomic.AtomicLong(-1);
+    Consumer<String> meter=sql->{
+      if(sql.contains("select a.attestation_ref,a.candidate_hash,a.publication_hash,a.bundle_hash"))
+        asked.set(elapsed.get());
+      if(sql.contains("jsonb_agg(distinct concept)")){
+        if(pages.incrementAndGet()==2)throw new SimulatedStop();
+        elapsed.addAndGet(31);
+      }
+    };
+    var firstWorker=lots.worker(meter,1);
+    var firstClaim=firstWorker.claim();
+    assertThatThrownBy(()->firstWorker.prepare(firstClaim)).isInstanceOf(SimulatedStop.class);
+    assertThat(db.sql("select last_kept from ouf_udp.lot_reference_batch where candidate_id=:c and not complete")
+        .param("c",scope.id()).query(UUID.class).single()).isNotNull();
+    assertThat(lots.current()).isEqualTo(old);
+    assertThat(asked.get()).isEqualTo(-1);
+    lots.due();
+    var next=lots.worker(meter,1);
+    var claim=next.claim();
+    var prepared=next.prepare(claim);
+    assertThat(pages.get()).isEqualTo(3);
+    assertThat(prepared.renewal()).isNotNull();
+    tx.executeWithoutResult(status->next.publish(claim,prepared));
+    assertThat(asked.get()).isEqualTo(62);
+    assertThat(elapsed.get()).isEqualTo(asked.get());
+    assertThat(db.sql("select state from ouf_udp.lot_candidate where id=:c").param("c",scope.id()).query(String.class).single())
+        .isEqualTo("PROMOTED");
+    assertThat(db.sql("select origin from ouf_udp.lot_reference_posting where visible_hash=:h and not offered")
+        .param("h",lots.current()).query(UUID.class).list()).containsExactly(kept);
+  }
+  private static final class SimulatedStop extends Error {}
+
+  @Test void recoveryAfterTheLastPageInvalidatesOnlyThatBatch() throws Exception {
+    first(false);
+    String old=lots.current(),iri="urn:fixture:decided";
+    var kept=visible().get("A-3").id();
+    var lot=lot(2,Held.of("A-3"),row("A-1",2),row("A-2",2));
+    lots.receive(lot.outcome(),lot.deliveries(),true);
+    var scope=LotIntake.Scope.of(lot.outcome().get("lot"));
+    var spec=LotReferencesIndexTest.spec();
+    ((ObjectNode)spec.get("rule")).put("da",scope.partition()).putArray("colonne").add(iri);
+    db.sql("insert into ouf_udp.lot_reference_install(tenant_id,rule_id,active) values(:t,'r',cast(:spec as jsonb))")
+        .param("t",TENANT).param("spec",spec.toString()).update();
+    var worker=lots.worker(sql->{},1);
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    addDecision(kept,iri);
+    tx.executeWithoutResult(status->LotReferenceIndex.recovered(db,old,Set.of(kept)));
+    assertThatThrownBy(()->tx.executeWithoutResult(status->worker.publish(claim,prepared)))
+        .isInstanceOfSatisfying(RuntimeException.class,failure->{
+          assertThat(LotRetry.of(failure).temporary()).isTrue();
+          assertThat(failure).hasMessageContaining("UDP_LOT_REFERENCE_CHANGED");
+        });
+    assertThat(lots.current()).isEqualTo(old);
+    lots.due();
+    lots.promoted(scope.id());
+    assertThat(db.sql("select origin from ouf_udp.lot_reference_posting where visible_hash=:h and not offered")
+        .param("h",lots.current()).query(UUID.class).list()).containsExactly(kept);
+  }
+
   private UUID addDecision(UUID id,String iri){
     var decision=UUID.randomUUID();
     tx.executeWithoutResult(status->{

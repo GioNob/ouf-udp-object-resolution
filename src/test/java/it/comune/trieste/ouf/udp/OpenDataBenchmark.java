@@ -192,13 +192,10 @@ class OpenDataBenchmark extends LotPostgresContext {
           var from=cursor;
           start=System.nanoTime();
           var preview=new OpenDataPreview(rows);
-          var page=rows.snapshot.execute(status->preview.page(selector,from,part,auth));
-          // As in the answer to the person, the draft is checked again at the end.
-          long check=System.nanoTime();
-          preview.current(selector,auth);
+          var page=preview.page(selector,from,part,auth);
           long end=System.nanoTime();
-          System.out.printf("PREVIEW rows=%d part=%s page=%d items=%d ms=%d last check ms=%d%n",ROWS,part,n,
-              page.get("items").size(),(end-start)/1_000_000,(end-check)/1_000_000);
+          System.out.printf("PREVIEW rows=%d part=%s page=%d items=%d ms=%d%n",ROWS,part,n,
+              page.get("items").size(),(end-start)/1_000_000);
           cursor=page.get("nextCursor");
           if(cursor.isNull())break;
         }

@@ -488,7 +488,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
         .put("practiceRef",csv.practice).put("part","FILE").put("contract",OpenDataState.CONTRACT)
         .put("draftHash",current().at("/draft/draftHash").asText());
     var preview=new OpenDataPreview(rows);
-    var page=rows.snapshot.execute(status->preview.page(selector,JSON.nullNode(),OpenDataSelection.Part.FILE,auth));
+    var page=preview.page(selector,JSON.nullNode(),OpenDataSelection.Part.FILE,auth);
     assertThat(page.get("items").toString()).contains("Luce");
     assertThat(page.get("items").size()).isEqualTo(9);
     var approval=event("APPROVE");
@@ -567,16 +567,17 @@ class OpenDataPostgresTest extends LotPostgresContext {
     send(request);
     run();
     var held=page(OpenDataSelection.Part.HELD,JSON.nullNode());
-    assertThat(held.get("items")).hasSize(1);
+    assertThat(held.get("items")).isEmpty();
+    assertThat(preview(OpenDataSelection.Part.FILE)).isEmpty();
     assertThat(held.toString()).doesNotContain("EMAIL","person@",str(csv.mapping.at("/include/1/target"),"propertyIri"));
-    assertThat(held.at("/items/0/signals")).isEmpty();
+    assertThat(current().path("draft").toString()).doesNotContain("EMAIL",str(csv.mapping.at("/include/1/target"),"propertyIri"));
   }
 
   private JsonNode page(OpenDataSelection.Part part,JsonNode cursor,ServingAuthorizationContext auth){
     var selector=JSON.createObjectNode().put("sourceId",SOURCE).put("canonicalType",csv.type).put("publicationRef",csv.ref)
         .put("practiceRef",csv.practice).put("part",part.name()).put("contract",OpenDataState.CONTRACT)
         .put("draftHash",current().at("/draft/draftHash").asText());
-    return rows.snapshot.execute(status->new OpenDataPreview(rows).page(selector,cursor,part,auth));
+    return new OpenDataPreview(rows).page(selector,cursor,part,auth);
   }
 
   /** The names are read from the linked objects, never from the row: there they would be false. */
@@ -646,7 +647,14 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(expected).hasSize(9).contains("|","|T0");
     draft();
     var shown=new ArrayList<String>();
-    for(var item:preview(OpenDataSelection.Part.FILE))shown.add(item.at(code?"/values/1":"/values/0").asText()+"|"+item.at(code?"/values/0":"/values/1").asText());
+    var viewer=previewReader();
+    if(code){
+      // The unselected reserved code still participates in signal detection.
+      assertThat(preview(OpenDataSelection.Part.FILE)).isEmpty();
+      viewer=new ServingAuthorizationContext("HUMAN","reviewer",TENANT,viewer.capabilities(),Set.of("OPEN","RESTRICTED"),"d","r");
+    }
+    for(var item:page(OpenDataSelection.Part.FILE,JSON.nullNode(),viewer).get("items"))
+      shown.add(item.at(code?"/values/1":"/values/0").asText()+"|"+item.at(code?"/values/0":"/values/1").asText());
     Collections.sort(shown);
     assertThat(shown).isEqualTo(expected);
     assertThat(send(event("APPROVE")).at("/state/status").asText()).isEqualTo("ACTIVE");
@@ -762,7 +770,8 @@ class OpenDataPostgresTest extends LotPostgresContext {
     var others=preview(OpenDataSelection.Part.FILE);
     assertThat(others).hasSize(8);
     assertThat(others.toString()).doesNotContain(SAID,below);
-    var draft=current().get("draft");
+    var draft=db.sql("select report::text from ouf_udp.open_data_edition where draft and state='READY'")
+        .query(String.class).optional().map(LotContract::read).orElseThrow();
     assertThat(draft.get("rows").asInt()).isEqualTo(8);
     assertThat(draft.get("unread")).isEmpty();
     // The one that says M02, when there is one, is still alone.
@@ -788,6 +797,23 @@ class OpenDataPostgresTest extends LotPostgresContext {
     ((ObjectNode)mapping.at("/projections/1")).put("resolutionStrategy","CANONICAL_KEY").put("onNoMatch","QUARANTINE_RELATION");
     for(int i=0;i<data.size();i++)((ObjectNode)data.get(i)).put(str(mapping.at("/include/0"),"field"),"M0"+(i+1)).put(ref,"C1")
         .put(name,i==0?"Costa nord":null);
+  }
+
+  @Test void aSharedNameCannotRevealTheClassificationOfItsTeller() throws Exception {
+    csv=base.next(2,OpenDataPostgresTest::named);
+    base.applied(base.opening(csv,base.state(csv),NAME,true));
+    var request=event("PREPARE");
+    ((ObjectNode)request.at("/rule/columns/1")).put("header","code");
+    send(request);
+    run();
+    var all=preview(OpenDataSelection.Part.FILE);
+    assertThat(all).hasSize(9);
+    var hidden=spy(previewReader());
+    var iri=str(csv.mapping.at("/include/0/target"),"propertyIri");
+    for(var row:all)if("M01".equals(row.at("/values/0").asText()))
+      doReturn(false).when(hidden).permits(eq("urban.object.search"),eq("object"),eq(UUID.fromString(str(row,"id"))),
+          anyString(),argThat(scope->iri.equals(scope.get("propertyIri"))));
+    assertThat(page(OpenDataSelection.Part.FILE,JSON.nullNode(),hidden).get("items")).isEmpty();
   }
 
   @Test void aNameThatOnlyAnExcludedRowGivesIsNowhere() throws Exception {
@@ -847,7 +873,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
     // The same row is in the file under another name.
     assertThat(preview(OpenDataSelection.Part.FILE)).hasSize(9).anyMatch(item->item.get("values").equals(first.get("values")));
     assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
-    assertThat(current().at("/waiting/rows").asInt()).isOne();
+    assertThat(current().at("/waiting/rows").isNull()).isTrue();
     confirmed();
     // The person has seen it.
     prepared(first);
@@ -869,6 +895,35 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(preview(OpenDataSelection.Part.OUT).get(0).get("id")).isEqualTo(first.get("id"));
   }
 
+  @Test void withdrawalAfterSnapshotInvalidatesOnlyTheOldEvidence() throws Exception {
+    draft();
+    var first=preview(OpenDataSelection.Part.FILE).get(0);
+    prepared(first);
+    confirmed();
+    var old=csv;
+    csv=base.next(2);
+    prepared(first);
+    var part=OpenDataSelection.Part.OUT;
+    var selector=JSON.createObjectNode().put("sourceId",SOURCE).put("canonicalType",csv.type).put("publicationRef",csv.ref)
+        .put("practiceRef",csv.practice).put("part",part.name()).put("contract",OpenDataState.CONTRACT)
+        .put("draftHash",current().at("/draft/draftHash").asText());
+    var reader=previewReader();
+    var preview=spy(new OpenDataPreview(rows));
+    var calls=new AtomicInteger();
+    doAnswer(invocation->{
+      if(calls.incrementAndGet()==2){
+        assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+        base.withdraw(old);
+      }
+      return invocation.callRealMethod();
+    }).when(preview).current(selector,reader);
+    assertThat(page(part,JSON.nullNode()).get("items")).hasSize(1);
+    assertThatThrownBy(()->preview.page(selector,JSON.nullNode(),part,reader)).hasMessageContaining("409");
+    assertThat(calls.get()).isEqualTo(2);
+    assertThat(page(part,JSON.nullNode()).get("items")).isEmpty();
+    assertThat(preview(OpenDataSelection.Part.FILE)).hasSize(9);
+  }
+
   /** The objects of another file have other names. No row that a person left out comes back without that person. */
   @Test void theRowsLeftOutThatCannotBeFoundGoBackToThePerson() throws Exception {
     draft();
@@ -883,7 +938,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
     csv=base.next(2);
     run();
     assertThat(current().get("status").asText()).isEqualTo("HELD");
-    assertThat(current().get("waiting")).isEqualTo(JSON.createObjectNode().put("code","EXCLUDED_ROWS_UNKNOWN").put("rows",1));
+    assertThat(current().get("waiting")).isEqualTo(JSON.createObjectNode().put("code","EXCLUDED_ROWS_UNKNOWN").putNull("rows"));
     assertThat(current().get("published")).isEqualTo(published);
     assertThat(readFile().getContentAsByteArray()).isEqualTo(bytes);
     assertThat(worker.claim()).isNull();
@@ -921,7 +976,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
     csv=base.next(3);
     run();
     assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
-    assertThat(current().at("/waiting/rows").asInt()).isOne();
+    assertThat(current().at("/waiting/rows").isNull()).isTrue();
     prepared(first,second);
     assertThat(preview(OpenDataSelection.Part.OUT)).hasSize(2);
     confirmed();
@@ -980,6 +1035,26 @@ class OpenDataPostgresTest extends LotPostgresContext {
     refused.accept(good,409);
     base.withdraw(csv);
     refused.accept(good,404);
+  }
+
+  @Test void neutralPreviewWindowsCrossStoredBlockBoundariesInSourceOrder(){
+    draft();
+    var edition=db.sql("select id from ouf_udp.open_data_edition where draft and state='READY'").query(UUID.class).single();
+    var rule=OpenDataFixture.rule(OpenDataFixture.draft(OpenDataFixture.TEXT));
+    var table=OpenDataFixture.table(Map.of(OpenDataFixture.TEXT,OpenDataFixture.STRING));
+    var parts=new OpenDataParts(rule,table,true);
+    var ids=new ArrayList<UUID>();
+    for(int i=0;i<10000;i++){
+      var id=OpenDataFixture.id(i+1);
+      ids.add(id);
+      parts.add(id,new OpenDataSelection.Result(OpenDataSelection.Part.values()[i%3],null,Set.of(),Map.of(),Set.of(),Set.of()));
+    }
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      parts.save(db,"fixture",edition);
+      for(int start:List.of(0,949,999,1000,8999,9901,10000))
+        assertThat(OpenDataParts.page(db,edition,start,101)).isEqualTo(ids.subList(start,Math.min(start+101,ids.size())));
+    });
   }
 
   /** Two pages, and in each part first what is not there any more. */
@@ -1269,7 +1344,9 @@ class OpenDataPostgresTest extends LotPostgresContext {
   @Test void theApprovedBytesAreThePublicOnes() throws Exception {
     draft();
     var before=new TreeMap<String,byte[]>(files);
-    var said=current().at("/draft/files");
+    assertThat(current().at("/draft/files")).isEmpty();
+    var said=db.sql("select report::text from ouf_udp.open_data_edition where draft and state='READY'")
+        .query(String.class).optional().map(LotContract::read).orElseThrow().path("files");
     clearInvocations(lake);
     assertThat(send(event("APPROVE")).at("/state/status").asText()).isEqualTo("ACTIVE");
     verify(lake,never()).putOriginal(anyString(),any(),anyLong(),anyString(),anyString());

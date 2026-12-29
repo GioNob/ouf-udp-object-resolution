@@ -42,6 +42,14 @@ final class OpenDataSelection {
     }
   }
 
+  Set<Key> inputs(Row row){
+    var required=new HashSet<>(chosen);
+    required.addAll(row.values().keySet());
+    if(!row.localKeys().isEmpty())required.add(LOCAL_KEY);
+    for(var criterion:rule.person().rowCriteria())required.add(criterion.key());
+    return required;
+  }
+
   Result select(Row row){
     if(!table.fields().keySet().containsAll(row.values().keySet()))
       throw new IllegalArgumentException("COLUMNS_CHANGED");

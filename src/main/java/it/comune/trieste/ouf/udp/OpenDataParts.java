@@ -3,7 +3,6 @@ package it.comune.trieste.ouf.udp;
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import static it.comune.trieste.ouf.udp.OpenDataSelection.Part;
 import com.fasterxml.jackson.databind.JsonNode;
-import java.sql.Types;
 import java.util.*;
 import java.util.function.Predicate;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -14,7 +13,8 @@ final class OpenDataParts {
   private final OpenDataRule rule;
   private final OpenDataTable table;
   private final boolean draft;
-  private final Map<Part,List<UUID>> parts=new EnumMap<>(Part.class);
+  private final List<Map<Part,List<UUID>>> blocks=new ArrayList<>();
+  private int size;
   private final Map<UUID,JsonNode> found=new HashMap<>();
 
   private final Map<UUID,OpenDataAccess.Pins> evidence=new HashMap<>();
@@ -28,7 +28,11 @@ final class OpenDataParts {
 
   /** In the order of the identifiers. */
   void add(UUID id,OpenDataSelection.Result result){
-    if(draft)parts.computeIfAbsent(result.part(),k->new ArrayList<>()).add(id);
+    if(draft){
+      // The boundary must not move when an unreadable input changes part.
+      if(size++%TOGETHER==0)blocks.add(new EnumMap<>(Part.class));
+      blocks.getLast().computeIfAbsent(result.part(),k->new ArrayList<>()).add(id);
+    }
     var choice=rule.rows().get(id);
     if(choice!=null && !choice.publish())found.put(id,cells(OpenDataFiles.line(id.toString(),result,rule,table),rule,table));
   }
@@ -66,14 +70,13 @@ final class OpenDataParts {
     // An attempt interrupted later on has already written its own.
     for(String name:List.of("open_data_part","open_data_excluded"))
       db.sql("delete from ouf_udp."+name+" where edition_id=:e").param("e",edition).update();
-    parts.forEach((part,ids)->{
-      for(int i=0;i<ids.size();i+=TOGETHER){
-        var some=ids.subList(i,Math.min(i+TOGETHER,ids.size()));
-        db.sql("insert into ouf_udp.open_data_part(edition_id,part,last_id,ids) values(:e,:part,:last,:ids)")
-            .param("e",edition).param("part",part.name()).param("last",some.getLast())
-            .param("ids",some.toArray(UUID[]::new)).update();
-      }
-    });
+    for(int i=0;i<blocks.size();i++){
+      int block=i;
+      blocks.get(i).forEach((part,ids)->db.sql("""
+          insert into ouf_udp.open_data_part(edition_id,part,last_id,ids,block_no) values(:e,:part,:last,:ids,:block)
+          """).param("e",edition).param("part",part.name()).param("last",ids.getLast())
+          .param("ids",ids.toArray(UUID[]::new)).param("block",block).update());
+    }
     var rows=JSON.createArrayNode();
     rule.rows().forEach((id,choice)->{
       if(!choice.publish()){
@@ -154,24 +157,24 @@ final class OpenDataParts {
 
   /** The rows of a draft that cannot be found, with what they said. */
   record Lost(JsonNode cells,JsonNode evidence){}
-  static LinkedHashMap<UUID,Lost> lost(JdbcClient db,UUID edition){
+  static LinkedHashMap<UUID,Lost> lost(JdbcClient db,UUID edition,int offset,int limit){
     var out=new LinkedHashMap<UUID,Lost>();
     db.sql("""
         select urban_object_id,cells::text,evidence::text from ouf_udp.open_data_excluded
         where edition_id=:e and not found and evidence is not null
-        order by urban_object_id
-        """).param("e",edition).query(r->{out.put(r.getObject(1,UUID.class),new Lost(read(r.getString(2)),read(r.getString(3))));});
+        order by urban_object_id limit :limit offset :offset
+        """).param("e",edition).param("limit",limit).param("offset",offset)
+        .query(r->{out.put(r.getObject(1,UUID.class),new Lost(read(r.getString(2)),read(r.getString(3))));});
     return out;
   }
 
-  static List<UUID> page(JdbcClient db,UUID edition,Part part,UUID after,int limit){
-    if(limit<1)return List.of();
+  // Two adjacent blocks at most. The offset is local to the first block.
+  static List<UUID> page(JdbcClient db,UUID edition,int offset,int limit){
+    if(limit<1 || limit>TOGETHER)throw new IllegalArgumentException();
     return db.sql("""
-        select id from (
-          select ids from ouf_udp.open_data_part where edition_id=:e and part=:part
-            and (cast(:after as uuid) is null or last_id>:after) order by last_id limit 2) near
-        cross join unnest(ids) id where cast(:after as uuid) is null or id>:after order by id limit :limit
-        """).param("e",edition).param("part",part.name()).param("after",after,Types.OTHER).param("limit",limit)
+        select id from ouf_udp.open_data_part cross join unnest(ids) id
+        where edition_id=:e and block_no between :block and :block+1 order by id limit :limit offset :skip
+        """).param("e",edition).param("block",offset/TOGETHER).param("skip",offset%TOGETHER).param("limit",limit)
         .query(UUID.class).list();
   }
 }

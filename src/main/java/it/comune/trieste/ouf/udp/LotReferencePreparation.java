@@ -13,6 +13,19 @@ import org.springframework.web.server.ResponseStatusException;
 /** Stage only immutable inputs. A batch has no authority until publication
  * attaches it under both the candidate and the current rule fences. */
 record LotReferencePreparation(JdbcClient db,TransactionTemplate tx) {
+  // A non-bulk rebuild can allocate new revision IDs for the same column
+  // inputs. Bind the checkpoint to exactly what the index consumes. The
+  // publication still verifies the full document independently.
+  static String inputs(JsonNode document){
+    var objects=new TreeMap<String,String>();
+    document.path("objects").properties().forEach(entry->{
+      var body=entry.getValue();
+      var input=JSON.createArrayNode().add(body.get("handoffId")).add(LotReferenceIndex.inputs(body));
+      objects.put(entry.getKey(),HistoricalContractCatalog.hash(input.toString()));
+    });
+    return hash(objects);
+  }
+
   private record Batch(String id,String previous,List<LotReferenceIndex> indexes){}
   private Batch batch(Claim claim,Prepared prepared){
     var key=claim.scope();
@@ -22,8 +35,10 @@ record LotReferencePreparation(JdbcClient db,TransactionTemplate tx) {
         && prepared.version().version.at("/confirmedCounts/kept").asInt()>0;
     if(indexes.isEmpty() || claim.bulk() && !carry)return null;
     String previous=carry?str(claim.event().path("lot"),"baseVisibleHash"):null;
-    String id=hash(Arrays.asList("references-v1",key.id(),LotBuild.visible(claim.event()),previous,
-        claim.bulk()?prepared.built().inputs():prepared.documentHash(),indexes.stream().map(LotReferenceIndex::id).toList()));
+    long revision=previous==null?0:db.sql("select revision from ouf_udp.lot_reference_epoch where visible_hash=:h")
+        .param("h",previous).query(Long.class).optional().orElse(0L);
+    String id=hash(Arrays.asList("references-v2",key.id(),LotBuild.visible(claim.event()),previous,revision,
+        prepared.referenceInputs(),indexes.stream().map(LotReferenceIndex::id).toList()));
     return new Batch(id,previous,indexes);
   }
 
@@ -69,6 +84,9 @@ record LotReferencePreparation(JdbcClient db,TransactionTemplate tx) {
           .query(rs->{objects.put(rs.getString(1),LotServing.stored(rs.getString(2)));});
       complete=objects.size()<LotReferenceIndex.BLOCK;
       if(!objects.isEmpty())after=UUID.fromString(objects.lastEntry().getKey());
+      // Same transaction and keyset cursor as the predecessor's base inputs.
+      LotReferenceIndex.projected(db,claim.scope().partition(),batch.previous,batch.indexes,
+          objects.keySet().stream().map(UUID::fromString).toList(),batch.id);
     }else complete=true;
     LotReferenceIndex.write(db,claim.scope().partition(),batch.id,batch.indexes,objects,true);
     if(db.sql("""
@@ -83,15 +101,27 @@ record LotReferencePreparation(JdbcClient db,TransactionTemplate tx) {
     return complete;
   }
 
-  void publish(Claim claim,Prepared prepared,String visible){
-    db.sql("select pg_advisory_xact_lock_shared("+LotReferenceInstallation.LOCK+")")
-        .param("tenant",claim.scope().tenant()).query().singleRow();
+  // Neither a concurrent installation nor a late recovery should consume
+  // the proof waiting on a lock. Retry under a fresh reservation instead.
+  String fence(Claim claim,Prepared prepared){
+    if(!db.sql("select pg_try_advisory_xact_lock_shared("+LotReferenceInstallation.LOCK+")")
+        .param("tenant",claim.scope().tenant()).query(Boolean.class).single())throw changed();
+    var previous=claim.event().at("/lot/baseVisibleHash").textValue();
+    if(previous!=null && !db.sql("select pg_try_advisory_xact_lock("+LotReferenceIndex.INPUT_LOCK+")")
+        .param("h",previous).query(Boolean.class).single())throw changed();
     var batch=batch(claim,prepared);
+    if(batch==null)return null;
+    return db.sql("""
+        select batch from ouf_udp.lot_reference_batch where batch=:b and candidate_id=:c and complete
+        """).param("b",batch.id).param("c",claim.scope().id()).query(String.class).optional()
+        .orElseThrow(LotReferencePreparation::changed);
+  }
+
+  void publish(Claim claim,String batch,String visible){
     if(batch==null)return;
     if(db.sql("""
         insert into ouf_udp.lot_reference_publication(visible_hash,batch)
         select :h,batch from ouf_udp.lot_reference_batch where batch=:b and candidate_id=:c and complete
-        """).param("h",visible).param("b",batch.id).param("c",claim.scope().id()).update()!=1)throw changed();
-    if(batch.previous!=null)LotReferenceIndex.carried(db,claim.scope().partition(),visible,batch.indexes);
+        """).param("h",visible).param("b",batch).param("c",claim.scope().id()).update()!=1)throw changed();
   }
 }

@@ -38,9 +38,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
           "capability",null,auth.tenantId(),null,Map.of()));
       ObjectNode selector=body.deepCopy();
       selector.remove("cursor");
-      var result=rows.snapshot.execute(status->page(selector,body.get("cursor"),part,auth));
-      // Check again outside the snapshot, including the OWNER policy.
-      current(selector,auth);
+      var result=page(selector,body.get("cursor"),part,auth);
       return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
     }catch(IllegalArgumentException invalid){return problem(400,"UDP_INVALID_SEARCH_REQUEST");}
     catch(SecurityException denied){return problem(403,null);}
@@ -89,85 +87,138 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
         .findFirst().map(e->new Draft(e,source)).orElse(null);
   }
 
-  private static String token(String binding,UUID id){
-    return id+"."+hash(List.of(binding,id.toString())).substring(7);
+  // A position in the neutral input stream, never an object identifier.
+  private static final int SCAN=100;
+  private record Position(boolean history,int offset){
+    String token(String binding){
+      String position=(history?"h":"r")+offset;
+      return position+"."+hash(List.of(binding,position)).substring(7);
+    }
+
+    static Position start(JsonNode cursor,String binding,boolean history){
+      if(cursor.isNull())return new Position(history,0);
+      check(cursor.isTextual() && cursor.asText().matches("[hr][0-9]{1,10}[.][0-9a-f]{64}"));
+      String value=cursor.asText();
+      var pos=new Position(value.startsWith("h"),Integer.parseInt(value.substring(1,value.indexOf('.'))));
+      check((!pos.history || history && pos.offset<=1000) && pos.token(binding).equals(value));
+      return pos;
+    }
+  }
+
+  private record Proof(OpenDataAccess access,Set<OpenDataRule.Key> keys,Set<OpenDataRule.Key> allowed){}
+  private static final class Page {
+    final Draft draft;
+    final String binding;
+    final ObjectNode body;
+    final Map<UUID,OpenDataParts.Lost> history=new LinkedHashMap<>();
+    final Map<UUID,Proof> proofs=new LinkedHashMap<>();
+    int bytes;
+
+    Page(Draft draft,String binding,OpenDataSelection selection){
+      this.draft=draft;
+      this.binding=binding;
+      body=JSON.createObjectNode().put("contract",CONTRACT).put("draftHash",draft.edition().digest()).putNull("nextCursor");
+      body.set("header",JSON.valueToTree(selection.headers));
+      body.putArray("items");
+      bytes=LotServing.jsonBytes(body)+103;
+    }
+
+    void more(Position at){body.put("nextCursor",at.token(binding));}
+
+    boolean append(Position at,OpenDataSelection selection,OpenDataTable table,UUID id,Proof proof,
+                   JsonNode cells,OpenDataSelection.Result result){
+      proofs.put(id,proof);
+      var item=JSON.createObjectNode().put("id",id.toString()).put("valueHash",result==null?null:result.valueHash());
+      item.set("values",JSON.valueToTree(OpenDataParts.line(cells,selection.rule,table,proof.allowed)));
+      var signals=item.putArray("signals");
+      if(result!=null)for(var a:result.signals())if(proof.allowed.contains(a.key()))
+        signals.addObject().put("node",a.key().node()).put("iri",a.key().iri()).put("signal",a.signal().name());
+      var items=body.withArray("items");
+      bytes+=LotServing.jsonBytes(item)+1;
+      if(items.size()==50 || bytes>LotServing.PAGE_BYTES){
+        if(items.isEmpty())throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
+        more(at);
+        return false;
+      }
+      items.add(item);
+      return true;
+    }
   }
 
   ObjectNode page(JsonNode selector,JsonNode cursor,OpenDataSelection.Part part,ServingAuthorizationContext auth){
+    var page=rows.snapshot.execute(status->scan(selector,cursor,part,auth));
+    var draft=current(selector,auth);
+    if(!draft.edition().id().equals(page.draft.edition().id())
+        || !draft.source().generation().equals(page.draft.source().generation()))throw LotServing.changed();
+    var used=new HashMap<UUID,OpenDataAccess.Vertex>();
+    page.proofs.forEach((id,proof)->{
+      if(!page.history.containsKey(id))proof.access.collect(used);
+    });
+    rows.verify(draft.source(),used);
+    // A previous publication can disappear without changing today's pointer.
+    // Include the lookahead row: it too can affect the response.
+    var fresh=page.history.isEmpty()?Map.<UUID,OpenDataAccess>of():OpenDataAccess.history(
+        state,draft.source(),draft.edition().id(),List.copyOf(page.history.keySet()),page.history);
+    page.proofs.forEach((id,proof)->{
+      var access=page.history.containsKey(id)?fresh.get(id):proof.access;
+      if(access==null || !access.sameEvidence(proof.access)
+          || !proof.allowed.equals(access.visible(state.lots,auth,proof.keys)))throw LotServing.changed();
+    });
+    if(LotServing.jsonBytes(page.body)>LotServing.PAGE_BYTES)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
+    return page.body;
+  }
+
+  private Page scan(JsonNode selector,JsonNode cursor,OpenDataSelection.Part part,ServingAuthorizationContext auth){
     var draft=current(selector,auth);
     var source=draft.source();
     var rule=state.rule(draft.edition().rule());
     var table=rows.table(source);
     var selection=new OpenDataSelection(rule,table,state.config);
-    var binding=hash(List.of(selector,auth.tenantId(),auth.subject(),source.generation().shown()));
-    UUID after=null;
-    if(!cursor.isNull()){
-      check(cursor.isTextual() && cursor.asText().length()==101);
-      after=UUID.fromString(cursor.asText().substring(0,36));
-      check(token(binding,after).equals(cursor.asText()));
-    }
-    var out=JSON.createObjectNode().put("contract",CONTRACT).put("draftHash",draft.edition().digest()).putNull("nextCursor");
-    out.set("header",JSON.valueToTree(selection.headers));
-    var items=out.putArray("items");
-    int bytes=LotServing.jsonBytes(out)+103;
-    UUID last=null;
     var edition=draft.edition().id();
-    // First the rows left out by a person that are not there any more, then those of today.
-    var lost=part==OpenDataSelection.Part.OUT?OpenDataParts.lost(state.db,edition):new LinkedHashMap<UUID,OpenDataParts.Lost>();
-    if(after!=null && !lost.containsKey(after))lost.clear();
-    else if(after!=null){
-      for(var ids=lost.keySet().iterator();!after.equals(ids.next());)ids.remove();
-      lost.remove(after);
-      after=null;
-    }
-    var shown=new ArrayList<ObjectNode>();
-    var missing=List.copyOf(lost.keySet());
-    for(int start=0;start<missing.size() && shown.size()<51;start+=51){
-      var batch=missing.subList(start,Math.min(start+51,missing.size()));
-      var access=OpenDataAccess.history(state,source,edition,batch,lost);
-      for(var id:batch){
-        if(shown.size()==51)break;
-        if(access.containsKey(id))show(shown,selection,table,auth,id,access.get(id),lost.get(id).cells(),null);
+    var binding=hash(List.of(selector,auth.tenantId(),auth.subject(),edition.toString()));
+    var start=Position.start(cursor,binding,part==OpenDataSelection.Part.OUT);
+    var page=new Page(draft,binding,selection);
+    int remaining=SCAN;
+    if(start.history){
+      var lost=OpenDataParts.lost(state.db,edition,start.offset,SCAN+1);
+      var ids=lost.keySet().stream().limit(SCAN).toList();
+      var history=ids.isEmpty()?Map.<UUID,OpenDataAccess>of():OpenDataAccess.history(state,source,edition,ids,lost);
+      int offset=start.offset;
+      for(var id:ids){
+        var at=new Position(true,offset++);
+        var access=history.get(id);
+        if(access==null)continue;
+        var allowed=access.visible(state.lots,auth,selection.chosen);
+        if(allowed==null)continue;
+        page.history.put(id,lost.get(id));
+        if(!page.append(at,selection,table,id,new Proof(access,selection.chosen,allowed),lost.get(id).cells(),null))return page;
       }
-    }
-    while(shown.size()<51){
-      int limit=51-shown.size();
-      var ids=OpenDataParts.page(state.db,edition,part,after,limit);
-      var access=new HashMap<UUID,OpenDataAccess>();
-      for(var row:rows.rows(source,selection,ids,access)){
-        var result=selection.select(row);
-        if(result.part()!=part)throw LotServing.changed();
-        var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
-        show(shown,selection,table,auth,row.id(),access.get(row.id()),OpenDataParts.cells(line,rule,table),result);
+      remaining-=ids.size();
+      if(lost.size()>SCAN){
+        page.more(new Position(true,offset));
+        return page;
       }
-      if(ids.size()<limit)break;
-      after=ids.getLast();
+      start=new Position(false,0);
     }
-    for(var item:shown){
-      bytes+=LotServing.jsonBytes(item)+1;
-      if(items.size()==50 || bytes>LotServing.PAGE_BYTES){
-        if(last==null)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
-        out.put("nextCursor",token(binding,last));
-        break;
-      }
-      items.add(item);
-      last=UUID.fromString(str(item,"id"));
+    var candidates=OpenDataParts.page(state.db,edition,start.offset,remaining+1);
+    var ids=candidates.subList(0,Math.min(remaining,candidates.size()));
+    var access=new HashMap<UUID,OpenDataAccess>();
+    int offset=start.offset;
+    for(var row:rows.rows(source,selection,ids,access)){
+      var at=new Position(false,offset++);
+      var evidence=access.get(row.id());
+      // Selection inspects even unselected text and local keys. Asking only
+      // about emitted signals leaks their absence, and the full hash binds all.
+      var keys=selection.inputs(row);
+      var allowed=evidence.visible(state.lots,auth,keys);
+      if(allowed==null || !allowed.containsAll(keys))continue;
+      var result=selection.select(row);
+      if(result.part()!=part)continue;
+      var proof=new Proof(evidence,keys,allowed);
+      var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
+      if(!page.append(at,selection,table,row.id(),proof,OpenDataParts.cells(line,rule,table),result))return page;
     }
-    if(LotServing.jsonBytes(out)>LotServing.PAGE_BYTES)throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
-    return out;
-  }
-
-  private void show(List<ObjectNode> shown,OpenDataSelection selection,OpenDataTable table,ServingAuthorizationContext auth,
-                    UUID id,OpenDataAccess access,JsonNode cells,OpenDataSelection.Result result){
-    var requested=new HashSet<>(selection.chosen);
-    if(result!=null)for(var signal:result.signals())requested.add(signal.key());
-    var allowed=access.visible(state.lots,auth,requested);
-    if(allowed==null)return;
-    var item=JSON.createObjectNode().put("id",id.toString()).put("valueHash",result==null?null:result.valueHash());
-    item.set("values",JSON.valueToTree(OpenDataParts.line(cells,selection.rule,table,allowed)));
-    var signals=item.putArray("signals");
-    if(result!=null)for(var a:result.signals())if(allowed.contains(a.key()))
-      signals.addObject().put("node",a.key().node()).put("iri",a.key().iri()).put("signal",a.signal().name());
-    shown.add(item);
+    if(candidates.size()>remaining)page.more(new Position(false,offset));
+    return page;
   }
 }

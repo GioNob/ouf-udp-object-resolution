@@ -743,7 +743,7 @@ class VisibilityPostgresTest extends LotPostgresContext {
         select table_name from information_schema.view_table_usage
         where view_schema='ouf_udp' and view_name='lot_reference_posting' and table_schema='ouf_udp'
         """).query(String.class).list()).containsExactlyInAnyOrder("lot_reference_publication",
-            "lot_reference_staged","lot_open_link","lot_visible_object");
+            "lot_reference_staged","lot_open_link","lot_visible_object","codelist_visible_object");
     String input="""
         {"properties":{"keep":1,"closed":2},"datatypes":{"keep":"number","closed":"number"},
          "decimalLexemes":{"closed":"2.00"},"conceptStatus":{"closed":"pending"},

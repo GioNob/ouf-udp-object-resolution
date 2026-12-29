@@ -25,6 +25,7 @@ final class LotReferenceReader implements Lookup {
   private Obj anchor;
   private Graph degrees;
   private boolean diagnostic;
+  private boolean usedOwner;
 
   LotReferenceReader(LotServing lots,ServingAuthorizationContext auth,String capability){
     this.lots=lots;
@@ -97,7 +98,7 @@ final class LotReferenceReader implements Lookup {
     Consumer<Edge> emit=e->{
       if(!anchor.equals(inbound?e.target():e.source()))return;
       var end=e.opposite(anchor);
-      var other=rows.get(end);
+      var other=required(end);
       take.accept(new Match(storedIds.getOrDefault(e,e.id()),e.source().id(),e.relation(),inverses.get(e.relation()),e.target().id(),
           (String)other.get("canonical_type")));
     };
@@ -116,6 +117,15 @@ final class LotReferenceReader implements Lookup {
       batch.forEach(emit);
       rows.keySet().removeIf(o->!o.equals(anchor));
     }
+    if(usedOwner)lots.requireReader(auth.tenantId());
+  }
+
+  // The graph already used this endpoint as evidence. Losing it on reload
+  // invalidates the entire proof, including any earlier matches on the page.
+  private Map<String,Object> required(Obj endpoint){
+    var row=rows.get(endpoint);
+    if(row==null)throw invisible();
+    return row;
   }
 
   record Finding(String state,Edge edge,Set<Proof> proofs,List<Obj> candidates){}
@@ -132,6 +142,7 @@ final class LotReferenceReader implements Lookup {
     graph.unresolved().forEach((proof,resolution)->{
       if(anchor.equals(proof.origin()))result.add(new Finding(resolution.state().name(),null,Set.of(proof),resolution.candidates()));
     });
+    if(usedOwner)lots.requireReader(auth.tenantId());
     return List.copyOf(result);
   }
 
@@ -140,7 +151,8 @@ final class LotReferenceReader implements Lookup {
     if(!diagnostic)rows.keySet().removeIf(o->!o.equals(anchor) && !o.equals(near));
     if(!rows.containsKey(near))load(near.list(),List.of(near.id()));
     for(boolean inbound:List.of(false,true)){
-      lots.storedMatches(rows.get(near),inbound,null,BLOCK,auth,capability,this::manages,(m,row)->{
+      lots.storedMatches(required(near),inbound,null,BLOCK,auth,capability,this::manages,(m,row)->{
+        usedOwner|=ownerRow(row);
         var other=new Obj(partition(row),m.other(inbound));
         versions.putIfAbsent(other.list(),(String)row.get("visible_hash"));
         rows.put(other,row);
@@ -225,8 +237,10 @@ final class LotReferenceReader implements Lookup {
     UUID[] ids=requested.stream().distinct().filter(id->!rows.containsKey(new Obj(list,id))).toArray(UUID[]::new);
     if(ids.length==0)return;
     for(var row:lots.linkRows(" and visible_hash=:h and urban_object_id=any(:ids)",auth,
-        q->q.param("h",versions.get(list)).param("ids",ids)))
+        q->q.param("h",versions.get(list)).param("ids",ids))){
+      usedOwner|=ownerRow(row);
       rows.put(new Obj(list,(UUID)row.get("urban_object_id")),row);
+    }
   }
 
   private record Wanted(Plan plan,List<String> key){}
@@ -238,6 +252,7 @@ final class LotReferenceReader implements Lookup {
     var cached=offers.get(key);
     if(cached!=null){
       load(list,cached.stream().map(Obj::id).toList());
+      cached.forEach(this::required);
       return cached.stream().filter(o->permitted(p,origin,o)).toList();
     }
     var result=new ArrayList<Obj>();

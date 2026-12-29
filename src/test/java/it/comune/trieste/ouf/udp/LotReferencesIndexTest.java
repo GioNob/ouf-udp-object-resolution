@@ -10,6 +10,22 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class LotReferencesIndexTest {
+  @Test void restartCanAllocateNewRevisionsWithoutChangingTheIndexCheckpoint(){
+    var doc=JSON.createObjectNode();
+    var object=doc.putObject("objects").putObject(A.id().toString()).put("handoffId","h");
+    object.putObject("properties").put("x","v");
+    object.putObject("inputRefs").putObject("x").put("revisionId","one");
+    var first=LotReferencePreparation.inputs(doc);
+    object.put("revisionId","two");
+    ((ObjectNode)object.at("/inputRefs/x")).put("revisionId","two");
+    assertThat(LotReferencePreparation.inputs(doc)).isEqualTo(first);
+    object.putObject("referenceOriginals").put("x"," v ");
+    assertThat(LotReferencePreparation.inputs(doc)).isNotEqualTo(first);
+    object.remove("referenceOriginals");
+    object.put("handoffId","other");
+    assertThat(LotReferencePreparation.inputs(doc)).isNotEqualTo(first);
+  }
+
   @Test void activeRulesNeedAKeyEvenBeforeTheDeclarationArrives(){
     var spec=spec();
     spec.remove("declaration");

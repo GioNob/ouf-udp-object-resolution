@@ -9,6 +9,38 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 class LotReferencesServingTest {
+  @Test void ownerExpiryOnEitherProofReloadInvalidatesTheWholePage(){
+    for(String limit:List.of("max_a","max_da")){
+      var spec=LotReferencesIndexTest.spec();
+      var rule=(com.fasterxml.jackson.databind.node.ObjectNode)spec.get("rule");
+      rule.remove("max_a");
+      rule.put(limit,1);
+      var db=mock(JdbcClient.class);
+      var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+      when(db.sql(anyString())).thenReturn(sql);
+      JdbcClient.MappedQuerySpec<String> strings=mock();
+      when(sql.query(String.class)).thenReturn(strings);
+      when(strings.single()).thenReturn("a","b");
+      when(strings.list()).thenReturn(List.of(spec.toString()));
+      var lots=spy(new LotServing(db));
+      var auth=mock(ServingAuthorizationContext.class);
+      Map<String,Object> origin=Map.of("visible_hash","first","urban_object_id",A.id(),"lot_body","{}");
+      Map<String,Object> owner=Map.of("visible_hash","second","urban_object_id",B.id(),
+          "canonical_type","T","lot_body","{}","_csv_owner",true,"status","ACTIVE");
+      doReturn(List.of(owner),List.of()).when(lots).linkRows(anyString(),eq(auth),any());
+      doReturn(true).when(lots).readEnd(any(),any(),anyBoolean(),any(),any(),anyString(),anyBoolean());
+      var reader=spy(new LotReferenceReader(lots,auth,"urban.relationship.read"));
+      doNothing().when(reader).each(any(),any(),any());
+      var rows=mock(JdbcClient.ResultQuerySpec.class);
+      when(sql.query()).thenReturn(rows);
+      when(rows.listOfRows()).thenReturn(List.of(edge(B.id(),B.id())),List.of());
+      assertThatThrownBy(()->reader.matches(origin,false,m->fail("stale edge"),m->fail("partial page")))
+          .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
+          .hasMessageContaining("404 NOT_FOUND").hasMessageContaining("UDP_OBJECT_NOT_VISIBLE");
+      verify(lots,times(2)).linkRows(anyString(),eq(auth),any());
+    }
+  }
+
   @Test void ownerPolicyFailureCannotRevealAnObjectAlreadyExcludedByIam(){
     var db=mock(JdbcClient.class);
     var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
