@@ -19,6 +19,7 @@ class PublishedDataTest {
   @Test void onlyExplicitOptInRegistersTheRoute(){
     var service=mock(GovernedServingService.class);
     var runner=new ApplicationContextRunner().withBean(GovernedServingService.class,()->service)
+        .withBean(ServingSnapshot.class,()->mock(ServingSnapshot.class))
         .withPropertyValues("ouf.udp.deferred-visibility.enabled=true").withUserConfiguration(ServingApi.class);
     for(String flag:new String[]{"","false","true"}){
       boolean enabled="true".equals(flag);
@@ -41,6 +42,7 @@ class PublishedDataTest {
   @Test void v2RequiresChoiceFlagAndHumanAdmission(){
     var service=mock(GovernedServingService.class);
     var runner=new ApplicationContextRunner().withBean(GovernedServingService.class,()->service)
+        .withBean(ServingSnapshot.class,()->mock(ServingSnapshot.class))
         .withPropertyValues("ouf.udp.published-data.enabled=true").withUserConfiguration(ServingApi.class);
     for(boolean enabled:List.of(false,true)){
       runner.withPropertyValues("ouf.udp.links-choice="+enabled).run(ctx->{

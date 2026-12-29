@@ -23,11 +23,12 @@ class CsvOwnerContextTest {
         .withBean(TransactionTemplate.class,()->mock(TransactionTemplate.class))
         .withBean(LakeCatalogRepository.class,()->mock(LakeCatalogRepository.class))
         .withBean(LakeLifecycleService.class,()->mock(LakeLifecycleService.class))
+        .withBean(ServingSnapshot.class,()->mock(ServingSnapshot.class))
         .withBean(HandoffIntakeService.class,()->mock(HandoffIntakeService.class))
         .withBean(CanonicalMaterializer.class,()->mock(CanonicalMaterializer.class))
         .withBean(FrozenContractValidator.class,()->mock(FrozenContractValidator.class))
         .withBean(ObjectMapper.class,()->new ObjectMapper())
-        .withUserConfiguration(PublishedRuntimeConfiguration.class,RuntimeIntakeAuthorization.class,LotContract.class,LotHead.class,CsvOwnerClient.class,
+        .withUserConfiguration(PublishedRuntimeConfiguration.class,ReadDeadlines.class,RuntimeIntakeAuthorization.class,LotContract.class,LotHead.class,CsvOwnerClient.class,
             CsvRunAuthority.class,CsvOwnerFailures.class,RuntimeLakeApi.class,LotApi.class,LotIntake.class,
             LotCompatibility.class,LotPromotion.class,CodelistLotRecovery.class);
   }
