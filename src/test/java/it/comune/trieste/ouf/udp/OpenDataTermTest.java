@@ -15,7 +15,7 @@ class OpenDataTermTest extends OpenDataFixture {
 
   static ObjectNode term(ObjectNode rule,int i){
     return ((ObjectNode)rule.at("/columns/"+i)).putObject("term").put("revisionId",id(i+10).toString())
-        .put("semanticVersion","1.0.0").put("publicationSetId",SET);
+        .put("semanticVersion","1.0.0").put("publicationSetId",SET).put("label","Significato "+(i+1));
   }
 
   private static ObjectNode quantities(){
@@ -78,7 +78,7 @@ class OpenDataTermTest extends OpenDataFixture {
     var date=OpenDataCatalogTest.DATE1;
     var t=new OpenDataCatalog.Table(r,date,date,OpenDataCatalogTest.REPORT,layout(mapping(),open(),r));
     assertThat(cat.page(t)).contains("<caption>Campi del file</caption>","scope=\"col\"","scope=\"row\"",
-        "Significato","Unità","Elenco","posti_spettatori","Posti spettatori","Numero intero","posti &lt;&amp;&gt;",
+        "Significato","Unità","Elenco","posti_spettatori","Significato 1","Numero intero","posti &lt;&amp;&gt;",
         "spogliatoi","Voce di un elenco",NS+"discipline","code_uri","code_fino_al","Testo","1 cella non riconosciuta")
         .doesNotContain("posti <&>",SET,"revisionId");
     var docs=cat.render(List.of(t),date);
@@ -93,13 +93,13 @@ class OpenDataTermTest extends OpenDataFixture {
   }
 
   @Test void closedObjectsExclusiveShapesAndUnambiguousRevisions(){
-    for(String field:List.of("revisionId","semanticVersion","publicationSetId","datatype","unit")){
+    for(String field:List.of("revisionId","semanticVersion","publicationSetId","label","datatype","unit")){
       var d=quantities();
       d.withObject("/columns/0/term").remove(field);
       assertThatIllegalArgumentException().isThrownBy(()->rule(d));
     }
     for(var pair:Map.of("revisionId","1-1-1-1-1","semanticVersion","1.0","publicationSetId","invalid",
-        "datatype",XSD+"string","extra","x","vocabularyRef",NS+"v","unit","posti").entrySet()){
+        "datatype",XSD+"string","extra","x","label"," ","vocabularyRef",NS+"v","unit","posti").entrySet()){
       var d=quantities();
       d.withObject("/columns/0/term").put(pair.getKey(),pair.getValue());
       assertThatIllegalArgumentException().isThrownBy(()->rule(d)).withMessage("INVALID_OPEN_DATA_RULE");

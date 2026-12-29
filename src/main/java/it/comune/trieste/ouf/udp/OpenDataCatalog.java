@@ -109,7 +109,8 @@ final class OpenDataCatalog {
       g.properties(r,dataset);
       var details=new StringBuilder(description).append("\n\nCampi del file");
       for(var c:r.columns()){
-        details.append("\n").append(c.header()).append(" — ").append(type(t,c));
+        details.append("\n").append(c.header()).append(" — ")
+            .append(c.term()==null?"":c.term().label()+" — ").append(type(t,c));
         if(c.term()!=null){
           if(c.term().unit()!=null)details.append(" in ").append(c.term().unit().label());
           else details.append(" — ").append(c.term().vocabularyRef());
@@ -228,7 +229,7 @@ final class OpenDataCatalog {
     for(var c:table.rule.columns()){
       var term=c.term();
       String name=c.header().replace('_',' ');
-      String meaning=Character.toUpperCase(name.charAt(0))+name.substring(1);
+      String meaning=term!=null?term.label():Character.toUpperCase(name.charAt(0))+name.substring(1);
       String unit="—",list="—";
       if(term!=null && term.unit()!=null){
         var u=term.unit();

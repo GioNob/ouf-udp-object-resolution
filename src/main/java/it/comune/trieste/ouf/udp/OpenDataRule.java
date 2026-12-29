@@ -11,7 +11,8 @@ record OpenDataRule(String name,String title,String description,String theme,Str
   record Key(String node,String iri) {}
   record Unit(String label,String iri) {}
   // La regola firmata da Onboarding attesta la revisione semantica che UDP non può verificare autonomamente.
-  record Term(String revisionId,String semanticVersion,String publicationSetId,String datatype,Unit unit,String vocabularyRef) {}
+  record Term(String revisionId,String semanticVersion,String publicationSetId,String label,
+      String datatype,Unit unit,String vocabularyRef) {}
   record Column(Key key,String header,Term term) {}
   boolean hasTerms(){return columns.stream().anyMatch(c->c.term()!=null);}
   record Person(String answer,String reason,List<Criterion> rowCriteria) {}
@@ -98,13 +99,16 @@ record OpenDataRule(String name,String title,String description,String theme,Str
     String revision=uuid(node,"revisionId"),publication=uuid(node,"publicationSetId");
     String version=text(node,"semanticVersion",4096);
     require(version.matches("(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)"));
+    // The published Italian name of the property, attested by the approved rule.
+    String name=text(node,"label",200);
+    require(!name.isBlank() && name.codePoints().noneMatch(Character::isISOControl));
     if(node.has("vocabularyRef")){
-      fields(node,"revisionId","semanticVersion","publicationSetId","vocabularyRef");
+      fields(node,"revisionId","semanticVersion","publicationSetId","label","vocabularyRef");
       String ref=text(node,"vocabularyRef");
       require(iri(ref));
-      return new Term(revision,version,publication,null,null,ref);
+      return new Term(revision,version,publication,name,null,null,ref);
     }
-    fields(node,"revisionId","semanticVersion","publicationSetId","datatype","unit");
+    fields(node,"revisionId","semanticVersion","publicationSetId","label","datatype","unit");
     String datatype=text(node,"datatype");
     require(datatype.equals(CanonicalValueType.XSD+"integer") || datatype.equals(CanonicalValueType.XSD+"decimal"));
     var unit=node.get("unit");
@@ -114,7 +118,7 @@ record OpenDataRule(String name,String title,String description,String theme,Str
     require(label.codePoints().noneMatch(Character::isISOControl));
     String ref=unit.has("iri")?text(unit,"iri"):null;
     require(ref==null || iri(ref));
-    return new Term(revision,version,publication,datatype,new Unit(label,ref),null);
+    return new Term(revision,version,publication,name,datatype,new Unit(label,ref),null);
   }
 
   private static String vocabulary(JsonNode rule,String field,String prefix,OpenDataConfig config){

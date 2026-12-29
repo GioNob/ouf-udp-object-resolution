@@ -29,6 +29,7 @@ final class OpenDataRdf {
       String property=column.key().iri();
       if(dataset!=null)link(dataset,OpenDataCatalog.DCT+"relation",property);
       type(property,RDF+"Property");
+      italian(property,OpenDataCatalog.RDFS+"label",term.label());
       if(term.vocabularyRef()!=null){
         link(property,OpenDataCatalog.DCT+"relation",term.vocabularyRef());
         type(term.vocabularyRef(),OpenDataCatalog.SKOS+"ConceptScheme");
