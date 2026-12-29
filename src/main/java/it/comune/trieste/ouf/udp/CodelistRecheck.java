@@ -68,11 +68,11 @@ final class CodelistRecheck {
     });
     if(suspended.isPresent()){
       waiting=suspended.get();
-      tx.executeWithoutResult(status->lock("id=:id and state='WAITING'",waiting).ifPresent(this::look));
+      tx.executeWithoutResult(status->lock(waiting).ifPresent(this::look));
     }
     int read=0;
     for(int i=0;i<BATCH && read<BATCH;i++){
-      var done=tx.execute(status->lock("(signalled or state='COMPARING')",null).map(this::look).orElse(-1));
+      var done=tx.execute(status->lock(null).map(this::look).orElse(-1));
       if(done==null || done<0)return;
       read+=done;
     }
@@ -80,10 +80,11 @@ final class CodelistRecheck {
 
   private void verify(){
     var row=db.sql("""
-        select g.id,g.state='SETTLED' and not g.signalled and l.target_ref is distinct from g.target_ref lost from (
+        select g.id,case when g.state='SETTLED' and not g.signalled then
+          (select l.target_ref from ouf_udp.codelist_latest l where l.bundle_ref=g.bundle_ref)
+            is distinct from g.target_ref end lost from (
           (select * from ouf_udp.codelist_recheck where id>:last order by id limit 1)
           union all (select * from ouf_udp.codelist_recheck order by id limit 1) limit 1) g
-        left join ouf_udp.codelist_latest l on l.bundle_ref=g.bundle_ref
         """).param("last",verified).query().listOfRows();
     if(row.isEmpty())return;
     verified=(UUID)row.getFirst().get("id");
@@ -91,17 +92,21 @@ final class CodelistRecheck {
       db.sql("update ouf_udp.codelist_recheck set signalled=true where id=:id").param("id",verified).update();
   }
 
-  /** For the transaction only. A session would keep the plan made when these tables were nearly empty, and read them whole;
-   * so would a new plan until the database measures them again. Every row here is looked for by an index. */
+  /** Only the short queue transactions. A hash or merge join can read an entire index even with sequential scans
+   * disabled, especially inside the permission views when estimates still describe an empty database. */
   static void plan(JdbcClient db){
-    db.sql("select set_config('plan_cache_mode','force_custom_plan',true),set_config('enable_seqscan','off',true)").query().singleRow();
+    db.sql("""
+        select set_config('plan_cache_mode','force_custom_plan',true),set_config('enable_seqscan','off',true),
+          set_config('enable_hashjoin','off',true),set_config('enable_mergejoin','off',true)
+        """).query().singleRow();
   }
 
-  private Optional<Map<String,Object>> lock(String which,UUID id){
+  private Optional<Map<String,Object>> lock(UUID id){
     plan(db);
+    String which=id==null?"(signalled or state='COMPARING') order by turn,id":"id=:id and state='WAITING'";
     var query=db.sql("""
         select id,bundle_ref,visible_hash,field,iri,contract,checked_hash,state,signalled,target_ref,refused,again
-        from ouf_udp.codelist_recheck where %s order by turn,id limit 1 for update skip locked
+        from ouf_udp.codelist_recheck where %s limit 1 for update skip locked
         """.formatted(which));
     return (id==null?query:query.param("id",id)).query().listOfRows().stream().findFirst();
   }
@@ -130,21 +135,23 @@ final class CodelistRecheck {
       return end(id,target,"WAITING");
     }
 
+    // Keep each EXISTS correlated. Even with hash joins disabled, PostgreSQL can
+    // otherwise build a hashed subplan over the history of unrelated occurrences.
     var seen=db.sql("""
         select o.id,o.asks from ouf_udp.codelist_recheck g cross join lateral (
           select w.id,w.opened_at,
             (w.visible_hash is not null or exists(select from ouf_udp.api_source_object u
               where u.tenant_id=w.tenant_id and u.source_id=w.source_id and u.urban_object_id=w.urban_id
-                and u.current_handoff=w.handoff_id and u.state='ACTIVE' and u.last_revision::text=w.source_revision))
+                and u.current_handoff=w.handoff_id and u.state='ACTIVE' and u.last_revision::text=w.source_revision offset 0))
             and (exists(select from ouf_udp.codelist_recovery_operation r where r.occurrence_id=w.id and r.state in %s
-                  and (r.suspended or r.target_ref<>:target))
+                  and (r.suspended or r.target_ref<>:target) offset 0)
               or not exists(select from ouf_udp.codelist_pending_occurrence o
                 join ouf_udp.codelist_recovery_operation r on r.occurrence_id=o.id
-                left join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id where o.id=w.id and %s)) asks
+                left join ouf_udp.codelist_recovery_outbox b on b.operation_id=r.id where o.id=w.id and %s offset 0)) asks
           from (select x.id,x.opened_at,s.visible_hash,s.tenant_id,s.source_id,s.urban_id,s.handoff_id,s.source_revision
             from (select * from ouf_udp.codelist_pending_occurrence p where p.recheck_id=g.id and p.status='OPEN'
               and (p.opened_at,p.id)>(g.after_time,g.after_id) order by p.opened_at,p.id limit :window) x
-            join ouf_udp.codelist_property_state s on s.id=x.property_id) w) o
+            cross join lateral (select * from ouf_udp.codelist_property_state y where y.id=x.property_id offset 0) s) w) o
         where g.id=:id order by o.opened_at,o.id
         """.formatted(ACTIVE,ANSWERED)).param("target",target).param("rule",rule).param("window",WINDOW).param("id",id)
         .query((r,i)->Map.entry(r.getObject(1,UUID.class),r.getBoolean(2))).list();
@@ -240,8 +247,9 @@ final class CodelistRecheck {
     return db.sql("""
         select t.tenant_id,t.source_id,t.occurrence_id,coalesce(t.pending_id,t.occurrence_id) pending_id,t.source_revision,t.version,t.original_ref,
           t.bundle_ref,t.target_ref,t.target_leaf::text leaf_json,t.proof::text proof_json,t.target_bundle->>'generation' generation
-        from ouf_udp.codelist_target t where t.occurrence_id=any(cast(:ids as uuid[]))
-          and ((:v3 and t.proof->>'contract'='ouf.codelist.value.v3'
+        from unnest(cast(:ids as uuid[])) asked(id)
+        cross join lateral (select * from ouf_udp.codelist_target x where x.occurrence_id=asked.id offset 0) t
+        where ((:v3 and t.proof->>'contract'='ouf.codelist.value.v3'
             and t.target_leaf#>>'{codelist,contract}'='ouf.codelist.rule.v3')
           or (:v2 and t.proof->>'contract'='ouf.codelist.value.v2'
             and t.target_leaf#>>'{codelist,contract}'='ouf.codelist.rule.v2')

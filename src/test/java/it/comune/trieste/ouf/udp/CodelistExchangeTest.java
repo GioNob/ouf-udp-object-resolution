@@ -262,6 +262,67 @@ class CodelistExchangeTest {
     }
   }
 
+  @Test void onlyAnAuthoritativeClosedReadEndsTheProbe()throws Exception{
+    var vector=vectors().get("PROBE_READ");
+    ObjectNode body=vector.at("/request/body").deepCopy();
+    body.put("fence",4294967297L);
+    var auth=mock(RuntimeIntakeAuthorization.class);
+    when(auth.require(any(),eq(PROBE_READ.scope()),eq(body.at("/request/sourceId").asText()),isNull()))
+        .thenReturn(body.at("/request/tenant").asText());
+    var db=mock(JdbcClient.class);
+    var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var query=mock(JdbcClient.ResultQuerySpec.class);
+    when(db.sql(anyString())).thenReturn(sql);
+    when(sql.query()).thenReturn(query);
+    var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new CodelistReadApi(auth,db,transaction())).build();
+    var post=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(PROBE_READ.path())
+        .contentType("application/json").content(body.toString());
+    var row=new HashMap<String,Object>();
+    row.put("fence",9L);
+    when(query.listOfRows()).thenReturn(List.of(row));
+    var unavailable=mvc.perform(post).andReturn().getResponse();
+    assertEquals(503,unavailable.getStatus());
+    assertEquals(0,unavailable.getContentAsByteArray().length);
+    for(String state:List.of("REVOKED","DELETED","SUPERSEDED","STALE_TARGET")){
+      row.put("status",state);
+      var response=mvc.perform(post).andReturn().getResponse();
+      assertEquals(200,response.getStatus());
+      assertEquals("no-store",response.getHeader("Cache-Control"));
+      ObjectNode expected=vector.at("/response/body").deepCopy();
+      expected.put("contract","ouf.codelist.probe-read-terminal.v1").put("healthy",false).put("status",state)
+          .put("fence",4294967297L);
+      assertEquals(expected,decode(response.getContentAsByteArray()));
+    }
+    verify(query,times(5)).listOfRows();
+    verify(sql,never()).update();
+    when(query.listOfRows()).thenReturn(List.of());
+    assertEquals(409,mvc.perform(post).andReturn().getResponse().getStatus());
+  }
+
+  @Test void terminalProbeIsClosedAndBoundToTheCall()throws Exception{
+    var body=vectors().at("/PROBE_READ/request/body");
+    var reply=(ObjectNode)CodelistReadApi.answer(PROBE_READ,body,"REVOKED",null,null,null);
+    PROBE_READ.response(body,reply);
+    for(var key:reply.properties()){
+      var missing=reply.deepCopy();
+      missing.remove(key.getKey());
+      assertThrows(FrozenContractValidator.ContractViolation.class,()->PROBE_READ.response(body,missing));
+    }
+    var wrongPin=reply.deepCopy();
+    wrongPin.putObject("pin").put("cursor","other");
+    for(var bad:List.of(wrongPin,reply.deepCopy().put("healthy",true),reply.deepCopy().put("authorized",false),
+        reply.deepCopy().put("status","CURRENT"),reply.deepCopy().put("status","UNKNOWN"),
+        reply.deepCopy().put("contract","other"),reply.deepCopy().put("operation","RECHECK"),
+        reply.deepCopy().put("dependency","INGESTION"),reply.deepCopy().put("original","synthetic"))){
+      assertThrows(FrozenContractValidator.ContractViolation.class,()->PROBE_READ.response(body,bad));
+    }
+    for(var bad:List.of(reply.deepCopy().put("requestHash",hash("other")),reply.deepCopy().put("generation",hash("other")),
+        reply.deepCopy().put("fence",body.get("fence").asLong()+1)))
+      assertThrows(IllegalArgumentException.class,()->PROBE_READ.response(body,bad));
+    assertThrows(FrozenContractValidator.ContractViolation.class,()->PROBE_RECHECK.response(body,reply));
+    assertThrows(FrozenContractValidator.ContractViolation.class,()->READ.response(body,reply));
+  }
+
   private static TransactionTemplate transaction(){
     var tx=mock(TransactionTemplate.class);
     when(tx.execute(any())).thenAnswer(call->{

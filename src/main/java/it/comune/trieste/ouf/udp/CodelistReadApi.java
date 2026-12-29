@@ -104,7 +104,7 @@ final class CodelistReadApi {
         .param("key",str(q,"idempotencyKey")).param("tenant",str(q,"tenant")).param("source",str(q,"sourceId"))
         .query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
     String state=(String)row.get("status");
-    if(state==null || route==PROBE_READ && !"CURRENT".equals(state))
+    if(state==null)
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
     if(route==PROBE_READ || !"CURRENT".equals(state))return answer(route,body,state,null,null,null);
     var live=db.sql("""
@@ -126,9 +126,10 @@ final class CodelistReadApi {
     answer.set("generation",q.at("/target/generation"));
     answer.set("fence",body.get("fence"));
     if(route==PROBE_READ){
-      check("CURRENT".equals(state));
       for(String key:List.of("dependency","operation","pin"))answer.set(key,body.get(key));
-      return answer.put("healthy",true);
+      if("CURRENT".equals(state))return answer.put("healthy",true);
+      check(TERMINAL_STATES.contains(state));
+      return answer.put("contract",TERMINAL_PROBE).put("healthy",false);
     }
     if(!"CURRENT".equals(state))return answer;
     CodelistRecoveryApi.bind(q,bundle,leaf);

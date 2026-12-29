@@ -16,6 +16,25 @@ enum CodelistExchange {
   private static final JsonNode SCHEMA=manyRows(resource("exchange.schema.json"));
   private static final JsonNode ROUTES=resource("routes.json").get("routes");
   private static final FrozenContractValidator VALIDATOR=new FrozenContractValidator(JSON);
+  static final String TERMINAL_PROBE="ouf.codelist.probe-read-terminal.v1";
+  static final Set<String> TERMINAL_STATES=Set.of("REVOKED","DELETED","SUPERSEDED","STALE_TARGET");
+  private static final SchemaRules CLOSED_READ=closedRead();
+
+  // Local alternative for PROBE_READ only. Keep the frozen readyREAD and the other probes unchanged.
+  private static SchemaRules closedRead(){
+    ObjectNode closed=SCHEMA.at("/$defs/readyREAD").deepCopy();
+    closed.withArray("required").add("contract");
+    var properties=(ObjectNode)closed.get("properties");
+    properties.putObject("contract").put("const",TERMINAL_PROBE);
+    properties.putObject("healthy").put("const",false);
+    properties.putObject("status").set("enum",JSON.valueToTree(TERMINAL_STATES));
+    ((ObjectNode)properties.get("fence")).put("minimum",1);
+    var document=JSON.createObjectNode();
+    var definitions=document.putObject("$defs");
+    definitions.setAll((ObjectNode)SCHEMA.get("$defs"));
+    definitions.set("closedRead",closed);
+    return VALIDATOR.fragment(document,"closedRead");
+  }
 
   private static JsonNode resource(String file){
     try(var stream=CodelistExchange.class.getResourceAsStream("/contracts/ouf.codelist-exchange.v1/"+file)){
@@ -157,7 +176,8 @@ enum CodelistExchange {
       }
       return;
     }
-    if(this!=RECHECK)validate(str(route(),"response"),answer);
+    if(this==PROBE_READ && answer.has("contract"))CLOSED_READ.validate(answer);
+    else if(this!=RECHECK)validate(str(route(),"response"),answer);
     switch(this){
       case CHECK_U -> same(body.get("mapping"),answer,"bundleHash","configRevision","configurationHash");
       case RECHECK -> CodelistRecoveryApi.reconcile(body,answer);

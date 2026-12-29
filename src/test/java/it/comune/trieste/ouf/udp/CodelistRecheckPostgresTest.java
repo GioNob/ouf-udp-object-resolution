@@ -8,11 +8,14 @@ import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.*;
 import java.util.concurrent.*;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @EnabledIfEnvironmentVariable(named="OUF_UDP_DB_URL",matches=".+")
@@ -21,6 +24,7 @@ class CodelistRecheckPostgresTest extends LotPostgresContext {
   @Autowired JdbcClient db;
   @Autowired TransactionTemplate tx;
   @Autowired CanonicalMaterializer materializer;
+  @Autowired Flyway flyway;
 
   private CodelistDoubtFixture source()throws Exception{
     var source=new CodelistDoubtFixture(db,tx,new CodelistPendingRepository(db,KEY),UUID.randomUUID().toString(),"OPEN","OPEN");
@@ -169,6 +173,163 @@ class CodelistRecheckPostgresTest extends LotPostgresContext {
     long least=Long.MAX_VALUE;
     for(int i=0;i<4;i++)least=Math.min(least,read(worker));
     return least;
+  }
+
+  /** Start with real, empty catalog statistics regardless of which test used the shared database last. */
+  @Test void unrelatedInstallationsAndFutureWorkWithAbsentStaleAndFreshStatistics()throws Exception{
+    String url=System.getenv("OUF_UDP_DB_URL"),name="recheck_"+UUID.randomUUID().toString().replace("-","");
+    db.sql("create database "+name).update();
+    try{
+      var source=new DriverManagerDataSource(url.substring(0,url.lastIndexOf('/')+1)+name,
+          System.getenv("OUF_UDP_DB_USER"),System.getenv("OUF_UDP_DB_PASSWORD"));
+      var isolated=new CodelistRecheckPostgresTest();
+      isolated.db=JdbcClient.create(source);
+      isolated.tx=new TransactionTemplate(new DataSourceTransactionManager(source));
+      Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source).target("90").load().migrate();
+      var existing=isolated.source();
+      isolated.load(existing,1);
+      Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source).load().migrate();
+      isolated.measureInstallations(existing);
+    }finally{
+      db.sql("drop database "+name+" with (force)").update();
+    }
+  }
+
+  private void measureInstallations(CodelistDoubtFixture existing)throws Exception{
+    assertThat(latest(existing)).isEqualTo(existing.ref);
+    var pending=source();
+    load(pending,1);
+    publish(pending,null);
+    var waiting=source();
+    load(waiting,1);
+    publish(waiting,null);
+    db.sql("update ouf_udp.lot_partition set denied=true where id=:p").param("p",waiting.partition).update();
+    var worker=worker();
+    settle(worker);
+    due(pending,"1 day");
+    assertThat(active(pending)).isOne();
+    assertThat(states(waiting)).isEqualTo("WAITING");
+    var other=source();
+    // Keep autoanalyze out until both populations have been measured.
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      long small=read(worker);
+      long oneClaim=claimCost(worker,pending,status);
+      for(String statistics:List.of("absent","stale","fresh")){
+        if("absent".equals(statistics)){
+          unrelated(existing,false);
+          load(other,1200);
+          assertThat(db.sql("""
+              insert into ouf_udp.codelist_recovery_operation(id,occurrence_id,expected_version,target_ref,effect_key,incident_key,due)
+              select gen_random_uuid(),o.id,o.version,s.bundle_ref,o.id::text,'future',clock_timestamp()+interval '1 day'
+              from ouf_udp.codelist_pending_occurrence o join ouf_udp.codelist_property_state s on s.id=o.property_id
+              where s.source_id=:s
+              """).param("s",other.source).update()).isEqualTo(1200);
+          assertThat(db.sql("""
+              select count(*) from pg_stats where schemaname='ouf_udp'
+                and tablename in ('lot_installation','lot_profile','lot_delivery')
+              """).query(Integer.class).single()).isZero();
+        }else{
+          db.sql("analyze ouf_udp.lot_installation,ouf_udp.lot_profile,ouf_udp.lot_attestation,ouf_udp.lot_delivery,"
+              +"ouf_udp.codelist_pending_occurrence,ouf_udp.codelist_property_state,ouf_udp.codelist_recovery_operation,"
+              +"ouf_udp.codelist_recheck").update();
+          if("stale".equals(statistics))unrelated(existing,true);
+        }
+        settle(worker);
+        assertThat(latest(existing)).isEqualTo(existing.ref);
+        // Every position of verify, including the unit with a long installation history.
+        for(int i=0;i<5;i++){
+          long rows=read(worker);
+          assertThat(rows).as("idle with WAITING, statistics %s, baseline %s",statistics,small).isLessThan(small+100);
+          assertThat(states(waiting)).isEqualTo("WAITING");
+          assertThat(busy()).isFalse();
+        }
+        assertThat(claimCost(worker,pending,status)).as("claim, statistics %s",statistics).isLessThan(oneClaim+100);
+      }
+    });
+  }
+
+  private String latest(CodelistDoubtFixture source){
+    return db.sql("select target_ref from ouf_udp.codelist_latest where bundle_ref=:r")
+        .param("r",source.ref).query(String.class).single();
+  }
+
+  private long claimCost(CodelistRecoveryOutbox worker,CodelistDoubtFixture pending,org.springframework.transaction.TransactionStatus status){
+    var beforeClaim=status.createSavepoint();
+    due(pending,"-1 hour");
+    long before=counted();
+    var next=worker.claim();
+    long reads=counted()-before;
+    assertThat(next.work()).isNotNull();
+    assertThat(next.work().request().path("sourceId").asText()).isEqualTo(pending.source);
+    status.rollbackToSavepoint(beforeClaim);
+    status.releaseSavepoint(beforeClaim);
+    return reads;
+  }
+
+  private void unrelated(CodelistDoubtFixture existing,boolean sameUnit){
+    // Older revisions of the same unit, or installations of entirely different sources.
+    String prefix=sameUnit?"earlier-":"foreign-";
+    assertThat(db.sql("""
+        insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,enabled,outcome_contract)
+        select ref,p.tenant_id,src,
+          jsonb_set(jsonb_set(jsonb_set(p.bundle,'{scope,bundleRef}',to_jsonb(ref)),
+            '{scope,sourceId}',to_jsonb(src)),'{configRevision}','1'),true,p.outcome_contract
+        from ouf_udp.lot_profile p cross join lateral (
+          select :prefix||n ref,case when :same then p.source_id else 'other-'||n end src from generate_series(1,1200) n
+        ) copies where p.bundle_ref=:r
+        """).param("r",existing.ref).param("same",sameUnit).param("prefix",prefix).update()).isEqualTo(1200);
+    db.sql("""
+        insert into ouf_udp.lot_attestation(tenant_id,source_id,bundle_ref,candidate_hash,publication_hash,
+          bundle_hash,configuration_hash,config_revision,capabilities,expires_at)
+        select tenant_id,source_id,bundle_ref,'candidate','publication',bundle->>'bundleHash',bundle->>'configurationHash',
+          1,'{}',clock_timestamp()+interval '1 day' from ouf_udp.lot_profile where bundle_ref like :pattern
+        """).param("pattern",prefix+"%").update();
+    assertThat(db.sql("""
+        insert into ouf_udp.lot_installation(bundle_ref,attestation_ref,ingestion_attestation)
+        select bundle_ref,attestation_ref,'synthetic' from ouf_udp.lot_attestation where bundle_ref like :pattern
+        """).param("pattern",prefix+"%").update()).isEqualTo(1200);
+  }
+
+  @Test void probeFollowsOnlyTheExactDurableRequest()throws Exception{
+    var source=source();
+    load(source,1);
+    publish(source,null);
+    settle(worker());
+    var request=LotContract.read(db.sql("""
+        select b.request::text from ouf_udp.codelist_recovery_outbox b
+        join ouf_udp.codelist_recovery_operation r on r.id=b.operation_id where r.target_ref=:ref
+        """).param("ref",source.ref).query(String.class).single());
+    var body=JSON.createObjectNode().put("action","PROBE").put("operation","READ").put("dependency","UDP").put("fence",73);
+    body.putObject("pin");
+    body.set("request",request);
+    var route=CodelistExchange.PROBE_READ;
+    route.request(body);
+    var api=new CodelistReadApi(null,db,tx);
+    for(String state:List.of("REVOKED","DELETED","SUPERSEDED","STALE_TARGET")){
+      tx.executeWithoutResult(status->{
+        status.setRollbackOnly();
+        if("STALE_TARGET".equals(state))
+          db.sql("update ouf_udp.codelist_recovery_operation set state='STALE_TARGET',fence=fence+1 where target_ref=:r")
+              .param("r",source.ref).update();
+        else if("REVOKED".equals(state))
+          db.sql("update ouf_udp.lot_profile set revoked=true where bundle_ref=:r").param("r",source.ref).update();
+        else
+          db.sql("update ouf_udp.codelist_pending_occurrence set status=:state,version=version+1 where id=:id")
+              .param("state",state).param("id",UUID.fromString(str(request,"occurrenceId"))).update();
+        var reply=api.lookup(route,body);
+        route.response(body,reply);
+        assertThat(reply.path("status").asText()).isEqualTo(state);
+        assertThat(reply.path("healthy").booleanValue()).isFalse();
+        assertThat(reply.path("fence").asLong()).isEqualTo(73);
+        var different=body.deepCopy();
+        ((ObjectNode)different.at("/request/target")).put("generation",hash("other"));
+        route.request(different);
+        assertThatThrownBy(()->api.lookup(route,different))
+            .isInstanceOfSatisfying(org.springframework.web.server.ResponseStatusException.class,
+                error->assertThat(error.getStatusCode().value()).isEqualTo(409));
+      });
+    }
   }
 
   @Test void anotherRuleAnswersEveryDoubtOnce()throws Exception{

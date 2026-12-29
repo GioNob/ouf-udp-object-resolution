@@ -273,9 +273,10 @@ final class CodelistRecoveryOutbox {
   /** The first operation due. One without its permission leaves the queue: CodelistRecheck puts it back, or closes it. */
   Next claim(){
     CodelistRecheck.plan(db);
+    // A volatile clock_timestamp() would be a filter on every future entry, not an upper index bound.
     var due=db.sql("""
         select id from ouf_udp.codelist_recovery_operation
-        where kind='OCCURRENCE' and not suspended and state in ('READY','RUNNING','PROBE','PROBING') and due<=clock_timestamp()
+        where kind='OCCURRENCE' and not suspended and state in ('READY','RUNNING','PROBE','PROBING') and due<=statement_timestamp()
         order by due,id limit 1 for update skip locked
         """).query(UUID.class).optional();
     if(due.isEmpty())return new Next(false,null);
