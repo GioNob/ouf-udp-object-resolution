@@ -165,9 +165,44 @@ class CsvAgreementV3Test {
   @ParameterizedTest @MethodSource("cases")
   void everyLotCanBePromoted(String name)throws Exception{promotable(name);}
 
+  @ParameterizedTest @MethodSource("cases")
+  void aQuarantinedRowStillContributesToTheSignedMeasures(String name)throws Exception{
+    var fixture=read(name);
+    var candidate=fixture.get("candidate");
+    var mapping=candidate.get("mapping");
+    var run=read("lots/"+name);
+    var event=run.get("outcome");
+    var columns=candidate.at("/evidence/model/source/projection/columns");
+    var contract=contract();
+    LotCompatibility.verifyCandidate(candidate,contract,source(read("index"),fixture.get("artifacts")));
+    var readers=contract.readers(mapping);
+    var index=new LotIndex(id->id,true);
+    var whole=new LotGraph(mapping,event,JSON.createObjectNode(),columns,index);
+    var good=new ArrayList<LotGraph.Contribution>();
+    var held=JSON.createArrayNode();
+    int ordinal=run.at("/handoffs/0/payload/lotOccurrence/ordinal").asInt();
+    for(var message:run.get("handoffs")){
+      var p=message.get("payload");
+      int at=(int)LotOccurrence.parse(p).ordinal();
+      if(at==ordinal)held.add(message.get("item"));
+      else good.add(new LotGraph.Contribution(UUID.fromString(str(p,"handoffId")),p,run.get("rows").get(at)));
+    }
+    if(LotGraph.crossing(mapping))good.forEach(whole::identify);
+    index.settle(key->null);
+    good.replaceAll(c->c.resolved(index.urban(c.binding(),c.urban())));
+    var part=new LotGraph(mapping,event,JSON.createObjectNode(),columns,index);
+    part.part(good,readers);
+    whole.absorb(part);
+    assertThrows(IllegalArgumentException.class,()->whole.conclude(good.size(),readers,List.of()));
+    whole.quarantine(ordinal,run.get("rows").get(ordinal),held,run.at("/handoffs/0/payload/acquiredAt").textValue(),readers);
+    whole.conclude(good.size(),readers,List.of());
+    assertEquals(event.path("represented").asLong()-1,whole.counts().getOrDefault(str(mapping.get("scope"),"typeCode"),0L));
+    for(var item:held)assertFalse(part.objects().values().stream().anyMatch(o->o.path("handoffId").equals(item.get("handoffId"))));
+  }
+
   @ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({
-      "IDENTITY,false,true","TEXT_NFC_TRIM_V1,true,true","VALUE_MAP_V2,false,true"})
+      "IDENTITY,true,true","TEXT_NFC_TRIM_V1,true,true","VALUE_MAP_V1,true,true","VALUE_MAP_V2,true,true"})
   void keySpellings(String reader,boolean ordinary,boolean versioned)throws Exception{
     var mapping=read("keyed").at("/candidate/mapping");
     for(var leaf:mapping.get("include"))if("sede".equals(str(leaf,"field")))
@@ -177,10 +212,12 @@ class CsvAgreementV3Test {
     var a=JSON.createObjectNode().put("sede","\u00e8");
     var b=JSON.createObjectNode().put("sede","e\u0300");
     assertEquals(ordinary,graph.names(key,a).equals(graph.names(key,b)));
+    assertEquals(graph.names(mapping.at("/groups/0/key"),JSON.createObjectNode().put("id_sede","\u00e8")),graph.names(key,b));
+    assertEquals("e\u0300",b.get("sede").textValue());
     assertEquals(versioned,LotValues.keyPart(reader,a.get("sede")).equals(LotValues.keyPart(reader,b.get("sede"))));
   }
 
-  @Test void unversionedLotKeepsBothLinkedObjects()throws Exception{
+  @Test void unversionedLotSharesOneObjectAndKeepsItsOriginalSpelling()throws Exception{
     checkLinkedObjects(false);
   }
 
@@ -217,15 +254,11 @@ class CsvAgreementV3Test {
       if(values.has(property))values.set(property,pad?JSON.valueToTree(row.get("sede").asText().strip()):row.get("sede"));
       items.add(new LotGraph.Contribution(UUID.fromString(str(p,"handoffId")),p,row));
     }
-    var graph=new LotGraph(mapping,run.get("outcome"),JSON.createObjectNode(),
+    var document=LotParts.build(items,contract.readers(mapping),mapping,run.get("outcome"),JSON.createObjectNode(),
         candidate.at("/evidence/model/source/projection/columns"));
-    graph.prepareIdentities(items);
-    var document=graph.build(items,contract.readers(mapping));
     var found=document.get("objects").findValuesAsText(property);
-    for(var name:names.values()){
-      assertEquals(1,Collections.frequency(found,name));
-      if(pad)assertEquals(1,Collections.frequency(found," "+name+" "));
-    }
+    assertEquals(1,found.stream().filter(names::containsValue).count());
+    if(pad)assertEquals(1,found.stream().filter(s->names.containsValue(s.strip()) && !s.equals(s.strip())).count());
   }
 
   /** The generation a promotion would store. */

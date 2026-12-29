@@ -214,11 +214,19 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     chain(4,false,false,true);
   }
 
+  @Test void rejectedReplacementKeepsTheRecognizedRowUntilTheNextGoodVersion() throws Exception {
+    chain(4,true,false,false,true);
+  }
+
   private void chain(int count,boolean grouped,boolean references) throws Exception {
     chain(count,grouped,references,false);
   }
 
   private void chain(int count,boolean grouped,boolean references,boolean mixed) throws Exception {
+    chain(count,grouped,references,mixed,false);
+  }
+
+  private void chain(int count,boolean grouped,boolean references,boolean mixed,boolean reject) throws Exception {
     var owner=new LotHeadPostgresTest();
     beans.autowireBean(owner);
     owner.setup();
@@ -254,6 +262,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
           return;
         }
         if(step==2)((ObjectNode)rows.get(count-1)).put("sigla","new");
+        if(reject && step==2)((ObjectNode)rows.get(1)).put("titolo","Rejected replacement");
         if(step>=3)((ObjectNode)rows.get(1)).put("titolo","Updated");
       });
       int held=references && sequence>1?count-1:sequence==2?Math.max(1,count/100):0;
@@ -299,6 +308,12 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
         if(!lot.parts().getFirst().hash().equals(str(csv.asset,"fileHash")))lot.certified(str(csv.asset,"fileHash"));
         runtime.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
         var groups=lot.groups(count>10000?1000:2);
+        if(reject && step==2){
+          var element=groups.stream().flatMap(g->java.util.stream.StreamSupport.stream(g.get("elements").spliterator(),false))
+              .filter(e->e.path("row").asInt()==1).findFirst().orElseThrow();
+          ((ObjectNode)element).put("idempotencyKey","handoff:"+hash("different").substring(7));
+          held++;
+        }
         assertEquals(200,lot.announce(bulk,lot.manifest(true,groups)).status());
         for(var g:groups)assertEquals(200,lot.send(bulk,g).status());
         new LotClosure(owner.db,tx).run();
@@ -326,6 +341,14 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       var applied=exchange.apply("lookup",lookup);
       assertEquals("APPLIED",applied.path("state").asText());
       var pinned=lots.generation(csv.search,LotRuntimeTest.TENANT);
+      if(reject && sequence==2){
+        assertEquals(1,db.queryForObject("""
+            select count(*) from ouf_udp.csv_member where generation=? and is_root and origin_seq=1 and origin_pos=1
+            """,Integer.class,UUID.fromString(str(applied,"generationRef"))));
+        assertEquals(0,db.queryForObject("""
+            select count(*) from ouf_udp.lot_object where visible_hash=? and body::text like '%Rejected replacement%'
+            """,Integer.class,pinned.visibleHash()));
+      }
       assertEquals(sequence,pinned.sequence());
       assertEquals(count-held,pinned.represented());
       assertEquals(sequence==1?0:held,pinned.kept());

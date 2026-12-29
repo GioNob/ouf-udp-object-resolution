@@ -304,7 +304,7 @@ final class LotGroupIntake {
     }
     Rejected rejected(String code){return new Rejected(handoff,ordinal,itemText,code);}
   }
-  private record Rejected(String handoff,long ordinal,String itemText,String code){
+  record Rejected(String handoff,long ordinal,String itemText,String code){
     static Rejected of(Element element,String code){
       return new Rejected(element.handoff(),element.row().ordinal(),element.itemText(),code);
     }
@@ -504,15 +504,21 @@ final class LotGroupIntake {
     if(!rejected.isEmpty())rejections(key,rejected);
     if(!withdrawn.isEmpty())single.withdraw(key,lot.lot(),withdrawn);
     var receipt=UUID.randomUUID();
-    var response=JSON.createObjectNode().put("receiptRef",receipt.toString()).put("itemsHash",g.itemsHash())
-        .put("received",accepted.size()).put("duplicate",false);
-    var list=response.putArray("rejected");
-    rejected.forEach(r->list.addObject().put("handoffId",r.handoff()).put("row",r.ordinal()).put("code",r.code()));
+    var response=groupReceipt(receipt,g.itemsHash(),accepted.size(),rejected);
     db.sql("""
         update ouf_udp.lot_group set state='RECEIVED',request_hash=:requestHash,receipt=:receipt,received=:n,bytes=:bytes,rules=:rules,response=cast(:response as jsonb)
         where candidate_id=:id and items_hash=:h
         """).param("requestHash",requestHash).param("receipt",receipt).param("n",accepted.size()).param("bytes",bytes).param("rules",RULES)
         .param("response",response.toString()).param("id",key.id()).param("h",g.itemsHash()).update();
+    return response;
+  }
+
+  static ObjectNode groupReceipt(UUID receipt,String itemsHash,int received,List<Rejected> rejected){
+    var response=JSON.createObjectNode().put("receiptRef",receipt.toString()).put("itemsHash",itemsHash)
+        .put("received",received).put("duplicate",false);
+    var list=response.putArray("rejected");
+    if(!rejected.isEmpty())response.put("rejectionPolicy","ouf.lot-quarantine.v1");
+    rejected.forEach(r->list.addObject().put("handoffId",r.handoff()).put("row",r.ordinal()).put("code",r.code()));
     return response;
   }
 
@@ -596,7 +602,7 @@ final class LotGroupIntake {
     var handoffs=rejected.stream().map(Rejected::handoff).toArray(String[]::new);
     if(db.sql("select exists(select from ouf_udp.lot_delivery where candidate_id=:id and handoff_id=any(:h))")
         .param("id",key.id()).param("h",handoffs).query(Boolean.class).single())throw conflict();
-    db.sql("""
+    int written=db.sql("""
         insert into ouf_udp.lot_rejection(candidate_id,handoff_id,ordinal,item,code)
         select :id,x.h,x.n,cast(x.item as jsonb),x.code from unnest(cast(:h as text[]),cast(:n as bigint[]),cast(:item as text[]),
           cast(:code as text[])) as x(h,n,item,code) order by x.h collate "C"
@@ -605,5 +611,14 @@ final class LotGroupIntake {
         .param("n",rejected.stream().map(Rejected::ordinal).toArray(Long[]::new))
         .param("item",rejected.stream().map(Rejected::itemText).toArray(String[]::new))
         .param("code",rejected.stream().map(Rejected::code).toArray(String[]::new)).update();
+    if(written<rejected.size() && db.sql("""
+        select count(*) from unnest(cast(:h as text[]),cast(:n as bigint[]),cast(:item as text[]),cast(:code as text[]))
+          as x(h,n,item,code) join ouf_udp.lot_rejection q on q.candidate_id=:id and q.handoff_id=x.h
+            and q.ordinal=x.n and q.item=cast(x.item as jsonb) and q.code=x.code
+        """).param("id",key.id()).param("h",handoffs)
+        .param("n",rejected.stream().map(Rejected::ordinal).toArray(Long[]::new))
+        .param("item",rejected.stream().map(Rejected::itemText).toArray(String[]::new))
+        .param("code",rejected.stream().map(Rejected::code).toArray(String[]::new))
+        .query(Integer.class).single()!=rejected.size())throw conflict();
   }
 }

@@ -155,7 +155,7 @@ final class LotValues {
     };
   }
 
-  /** One part of a key as in the identities of ouf.csv-version.v1, null when the cell cannot be read. */
+  /** ouf.csv-key.v1 for both objects and references. Never change the cell used by the projection. */
   static JsonNode keyPart(String reader,JsonNode input){
     String type=keyType(reader);
     check(type!=null);
@@ -163,8 +163,7 @@ final class LotValues {
     return value==null?null:typedPart(reader,value);
   }
 
-  /** Keep the value read by the declared reader for ordinary lots. */
-  static JsonNode typedPart(String reader,JsonNode value){
+  private static JsonNode typedPart(String reader,JsonNode value){
     String type=keyType(reader);
     check(type!=null);
     return JSON.createObjectNode().put("type",type).set("value",value.has("decimal")?value.get("decimal"):value);

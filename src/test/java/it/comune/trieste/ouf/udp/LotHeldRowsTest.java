@@ -565,6 +565,39 @@ class LotHeldRowsTest extends LotPostgresContext {
 
   // --- What the row describes with its object ---
 
+  @ParameterizedTest @ValueSource(ints={0,1})
+  void rejectionInAnotherGroupKeepsTheWholeRowAndOpensItsIncomingLink(int step) throws Exception {
+    records();
+    publish(1,false,Held.NONE,row("A-1",1,"A-3 at 1|A-3 at 1"),row("A-3",1,"A-1 at 1|A-1 at 1"));
+    var before=visible();
+    var next=lot(2,Held.of("A-4"),row("A-1",2,"A-3 at 2|A-3 at 2|A-1 at 1"),row("A-3",2,"A-1 at 1|A-1 at 1"));
+    var bulk=BulkLot.api(runtime,next.outcome(),next.deliveries(),List.of(List.of(0L,1L)));
+    var groups=bulk.groups(1);
+    var bad=groups.stream().filter(g->g.at("/elements/0/row").asLong()==1
+        && g.at("/elements/0/payload/lotOccurrence/step").asInt()==step).findFirst().orElseThrow();
+    ((ObjectNode)bad.at("/elements/0")).put("idempotencyKey","handoff:"+hash("different").substring(7));
+    assertThat(runtime.intake.outcome(bulk.outcome,List.of(str(bulk.outcome,"outcomeHash"))).ref()).isNotNull();
+    assertThat(bulk.announce(lots.api,bulk.manifest(true,groups)).status()).isEqualTo(200);
+    for(var group:groups)if(group!=bad)assertThat(bulk.send(lots.api,group).body().get("rejected")).isEmpty();
+    var receipt=bulk.send(lots.api,bad).body();
+    assertThat(receipt.path("rejectionPolicy").asText()).isEqualTo("ouf.lot-quarantine.v1");
+    lots.promoted(bulk.id());
+    assertThat(bulk.send(lots.api,bad).body()).isEqualTo(((ObjectNode)receipt).deepCopy().put("duplicate",true));
+    var after=visible();
+    assertThat(after.get("A-3").id()).isEqualTo(before.get("A-3").id());
+    assertThat(after.get("A-3").body()).isEqualTo(before.get("A-3").body());
+    assertThat(after.get("A-3").office()).singleElement().asString().contains(before.get("A-1").id().toString());
+    assertThat(after.get("A-1").body()).contains("A-3 at 2");
+    assertThat(after.get("A-1").office()).isEmpty();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_open_link join ouf_udp.lot_current using(visible_hash)").query(Integer.class).single()).isOne();
+    assertThat(db.sql("select held_rows from ouf_udp.lot_generation where candidate_id=:id")
+        .param("id",bulk.id()).query(Integer.class).single()).isEqualTo(2);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_result where candidate_id=:id")
+        .param("id",bulk.id()).query(Integer.class).single()).isEqualTo(2);
+    publish(3,true,Held.NONE,row("A-1",3,"A-3 at 3|A-3 at 3|A-1 at 1"),row("A-3",3,"A-1 at 1|A-1 at 1"));
+    assertThat(visible().get("A-1").office()).singleElement().asString().contains(before.get("A-3").id().toString());
+  }
+
   /** An office named only by the held row stays with it. One that another row brings is not doubled when its key says so. */
   @ParameterizedTest @CsvSource({"false,false","true,false","false,true","true,true"})
   void theOfficeOfAHeldRowStaysWithIt(boolean grouped,boolean across) throws Exception {

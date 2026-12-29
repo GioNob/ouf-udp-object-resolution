@@ -30,7 +30,7 @@ class LotBulkPromotionTest extends LotPostgresContext {
   @Autowired LakeCatalogRepository lake;
   @Autowired AcquisitionEvidenceService evidence;
   LotRuntimeTest runtime;
-  private LotGroupApi api;
+  LotGroupApi api;
   private LotClosure closure;
 
   @BeforeEach void setup() throws Exception {

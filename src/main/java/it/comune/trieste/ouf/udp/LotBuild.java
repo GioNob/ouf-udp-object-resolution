@@ -133,6 +133,8 @@ final class LotBuild {
   private final Runnable alive;
   private final Arrivals arrivals;
   private final String visible;
+  private int quarantined;
+  private long publishable;
   private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(LotBuild.class);
 
   /** Where the time of a preparation goes, summed over the threads: with four of them up to four times the clock. */
@@ -201,12 +203,19 @@ final class LotBuild {
     var event=elements.event;
     boolean controlled=CodelistValueVerifier.present(bundle);
     check(!controlled || pending!=null);
+    publishable=event.get("handoffCount").longValue();
+    if(arrivals==null){
+      quarantined=db.sql("select quarantined_rows from ouf_udp.lot_candidate where id=:id")
+          .param("id",key.id()).query(Integer.class).single();
+      if(quarantined>0)publishable=db.sql("select count(*) from ouf_udp.lot_eligible_delivery where candidate_id=:id")
+          .param("id",key.id()).query(Long.class).single();
+    }
     var lifecycle=tx.execute(status->LotLifecycle.plan(db,key,event,elements.csv));
     // An element that depends on another row needs the whole lot before its own turn.
     boolean crossing=LotGraph.crossing(bundle);
     check(arrivals==null || !crossing);
     var first=crossing?timed(Stage.PLACES,this::parts):null;
-    boolean hasCodes=lifecycle.missing() || elements.csv && LotOccurrence.hasCodes(event);
+    boolean hasCodes=quarantined>0 || lifecycle.missing() || elements.csv && LotOccurrence.hasCodes(event);
     var index=new LotIndex(urban->uuid("revision",visible,urban.toString()),hasCodes);
     index.versioned=elements.version!=null;
     boolean numbered=controlled && elements.csv;
@@ -237,6 +246,8 @@ final class LotBuild {
     references=LotReferenceIndex.active(db,key.tenant(),key.partition());
     String originalInputs=hash(List.of(VERSION,lifecycle.digest(),String.valueOf(size),key.ref(),hash(elements.publication),shared,identities.toString(),links.toString(),
         references.stream().map(LotReferenceIndex::id).toList()));
+    // An early build may have read a projection before a later group rejected its row.
+    if(quarantined>0)originalInputs=hash(List.of(originalInputs,quarantined,publishable,event.get("outcomeHash")));
     String inputs=elements.version==null?originalInputs:hash(List.of(originalInputs,elements.version.candidate));
     if(begin(inputs,shared))return built(inputs,lifecycle);
     // Only for who still has something to write.
@@ -292,8 +303,10 @@ final class LotBuild {
       guard();
       timed(Stage.KEYS,()->stableKeys(index));
     });
+    // Keep renewing the build claim during a large quarantine scan.
+    if(quarantined>0)each(List.of(whole),graph->timed(Stage.CLOSE,()->measureHeld(graph)));
     timed(Stage.CLOSE,()->{
-      var proofs=whole.conclude(event.get("handoffCount").longValue(),elements.readers,List.of(event.get("outcomeHash"),inputs));
+      var proofs=whole.conclude(publishable,elements.readers,List.of(event.get("outcomeHash"),inputs));
       if(whole.hasOpenLinks())finishOpenLinks(db,visible);
       complete(index,whole.counts(),proofs,epochs);
     });
@@ -307,12 +320,38 @@ final class LotBuild {
 
   // --- Reading ---
 
+  // The outcome describes the entire acquisition. Measure the held originals too,
+  // without admitting their projections to either graph pass or the result feed.
+  private void measureHeld(LotGraph whole){
+    long[] count={0};
+    stream(db,tx,"""
+        with held as materialized (select distinct ordinal from ouf_udp.lot_rejection where candidate_id=:id),
+        items as (
+          select ordinal,item from ouf_udp.lot_rejection where candidate_id=:id
+          union all select d.row_ordinal,d.item from ouf_udp.lot_delivery d join held h on h.ordinal=d.row_ordinal
+            where d.candidate_id=:id),
+        evidence as (select ordinal,jsonb_agg(item) as items from items group by ordinal)
+        select r.ordinal,r.group_id,r.record,r.record_hash,e.items::text,c.common->>'acquiredAt'
+        from evidence e join ouf_udp.lot_row r on r.candidate_id=:id and r.ordinal=e.ordinal
+        join ouf_udp.lot_candidate c on c.id=r.candidate_id
+        """,Map.of("id",key.id()),rs->{
+          long ordinal=rs.getLong(1);
+          String group=rs.getString(2),digest=rs.getString(4);
+          var record=LotRow.read(rs.getString(3),digest);
+          if(elements.csv)check(attested.proves(ordinal,digest) && elements.included(ordinal,group));
+          whole.quarantine(ordinal,record,LotContract.read(rs.getString(5)),rs.getString(6),elements.readers);
+          count[0]++;
+        });
+    check(count[0]==quarantined);
+  }
+
   // All the elements of a row stay together. A link that waits for a value of another row needs the whole lot at once.
   private List<Part> parts(){
     var parts=new ArrayList<Part>();
     var division=new Division(parts::add);
     var sizes=new Sizes(0,Long.MAX_VALUE);
-    stream(db,tx,"select row_ordinal,handoff_id from ouf_udp.lot_delivery where candidate_id=:id order by 1,2",
+    String deliveries=quarantined>0?"lot_eligible_delivery":"lot_delivery";
+    stream(db,tx,"select row_ordinal,handoff_id from ouf_udp."+deliveries+" where candidate_id=:id order by 1,2",
         Map.of("id",key.id()),rs->division.add(rs.getLong(1),rs.getString(2),sizes));
     division.end();
     return parts;
@@ -343,7 +382,7 @@ final class LotBuild {
     }
     void end(){
       close();
-      check(from==elements.event.get("handoffCount").longValue());
+      check(from==publishable);
     }
   }
 
@@ -492,7 +531,7 @@ final class LotBuild {
     timed(Stage.IDENTITY,()->{
       var plain=index.repeated();
       if(!plain.isEmpty()){
-        stream(db,tx,"select row_ordinal from ouf_udp.lot_delivery where candidate_id=:id and jsonb_exists(payload,'codeResolutions')",
+        stream(db,tx,"select row_ordinal from ouf_udp.lot_eligible_delivery where candidate_id=:id and jsonb_exists(payload,'codeResolutions')",
             Map.of("id",key.id()),rs->plain.clear(rs.getInt(1)));
         plain.stream().forEach(index::single);
       }
@@ -598,9 +637,10 @@ final class LotBuild {
           .param("id",key.id()).param("rules",LotBulk.RULES).query(Integer.class).single()==0);
       db.sql("""
           insert into ouf_udp.lot_generation(visible_hash,candidate_id,partition_id,seq,document,held_rows)
-          values(:h,:id,:p,:seq,jsonb_build_object('format',cast(:format as text)),:held) on conflict do nothing
+            values(:h,:id,:p,:seq,jsonb_build_object('format',cast(:format as text)) ||
+              case when :ahead then '{"ahead":true}'::jsonb else '{}'::jsonb end,:held) on conflict do nothing
           """).param("h",visible).param("id",key.id()).param("p",key.partition())
-          .param("held",LotOccurrence.heldRows(elements.event))
+          .param("held",LotOccurrence.heldRows(elements.event)+quarantined).param("ahead",arrivals!=null)
           .param("seq",elements.event.at("/lot/sequenceNo").longValue()).param("format",VERSION).update();
       // Under the lock of the source nothing is being published: all its results up to this position are committed.
       ApiQuarantineService.shareSource(db,key.tenant(),key.source());
@@ -829,7 +869,7 @@ final class LotBuild {
           update ouf_udp.lot_build set state='COMPLETE',objects=:objects,edges=:edges,results=:results,aggregates=cast(:counts as jsonb),
             proofs=cast(:proofs as jsonb),epochs=cast(:epochs as jsonb) where visible_hash=:h
           """).param("objects",index.objects()).param("edges",index.edges())
-          .param("results",epochs.isEmpty()?0:elements.event.get("handoffCount").longValue()).param("counts",JSON.valueToTree(counts).toString())
+          .param("results",epochs.isEmpty()?0:publishable).param("counts",JSON.valueToTree(counts).toString())
           .param("proofs",JSON.valueToTree(proofs).toString()).param("epochs",observed.toString()).param("h",visible).update();
     });
   }

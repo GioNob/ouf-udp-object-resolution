@@ -208,7 +208,11 @@ final class LotModel {
 
   /** Count the rows in the signed outcome, not the distinct ids or projections. Also covers a blocked first read. */
   static void observe(JdbcClient db,LotIntake.Scope scope,JsonNode event){
-    long held=LotOccurrence.heldRows(event),total=event.path("rows").asLong();
+    observe(db,scope,event,0);
+  }
+
+  static void observe(JdbcClient db,LotIntake.Scope scope,JsonNode event,long quarantined){
+    long held=LotOccurrence.heldRows(event)+quarantined,total=event.path("rows").asLong();
     if(held==0)return;
     boolean changed=db.sql("""
         select exists(select from ouf_udp.lot_model where successor=:r)
@@ -218,7 +222,8 @@ final class LotModel {
     int created=db.sql("""
         insert into ouf_udp.lot_model_warning(bundle_ref,candidate_id,held,total)
         values(:r,:id,:held,:total)
-        on conflict do nothing
+        on conflict(bundle_ref) do update set held=excluded.held
+          where lot_model_warning.candidate_id=excluded.candidate_id and lot_model_warning.held<excluded.held
         """).param("r",scope.ref()).param("id",scope.id()).param("held",held).param("total",total).update();
     if(created==1)org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
         new org.springframework.transaction.support.TransactionSynchronization(){

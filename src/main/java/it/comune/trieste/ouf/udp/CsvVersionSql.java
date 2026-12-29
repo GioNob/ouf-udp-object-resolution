@@ -234,25 +234,43 @@ final class CsvVersionSql {
     joinSets(()->register(ref,source,head,pub,seq));
   }
   private void register(UUID ref,long source,UUID head,CsvComparison.Publication pub,long seq){
+    // Keep approval, differences and effectsHash intact. Only a confirmed active
+    // predecessor may survive a rejected replacement, never a RETURNED object.
+    db.update("""
+        with held as (
+          insert into ouf_udp.csv_quarantine(ref,pos,candidate_id,target_id,kept)
+          select distinct j.ref,q.ordinal::int,c.id,s.object_id,e.action='RECOGNIZED'
+          from ouf_udp.csv_comparison j
+          join ouf_udp.lot_candidate c on c.bundle_ref=j.publication and c.lot->>'lotId'=j.lot::text
+            and c.outcome->>'outcomeHash'=j.outcome and c.quarantined_rows>0
+          join ouf_udp.lot_rejection q on q.candidate_id=c.id
+          join ouf_udp.csv_slot s on s.ref=j.ref and s.pos=q.ordinal and s.depth=0
+          join ouf_udp.csv_effect e on e.ref=j.ref and e.pos=q.ordinal
+          where j.ref=? and j.generation=?
+          returning candidate_id,kept)
+        update ouf_udp.lot_candidate c set quarantine_kept=totals.kept
+        from (select candidate_id,count(*) filter(where kept) as kept from held group by candidate_id) totals
+        where c.id=totals.candidate_id
+        """,ref,pub.generation());
     db.update("""
         insert into ouf_udp.csv_identity(source,object_id,role_id,parent_id,digest,canonical)
         select distinct on (s.object_id) ?,s.object_id,s.role_id,
           case when s.kind='CHILD' then s.parent_id end,s.digest,s.canonical
-        from ouf_udp.csv_slot s left join ouf_udp.csv_identity i on i.source=? and i.object_id=s.object_id
+        from ouf_udp.csv_published_slot s left join ouf_udp.csv_identity i on i.source=? and i.object_id=s.object_id
         where s.ref=? and s.object_id is not null and s.kind<>'REFERENCE' and i.object_id is null
         order by s.object_id,s.pos
         """,source,source,ref);
     // A UUID collision must never silently turn a new slot into an unrelated object. With another source, the primary key
     // has already stopped it.
     require(!db.queryForObject("""
-        select exists(select from ouf_udp.csv_slot s left join ouf_udp.csv_identity i on i.source=? and i.object_id=s.object_id
+        select exists(select from ouf_udp.csv_published_slot s left join ouf_udp.csv_identity i on i.source=? and i.object_id=s.object_id
           where s.ref=? and s.object_id is not null and s.kind<>'REFERENCE'
             and (i.object_id is null or i.role_id<>s.role_id or i.canonical is distinct from s.canonical
               or (s.kind='CHILD' and i.parent_id is distinct from s.parent_id)))
         """,Boolean.class,source,ref),"CSV_COMPARISON");
     var generation=pub.generation();
     db.update("""
-        with kept as (select old_id from ouf_udp.csv_effect where ref=? and action='KEPT'),
+        with kept as (select old_id from ouf_udp.csv_published_effect where ref=? and action='KEPT'),
         carry as (
           select old_id object_id,true is_root from kept
           union select s.object_id,false from ouf_udp.csv_support s join kept on old_id=s.root_id
@@ -260,7 +278,7 @@ final class CsvVersionSql {
               where r.generation=s.generation and r.object_id=s.object_id and r.is_root)
         ), members as (
           select object_id,depth=0 is_root,?::uuid lot,?::bigint seq,pos,true fresh
-          from ouf_udp.csv_slot where ref=? and kind<>'REFERENCE' and object_id is not null
+          from ouf_udp.csv_published_slot where ref=? and kind<>'REFERENCE' and object_id is not null
           union all
           select m.object_id,c.is_root,m.origin_lot,m.origin_seq,m.origin_pos,false
           from carry c join ouf_udp.csv_member m using(object_id) where m.generation=?
@@ -272,14 +290,15 @@ final class CsvVersionSql {
     db.update("""
         insert into ouf_udp.csv_support
         select ?,r.object_id,s.object_id,s.parent_id,s.role_id
-        from ouf_udp.csv_slot s join ouf_udp.csv_slot r on r.ref=s.ref and r.pos=s.pos and r.depth=0
+        from ouf_udp.csv_published_slot s join ouf_udp.csv_slot r on r.ref=s.ref and r.pos=s.pos and r.depth=0
         where s.ref=? and s.depth>0 and s.object_id is not null
+          and not exists(select from ouf_udp.csv_quarantine q where q.ref=s.ref and q.target_id=s.object_id)
         union
         select ?,s.root_id,s.object_id,s.parent_id,s.role_id
-        from ouf_udp.csv_support s join ouf_udp.csv_effect e on e.old_id=s.root_id and e.ref=? and e.action='KEPT'
+        from ouf_udp.csv_support s join ouf_udp.csv_published_effect e on e.old_id=s.root_id and e.ref=? and e.action='KEPT'
         join ouf_udp.csv_member m on m.generation=? and m.object_id=s.object_id
         join ouf_udp.csv_member p on p.generation=m.generation and p.object_id=s.parent_id
-        where s.generation=?
+        where s.generation=? and not exists(select from ouf_udp.csv_quarantine q where q.ref=e.ref and q.target_id=s.object_id)
         """,generation,ref,generation,ref,generation,head);
     // Two statements under the source lock: "on conflict" would try each line on its own.
     db.update("""
@@ -294,7 +313,7 @@ final class CsvVersionSql {
         """,generation,source);
     require(db.queryForObject("""
         select (select count(*) from ouf_udp.csv_member where generation=? and is_root)
-             = (select count(*) from ouf_udp.csv_effect where ref=? and action<>'CEASED')
+             = (select count(*) from ouf_udp.csv_published_effect where ref=? and action<>'CEASED')
           -- The links of the new generation, all together: none points outside. The identities were checked above.
           and not exists(select from ouf_udp.csv_support s
             left join ouf_udp.csv_member r on r.generation=s.generation and r.object_id=s.root_id and r.is_root

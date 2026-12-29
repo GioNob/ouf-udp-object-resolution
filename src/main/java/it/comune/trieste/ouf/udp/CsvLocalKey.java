@@ -154,9 +154,9 @@ final class CsvLocalKey {
     for(var key:group.path("key")){
       var cell=row.path(key.asText());
       require(cell.isTextual(),"KEY_COMPLETENESS_UNIQUENESS");
-      String part=ValueWhitespace.trim(cell.textValue());
-      require(!part.isEmpty(),"KEY_COMPLETENESS_UNIQUENESS");
-      tuple.add(part);
+      var part=LotValues.keyPart("IDENTITY",cell);
+      require(part!=null,"KEY_COMPLETENESS_UNIQUENESS");
+      tuple.add(part.get("value").textValue());
     }
     return List.copyOf(tuple);
   }

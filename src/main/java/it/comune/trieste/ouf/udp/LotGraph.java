@@ -52,6 +52,7 @@ final class LotGraph {
   private final Map<String,String> dependencies=new TreeMap<>();
   private final Set<String> missingLists=new HashSet<>();
   private final boolean csv;
+  private final Map<String,Set<String>> textKeys=new HashMap<>();
   private final boolean scopedInputs;
   private final CsvLocalKey.Index local;
   private final Map<String,JsonNode> csvReviews;
@@ -219,6 +220,38 @@ final class LotGraph {
     maps=index(bundle.get("valueMaps"),"valueMapRef");
     nodes=index(bundle.get("nodes"),"id");
     for(var p:projections.values())projectionTypes.put(str(p,"node")+":"+p.get("step"),str(p,"typeCode"));
+    if(csv){
+      for(var group:bundle.path("groups"))textKeys(group);
+      for(var node:nodes.values())for(var hop:node.path("path"))textKeys(hop);
+    }
+  }
+
+  private void textKeys(JsonNode spec){
+    for(var key:spec.path("key")){
+      var leaf=fields.get(key.asText());
+      if(leaf==null || !"IDENTITY".equals(str(leaf,"reader")))continue;
+      var target=leaf.get("target");
+      if(target.hasNonNull("propertyIri"))textKeys.computeIfAbsent(terminal(str(target,"node")),ignored->new HashSet<>())
+          .add(str(target,"propertyIri"));
+    }
+  }
+
+  // An alias must agree with the owner on every property. Compare key cells as keys,
+  // leaving the owner's projection and all non-key values untouched.
+  private JsonNode comparable(String type,JsonNode properties){
+    var keys=textKeys.get(type);
+    if(keys==null)return properties;
+    ObjectNode result=null;
+    for(String iri:keys){
+      var value=properties.path(iri);
+      if(!value.isTextual())continue;
+      var normalized=LotValues.keyPart("IDENTITY",value);
+      if(normalized!=null && !value.equals(normalized.get("value"))){
+        if(result==null)result=properties.deepCopy();
+        result.set(iri,normalized.get("value"));
+      }
+    }
+    return result==null?properties:result;
   }
 
   private JsonNode cell(JsonNode row,String field,List<Integer> indices){
@@ -234,7 +267,7 @@ final class LotGraph {
       var v=raw(row,field.asText(),indices);
       if(LotValues.missing(v))continue;
       String reader=str(fields.get(field.asText()),"reader");
-      if(versioned){
+      if(csv){
         var part=LotValues.keyPart(reader,v);
         check(part!=null);
         values.add(part);
@@ -242,7 +275,7 @@ final class LotGraph {
       }
       JsonNode typed=reader.startsWith("VALUE_MAP_")?v:LotValues.lotScalar(reader,v);
       check(typed!=null);
-      values.add(csv?LotValues.typedPart(reader,typed):JSON.valueToTree(List.of(reader,typed)));
+      values.add(JSON.valueToTree(List.of(reader,typed)));
     }
     check(values.size()==names.size() || optional && values.isEmpty());
     return List.copyOf(values);
@@ -546,12 +579,16 @@ final class LotGraph {
     graph.properties(new Contribution(null,payload,raw),"pending");
   }
 
-  private void properties(Contribution c,String id){
-    var bindingKind=lot==null?null:lot.kind(c.binding());
+  private void properties(Contribution c,String id){properties(c,id,false);}
+
+  // When measuring a quarantine the only source of values is the original.
+  // No binding, property, pending decision or relationship can come from it.
+  private void properties(Contribution c,String id,boolean held){
+    var bindingKind=lot==null || held?null:lot.kind(c.binding());
     if(bindingKind==LotIndex.Kind.OPEN)openAliases.add(c.handoff());
-    boolean open=openAlias(c) || c.excluded();
+    boolean open=held || openAlias(c) || c.excluded();
     var actual=c.payload().path("canonicalPayload");
-    check(actual.isObject());
+    check(held || actual.isObject());
     var accepted=JSON.createObjectNode();
     var states=JSON.createObjectNode();
     var decimalLexemes=JSON.createObjectNode();
@@ -580,13 +617,24 @@ final class LotGraph {
       if(!csv && !v2 && !missing && !leaf.has("constructor") && !leaf.has("transformations")
           && Set.of("IDENTITY","VALUE_MAP_V2").contains(reader))
         observe(field,hash(original));
-      if(value!=null)representedValues.merge(field,1L,Long::sum);
+      if(!held && value!=null)representedValues.merge(field,1L,Long::sum);
       if(!leaf.has("constructor") && missing)check(value==null);
       boolean typeMatches=!csv || missing || "string".equals(csvColumns.path(field).path("type").asText("string"));
-      if(csv && !CodelistValueVerifier.controlled(leaf))observedCsv(c,leaf,original,value,typeMatches);
+      if(!held && csv && !CodelistValueVerifier.controlled(leaf))observedCsv(c,leaf,original,value,typeMatches);
       if(CodelistValueVerifier.controlled(leaf)){
-        var proof=CodelistPendingService.single(c.payload().path("codeResolutions").path(iri));
         boolean third=CodelistV2.v3Leaf(leaf);
+        JsonNode proof;
+        if(held){
+          if(missing && !v2)continue;
+          var verifier=readers.get(field);
+          if(v2)proof=verifier.resolveV2(CodelistPendingService.originals(leaf,c.record(),indices,csv));
+          else{
+            var result=verifier.resolve(CodelistPendingService.input(leaf,c.record(),indices,csv,c.payload()));
+            proof=result.iri()==null?JSON.createObjectNode().put("status","UNRESOLVED").put("reason",result.reason())
+                :JSON.createObjectNode().put("status","RESOLVED").put("iri",result.iri());
+          }
+          value=proof.get("iri");
+        }else proof=CodelistPendingService.single(c.payload().path("codeResolutions").path(iri));
         if(third && proof.isMissingNode()){
           var originals=CodelistPendingService.originals(leaf,c.record(),indices,csv);
           check(CodelistV2.oversize(originals));
@@ -641,12 +689,14 @@ final class LotGraph {
           check("VALUE_MAP_V2".equals(reader) && value==null);
           unresolved.merge(field,1L,Long::sum);
           residuals.computeIfAbsent(field,k->new TreeSet<>()).add(original.asText());
-        }else check(entry.get("concept").equals(value));
+        }else if(held)value=entry.get("concept");
+        else check(entry.get("concept").equals(value));
       }else if(leaf.has("nativeList")){
         boolean noScheme=csv && "CONCEPT".equals(leaf.at("/nativeList/kind").asText())
             && LotValues.missing(raw(c.record(),str(leaf.get("nativeList"),"listField"),indices));
+        if(held && !missing && !noScheme)value=original;
         check((missing || noScheme)==(value==null));
-        if(value!=null){
+        if(!held && value!=null){
           check(value.isTextual() && value.equals(original));
           String key=localIdentity(leaf,c.record(),indices);
           if("LIST".equals(leaf.at("/nativeList/kind").asText()))continue;
@@ -669,10 +719,16 @@ final class LotGraph {
           computed=result.value();
           if(csv && result.formatError())warning(field,"FORMAT");
         }else computed=LotValues.lotScalar(reader,input);
-        if(local!=null)CsvLocalKey.require(Objects.equals(value,computed),CsvLocalKey.MATERIALIZED);
+        if(held)value=computed;
+        else if(local!=null)CsvLocalKey.require(Objects.equals(value,computed),CsvLocalKey.MATERIALIZED);
         else check(Objects.equals(value,computed));
         if(value!=null && value.has("decimal") && input.isTextual() && !leaf.has("constructor"))
           decimalLexemes.set(iri,input);
+      }
+      if(held){
+        if(csv && !CodelistValueVerifier.controlled(leaf))observedCsv(c,leaf,original,value,typeMatches);
+        if(value!=null)representedValues.merge(field,1L,Long::sum);
+        continue;
       }
       if("IDENTITY".equals(str(target,"role")))check(!LotValues.missing(value));
       if(value==null)continue;
@@ -680,7 +736,8 @@ final class LotGraph {
       // Validate and count the projection, without publishing any property of the absent endpoint.
       if(open)continue;
       if("Point".equals(value.path("type").asText()))geometries.put(hash(List.of(id,iri)),value);
-      if(lot==null)expected.add(hash(List.of(id,iri,value)));
+      // Only the owner writes the triple. An alias is compared with that owner below.
+      if(lot==null && !objects.containsKey(id))expected.add(hash(List.of(id,iri,value)));
       // Only a represented, single source cell. A constructor has no single original.
       var sourceCell=cell(c.record(),field,indices);
       if(sourceCell.isValueNode() && !sourceCell.isNull() && !sourceCell.equals(value) && !leaf.has("constructor")
@@ -688,6 +745,7 @@ final class LotGraph {
         referenceOriginals.set(iri,sourceCell);
       accepted.set(iri,value);
     }
+    if(held)return;
     actual.fieldNames().forEachRemaining(k->{
       if(local!=null)CsvLocalKey.require(allowed.contains(k),CsvLocalKey.MATERIALIZED);
       else check(allowed.contains(k));
@@ -701,24 +759,24 @@ final class LotGraph {
       // The labels sent are compared, those of the earlier periods are only added to the object.
       var labels=c.payload().get("dataAccessLabels");
       if(bindingKind==LotIndex.Kind.GROUP){
-        lot.reference(c.urban(),classIri,labels,accepted);
+        lot.reference(c.urban(),classIri,labels,comparable(c.type(),accepted));
         if(versioned)aliases.add(c.binding());
         return;
       }
       if(!states.isEmpty())conceptStates.put(id,states);
-      if(lot.shared(c.urban()))lot.same(c.urban(),hash(List.of(accepted,labels,states)));
+      if(lot.shared(c.urban()))lot.same(c.urban(),hash(List.of(comparable(c.type(),accepted),labels,states)));
       if(bindingKind==LotIndex.Kind.ALIAS){
         aliases.add(c.binding());
         return;
       }
       check(!objects.containsKey(id));
       lot.object();
-      lot.content(c.urban(),classIri,labels,accepted);
+      lot.content(c.urban(),classIri,labels,comparable(c.type(),accepted));
     }
     var existing=objects.get(id);
     if(existing!=null){
       if(existing.path("typeCode").asText().equals(c.type()) && aliases.contains(c.binding())){
-        if(!existing.get("properties").equals(accepted)
+        if(!comparable(c.type(),existing.get("properties")).equals(comparable(c.type(),accepted))
             || !sent.getOrDefault(id,existing.get("labels")).equals(c.payload().get("dataAccessLabels"))
             || !Objects.equals(existing.get("conceptStatus"),states.isEmpty()?null:states))
           throw new Unresolved("MULTIPLE_MATCHES");
@@ -730,7 +788,8 @@ final class LotGraph {
       check(hop.has("recordGroup") && existing.get("classIri").equals(hop.get("classIri"))
           && sent.getOrDefault(id,existing.get("labels")).equals(c.payload().get("dataAccessLabels")));
       if(versioned)aliases.add(c.binding());
-      accepted.fields().forEachRemaining(e->check(e.getValue().equals(existing.get("properties").get(e.getKey()))));
+      var owner=comparable(str(existing,"typeCode"),existing.get("properties"));
+      comparable(c.type(),accepted).fields().forEachRemaining(e->check(e.getValue().equals(owner.get(e.getKey()))));
       return;
     }
     if(lot==null)accepted.fields().forEachRemaining(e->check(triples.add(hash(List.of(id,e.getKey(),e.getValue())))));
@@ -929,6 +988,48 @@ final class LotGraph {
   private final Set<Long> ordinals=new HashSet<>();
   private final Map<String,Set<List<String>>> csvKeys=new HashMap<>();
   private long deleted,deletedRoots;
+  private long heldElements,heldRows;
+
+  private void observeRow(JsonNode record){
+    for(String field:fields.keySet()){
+      var cell=CodelistValueVerifier.controlled(fields.get(field))
+          ?cell(record,field,List.of()):raw(record,field,List.of());
+      if(!CodelistV2.leaf(fields.get(field)) && !LotValues.missing(cell))observe(field,hash(cell));
+    }
+  }
+
+  /** The signed measures cover even rows rejected by UDP. Recompute them once per
+   * original, independently of the number of failed projections or group boundaries. */
+  void quarantine(long ordinal,JsonNode original,JsonNode items,String acquiredAt,Map<String,CodelistValueVerifier> readers){
+    check(ordinal>=0 && ordinal<event.path("rows").asLong() && !items.isEmpty());
+    this.readers=readers;
+    heldRows++;
+    heldElements+=items.size();
+    var byType=new HashMap<String,String>();
+    for(var item:items){
+      String lineage=item.path("lineageId").textValue();
+      if(lineage!=null){
+        byType.put(item.path("typeCode").textValue(),lineage);
+        if(!csv)lineages.add(lineage);
+      }
+    }
+    if(!csv && !original.has("properties"))return;
+    var record=csv?original:original.get("properties");
+    if(csv)observeRow(record);
+    for(var projection:projections.values()){
+      String type=str(projection,"typeCode"),node=str(projection,"node");
+      if(!type.equals(terminal(node)))continue;
+      String portion=nodes.containsKey(node)?nodes.get(node).path("portion").asText():"";
+      for(var indices:LotOccurrence.positions(record,portion)){
+        var metadata=JSON.createObjectNode().put("acquiredAt",acquiredAt).put("lineageId",byType.getOrDefault(type,"absent"));
+        metadata.putObject("sourceIdentity").put("typeCode",type).set("observedAt",original.path("changedAt"));
+        metadata.putObject("lotOccurrence").put("ordinal",ordinal).put("group","held").put("node",node)
+            .set("step",projection.get("step"));
+        ((ObjectNode)metadata.get("lotOccurrence")).set("indices",JSON.valueToTree(indices));
+        properties(new Contribution(null,metadata,record),null,true);
+      }
+    }
+  }
 
   private void contributions(List<Contribution> ordered){
     String root=terminal("record");
@@ -944,15 +1045,7 @@ final class LotGraph {
           && at.ordinal()<event.path("rows").asLong());
       if(c.type().equals(root)){
         check(ordinals.add(at.ordinal()));
-        if(csv){
-          // Exactly once per represented row, before constructors or further projections.
-          for(String field:fields.keySet()){
-            var cell=CodelistValueVerifier.controlled(fields.get(field))
-                ?cell(c.record(),field,List.of()):raw(c.record(),field,List.of());
-            if(!CodelistV2.leaf(fields.get(field)) && !LotValues.missing(cell))
-              observe(field,hash(cell));
-          }
-        }
+        if(csv)observeRow(c.record());
       }
       if(c.deleted() || c.excluded()){
         if(!c.deleted())properties(c,c.urban().toString());
@@ -1067,7 +1160,7 @@ final class LotGraph {
     }
     if(csv)verifyCsvQuality();
     else for(var r:event.get("reviews")){
-      check(lot==null?lineages.contains(str(r,"lineageId")):lot.lineage(str(r,"lineageId")));
+      check(lineages.contains(str(r,"lineageId")) || lot!=null && lot.lineage(str(r,"lineageId")));
       var codes=residuals.get(str(r,"field"));
       if(codes!=null)check(hash(codes).equals(str(r,"distinctHash")));
     }
@@ -1250,9 +1343,9 @@ final class LotGraph {
   /** Proves the outcome on the sum of the parts. */
   Map<String,String> conclude(long elements,Map<String,CodelistValueVerifier> readers,List<?> evidence){
     this.readers=readers;
-    complete(elements);
-    check(represented+deletedRoots==event.get("represented").longValue());
-    lot.conclude(local!=null);
+    complete(elements+heldElements);
+    check(represented+deletedRoots+heldRows==event.get("represented").longValue());
+    lot.conclude(local!=null && (elements!=0 || heldRows==0));
     outcome();
     return obligations(lot.objects(),repeated,elements,()->evidence);
   }

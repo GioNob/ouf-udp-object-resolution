@@ -153,11 +153,12 @@ final class LotServing {
   // The selector has no partition key. An ambiguous publication cannot attest a single lot.
   Generation generation(JsonNode selector,String tenant){
     var matches=db.sql("""
-        select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer,
+        select c.lot->>'lotId',g.seq,g.visible_hash,(c.outcome->>'represented')::integer-c.quarantined_rows,
           ouf_udp.read_hash(g.visible_hash,s.read_number,
-            (select v.state_hash from ouf_udp.publication_visibility_current v where v.partition_id=s.id)),version.held_rows,
+            (select v.state_hash from ouf_udp.publication_visibility_current v where v.partition_id=s.id)),
+          version.held_rows+case when jsonb_exists(version.document,'ahead') then c.quarantined_rows else 0 end,
           a.capabilities->>'sourceBinding'='OWNER',
-          coalesce((a.capabilities#>>'{csvAsset,version,confirmedCounts,kept}')::integer,0),
+          coalesce((a.capabilities#>>'{csvAsset,version,confirmedCounts,kept}')::integer,0)+c.quarantine_kept,
           (a.capabilities#>>'{csvAsset,version,comparisonRef}')::uuid
         from ouf_udp.lot_candidate c join ouf_udp.lot_partition s on s.id=c.partition_id
         -- Asked for one generation at a time, the view never opens the others.

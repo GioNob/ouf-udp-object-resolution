@@ -66,7 +66,9 @@ final class CsvApplication {
   /** The registry and the delivery must describe exactly the same objects before the pointer moves. */
   void compose(JdbcClient db,String visible,String previous,CsvComparison.Publication pub){
     LotSets.join(db,()->{
-      if(version.at("/confirmedCounts/kept").asInt()>0){
+      if(version.at("/confirmedCounts/kept").asInt()>0 || db.sql("""
+          select exists(select from ouf_udp.csv_quarantine where ref=:ref and kept)
+          """).param("ref",ref).query(Boolean.class).single()){
         require(previous!=null,"CSV_BASE_CHANGED");
         carry(db,visible,previous,pub);
       }
@@ -112,7 +114,7 @@ final class CsvApplication {
           select distinct case when dir='FORWARD' then s.parent_id else s.object_id end a,iri,
             case when dir='FORWARD' then s.object_id else s.parent_id end b
           from ouf_udp.csv_support s join roles using(role_id)
-          join ouf_udp.csv_effect e on e.ref=:ref and e.action='KEPT' and e.old_id=s.root_id
+          join ouf_udp.csv_published_effect e on e.ref=:ref and e.action='KEPT' and e.old_id=s.root_id
           where s.generation=:g)
         insert into ouf_udp.lot_edge(visible_hash,source_object_id,relation_iri,target_object_id)
         select :h,a,iri,b from wanted join ouf_udp.lot_edge o
@@ -140,6 +142,7 @@ final class CsvApplication {
           join roles using(role_id)
           join ouf_udp.csv_member p on p.generation=r.generation and p.object_id=s.parent_id
           left join targets t on t.digest=s.digest and t.canonical=s.canonical
+            and not exists(select from ouf_udp.csv_quarantine q where q.ref=:ref and q.target_id=t.object_id)
           where r.generation=:g and r.is_root and (r.origin_lot<>:lot or t.origin_lot is distinct from :lot)),
         opened as (
           insert into ouf_udp.lot_open_link(visible_hash,origin,relation_iri,direction,key_hash,link_hash)
@@ -154,7 +157,7 @@ final class CsvApplication {
         select :h,a,iri,b from edges left join ouf_udp.lot_edge n
           on n.visible_hash=:h and n.source_object_id=a and n.relation_iri=iri and n.target_object_id=b
         where n.visible_hash is null
-        """).param("plan",version.at("/identityPlan/nodes").toString()).param("g",pub.generation())
+        """).param("plan",version.at("/identityPlan/nodes").toString()).param("g",pub.generation()).param("ref",ref)
         .param("lot",pub.lot()).param("h",visible).update();
   }
 

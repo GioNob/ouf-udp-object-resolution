@@ -83,6 +83,8 @@ class CsvLocalKeyTest {
     var variant=JSON.createObjectNode().put("id_sede","\u0085 0  07\u00a0");
     assertThat(CsvLocalKey.tuple(variant,group)).containsExactly("0  07");
     assertThat(CsvLocalKey.tuple(variant.put("id_sede","\ufeff007"),group)).containsExactly("\ufeff007");
+    assertThat(CsvLocalKey.tuple(variant.put("id_sede"," e\u0301 "),group)).containsExactly("\u00e9");
+    assertThat(variant.path("id_sede").textValue()).isEqualTo(" e\u0301 ");
   }
 
   @ParameterizedTest

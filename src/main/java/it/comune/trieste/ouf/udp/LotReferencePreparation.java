@@ -32,7 +32,10 @@ record LotReferencePreparation(JdbcClient db,TransactionTemplate tx) {
     var indexes=LotReferenceIndex.active(db,key.tenant(),key.partition());
     if(prepared.built()!=null && !indexes.equals(prepared.built().references()))throw changed();
     boolean carry=prepared.lifecycle().carries() || prepared.version()!=null
-        && prepared.version().version.at("/confirmedCounts/kept").asInt()>0;
+        && (prepared.version().version.at("/confirmedCounts/kept").asInt()>0
+        || claim.bulk() && claim.event().at("/lot/baseVisibleHash").isTextual() && db.sql("""
+            select exists(select from ouf_udp.lot_rejection where candidate_id=:id)
+            """).param("id",key.id()).query(Boolean.class).single());
     if(indexes.isEmpty() || claim.bulk() && !carry)return null;
     String previous=carry?str(claim.event().path("lot"),"baseVisibleHash"):null;
     long revision=previous==null?0:db.sql("select revision from ouf_udp.lot_reference_epoch where visible_hash=:h")

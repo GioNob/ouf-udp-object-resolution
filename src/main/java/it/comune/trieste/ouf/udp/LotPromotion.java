@@ -208,7 +208,7 @@ final class LotPromotion {
       try{
         db.sql("""
             update ouf_udp.lot_candidate r set fence=r.fence+1,attempts=0,reason=null,
-              state=case when r.accepted=(r.outcome->>'handoffCount')::bigint then 'READY' else 'WAITING' end,
+              state=case when r.accepted+r.rejected=(r.outcome->>'handoffCount')::bigint then 'READY' else 'WAITING' end,
               due=greatest(clock_timestamp(),r.retry_after),
               retry_since=coalesce(r.retry_since,(select opened_at from ouf_udp.lot_issue where candidate_id=r.id),clock_timestamp())
             where r.id=:id and r.state='HELD' and exists(select"""+HELD+" and c.id=r.id)")
@@ -501,7 +501,7 @@ final class LotPromotion {
     if(prepared.version()!=null)versions.fence(prepared.version().asset);
     ApiQuarantineService.lockSource(db,key.tenant(),key.source());
     var locked=db.sql("""
-        select s.seq,s.visible_hash,c.accepted,
+        select s.seq,s.visible_hash,c.accepted+c.rejected as accounted,
           (c.receipt is not null and c.refused_hash is null and c.lot=c.outcome->'lot') as complete_receipt
           from ouf_udp.lot_candidate c
           join ouf_udp.lot_partition s on s.id=c.partition_id join ouf_udp.lot_profile p using(bundle_ref)
@@ -546,7 +546,7 @@ final class LotPromotion {
         head.installed(key.tenant(),key.source(),key.ref(),null,null);
       }
       check("COMPLETE".equals(str(event,"status")) && event.path("blocks").isEmpty()
-          && event.get("handoffCount").longValue()==(Integer)state.get("accepted"));
+          && event.get("handoffCount").longValue()==(Integer)state.get("accounted"));
     }
     // The build has counted the elements of its lot, and nothing is added after the closure.
     check(claim.bulk() || prepared.items().size()==event.get("handoffCount").longValue());

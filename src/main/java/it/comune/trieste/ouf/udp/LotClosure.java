@@ -18,8 +18,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  *
  * <pre>
  * WAITING, final manifest, every group RECEIVED
- *   received = expected, same hash of the items      --> READY
- *   some element rejected, received+rejected = expected --> HELD ELEMENTS_REJECTED
+ *   received + quarantined = expected, same hash of all items --> READY
  *   anything else                                     --> HELD MANIFEST_MISMATCH
  * </pre>
  *
@@ -76,17 +75,26 @@ final class LotClosure {
       var count=db.sql("""
           select (select count(*) from ouf_udp.lot_delivery where candidate_id=:id) as received,
             (select count(*) from ouf_udp.lot_rejection where candidate_id=:id) as rejected,
+            (select count(distinct ordinal) from ouf_udp.lot_rejection where candidate_id=:id) as quarantined,
             (select coalesce(sum(bytes),0)::bigint from ouf_udp.lot_group where candidate_id=:id) as bytes
           """).param("id",id).query().singleRow();
       long received=(Long)count.get("received"),rejected=(Long)count.get("rejected"),expected=outcome.get().get("handoffCount").longValue();
-      if(received!=items.count())return null; // A group entered in the meantime: the next cycle hashes again.
-      String reason=received+rejected!=expected?"MANIFEST_MISMATCH":rejected>0?"ELEMENTS_REJECTED":
-          items.hash().equals(str(outcome.get(),"handoffsHash"))?null:"MANIFEST_MISMATCH";
+      if(received+rejected!=items.count())return null; // A group entered in the meantime: the next cycle hashes again.
+      long quarantined=(Long)count.get("quarantined");
+      String reason=items.count()==expected && quarantined<=outcome.get().get("represented").longValue()
+          && items.hash().equals(str(outcome.get(),"handoffsHash"))?null:"MANIFEST_MISMATCH";
+      if(reason==null && rejected>0 && outcome.get().has(HELD_ROWS)){
+        var scope=LotIntake.Scope.of(outcome.get().get("lot"));
+        if(LotHead.isPeriodic(db,scope.tenant(),scope.source(),scope.ref()))
+          LotModel.observe(db,scope,outcome.get(),quarantined);
+      }
       db.sql("""
-          update ouf_udp.lot_candidate set accepted=:n,bytes=bytes+:bytes,state=:state,reason=:reason,
+          update ouf_udp.lot_candidate set accepted=:n,rejected=:rejected,quarantined_rows=:rows,
+            bytes=bytes+:bytes,state=:state,reason=:reason,
             fence=fence+case when :state='HELD' then 1 else 0 end,due=clock_timestamp()
           where id=:id
-          """).param("n",received).param("bytes",count.get("bytes")).param("state",reason==null?"READY":"HELD")
+          """).param("n",received).param("rejected",rejected).param("rows",quarantined)
+          .param("bytes",count.get("bytes")).param("state",reason==null?"READY":"HELD")
           .param("reason",reason,java.sql.Types.VARCHAR).param("id",id).update();
       return reason;
     });
@@ -103,7 +111,12 @@ final class LotClosure {
       var digest=MessageDigest.getInstance("SHA-256");
       var count=new long[1];
       digest.update((byte)'[');
-      db.sql("select item::text from ouf_udp.lot_delivery where candidate_id=:id order by handoff_id collate \"C\"")
+      db.sql("""
+          select item::text from (
+            select handoff_id,item from ouf_udp.lot_delivery where candidate_id=:id
+            union all select handoff_id,item from ouf_udp.lot_rejection where candidate_id=:id
+          ) manifest order by handoff_id collate "C"
+          """)
           .withFetchSize(1000).param("id",id).query(rs->{
             var out=new StringBuilder(count[0]++==0?"":",");
             ApiObservation.appendCanonical(read(rs.getString(1)),out);

@@ -44,10 +44,21 @@ final class LotLifecycle {
 
   /** The rows held by Ingestion, by the hash of their identifier: the names stay in the source. */
   private record Held(JsonNode scope,Set<String> ids,Set<String> excluded,boolean all){
-    static Held of(JsonNode event){
+    static Held of(JsonNode event,JdbcClient db,String candidate){
       var held=event.path(LotContract.HELD_ROWS);
-      return new Held(event.at("/lot/scope"),set(held.path("ids")),set(held.path("excludedIds")),
+      var result=new Held(event.at("/lot/scope"),set(held.path("ids")),set(held.path("excludedIds")),
           held.path("withoutId").asLong()>0 || !held.path("complete").asBoolean(true));
+      // The rejected declaration cannot supply the identity. Read the original once per row.
+      boolean[] unnamed={false};
+      db.sql("""
+          select r.record,r.record_hash from (select distinct ordinal from ouf_udp.lot_rejection where candidate_id=:id) q
+          join ouf_udp.lot_row r on r.candidate_id=:id and r.ordinal=q.ordinal
+          """).withFetchSize(1000).param("id",candidate).query(rs->{
+            var object=LotRow.read(rs.getString(1),rs.getString(2)).path("id");
+            if(!object.isTextual() || object.asText().isBlank())unnamed[0]=true;
+            else result.ids.add(result.id(object.textValue()));
+          });
+      return unnamed[0]?new Held(result.scope,result.ids,result.excluded,true):result;
     }
     private static Set<String> set(JsonNode list){
       var set=new HashSet<String>();
@@ -111,7 +122,7 @@ final class LotLifecycle {
     var plan=new LotLifecycle(fence(db,scope));
     if(csv)return plan;
     plan.heldRows=LotOccurrence.heldRows(event);
-    var held=Held.of(event);
+    var held=Held.of(event,db,scope.id());
     var absent=new ArrayList<String>();
     var repeated=plan.roots(db,scope,event.at("/lot/baseVisibleHash").textValue(),absent);
     plan.changes(db,scope,repeated);
@@ -150,7 +161,7 @@ final class LotLifecycle {
     var fresh=new ArrayList<String>();
     LotSets.join(db,()->db.sql("""
         with mine as materialized (
-          select root_id,count(*) as times from ouf_udp.lot_delivery where candidate_id=:id and source_clock is not null group by root_id),
+          select root_id,count(*) as times from ouf_udp.lot_eligible_delivery where candidate_id=:id and source_clock is not null group by root_id),
         shown as materialized (
           select d.root_id,f.urban_object_id as urban from ouf_udp.lot_delivery d join %s f using(handoff_id)
           where d.candidate_id=:base and d.source_clock is not null and f.urban_object_id is not null
@@ -228,12 +239,12 @@ final class LotLifecycle {
               when t.origin='AUTHORITY' or r.root_id is not null then 'REVOKED'
               -- Withdrawn by a lot that was then stopped. Only a later event of the source brings the object back.
               when t.candidate_id<>:id and marker.state<>'PROMOTED' and not exists(
-                select from ouf_udp.lot_delivery n join ouf_udp.lot_delivery w on w.candidate_id=t.candidate_id and w.handoff_id=t.handoff_id
+                select from ouf_udp.lot_eligible_delivery n join ouf_udp.lot_delivery w on w.candidate_id=t.candidate_id and w.handoff_id=t.handoff_id
                 where n.candidate_id=:id and n.root_id=d.root_id and n.source_clock=w.source_clock
                   and n.payload#>>'{apiObservation,epoch}' is not distinct from w.payload#>>'{apiObservation,epoch}'
                   and (n.payload#>>'{sourceIdentity,sourceRevision}')::bigint>(w.payload#>>'{sourceIdentity,sourceRevision}')::bigint)
                 then 'UNPUBLISHED_WITHDRAWAL' end as blocked
-          from ouf_udp.lot_delivery d
+          from ouf_udp.lot_eligible_delivery d
           left join ouf_udp.lot_tombstone t on t.partition_id=:p and t.object_id=d.root_id and t.type_code=d.item->>'typeCode'
           left join ouf_udp.lot_candidate marker on marker.id=t.candidate_id
           left join closed x on x.root_id=d.root_id
@@ -244,11 +255,11 @@ final class LotLifecycle {
           group by 1,2,3),
         -- First which events, then their contents: an object withdrawn once is looked at in every later lot.
         events as materialized (
-          select a.*,d.candidate_id,d.handoff_id from affected a join ouf_udp.lot_delivery d
+          select a.*,d.candidate_id,d.handoff_id from affected a join ouf_udp.lot_eligible_delivery d
             on d.candidate_id=:id and d.root_id=a.root_id and d.source_clock is not null and d.item->>'typeCode'=a.type
           union all
           select a.*,last.candidate_id,last.handoff_id from affected a cross join lateral (
-            select d.candidate_id,d.handoff_id from ouf_udp.lot_delivery d
+            select d.candidate_id,d.handoff_id from ouf_udp.lot_eligible_delivery d
             join ouf_udp.lot_candidate c on c.id=d.candidate_id and c.partition_id=:p and c.state='PROMOTED'
             left join ouf_udp.lot_source_event e on e.candidate_id=d.candidate_id and e.handoff_id=d.handoff_id
             where d.root_id=a.root_id and d.source_clock is not null and d.item->>'typeCode'=a.type and d.candidate_id<>:id

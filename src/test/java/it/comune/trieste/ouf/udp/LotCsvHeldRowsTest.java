@@ -31,6 +31,10 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
   }
 
   private void receive(CsvLotFixture csv,boolean grouped) throws Exception {
+    receive(csv,grouped,-1);
+  }
+
+  private void receive(CsvLotFixture csv,boolean grouped,int reject) throws Exception {
     if(!grouped){
       owner.completeOwner(csv);
       return;
@@ -44,9 +48,15 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
     var groups=lot.groups(37);
     assertThat(lot.announce(api,lot.manifest(true,groups)).status()).isEqualTo(200);
     for(var group:groups){
+      int refusals=0;
+      for(var element:group.get("elements"))if(element.path("row").asInt()==reject){
+        ((ObjectNode)element).put("idempotencyKey","handoff:"+hash("different").substring(7));
+        refusals++;
+      }
       var result=lot.send(api,group);
       assertThat(result.status()).isEqualTo(200);
-      assertThat(result.body().get("rejected")).isEmpty();
+      assertThat(result.body().get("rejected")).hasSize(refusals);
+      assertThat(result.body().has("rejectionPolicy")).isEqualTo(refusals>0);
     }
     new LotClosure(db,owner.tx).run();
     runtime.worker.partSize=csv.rows.size()>10?17:1;
@@ -206,6 +216,16 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
         .put("resolutionStrategy","CANONICAL_KEY").put("onNoMatch","QUARANTINE_RELATION");
     for(var row:rows)((ObjectNode)row).put(ref,"absent-target");
     if(rows.size()==3)((ObjectNode)rows.get(2)).put(key,"absent-target");
+  }
+
+  @Test void rejectedTargetLeavesTwoOpenLinksAndOneHeldRow() throws Exception {
+    var csv=new CsvLotFixture(runtime,owner.head.partitionKey,3,true,LotCsvHeldRowsTest::reference);
+    owner.installOwner(csv,owner.configureOwner());
+    receive(csv,true,2);
+    publish();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_open_link").query(Integer.class).single()).isEqualTo(2);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_edge").query(Integer.class).single()).isZero();
+    for(var item:readings(csv,2,1).get("items"))assertThat(item.get("groups")).isEmpty();
   }
 
   @ParameterizedTest @CsvSource({"false,false","false,true","true,false","true,true"})

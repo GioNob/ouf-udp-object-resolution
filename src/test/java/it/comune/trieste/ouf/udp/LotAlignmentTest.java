@@ -403,6 +403,45 @@ class LotAlignmentTest {
     assertThatThrownBy(()->LotCompatibility.plan(b)).isInstanceOf(IllegalArgumentException.class);
   }
 
+  @Test void csvReferenceUsesTheSameNfcKeyAsItsRootAndPreservesBothSpellings(){
+    var b=vector("esempi/bundle-attesa");
+    ((ObjectNode)b.get("source")).put("mode","CSV");
+    ((ObjectNode)b.at("/nodes/0/path/0")).put("recordGroup","all").put("classIri",str(b.get("roots"),"record"))
+        .putArray("key").add("/codice");
+    ((ObjectNode)b.at("/projections/1")).put("resolutionStrategy","CANONICAL_KEY")
+        .put("classIri",str(b.get("roots"),"record")).put("onNoMatch","QUARANTINE_RELATION");
+    ((ObjectNode)b.at("/include/2/target")).put("node","record");
+    ((ObjectNode)b.at("/include/3/target")).put("node","record");
+    String key=str(b.at("/include/0/target"),"propertyIri"),link=str(b.at("/include/2/target"),"propertyIri");
+    var raw=JSON.createObjectNode().put("/sigla","A").put("/codice","e\u0301");
+    var first=item(raw,"MOD","record",0,null,JSON.createObjectNode().put(key,"A").put(link,"e\u0301"));
+    var ref=item(raw,"ente1","ente",1,null,JSON.createObjectNode());
+    var second=item(JSON.createObjectNode().put("/sigla","\u00e9"),"MOD","record",0,null,
+        JSON.createObjectNode().put(key,"\u00e9"));
+    ((ObjectNode)second.payload().get("lotOccurrence")).put("ordinal",1);
+    var event=event(3).put("rows",2).put("represented",2);
+    event.putArray("anomalies");
+    var document=LotParts.build(List.of(first,ref,second),Map.of(),b,event);
+    assertThat(document.at("/edges/0/2").asText()).isEqualTo(second.urban().toString());
+    assertThat(document.has("openLinks")).isFalse();
+    assertThat(document.get("objects").get(first.urban().toString()).path("properties").get(link).textValue()).isEqualTo("e\u0301");
+    assertThat(document.get("objects").get(second.urban().toString()).path("properties").get(key).textValue()).isEqualTo("\u00e9");
+
+    var index=new LotIndex(id->id,true);
+    var graph=new LotGraph(b,event,JSON.createObjectNode(),JSON.createObjectNode(),index);
+    var remaining=new ArrayList<>(List.of(first,ref));
+    remaining.forEach(graph::identify);
+    index.settle(k->null);
+    graph.part(remaining,Map.of());
+    assertThat(graph.edges()).isEmpty();
+    assertThat(graph.openLinks()).hasSize(1);
+    var whole=new LotGraph(b,event,JSON.createObjectNode(),JSON.createObjectNode(),index);
+    whole.absorb(graph);
+    whole.quarantine(1,second.record(),JSON.createArrayNode().add(second.payload()),null,Map.of());
+    whole.conclude(2,Map.of(),List.of());
+    assertThat(index.objects()).isOne();
+  }
+
   @Test void aReferenceToARowThatIsNotShownStaysOpenWithoutStoppingTheLot(){
     var b=vector("esempi/bundle-attesa");
     var hop=(ObjectNode)b.at("/nodes/0/path/0");

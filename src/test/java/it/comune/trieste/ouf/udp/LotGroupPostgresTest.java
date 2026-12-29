@@ -241,14 +241,32 @@ class LotGroupPostgresTest extends LotPostgresContext {
     announced(lot,groups);
     var body=lot.send(api,groups.getFirst()).body();
     assertThat(body.get("received").intValue()).isEqualTo(999);
+    assertThat(body.path("rejectionPolicy").textValue()).isEqualTo("ouf.lot-quarantine.v1");
     assertThat(body.get("rejected")).hasSize(1);
     assertThat(body.at("/rejected/0/row").longValue()).isEqualTo(417);
     assertThat(body.at("/rejected/0/code").textValue()).isEqualTo("UDP_LOT_INVALID");
     assertThat(List.of(count("lot_delivery",lot),count("lot_rejection",lot),count("lot_row",lot))).containsExactly(999,1,1000);
     closure.run();
-    assertThat(state(lot)).isEqualTo("HELD ELEMENTS_REJECTED");
+    assertThat(state(lot)).isEqualTo("READY");
     runtime.worker.tick();
-    assertThat(state(lot)).isEqualTo("HELD ELEMENTS_REJECTED");
+    assertThat(state(lot)).isEqualTo("PROMOTED");
+    assertThat(db.sql("select count(*) from ouf_udp.lot_visible_object").query(Integer.class).single()).isEqualTo(999);
+    assertThat(db.sql("select held_rows from ouf_udp.lot_generation").query(Integer.class).single()).isOne();
+    assertThat(db.sql("select code from ouf_udp.lot_rejection where ordinal=417").query(String.class).single()).isEqualTo("UDP_LOT_INVALID");
+    assertThat(lot.send(service(db),groups.getFirst()).body()).isEqualTo(((ObjectNode)body).deepCopy().put("duplicate",true));
+  }
+
+  @Test void aRejectedItemStillHasToMatchTheOriginalManifest() throws Exception {
+    var lot=csv(3);
+    var outcome=lot.outcome.deepCopy();
+    spoil(lot,1);
+    lot.refresh();
+    lot.outcome.setAll(outcome);
+    var groups=lot.groups(3);
+    announced(lot,groups);
+    assertThat(lot.send(api,groups.getFirst()).body().get("rejected")).hasSize(1);
+    closure.run();
+    assertThat(state(lot)).isEqualTo("HELD MANIFEST_MISMATCH");
   }
 
   // The database accepts both forms of key for every row: that an interface uses only its handoff is up to the service.
@@ -266,7 +284,7 @@ class LotGroupPostgresTest extends LotPostgresContext {
     assertThat(runtime.intake.accept(lot.outcome,false,null).ref()).isNotNull();
     announced(lot,groups);
     closure.run();
-    assertThat(state(lot)).isEqualTo("HELD ELEMENTS_REJECTED");
+    assertThat(state(lot)).isEqualTo("READY");
   }
 
   @Test void aCharacterTheDatabaseRefusesIsTheFaultOfOneElement() throws Exception {

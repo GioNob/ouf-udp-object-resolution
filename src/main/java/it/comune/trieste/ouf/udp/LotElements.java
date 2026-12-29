@@ -24,6 +24,11 @@ final class LotElements {
   private final LotPins pins;
   CsvApplication version;
 
+  boolean included(long ordinal,String group){
+    return group.equals(groups.path(Math.toIntExact(ordinal)).textValue())
+        && "INCLUDE".equals(pins.groups().getOrDefault(group,JSON.missingNode()).path("action").textValue());
+  }
+
   LotGraph graph(LotIndex index){
     var graph=new LotGraph(bundle,event,JSON.createObjectNode(),columns,index);
     graph.versioned=version!=null;

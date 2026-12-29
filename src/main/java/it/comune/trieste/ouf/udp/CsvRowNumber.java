@@ -84,6 +84,9 @@ final class CsvRowNumber {
   static void assign(JdbcClient db,LotIntake.Scope key,JsonNode event){
     long rows=event.get("represented").longValue();
     if(rows==0 || !numbered(db,key))return;
+    rows-=db.sql("select quarantined_rows from ouf_udp.lot_candidate where id=:id")
+        .param("id",key.id()).query(Integer.class).single();
+    if(rows==0)return;
     db.sql("insert into ouf_udp.csv_source(tenant,source_id) values(:t,:s) on conflict do nothing")
         .param("t",key.tenant()).param("s",key.source()).update();
     // The partition is already locked. The lock comes before the highest number is read.
