@@ -1,6 +1,8 @@
 package it.comune.trieste.ouf.udp;
 
 import java.time.*;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -12,25 +14,39 @@ import static org.mockito.Mockito.*;
 import static it.comune.trieste.ouf.udp.CodelistRetry.State.*;
 import it.comune.trieste.ouf.udp.CodelistRetry.Cause;
 import static it.comune.trieste.ouf.udp.LotContract.*;
+import static it.comune.trieste.ouf.udp.LotRuntimeTest.TENANT;
 
 @EnabledIfEnvironmentVariable(named="OUF_UDP_DB_URL",matches=".+")
+@org.springframework.test.context.TestPropertySource(properties="ouf.udp.property-provenance.enabled=true")
 @Transactional
 class CodelistRetryPostgresTest extends LotPostgresContext {
   @Autowired JdbcClient db;
+  @Autowired HandoffIntakeService intake;
 
   final Cause index=new Cause(hash("index-A"),"READ_ARTIFACT");
 
   private String profile(){
     String ref=UUID.randomUUID().toString();
+    profile(ref,false);
+    return ref;
+  }
+
+  private void profile(String ref,boolean api){
+    String tenant=api?TENANT:ref;
     var b=JSON.createObjectNode().put("contract","ouf.mapping-bundle.v1").put("bundleHash",hash(ref));
-    b.putObject("scope").put("tenant",ref).put("sourceId",ref).put("bundleRef",ref);
+    var scope=b.putObject("scope").put("tenant",tenant).put("sourceId",ref).put("bundleRef",ref);
     b.putObject("model").put("contract","ouf.row-model.v2");
-    b.putObject("source").put("mode","CSV").putObject("unitProfileRef").put("unitRef","table:0");
+    if(api){
+      scope.put("typeCode","ROAD");
+      b.putObject("source").put("mode","SCHEMA");
+      b.put("changeRepresentationProfile","FULL_SNAPSHOT");
+      b.putArray("include").addObject().put("field","/category").putObject("codelist")
+          .put("contract","ouf.codelist.rule.v1").putObject("rule").put("node","record").put("propertyIri","category");
+    }else b.putObject("source").put("mode","CSV").putObject("unitProfileRef").put("unitRef","table:0");
     db.sql("""
         insert into ouf_udp.lot_profile(bundle_ref,tenant_id,source_id,bundle,outcome_contract)
-        values(:r,:r,:r,cast(:b as jsonb),'ouf.lot-outcome.v1')
-        """).param("r",ref).param("b",b.toString()).update();
-    return ref;
+        values(:r,:tenant,:r,cast(:b as jsonb),'ouf.lot-outcome.v1')
+        """).param("r",ref).param("tenant",tenant).param("b",b.toString()).update();
   }
 
   private UUID lastAttempt(CodelistRecoveryStore store,String ref){
@@ -61,38 +77,81 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
         .param("id",id).update();
   }
 
-  private ResolutionRepository.Claim claim(String ref){return claim(ref,false);}
+  private static Map<String,Object> observation(String ref,boolean row){
+    var payload=CanonicalMaterializerRuntimeTest.handoff(ref,ref,"record","R","road",1);
+    HandoffIntakeService.object(payload,"sourceIdentity").put("sourceRevision","1");
+    var refs=new LinkedHashMap<>(HandoffIntakeService.object(payload,"contractRefs"));
+    refs.put("bundleRef",ref);
+    payload.put("contractRefs",refs);
+    payload.put("apiObservation",LotIntake.map(read("""
+        {"schema":"ouf.api-observation.v1","kind":"EVENT","epoch":"first","renderedSchemaVersion":"v1",
+         "itemSha256":"%s","generation":null,"snapshotAt":null}
+        """.formatted(hash(ref)))));
+    if(row)payload.put("propertyProvenance",Map.of("version",1,"row",
+        RowPropertyProvenanceTest.row(RowPropertyProvenanceTest.URL,RowPropertyProvenanceTest.DAY)));
+    return payload;
+  }
 
-  private ResolutionRepository.Claim claim(String ref,boolean row){
-    UUID job=UUID.randomUUID();
-    var payload=java.util.Map.<String,Object>of("sourceIdentity",java.util.Map.of("sourceId",ref),
-        "contractRefs",java.util.Map.of("bundleRef",ref),"apiObservation",java.util.Map.of(),"codeResolutions",java.util.Map.of());
-    db.sql("""
-        insert into ouf_udp.handoff_intake(handoff_id,ingestion_run_id,ingestion_id,source_id,type_code,
-          source_object_id,content_hash,payload_json,receipt_ref)
-        values(:r,:r,:r,:r,'TYPE',:r,:hash,cast(:payload as jsonb),:r)
-        """).param("r",ref).param("hash",hash(ref))
-        .param("payload",row?"{\"apiObservation\":{},\"propertyProvenance\":{}}":JSON.valueToTree(payload).toString()).update();
-    db.sql("""
-        insert into ouf_udp.materialization_job(job_id,handoff_id,state,claimed_by,lease_until,state_version)
-        values(:j,:r,'RUNNING','worker',clock_timestamp()+interval '2 minutes',1)
-        """).param("j",job).param("r",ref).update();
-    var now=new CodelistRecoveryStore(db).now();
-    return new ResolutionRepository.Claim(job,ref,"TYPE",payload,"worker",null,5,1,now,now.plusSeconds(120));
+  @Test void existingProfileRequiresLotEvenForAnObservationWithoutCodeResolutions(){
+    String ref=UUID.randomUUID().toString();
+    profile(ref,true);
+    var failure=assertThrows(org.springframework.dao.DataAccessException.class,
+        ()->intake.accept(observation(ref,false)));
+    assertTrue(failure.getMostSpecificCause().getMessage().contains("UDP_LOT_ROUTE_REQUIRED"));
+  }
+
+  private String admit(boolean row){
+    String ref=UUID.randomUUID().toString();
+    assertTrue(intake.accept(observation(ref,row)).durable());
+    // claimPublished takes the oldest eligible job across the shared test database.
+    // Order only our fixture, leaving the dispatch clocks and other jobs alone.
+    assertEquals(1,db.sql("""
+        update ouf_udp.materialization_job
+        set created_at=(select min(created_at)-interval '1 second' from ouf_udp.materialization_job)
+        where handoff_id=:h
+        """).param("h",ref).update());
+    return ref;
+  }
+
+  private ResolutionRepository.Claim take(String ref,String worker){
+    var claim=jobs.claimPublished(worker,Duration.ofMinutes(2)).orElseThrow();
+    assertEquals(ref,claim.handoffId());
+    jobs.validateStoredApiHandoff(claim);
+    assertEquals(ref,HandoffIntakeService.object(claim.payload(),"contractRefs").get("bundleRef"));
+    assertFalse(claim.payload().containsKey("codeResolutions"));
+    return claim;
+  }
+
+  // V75 forbids flat admission once the profile exists. An API job already
+  // queued without codeResolutions discovers the rule at dispatch (forClaim).
+  private ResolutionRepository.Claim deltaClaim(boolean row){
+    var ref=admit(row);
+    profile(ref,true);
+    var claim=take(ref,"worker");
+    assertEquals(row,claim.payload().containsKey("propertyProvenance"));
+    return claim;
+  }
+
+  private ResolutionRepository.Claim resume(ResolutionRepository.Claim first){
+    assertEquals(1,db.sql("""
+        update ouf_udp.materialization_job set next_integrity_check_at=transaction_timestamp()-interval '1 minute'
+        where job_id=:j and state='PAUSED' and api_delta_dispatch_at>transaction_timestamp()
+        """).param("j",first.jobId()).update());
+    var next=take(first.handoffId(),"restart");
+    assertEquals(first.jobId(),next.jobId());
+    assertEquals(first.payload(),next.payload());
+    assertTrue(next.stateVersion()>first.stateVersion());
+    return next;
   }
 
   @Test void mainPublicationQueriesCanDeferResumeAndCloseWithLotSchema(){
-    var first=claim(profile());
+    var first=take(admit(false),"worker");
+    assertNull(new CodelistJobRecovery(db,tx,jobs,null,null,null).forClaim(first,TENANT));
     // PublicationDependencyRecovery is unchanged from main (6e1108c).
     var main=new PublicationDependencyRecovery(db,128,86400000);
     assertTrue(main.beforeAttempt(first));
     main.defer(first,PublicationAccessFailure.network());
-    db.sql("""
-        update ouf_udp.materialization_job set state='RUNNING',claimed_by='worker',state_version=3,
-          lease_until=clock_timestamp()+interval '2 minutes' where job_id=:j
-        """).param("j",first.jobId()).update();
-    var next=new ResolutionRepository.Claim(first.jobId(),first.handoffId(),"TYPE",first.payload(),
-        "worker",null,5,3,first.claimedAt(),first.leaseUntil());
+    var next=resume(first);
     assertTrue(main.beforeAttempt(next));
     assertTrue(main.recovered(next));
     assertEquals(2,db.sql("select dependency_cumulative_attempts from ouf_udp.materialization_job where job_id=:j")
@@ -100,13 +159,12 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
   }
 
   @Test void malformed503PausesAndResumesTheSameDelta(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
-    var ref=profile();
-    var first=claim(ref);
+    var first=deltaClaim(false);
     var catalog=mock(HistoricalContractCatalog.class);
     when(catalog.resolve(anyMap())).thenReturn(new HistoricalContractCatalog.Resolution(
         java.util.List.of(),java.util.List.of(),hash("baseline")));
     var owner=PublicationWaitTest.gateway(dir,503,"bad",null);
-    var work=new CodelistJobRecovery(db,tx,jobs,catalog,owner,null).forClaim(first,ref);
+    var work=new CodelistJobRecovery(db,tx,jobs,catalog,owner,null).forClaim(first,TENANT);
     assertTrue(work.begin());
     work.fail(assertThrows(PublicationAccessFailure.class,()->owner.exchange(PublicationWaitTest.PATH,null)));
     var id=db.sql("""
@@ -114,11 +172,8 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
         where j.job_id=:j and j.state='PAUSED' and r.state='READY' and r.due>clock_timestamp()
         """).param("j",first.jobId()).query(UUID.class).single();
     due(id);
-    db.sql("update ouf_udp.materialization_job set next_integrity_check_at=transaction_timestamp()-interval '1 minute' where job_id=:j")
-        .param("j",first.jobId()).update();
-    var next=jobs.claimPublished("restart",Duration.ofMinutes(2)).orElseThrow();
-    assertEquals(first.jobId(),next.jobId());
-    var resumed=new CodelistJobRecovery(db,tx,jobs,catalog,owner,null).forClaim(next,ref);
+    var next=resume(first);
+    var resumed=new CodelistJobRecovery(db,tx,jobs,catalog,owner,null).forClaim(next,TENANT);
     assertTrue(resumed.begin());
     assertEquals(200,owner.exchange(PublicationWaitTest.PATH,null).statusCode());
     resumed.complete();
@@ -130,8 +185,8 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
   }
 
   @Test void deltaWaitsOnTheFileAndSkipsTheCatalogOnProbe(){
-    var ref=profile();
-    var claim=claim(ref);
+    var claim=deltaClaim(false);
+    var ref=claim.handoffId();
     var catalog=mock(HistoricalContractCatalog.class);
     var owner=mock(PublishedRuntimeConfiguration.class);
     var delta=mock(CodelistDelta.class);
@@ -144,7 +199,7 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
     age(id);
     store.reserve(id,index);
     due(id);
-    assertFalse(recovery.forClaim(claim,ref).begin());
+    assertFalse(recovery.forClaim(claim,TENANT).begin());
     verify(delta).probeArtifact(index.dependency());
     verifyNoInteractions(catalog);
     assertEquals(2,store.lock(id,index).retry().number());
@@ -153,8 +208,8 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
   }
 
   @Test void jobPausedByTheFormerLimitRestartsWithoutReadingAnything(){
-    var ref=profile();
-    var claim=claim(ref);
+    var claim=deltaClaim(false);
+    var ref=claim.handoffId();
     var catalog=mock(HistoricalContractCatalog.class);
     var owner=mock(PublishedRuntimeConfiguration.class);
     var delta=mock(CodelistDelta.class);
@@ -168,7 +223,7 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
     var capacity=new Cause(hash(ref),"CHECK_CAPACITY");
     store.reserve(id,capacity);
     due(id);
-    assertFalse(recovery.forClaim(claim,ref).begin());
+    assertFalse(recovery.forClaim(claim,TENANT).begin());
     verifyNoInteractions(delta);
     assertEquals(READY,store.lock(id,capacity).retry().state());
     assertEquals(2,store.lock(id,capacity).retry().number());
@@ -283,14 +338,14 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
   void deltaLeaseLossLeavesClaimRecoverableAndDoesNotQuarantine(boolean row){
-    var ref=profile();
-    var claim=claim(ref,row);
+    var claim=deltaClaim(row);
+    var ref=claim.handoffId();
     var catalog=mock(HistoricalContractCatalog.class);
     when(catalog.resolve(anyMap())).thenReturn(new HistoricalContractCatalog.Resolution(
         java.util.List.of(),java.util.List.of(),hash("baseline")));
     var owner=mock(PublishedRuntimeConfiguration.class);
     when(owner.routeId(ref)).thenReturn(hash(ref));
-    var work=new CodelistJobRecovery(db,tx,jobs,catalog,owner,null).forClaim(claim,ref);
+    var work=new CodelistJobRecovery(db,tx,jobs,catalog,owner,null).forClaim(claim,TENANT);
     assertTrue(work.begin());
     var id=db.sql("select id from ouf_udp.codelist_recovery_operation where handoff_id=:h")
         .param("h",ref).query(UUID.class).single();
@@ -309,8 +364,8 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
   }
 
   @Test void missingAuthorityAtSaveAndOnProbeNeverReopensOnJobLock(){
-    var ref=profile();
-    var claim=claim(ref);
+    var claim=deltaClaim(false);
+    var ref=claim.handoffId();
     var store=new CodelistRecoveryStore(db);
     var id=store.create("DELTA",ref,hash(ref));
     db.sql("update ouf_udp.codelist_recovery_operation set handoff_id=:h,attempts=127 where id=:id")
@@ -326,7 +381,7 @@ class CodelistRetryPostgresTest extends LotPostgresContext {
     due(id);
     var owner=mock(PublishedRuntimeConfiguration.class);
     when(owner.routeId(ref)).thenReturn(hash(ref));
-    var work=new CodelistJobRecovery(db,tx,jobs,null,owner,null).forClaim(claim,ref);
+    var work=new CodelistJobRecovery(db,tx,jobs,null,owner,null).forClaim(claim,TENANT);
     work.fail(assertThrows(PublicationAccessFailure.class,work::begin));
     var after=store.lock(id,index).retry();
     assertEquals(PROBE,after.state());

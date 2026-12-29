@@ -900,7 +900,13 @@ final class LotServing {
       var ids=edges.stream().filter(e->include.test((String)e.get("relation_iri")))
           .map(e->(UUID)e.get(oppositeId)).distinct().toArray(UUID[]::new);
       var ends=new HashMap<UUID,Map<String,Object>>();
-      if(ids.length>0)for(var row:linkRows(" and urban_object_id=any(:ids)",auth,q->q.param("ids",ids))){
+      // Like current(), probe the lot key in each current partition. The other
+      // end can be in a different lot. Only linkRows may supply its body.
+      if(ids.length>0)for(var row:linkRows("""
+           and urban_object_id=any(:ids) and visible_hash=any(array(select s.visible_hash from ouf_udp.lot_partition s
+             where exists(select from ouf_udp.lot_object o
+               where o.visible_hash=s.visible_hash and o.urban_object_id=any(:ids) offset 0)))
+          """,auth,q->q.param("ids",ids))){
         if("ACTIVE".equals(row.get("status")))ends.put((UUID)row.get("urban_object_id"),row);
       }
       for(var edge:edges){

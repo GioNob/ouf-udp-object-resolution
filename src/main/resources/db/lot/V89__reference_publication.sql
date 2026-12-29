@@ -10,8 +10,6 @@ select visible_hash,urban_object_id,
     'referenceOriginals',body->'referenceOriginals','handoffId',body->'handoffId') reference_input
 from ouf_udp.lot_object;
 
--- Stored edges can cross generations. Their endpoint lookup is by UUID alone.
-create index lot_reference_endpoint on ouf_udp.lot_object(urban_object_id,visible_hash);
 create index lot_reference_forward on ouf_udp.lot_reference(visible_hash,source_object_id,relationship_id);
 create index lot_reference_backward on ouf_udp.lot_reference(visible_hash,target_object_id,relationship_id);
 create index lot_reference_dep_forward on ouf_udp.lot_reference(dependency_hash,source_object_id,relationship_id);

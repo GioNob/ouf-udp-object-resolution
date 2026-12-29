@@ -726,11 +726,30 @@ class VisibilityPostgresTest extends LotPostgresContext {
     var stored=views.entrySet().stream().filter(e->java.util.regex.Pattern.compile("\\b(lot_object|lot_build|lot_profile|lot_authorized)\\b")
         .matcher(e.getValue()).find()).filter(e->e.getValue().contains("dataAccessLabel") || e.getValue().contains("columnAccess")
         || e.getValue().contains("b.shared") || e.getValue().matches("(?s).*\\bo\\.body\\b.*")).toList();
-    // codelist_target only compares the labels of two versions.
+    // codelist_target only compares the labels of two versions. The exclusion
+    // joins lot_authorized for scope, but reads its body through history.
     assertThat(stored).extracting(Map.Entry::getKey).containsExactlyInAnyOrder("lot_visible_object","codelist_object_history",
-        "lot_model_object","codelist_question_access","codelist_target");
-    for(var view:stored)if(!view.getKey().equals("codelist_target"))
-      assertThat(view.getValue()).as(view.getKey()).containsAnyOf("visible_body","original_label").contains("publication_visibility_current");
+        "lot_model_object","codelist_question_access","codelist_target","open_data_excluded_history");
+    for(var view:stored){
+      if(view.getKey().equals("codelist_target"))continue;
+      String source=view.getKey();
+      if(source.equals("open_data_excluded_history")){
+        assertThat(bodyInputs(source)).containsExactly("codelist_object_history.body");
+        source="codelist_object_history";
+      }
+      assertThat(views.get(source)).as("%s via %s",view.getKey(),source)
+          .containsAnyOf("visible_body","original_label").contains("publication_visibility_current");
+    }
+  }
+
+  // Column dependencies distinguish a masked body from a raw one even if
+  // both relations occur in the same view, irrespective of SQL aliases.
+  private List<String> bodyInputs(String view){
+    return db.sql("""
+        select table_name||'.'||column_name from information_schema.view_column_usage
+        where view_schema='ouf_udp' and view_name=:view and table_schema='ouf_udp'
+          and column_name in ('body','shared','bundle','reference_input')
+        """).param("view",view).query(String.class).list();
   }
 
   @Test void referenceInputsStayPrivateAndCopiesKeepOnlySurvivingOriginals(){
@@ -739,6 +758,16 @@ class VisibilityPostgresTest extends LotPostgresContext {
         select view_name from information_schema.view_table_usage
         where table_schema='ouf_udp' and table_name='lot_reference_input'
         """).query(String.class).list()).isEmpty();
+    // Projected keys must still exist in the latest authorized revision.
+    // Its membership comes from lot_visible_object and its body from the
+    // same governed history checked by everyViewWithLabelsAppliesTheStateInForce.
+    assertThat(db.sql("""
+        select table_name from information_schema.view_table_usage
+        where view_schema='ouf_udp' and view_name='codelist_visible_object' and table_schema='ouf_udp'
+        """).query(String.class).list()).containsExactlyInAnyOrder("lot_visible_object","codelist_object_history");
+    assertThat(bodyInputs("codelist_visible_object")).containsExactly("codelist_object_history.body");
+    assertThat(bodyInputs("lot_reference_posting")).containsExactlyInAnyOrder(
+        "lot_visible_object.body","codelist_visible_object.body");
     assertThat(db.sql("""
         select table_name from information_schema.view_table_usage
         where view_schema='ouf_udp' and view_name='lot_reference_posting' and table_schema='ouf_udp'
