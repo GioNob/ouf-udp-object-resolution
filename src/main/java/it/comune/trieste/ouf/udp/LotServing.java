@@ -17,6 +17,9 @@ import org.springframework.web.server.ResponseStatusException;
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotServing {
   final JdbcClient db;
+  PageCursor cursors=PageCursor.LOCAL;
+  @org.springframework.beans.factory.annotation.Value(PageCursor.CONFIG)
+  private void cursorKey(String key){cursors=PageCursor.configured(key);}
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.references.enabled:true}") boolean references=true;
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.links-choice:false}") boolean linksChoice;
 
@@ -253,25 +256,23 @@ final class LotServing {
       if(selector.has("cursor")){
         String token=str(selector,"cursor");
         try{
-          if(token.length()!=107)throw invalid();
-          var buffer=java.nio.ByteBuffer.wrap(Base64.getUrlDecoder().decode(token));
+          var buffer=cursors.open(binding,token,52);
           after=new UUID(buffer.getLong(),buffer.getLong());
           byte[] digest=new byte[32];
           buffer.get(digest);
           previousHash="sha256:"+HexFormat.of().formatHex(digest);
-          if(!encode(previousHash,after).equals(token))throw invalid();
         }catch(IllegalArgumentException malformed){
           throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_INVALID_SEARCH_REQUEST");
         }
       }
     }
 
-    // A continuation is only a seek position. Its checksum confers no authority.
+    // Four reserved bytes preserve the 107-character v1 wire length.
     String encode(String visible,UUID id){
       var hex=HexFormat.of();
-      var buffer=java.nio.ByteBuffer.allocate(80).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits())
-          .put(hex.parseHex(visible.substring(7))).put(hex.parseHex(hash(List.of(binding,visible,id.toString())).substring(7)));
-      return Base64.getUrlEncoder().withoutPadding().encodeToString(buffer.array());
+      var buffer=java.nio.ByteBuffer.allocate(52).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits())
+          .put(hex.parseHex(visible.substring(7))).putInt(1);
+      return cursors.seal(binding,buffer);
     }
 
     void add(UUID id,Map<String,JsonNode> values,String visible){
@@ -812,29 +813,36 @@ final class LotServing {
           "propertyDatatypes",view.get("propertyDatatypes")));
     }
     boolean partial=items.size()!=Math.min(rows.size(),size);
-    String next=!partial && rows.size()>size?cursor(items.getLast().get("revision_no")):null;
+    String next=rows.size()>size?cursors.encode(PageCursor.scope(auth,"history",current.get("urban_object_id"),String.valueOf(asOf)),
+        ((Number)rows.get(size-1).get("revision")).longValue()):null;
     if(!live(current,auth))throw invisible();
     return new GovernedServingService.Page<>(items,next,partial);
   }
 
   List<Map<String,Object>> lineage(Map<String,Object> origin,String property,ServingAuthorizationContext auth){
+    return lineageResult(origin,property,auth).items();
+  }
+
+  GovernedServingService.Lineage lineageResult(Map<String,Object> origin,String property,ServingAuthorizationContext auth){
     String cap=property==null?"lineage.object.read":"lineage.property.read";
     var object=stored((String)origin.get("lot_body"));
     boolean columns=object.has("columnAccess");
     if(columns && (!live(origin,auth) || !visible(origin,object,auth,cap)))throw invisible();
     var id=origin.get("urban_object_id");
     var result=new ArrayList<Map<String,Object>>();
-    var values=object.get("properties").fieldNames();
-    while(values.hasNext() && result.size()<200){
-      String iri=values.next();
+    boolean truncated=false;
+    var names=new TreeSet<String>();
+    object.get("properties").fieldNames().forEachRemaining(names::add);
+    for(String iri:names){
       if(property!=null && !property.equals(iri))continue;
       if(columns){
         if(!readable(origin,object,auth,cap,iri))continue;
       }else if(!permits(origin,auth,cap,"object",id,Map.of("propertyIri",iri)))continue;
+      if(result.size()==200){truncated=true;break;}
       result.add(Map.of("propertyIri",iri,"lineageRef",str(object,"lineageId"),"handoffRef",str(object,"handoffId")));
     }
     if(concepts!=null && concepts.v2() && object.has("conceptStatus")){
-      concepts.pending(result,(UUID)id,property,auth,(String)origin.get("visible_hash"),iri->{
+      truncated|=concepts.pending(result,(UUID)id,property,auth,(String)origin.get("visible_hash"),iri->{
         if(origin.get("_model")!=null && !object.path("conceptStatus").has(iri))return false;
         if(columns)return readable(origin,object,auth,cap,iri) && readable(origin,object,auth,"lineage.raw.read",iri);
         var scope=Map.of("propertyIri",iri,"revisionRef",origin.get("current_revision_id").toString());
@@ -842,22 +850,23 @@ final class LotServing {
       });
     }
     if((ownerRow(origin) || columns || origin.get("_model")!=null) && !live(origin,auth))throw invisible();
-    return result;
-  }
-
-  private static String cursor(Object id){
-    return Base64.getUrlEncoder().withoutPadding().encodeToString(id.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    return new GovernedServingService.Lineage(result,truncated);
   }
 
   GovernedServingService.Page<Map<String,Object>> relationships(Map<String,Object> origin,boolean inbound,
       UUID after,int size,ServingAuthorizationContext auth){
     var page=links(origin,inbound,after,size,auth,null);
     var edges=page.matches();
-    String next=page.more() && !page.partial()?cursor(edges.getLast().id()):null;
+    String next=page.more()?cursors.encode(PageCursor.scope(auth,"relationships",origin.get("urban_object_id"),inbound),
+        page.lastInspected()):null;
     return new GovernedServingService.Page<>(edges.stream().map(e->e.view(inbound)).toList(),next,page.partial());
   }
 
-  record LinkPage(List<LotReferenceReader.Match> matches,boolean more,boolean partial){}
+  record LinkPage(List<LotReferenceReader.Match> matches,boolean more,boolean partial,UUID lastInspected){
+    LinkPage(List<LotReferenceReader.Match> matches,boolean more,boolean partial){
+      this(matches,more,partial,matches.isEmpty()?null:matches.getLast().id());
+    }
+  }
 
   LinkPage links(Map<String,Object> origin,boolean inbound,UUID after,int size,
                  ServingAuthorizationContext auth,RelatedSearchService.LogicalQueryPlan plan){
@@ -887,8 +896,9 @@ final class LotServing {
     if(!live(origin,auth))throw invisible();
     boolean more=page.size()>size;
     if(more)page.pollLastEntry();
+    UUID last=more?page.lastKey().id():null;
     boolean partial=page.values().removeIf(allowed->!allowed);
-    return new LinkPage(List.copyOf(page.keySet()),more,partial);
+    return new LinkPage(List.copyOf(page.keySet()),more,partial,last);
   }
 
   void storedMatches(Map<String,Object> origin,boolean inbound,UUID after,int size,ServingAuthorizationContext auth,

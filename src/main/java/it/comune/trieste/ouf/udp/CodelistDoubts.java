@@ -401,23 +401,37 @@ final class CodelistDoubts {
   ObjectNode summary(ServingAuthorizationContext auth){
     var access=new Access(auth,COUNT);
     var out=JSON.createObjectNode().put("contract",CONTRACT).put("notice",false);
-    long values=0,rows=0;
-    var columns=JSON.createArrayNode();
+    // One question may survive across several bundles. Count it once and only
+    // when the reader may see every contributing scope, as in Access.open().
+    record Column(String source,String field,String iri){}
+    record Counts(long values,long rows){
+      Counts plus(Counts other){return new Counts(values+other.values,rows+other.rows);}
+    }
+    var authorized=new HashMap<Column,Counts>();
     for(var row:db.sql("""
         with g as materialized (
           select doubt_id,source_id,bundle_ref,field,iri,count(*) n from ouf_udp.codelist_question
-          where tenant_id=:t and asking %s group by 1,2,3,4,5)
-        select source_id,field,iri,access::text access,count(distinct doubt_id) n,sum(n) m
-        from g join ouf_udp.codelist_question_access using(bundle_ref,field,iri) group by 1,2,3,4 order by 6 desc,1,2,3
-        """.formatted(IN_FORCE)).param("t",auth.tenantId()).query().listOfRows()){
-      if(!access.permits(new Scope((String)row.get("source_id"),(String)row.get("access"))))continue;
-      long n=((Number)row.get("n")).longValue(),m=((Number)row.get("m")).longValue();
-      values+=n;
-      rows+=m;
-      if(columns.size()<200)columns.addObject().put("source",text((String)row.get("source_id")))
-          .put("column",title((String)row.get("field"))).put("values",n).put("rows",m);
+          where tenant_id=:t and asking %s group by 1,2,3,4,5),
+        questions as (
+          select source_id,field,iri,doubt_id,jsonb_agg(distinct access order by access) profiles,sum(n) m
+          from g join ouf_udp.codelist_question_access using(bundle_ref,field,iri) group by 1,2,3,4)
+        select source_id,field,iri,jsonb_path_query_array(profiles,'$[*][*]')::text access,count(*) n,sum(m) m
+        from questions group by source_id,field,iri,profiles
+        """.formatted(IN_FORCE)).param("t",access.auth.tenantId()).query().listOfRows()){
+      String source=(String)row.get("source_id");
+      if(!access.permits(new Scope(source,(String)row.get("access"))))continue;
+      var column=new Column(source,(String)row.get("field"),(String)row.get("iri"));
+      var counts=new Counts(((Number)row.get("n")).longValue(),((Number)row.get("m")).longValue());
+      authorized.merge(column,counts,Counts::plus);
     }
-    out.put("values",values).put("rows",rows).set("columns",columns);
+    var total=authorized.values().stream().reduce(new Counts(0,0),Counts::plus);
+    out.put("values",total.values()).put("rows",total.rows());
+    if(authorized.size()>200)out.put("columnsTruncated",true);
+    var columns=out.putArray("columns");
+    authorized.keySet().stream().sorted(Comparator.<Column>comparingLong(c->authorized.get(c).rows()).reversed()
+        .thenComparing(Column::source).thenComparing(Column::field).thenComparing(Column::iri))
+        .limit(200).forEach(c->columns.addObject().put("source",text(c.source())).put("column",title(c.field()))
+            .put("values",authorized.get(c).values()).put("rows",authorized.get(c).rows()));
     return out;
   }
 

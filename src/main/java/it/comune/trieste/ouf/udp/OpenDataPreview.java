@@ -90,23 +90,22 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
   // A position in the neutral input stream, never an object identifier.
   private static final int SCAN=100;
   private record Position(boolean history,int offset){
-    String token(String binding){
-      String position=(history?"h":"r")+offset;
-      return position+"."+hash(List.of(binding,position)).substring(7);
+    String token(PageCursor cursors,String binding){
+      return cursors.seal(binding,java.nio.ByteBuffer.allocate(5).put((byte)(history?1:0)).putInt(offset));
     }
 
-    static Position start(JsonNode cursor,String binding,boolean history){
+    static Position start(PageCursor cursors,JsonNode cursor,String binding,boolean history){
       if(cursor.isNull())return new Position(history,0);
-      check(cursor.isTextual() && cursor.asText().matches("[hr][0-9]{1,10}[.][0-9a-f]{64}"));
-      String value=cursor.asText();
-      var pos=new Position(value.startsWith("h"),Integer.parseInt(value.substring(1,value.indexOf('.'))));
-      check((!pos.history || history && pos.offset<=1000) && pos.token(binding).equals(value));
+      check(cursor.isTextual());
+      var data=cursors.open(binding,cursor.textValue(),5);
+      var pos=new Position(data.get()==1,data.getInt());
+      check(!pos.history || history);
       return pos;
     }
   }
 
   private record Proof(OpenDataAccess access,Set<OpenDataRule.Key> keys,Set<OpenDataRule.Key> allowed){}
-  private static final class Page {
+  private final class Page {
     final Draft draft;
     final String binding;
     final ObjectNode body;
@@ -123,7 +122,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
       bytes=LotServing.jsonBytes(body)+103;
     }
 
-    void more(Position at){body.put("nextCursor",at.token(binding));}
+    void more(Position at){body.put("nextCursor",at.token(state.lots.cursors,binding));}
 
     boolean append(Position at,OpenDataSelection selection,OpenDataTable table,UUID id,Proof proof,
                    JsonNode cells,OpenDataSelection.Result result){
@@ -176,7 +175,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     var selection=new OpenDataSelection(rule,table,state.config);
     var edition=draft.edition().id();
     var binding=hash(List.of(selector,auth.tenantId(),auth.subject(),edition.toString()));
-    var start=Position.start(cursor,binding,part==OpenDataSelection.Part.OUT);
+    var start=Position.start(state.lots.cursors,cursor,binding,part==OpenDataSelection.Part.OUT);
     var page=new Page(draft,binding,selection);
     int remaining=SCAN;
     if(start.history){

@@ -97,15 +97,15 @@ class ConceptLabelsTest {
     var b=new UUID(0,2);
     var rows=List.of(Map.<String,Object>of("urban_object_id",a,"lot_body","{}"),
         Map.<String,Object>of("urban_object_id",b,"lot_body","{}"));
-    when(lots.search("type",null,3,null,auth)).thenReturn(rows);
+    when(lots.search("type",null,4,null,auth)).thenReturn(rows);
     for(var row:rows)when(lots.project(row,"urban.object.search",auth)).thenReturn(Map.of(
         "urbanObjectId",row.get("urban_object_id"),"properties",Map.of("p","urn:x"),
         "conceptLabels",Map.of("p",Map.of("language","it","text","\u00e0".repeat(800000)))));
     var page=service.search("type",2,null,auth);
     assertEquals(1,page.items().size());
     assertTrue(JSON.writeValueAsBytes(page).length<=3*1024*1024);
-    assertEquals(a.toString(),new String(Base64.getUrlDecoder().decode(page.nextCursor())));
-    when(lots.search("type",a,3,null,auth)).thenReturn(rows.subList(1,2));
+    assertNotEquals(a.toString(),new String(Base64.getUrlDecoder().decode(page.nextCursor())));
+    when(lots.search("type",a,4,null,auth)).thenReturn(rows.subList(1,2));
     var last=service.search("type",2,page.nextCursor(),auth);
     assertEquals(b,last.items().getFirst().get("urbanObjectId"));
     assertNull(last.nextCursor());

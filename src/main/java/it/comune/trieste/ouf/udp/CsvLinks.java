@@ -67,17 +67,16 @@ final class CsvLinks {
     if(!pinned.equals(currentGeneration(pinned.shown())))throw changed();
   }
 
-  // Seek positions have no authority. The digest separates identities, rows, generations and paths.
+  // Preserve the v2 root and group token lengths (107 and 172 characters).
   private String token(String visible,UUID row,String path,UUID last){
     var hex=HexFormat.of();
-    var b=ByteBuffer.allocate(path==null?80:129);
+    var b=ByteBuffer.allocate(path==null?52:101);
     b.put(hex.parseHex(visible.substring(7))).putLong(row.getMostSignificantBits()).putLong(row.getLeastSignificantBits());
     if(path!=null){
       b.put(hex.parseHex(path.substring(7))).put((byte)(last==null?0:1));
       b.putLong(last==null?0:last.getMostSignificantBits()).putLong(last==null?0:last.getLeastSignificantBits());
     }
-    b.put(hex.parseHex(hash(Arrays.asList(binding,visible,row,path,last)).substring(7)));
-    return Base64.getUrlEncoder().withoutPadding().encodeToString(b.array());
+    return lots.cursors.seal(binding,b.putInt(2));
   }
 
   private static ResponseStatusException badCursor(){
@@ -86,18 +85,16 @@ final class CsvLinks {
 
   private void decodeCursor(String token){
     try{
-      var b=ByteBuffer.wrap(Base64.getUrlDecoder().decode(token));
-      if(b.remaining()!=80 && b.remaining()!=129)throw badCursor();
+      var b=lots.cursors.open(binding,token,token.length()==107?52:101);
       byte[] digest=new byte[32];
       b.get(digest);
       previous="sha256:"+HexFormat.of().formatHex(digest);
       root=new UUID(b.getLong(),b.getLong());
-      if(b.remaining()>32){
+      if(b.remaining()>4){
         b.get(digest);
         pathHash="sha256:"+HexFormat.of().formatHex(digest);
         if(b.get()==1)after=new UUID(b.getLong(),b.getLong());
       }
-      if(!token(previous,root,pathHash,after).equals(token))throw badCursor();
     }catch(IllegalArgumentException malformed){throw badCursor();}
   }
 

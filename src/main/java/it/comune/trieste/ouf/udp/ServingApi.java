@@ -18,6 +18,9 @@ public class ServingApi {
   private static final List<String> FORBIDDEN=List.of("X-Principal-Type","X-Principal-Subject","X-Tenant-Id","X-Capabilities","X-Allowed-Data-Labels","X-Authorization-Decision-Ref");
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.deferred-visibility.enabled:false}") private boolean deferred;
   private final GovernedServingService service;public ServingApi(GovernedServingService service){this.service=service;}
+  @ExceptionHandler(PageCursor.Invalid.class)
+  @ResponseStatus(HttpStatus.BAD_REQUEST)
+  void invalidCursor(){}
   @GetMapping("/objects/{id}") Map<String,Object> current(@PathVariable UUID id,HttpServletRequest r){return service.current(id,context(r));}
   @GetMapping("/objects/{id}/history") GovernedServingService.Page<Map<String,Object>> history(@PathVariable UUID id,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,@RequestParam(required=false) OffsetDateTime asOf,HttpServletRequest r){return service.history(id,pageSize,cursor,asOf,context(r));}
   @GetMapping("/objects") GovernedServingService.SearchPage search(@RequestParam String type,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,HttpServletRequest r){return service.search(type,pageSize,cursor,context(r));}
@@ -31,7 +34,7 @@ public class ServingApi {
           .body(service.csvReceipt(body,context(r)));
     }
     if(body==null||!body.isObject()||!body.has("type")||!body.get("type").isTextual()||body.get("type").asText().isBlank()||body.get("type").asText().length()>128||body.get("type").asText().contains("*")||body.get("type").asText().contains("%")
-      ||body.has("pageSize")&&(!body.get("pageSize").canConvertToInt()||body.get("pageSize").asInt()<1||body.get("pageSize").asInt()>100)
+      ||body.has("pageSize")&&(!body.get("pageSize").isIntegralNumber()||!body.get("pageSize").canConvertToInt()||body.get("pageSize").asInt()<1||body.get("pageSize").asInt()>100)
       ||body.has("cursor")&&(!body.get("cursor").isTextual()||body.get("cursor").asText().isBlank()||body.get("cursor").asText().length()>128)
       ||body.has("publicationRef")&&!reference(body.get("publicationRef"))
       ||body.has("practiceRef")&&(!body.has("publicationRef")||!reference(body.get("practiceRef"))))
@@ -40,8 +43,6 @@ public class ServingApi {
     String publicationRef=body.has("publicationRef")?body.get("publicationRef").asText():null;
     if(publicationRef!=null&&!PUBLICATION_REF.matcher(publicationRef).matches())
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"ONB_API_PLAINTEXT_FORBIDDEN");
-    if(body.has("cursor"))try{UUID.fromString(new String(Base64.getUrlDecoder().decode(body.get("cursor").asText()),java.nio.charset.StandardCharsets.UTF_8));}
-    catch(IllegalArgumentException invalid){throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_CURSOR_INVALID");}
     String type=body.get("type").asText();
     int pageSize=body.has("pageSize")?body.get("pageSize").asInt():50;
     String cursor=body.has("cursor")?body.get("cursor").asText():null;
@@ -126,8 +127,17 @@ public class ServingApi {
     }
   }
   @GetMapping("/objects/{id}/relationships") GovernedServingService.Page<Map<String,Object>> relationships(@PathVariable UUID id,@RequestParam(defaultValue="50") int pageSize,@RequestParam(required=false) String cursor,@RequestParam(defaultValue="OUTBOUND") String direction,HttpServletRequest r){return service.relationships(id,pageSize,cursor,direction,context(r));}
-  @GetMapping("/objects/{id}/lineage") List<Map<String,Object>> lineage(@PathVariable UUID id,HttpServletRequest r){return service.lineage(id,null,context(r));}
-  @GetMapping("/objects/{id}/properties/{property}/lineage") List<Map<String,Object>> propertyLineage(@PathVariable UUID id,@PathVariable String property,HttpServletRequest r){return service.lineage(id,property,context(r));}
+  @GetMapping("/objects/{id}/lineage")
+  ResponseEntity<?> lineage(@PathVariable UUID id,HttpServletRequest r){
+    return lineageResponse(service.lineageResult(id,null,context(r)));
+  }
+  @GetMapping("/objects/{id}/properties/{property}/lineage")
+  ResponseEntity<?> propertyLineage(@PathVariable UUID id,@PathVariable String property,HttpServletRequest r){
+    return lineageResponse(service.lineageResult(id,property,context(r)));
+  }
+  private ResponseEntity<?> lineageResponse(GovernedServingService.Lineage result){
+    return ResponseEntity.ok().header("X-OUF-Truncated",Boolean.toString(result.truncated())).body(result.items());
+  }
   static ServingAuthorizationContext context(HttpServletRequest r){
     for(String h:FORBIDDEN)if(r.getHeader(h)!=null)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_UNTRUSTED_AUTHORIZATION_HEADER");
     try{var owner=it.comune.trieste.ouf.authorization.OwnerAuthorization.bind(r);

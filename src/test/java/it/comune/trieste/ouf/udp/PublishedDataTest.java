@@ -405,6 +405,40 @@ class PublishedDataTest {
     assertThatThrownBy(()->lots.published(request,human)).hasMessageContaining("PUBLISHED_DATA_ROW_TOO_LARGE");
   }
 
+  @Test void acrossTenThousandHiddenRowsBothViewsAndReceiptCountOnlyReadableRoots() throws Exception {
+    var rs=mock(java.sql.ResultSet.class);
+    var lots=spy(graph(2,0,"","OPEN",rs));
+    var all=new ArrayList<Map<String,Object>>();
+    var body=vertex(1,"t","same","OPEN","private");
+    for(int i=1;i<=10003;i++){
+      var row=new HashMap<>(body);
+      row.put("urban_object_id",new UUID(0,i));
+      if(i!=1 && i!=10003)row.put("lot_body",body.get("lot_body").toString().replace("\"OPEN\"","\"RESTRICTED\""));
+      all.add(row);
+    }
+    when(rs.getInt(4)).thenReturn(all.size());
+    lots.csvMaxRows=146800;
+    doReturn(all).when(lots).roots(any(),any(),any(),anyBoolean(),isNull());
+    doReturn(new LotServing.Planned("t",Map.of("t",Set.of("urn:p","urn:private")),Map.of()))
+        .when(lots).planned(anyString());
+    var reader=access("a","OPEN");
+    var full=access("a","OPEN","RESTRICTED");
+    var query=selector().put("pageSize",1);
+    assertThat(lots.csvReceipt(query,full).count()).isEqualTo(10003);
+    assertThat(lots.csvReceipt(query,reader).count()).isEqualTo(2);
+    for(boolean v2:List.of(false,true)){
+      var request=query.deepCopy();
+      if(v2)request.put("contract",CsvLinks.CONTRACT);
+      for(int i:List.of(1,10003)){
+        com.fasterxml.jackson.databind.JsonNode page=v2?lots.publishedV2(request,reader):JSON.valueToTree(lots.published(request,reader));
+        assertThat(page.get("count").intValue()).isEqualTo(2);
+        assertThat(page.at("/items/0/id").asText()).isEqualTo(new UUID(0,i).toString());
+        if(i==1)request.set("cursor",page.required("nextCursor"));
+        else assertThat(page.get("nextCursor").isNull()).isTrue();
+      }
+    }
+  }
+
   @Test void pagesReevaluateColumnsAndBindTheGeneration() throws Exception {
     var rs=mock(java.sql.ResultSet.class);
     var rows=new ArrayList<Map<String,Object>>();

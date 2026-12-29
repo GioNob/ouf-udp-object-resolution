@@ -18,12 +18,16 @@ public class AcquisitionEvidenceService {
   private static final ObjectMapper LABEL_JSON=new ObjectMapper();
   private static final String OCCURRENCE_BLOCK=ApiConflictOccurrences.BLOCKED_BY_OCCURRENCE
       .formatted("coalesce(j.api_tenant_id,:tenant)","h.source_id","h.handoff_id");
+  private PageCursor cursors=PageCursor.LOCAL;
+  @Value(PageCursor.CONFIG) private void cursorKey(String key){cursors=PageCursor.configured(key);}
   private final JdbcClient db;private final String installationTenant;
   public AcquisitionEvidenceService(JdbcClient db,@Value("${ouf.udp.lake.tenant-id:}")String tenant){this.db=db;this.installationTenant=tenant;}
   @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ,timeout=10)
   public Map<String,Object> read(AcquisitionEvidenceApi.Query q,ServingAuthorizationContext actor){
     if(installationTenant.isBlank()||!installationTenant.equals(actor.tenantId()))throw denied();
     require(q,actor,null,"OPEN",Map.of());
+    String scope=PageCursor.scope(actor,"acquisition",q.sourceId(),q.runId());
+    String after=position(q,scope);
     var rows=db.sql("""
       select h.handoff_id,h.ingestion_run_id,h.state intake_state,h.content_hash,h.received_at,h.processed_at,h.failure_code,
         h.receipt_ref _receipt,h.payload_json->>'lineageId' lineage_id,
@@ -39,7 +43,7 @@ public class AcquisitionEvidenceService {
         u.tenant_id _object_tenant,raw.tenant_id _raw_tenant,
         exists(select 1 from ouf_udp.source_binding b where b.source_id=h.source_id and b.type_code=h.type_code
           and b.source_object_id=h.source_object_id and b.urban_object_id=o.urban_object_id) source_binding_matches_observation,
-        (select count(*) from ouf_udp.resolution_issue i where i.handoff_id=h.handoff_id and i.state='OPEN') open_resolution_issues,
+        (select count(*) from ouf_udp.resolution_issue i where i.handoff_id=h.handoff_id and i.tenant_id=:tenant and i.state='OPEN') open_resolution_issues,
         transaction_timestamp() snapshot_observed_at,current_setting('transaction_read_only')='on' read_only_snapshot
       from ouf_udp.handoff_intake h left join ouf_udp.materialization_job j using(handoff_id)
         left join ouf_udp.resolution_decision d using(handoff_id)
@@ -48,7 +52,7 @@ public class AcquisitionEvidenceService {
         left join ouf_udp.lake_object raw on raw.lake_object_id=h.raw_lake_object_id
       where h.source_id=:s and h.ingestion_run_id=:r and (cast(:a as text) is null or h.handoff_id>cast(:a as text))
       order by h.handoff_id limit :n
-      """).param("tenant",actor.tenantId()).param("s",q.sourceId()).param("r",q.runId().toString()).param("a",q.afterHandoffId(),Types.VARCHAR).param("n",q.limit()+1).query().listOfRows();
+      """).param("tenant",actor.tenantId()).param("s",q.sourceId()).param("r",q.runId().toString()).param("a",after,Types.VARCHAR).param("n",q.limit()+1).query().listOfRows();
     boolean more=rows.size()>q.limit();if(more)rows=rows.subList(0,q.limit());
     var items=new ArrayList<Map<String,Object>>();boolean redacted=false,propertiesTruncated=false,blocked=false;
     var redactionReasons=new TreeSet<String>();
@@ -82,7 +86,7 @@ public class AcquisitionEvidenceService {
             where v.contribution_id=c.contribution_id and current_object.urban_object_id=:object) selected_in_current_revision
         from ouf_udp.property_contribution_record c join ouf_udp.urban_object_record u using(urban_object_id)
         where c.handoff_id=:h and u.tenant_id=:t and c.source_id=:s and c.urban_object_id=:object
-        order by c.property_iri limit 201
+        order by c.property_iri,c.contribution_id limit 201
         """).param("h",row.get("handoff_id")).param("t",actor.tenantId()).param("s",q.sourceId())
         .param("object",object,Types.OTHER).param("revision",row.get("revision_id"),Types.OTHER).query().listOfRows();
       boolean truncated=properties.size()>200;if(truncated){properties=properties.subList(0,200);propertiesTruncated=true;}
@@ -90,8 +94,7 @@ public class AcquisitionEvidenceService {
       for(var p:properties){if(permitted(q,actor,object,String.valueOf(p.get("access_label")),Map.of("propertyIri",String.valueOf(p.get("property_iri")))))visible.add(p);else {redacted=true;redactionReasons.add("PROPERTY_NOT_AUTHORIZED");}}
       item.put("properties",visible);item.put("propertiesTruncated",truncated);items.add(item);
     }
-    // Never return a hidden handoff ID as the page token.
-    Object cursor=more&&!redacted?rows.getLast().get("handoff_id"):null;
+    String cursor=more?token(scope,(String)rows.getLast().get("handoff_id")):null;
     Integer pollAfter=cursor==null?pollAfterSeconds(null,q,actor):null;
     require(q,actor,null,"OPEN",Map.of());
     var out=new LinkedHashMap<String,Object>();out.put("schema","ouf.udp.acquisition-evidence.v1");out.put("sourceId",q.sourceId());out.put("runId",q.runId());out.put("items",items);
@@ -102,6 +105,32 @@ public class AcquisitionEvidenceService {
     if(pollAfter!=null)out.put("pollAfterSeconds",pollAfter);
     out.put("authorizationDecisionRef",actor.owner().decisionRef());out.put("ingestionAckProven",false);return out;
   }
+  // Keep the 200-byte MCP limit without disclosing even the length of a denied handoff.
+  // Long historical IDs use a scoped lookup in the same read snapshot.
+  private String token(String scope,String id){
+    byte[] bytes=id.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var data=java.nio.ByteBuffer.allocate(122);
+    if(bytes.length<=121)data.put((byte)bytes.length).put(bytes);
+    else data.put((byte)-1).put(HexFormat.of().parseHex(hash(id).substring(7)));
+    return cursors.seal(scope,data);
+  }
+
+  private String position(AcquisitionEvidenceApi.Query q,String scope){
+    if(q.afterHandoffId()==null)return null;
+    java.nio.ByteBuffer data;
+    try{data=cursors.open(scope,q.afterHandoffId(),122);}
+    catch(PageCursor.Invalid invalid){throw AcquisitionEvidenceApi.invalid();}
+    int size=data.get();
+    if(size>=0)return new String(data.array(),1,size,java.nio.charset.StandardCharsets.UTF_8);
+    byte[] digest=new byte[32];
+    data.get(digest);
+    return db.sql("""
+        select handoff_id from ouf_udp.handoff_intake where source_id=:s and ingestion_run_id=:r
+          and sha256(convert_to(handoff_id,'UTF8'))=:digest
+        """).param("s",q.sourceId()).param("r",q.runId().toString()).param("digest",digest)
+        .query(String.class).optional().orElseThrow(AcquisitionEvidenceApi::invalid);
+  }
+
   /** The probe is scoped either to the requested run or to a verified canonical type. */
   Integer pollAfterSeconds(String canonicalType,AcquisitionEvidenceApi.Query scope,ServingAuthorizationContext actor){
     if(installationTenant.isBlank()||!installationTenant.equals(actor.tenantId())||

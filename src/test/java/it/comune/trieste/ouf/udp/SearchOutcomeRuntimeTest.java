@@ -107,6 +107,24 @@ class SearchOutcomeRuntimeTest {
     assertThatThrownBy(()->jobs.recordMaterializationType(job,type)).hasMessageContaining("UDP_RESOLUTION_LEASE_LOST");
   }
 
+  @Test void hiddenLongHandoffCanBePassedOnlyInTheAuthorizedRun(){
+    var scope=scope(1);
+    var hidden=handoff(scope,"a".repeat(100),"tenant-a","SENSITIVE","SUCCEEDED");
+    var last=handoff(scope,"z","tenant-a","OPEN","SUCCEEDED");
+    var actor=actor(scope.sourceId());
+    var empty=evidence.read(scope,actor);
+    assertThat(empty).containsEntry("outcome",PARTIAL).containsEntry("items",List.of());
+    String token=(String)empty.get("nextHandoffId");
+    assertThat(token).isNotBlank().hasSizeLessThanOrEqualTo(200).doesNotContain(hidden.handoffId());
+    var next=new AcquisitionEvidenceApi.Query(scope.sourceId(),scope.runId(),1,token);
+    assertThatThrownBy(()->evidence.read(next,actor("unrelated-source"))).hasMessageContaining("403");
+    assertThatThrownBy(()->evidence.read(new AcquisitionEvidenceApi.Query(scope.sourceId(),UUID.randomUUID(),1,token),actor))
+        .hasMessageContaining("400");
+    var tail=evidence.read(next,actor);
+    assertThat(tail.get("items").toString()).contains(last.handoffId()).doesNotContain(hidden.handoffId());
+    assertThat(tail.get("nextHandoffId")).isNull();
+  }
+
   @Test void task50ePartialPagesKeepTheExistingCursors() throws Exception {
     var scope=scope(1);
     handoff(scope,"a","tenant-a","OPEN","READY");
@@ -117,7 +135,7 @@ class SearchOutcomeRuntimeTest {
     assertThat(page.path("partial").asBoolean()).isTrue();
     assertThat(page.has("pollAfterSeconds")).isFalse();
     String cursor=page.path("nextHandoffId").asText();
-    assertThat(cursor).endsWith("a");
+    assertThat(cursor).isNotBlank().hasSizeLessThanOrEqualTo(200);
     var second=new AcquisitionEvidenceApi.Query(scope.sourceId(),scope.runId(),1,cursor);
     assertThat(evidence.read(second,actor)).containsEntry("outcome",MATERIALIZATION_PENDING);
 

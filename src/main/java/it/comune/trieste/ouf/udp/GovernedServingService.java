@@ -3,7 +3,6 @@ package it.comune.trieste.ouf.udp;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.nio.charset.StandardCharsets;
 import java.sql.Types;
 import java.time.OffsetDateTime;
 import java.util.*;
@@ -16,6 +15,9 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class GovernedServingService {
+  private PageCursor cursors=PageCursor.LOCAL;
+  @org.springframework.beans.factory.annotation.Value(PageCursor.CONFIG)
+  private void cursorKey(String key){cursors=PageCursor.configured(key);}
   @org.springframework.beans.factory.annotation.Autowired(required=false) private LotServing lots;
   @org.springframework.beans.factory.annotation.Autowired(required=false) ConceptLabels concepts;
   private final JdbcClient db;private final ObjectMapper json;private final AcquisitionEvidenceService acquisition;public GovernedServingService(JdbcClient db,ObjectMapper json,AcquisitionEvidenceService acquisition){this.db=db;this.json=json;this.acquisition=acquisition;}
@@ -33,12 +35,35 @@ public class GovernedServingService {
       }
     }
     Map<String,Object> object=object(id,auth);auth.requireResource("urban.object.read","object",id,"OPEN",Map.of("canonicalType",String.valueOf(object.get("canonical_type"))));UUID revision=(UUID)object.get("current_revision_id");Map<String,Object> out=identity(object);if(revision!=null){out.put("revisionId",revision);if(Boolean.TRUE.equals(object.get("api_retired")))return out;properties(out,id,revision,"urban.object.read",auth);geometry(id,out,auth);}return out;}
-  @Transactional public Page<Map<String,Object>> history(UUID id,int requested,String cursor,OffsetDateTime asOf,ServingAuthorizationContext auth){auth.require("urban.object.history.read");
+  @Transactional public Page<Map<String,Object>> history(UUID id,int requested,String cursor,OffsetDateTime asOf,ServingAuthorizationContext auth){
+    auth.require("urban.object.history.read");
+    int size=size(requested,100);
+    String scope=PageCursor.scope(auth,"history",id,String.valueOf(asOf));
+    long before=cursors.before(scope,cursor);
     if(lots!=null){
       var current=lots.current(id,auth);
-      if(current.isPresent())return lots.history(current.get(),decodeLong(cursor,Long.MAX_VALUE),asOf,size(requested,100),auth);
+      if(current.isPresent())return lots.history(current.get(),before,asOf,size,auth);
     }
-    object(id,auth);auth.requireResource("urban.object.history.read","object",id,"OPEN",Map.of());int size=size(requested,100);long before=decodeLong(cursor,Long.MAX_VALUE);var spec=db.sql("select revision_id,revision_no,recorded_at,valid_from,valid_to,(select a.object_status from ouf_udp.api_handoff_outcome a where a.handoff_id=r.source_handoff_id) status from ouf_udp.object_revision r where urban_object_id=:u and revision_no<:b and (cast(:a as timestamptz) is null or recorded_at<=cast(:a as timestamptz)) order by revision_no desc limit :l").param("u",id).param("b",before).param("a",asOf,Types.TIMESTAMP_WITH_TIMEZONE).param("l",size+1);List<Map<String,Object>> rows=spec.query().listOfRows();boolean more=rows.size()>size;if(more)rows=rows.subList(0,size);List<Map<String,Object>> result=new ArrayList<>();for(var row:rows){Map<String,Object> item=new LinkedHashMap<>(row);if(item.get("status")==null)item.remove("status");properties(item,id,(UUID)row.get("revision_id"),"urban.object.history.read",auth);result.add(item);}String next=more?encode(((Number)rows.getLast().get("revision_no")).longValue()):null;return new Page<>(result,next);}
+    object(id,auth);
+    auth.requireResource("urban.object.history.read","object",id,"OPEN",Map.of());
+    var rows=db.sql("""
+        select revision_id,revision_no,recorded_at,valid_from,valid_to,
+          (select a.object_status from ouf_udp.api_handoff_outcome a where a.handoff_id=r.source_handoff_id) status
+        from ouf_udp.object_revision r where urban_object_id=:u and revision_no<:b
+          and (cast(:a as timestamptz) is null or recorded_at<=cast(:a as timestamptz))
+        order by revision_no desc limit :l
+        """).param("u",id).param("b",before).param("a",asOf,Types.TIMESTAMP_WITH_TIMEZONE)
+        .param("l",size+1).query().listOfRows();
+    List<Map<String,Object>> result=new ArrayList<>();
+    for(var row:rows.subList(0,Math.min(rows.size(),size))){
+      Map<String,Object> item=new LinkedHashMap<>(row);
+      if(item.get("status")==null)item.remove("status");
+      properties(item,id,(UUID)row.get("revision_id"),"urban.object.history.read",auth);
+      result.add(item);
+    }
+    String next=rows.size()>size?cursors.encode(scope,((Number)rows.get(size-1).get("revision_no")).longValue()):null;
+    return new Page<>(result,next);
+  }
   @Transactional(isolation=Isolation.REPEATABLE_READ,timeout=10)
   public SearchPage search(String type,int requested,String cursor,ServingAuthorizationContext auth){
     return search(type,requested,cursor,null,auth);
@@ -82,7 +107,8 @@ public class GovernedServingService {
     if(type==null||type.isBlank()||type.contains("%")||type.contains("*"))
       throw new IllegalArgumentException("UDP_INDEXED_TYPE_FILTER_REQUIRED");
     int size=size(requested,100);
-    UUID after=decodeUuid(cursor);
+    String scope=PageCursor.scope(auth,includeLots?"objects":"chat",type,publicationRef);
+    UUID after=cursors.uuid(scope,cursor);
     // Only current support from this publication qualifies, even when the object has other active sources.
     String publicationJoin=publicationRef==null?"":"""
         join lateral (
@@ -103,21 +129,21 @@ public class GovernedServingService {
           and (cast(:a as uuid) is null or o.urban_object_id>cast(:a as uuid))
         order by o.urban_object_id limit :l
         """.formatted(columns,publicationJoin);
-    // The objects this person cannot read are passed over as if they were not there: they take no place in the page,
-    // and the cursor is always that of an object shown. One more is looked for, so that a cursor always leads to something.
+    // Prefer a full authorized page. Keep one unexamined candidate so even a timed-out
+    // window of denied rows can resume, without exposing its last key.
     var items=new ArrayList<Map<String,Object>>();
     boolean more=false,ended=false,ownerRows=false;
     long start=System.nanoTime();
-    for(int step=size+1;!more && !ended && System.nanoTime()-start<searchMs*1_000_000;step=Math.min(SEARCH_STEP,step*2)){
-      var query=db.sql(sql).param("t",auth.tenantId()).param("c",type).param("a",after,Types.OTHER).param("l",step);
+    for(int step=size+1;!more && !ended;step=Math.min(SEARCH_STEP,step*2)){
+      var query=db.sql(sql).param("t",auth.tenantId()).param("c",type).param("a",after,Types.OTHER).param("l",step+1);
       if(publicationRef!=null)query=query.param("publication",publicationRef);
       List<Map<String,Object>> rows=query.query().listOfRows();
       if(lots!=null && includeLots){
         rows=new ArrayList<>(rows);
-        rows.addAll(lots.search(type,after,step,publicationRef,auth));
+        rows.addAll(lots.search(type,after,step+1,publicationRef,auth));
         rows.sort(Comparator.comparing(row->row.get("urban_object_id").toString()));
       }
-      ended=rows.size()<step;
+      ended=rows.size()<=step;
       if(rows.size()>step)rows=rows.subList(0,step);
       for(var row:rows){
         var item=visible(row,type,capability,auth);
@@ -131,16 +157,18 @@ public class GovernedServingService {
         items.add(item);
       }
       if(!rows.isEmpty())after=(UUID)rows.getLast().get("urban_object_id");
+      if(System.nanoTime()-start>=searchMs*1_000_000)break;
     }
     // Only when the time ran out: what follows was not looked at.
     boolean redacted=!more && !ended;
-    String nextCursor=more?encode(items.getLast().get("urbanObjectId").toString()):null;
+    String nextCursor=more?cursors.encode(scope,(UUID)items.getLast().get("urbanObjectId"))
+        :redacted?cursors.encode(scope,after):null;
     boolean empty=cursor==null&&items.isEmpty();
     Integer pollAfter=publicationRef==null&&empty&&!redacted?acquisition.pollAfterSeconds(type,null,auth):null;
     // A visible result proves the reference through its current publication support.
     String verifiedPublicationRef=items.isEmpty()?null:publicationRef;
     var page=new SearchPage(items,nextCursor,redacted,SearchOutcome.forPage(nextCursor!=null,redacted,pollAfter,empty),pollAfter,verifiedPublicationRef);
-    var result=concepts==null?page:bounded(page);
+    var result=concepts==null?page:bounded(page,scope);
     if(ownerRows)lots.requireReader(auth.tenantId());
     return result;
   }
@@ -164,7 +192,7 @@ public class GovernedServingService {
     catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException(e);}
   }
 
-  private SearchPage bounded(SearchPage page){
+  private SearchPage bounded(SearchPage page,String scope){
     var items=page.items();
     if(items.isEmpty())return page;
     long total=0;
@@ -173,12 +201,12 @@ public class GovernedServingService {
       total+=bytes(items.get(i))+(i==0?0:1);
       if(total>PAGE_BYTES)break;
       if(i==items.size()-1 && bytes(page)<=PAGE_BYTES)return page;
-      String cursor=encode(items.get(i).get("urbanObjectId").toString());
+      String cursor=cursors.encode(scope,(UUID)items.get(i).get("urbanObjectId"));
       var envelope=new SearchPage(List.of(),cursor,false,SearchOutcome.PARTIAL,null,page.publicationRef());
       if(total+bytes(envelope)<=PAGE_BYTES)fits=i+1;
     }
     if(fits==0)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,"UDP_PAGE_TOO_LARGE");
-    return new SearchPage(items.subList(0,fits),encode(items.get(fits-1).get("urbanObjectId").toString()),
+    return new SearchPage(items.subList(0,fits),cursors.encode(scope,(UUID)items.get(fits-1).get("urbanObjectId")),
         false,SearchOutcome.PARTIAL,null,page.publicationRef());
   }
   @Transactional(isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
@@ -189,7 +217,8 @@ public class GovernedServingService {
     String endpoint=inbound?"r.source_object_id":"r.target_object_id",anchor=inbound?"r.target_object_id":"r.source_object_id";
     auth.require("urban.relationship.read");
     int size=size(requested,100);
-    UUID after=decodeUuid(cursor);
+    String scope=PageCursor.scope(auth,"relationships",id,inbound);
+    UUID after=cursors.uuid(scope,cursor);
     if(lots!=null){
       var current=lots.linkAnchor(id,auth);
       if(current.isPresent())return lots.relationships(current.get(),inbound,after,size,auth);
@@ -218,7 +247,7 @@ public class GovernedServingService {
       visible.add(projection);
     }
     boolean partial=visible.size()!=rows.size();
-    String next=more && !partial?encode(visible.getLast().get("relationship_id").toString()):null;
+    String next=more?cursors.encode(scope,(UUID)rows.getLast().get("relationship_id")):null;
     return new Page<>(visible,next,partial);
   }
   /** Internal owner diagnostics. No public raw-proof route. */
@@ -232,21 +261,42 @@ public class GovernedServingService {
     return new LotReferenceReader(lots,auth,"urban.relationship.read").inspect(origin);
   }
 
-  @Transactional public List<Map<String,Object>> lineage(UUID id,String property,ServingAuthorizationContext auth){auth.require(property==null?"lineage.object.read":"lineage.property.read");
+  record Lineage(List<Map<String,Object>> items,boolean truncated){}
+
+  @Transactional public List<Map<String,Object>> lineage(UUID id,String property,ServingAuthorizationContext auth){
+    return lineageResult(id,property,auth).items();
+  }
+
+  @Transactional public Lineage lineageResult(UUID id,String property,ServingAuthorizationContext auth){
+    auth.require(property==null?"lineage.object.read":"lineage.property.read");
     if(lots!=null){
       var current=lots.current(id,auth);
-      if(current.isPresent())return lots.lineage(current.get(),property,auth);
+      if(current.isPresent())return lots.lineageResult(current.get(),property,auth);
     }
-    object(id,auth);if(auth.allowedDataLabels().isEmpty())return List.of();var spec=db.sql("select property_iri,access_label,source_id,provenance_json::text provenance,created_at from ouf_udp.property_contribution_record where urban_object_id=:u and (cast(:p as text) is null or property_iri=cast(:p as text)) and access_label in (:labels) order by created_at desc limit 200").param("u",id).param("p",property,Types.VARCHAR).param("labels",auth.allowedDataLabels());List<Map<String,Object>> out=new ArrayList<>();for(var row:spec.query().listOfRows()){String label=row.get("access_label") instanceof String value?value:null;var scope=Map.of("propertyIri",String.valueOf(row.get("property_iri")),"sourceRef",String.valueOf(row.get("source_id")));
-    if(!auth.permits(property==null?"lineage.object.read":"lineage.property.read","object",id,label,scope)){audit(auth,property==null?"lineage.object.read":"lineage.property.read","lineage://"+id+"/"+row.get("property_iri"),label,"REDACTED");continue;}
-    Map<String,Object> provenance=read(String.valueOf(row.get("provenance")));Map<String,Object> item=new LinkedHashMap<>();item.put("propertyIri",row.get("property_iri"));item.put("accessLabel",label);item.put("handoffRef",provenance.get("handoffRef"));item.put("lineageRef",provenance.get("lineageRef"));item.put("contractRefs",provenance.get("contractRefs"));if(auth.permits("lineage.source.read","object",id,label,scope))item.put("sourceIdentity",provenance.get("sourceIdentity"));if(auth.permits("lineage.raw.read","object",id,label,scope))item.put("rawObjectRef",provenance.get("rawObjectRef"));
-    if(property!=null){
-      var editorial=RowPropertyProvenance.visible(provenance.get(RowPropertyProvenance.KEY),id,scope,auth);
-      if(!editorial.isEmpty())item.put(RowPropertyProvenance.KEY,editorial);
-    }
-    out.add(item);}
-    if(concepts!=null && concepts.v2())concepts.pending(out,id,property,auth,null,iri->true);
-    return out;}
+    object(id,auth);
+    if(auth.allowedDataLabels().isEmpty())return new Lineage(List.of(),false);
+    var rows=db.sql("""
+        select property_iri,access_label,source_id,provenance_json::text provenance,created_at
+        from ouf_udp.property_contribution_record
+        where urban_object_id=:u and (cast(:p as text) is null or property_iri=cast(:p as text))
+          and access_label in (:labels)
+        order by created_at desc,contribution_id limit 201
+        """).param("u",id).param("p",property,Types.VARCHAR).param("labels",auth.allowedDataLabels()).query().listOfRows();
+    boolean truncated=rows.size()>200;
+    List<Map<String,Object>> out=new ArrayList<>();
+    for(var row:rows.subList(0,Math.min(rows.size(),200))){
+      String label=row.get("access_label") instanceof String value?value:null;
+      var scope=Map.of("propertyIri",String.valueOf(row.get("property_iri")),"sourceRef",String.valueOf(row.get("source_id")));
+      if(!auth.permits(property==null?"lineage.object.read":"lineage.property.read","object",id,label,scope)){audit(auth,property==null?"lineage.object.read":"lineage.property.read","lineage://"+id+"/"+row.get("property_iri"),label,"REDACTED");continue;}
+      Map<String,Object> provenance=read(String.valueOf(row.get("provenance")));Map<String,Object> item=new LinkedHashMap<>();item.put("propertyIri",row.get("property_iri"));item.put("accessLabel",label);item.put("handoffRef",provenance.get("handoffRef"));item.put("lineageRef",provenance.get("lineageRef"));item.put("contractRefs",provenance.get("contractRefs"));if(auth.permits("lineage.source.read","object",id,label,scope))item.put("sourceIdentity",provenance.get("sourceIdentity"));if(auth.permits("lineage.raw.read","object",id,label,scope))item.put("rawObjectRef",provenance.get("rawObjectRef"));
+      if(property!=null){
+        var editorial=RowPropertyProvenance.visible(provenance.get(RowPropertyProvenance.KEY),id,scope,auth);
+        if(!editorial.isEmpty())item.put(RowPropertyProvenance.KEY,editorial);
+      }
+      out.add(item);}
+    if(concepts!=null && concepts.v2())truncated|=concepts.pending(out,id,property,auth,null,iri->true);
+    return new Lineage(out,truncated);
+  }
   private Map<String,Object> object(UUID id,ServingAuthorizationContext auth){return db.sql("select urban_object_id,canonical_type,status,current_revision_id,revision,redirect_to,(status='RETIRED' and exists(select 1 from ouf_udp.api_source_object a where a.urban_object_id=o.urban_object_id and a.state='RETIRED')) api_retired from ouf_udp.urban_object_record o where urban_object_id=:i and tenant_id=:t").param("i",id).param("t",auth.tenantId()).query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_VISIBLE"));}
   private void properties(Map<String,Object> projection,UUID objectId,UUID revision,String capability,ServingAuthorizationContext auth){var readTime=PropertyEvidence.now(db);Map<String,Object> out=new LinkedHashMap<>();Map<String,Object> datatypes=new LinkedHashMap<>();
     var labels=new LinkedHashMap<String,Object>();
@@ -273,7 +323,7 @@ public class GovernedServingService {
   private static Map<String,String> dataScope(Map<String,Object> row,Map<String,String> base){var scope=new HashMap<>(base);if(row.get("_policy_source")!=null)scope.put("sourceRef",row.get("_policy_source").toString());if(row.get("_policy_job")!=null)scope.put("jobRef",row.get("_policy_job").toString());return scope;}
   private static Map<String,Object> identity(Map<String,Object> row){Map<String,Object> out=new LinkedHashMap<>();out.put("urbanObjectId",row.get("urban_object_id"));out.put("canonicalType",row.get("canonical_type"));out.put("status",row.get("status"));out.put("revision",row.get("revision"));if(row.get("redirect_to")!=null)out.put("redirectTo",row.get("redirect_to"));return out;}
   private void audit(ServingAuthorizationContext auth,String capability,String resource,String label,String outcome){db.sql("insert into ouf_udp.serving_access_audit(audit_id,principal_type,principal_subject,tenant_id,capability,resource_ref,classification,outcome,authorization_decision_ref,correlation_id) values(gen_random_uuid(),:p,:s,:t,:c,:r,:l,:o,:d,:x)").param("p",auth.principalType()).param("s",auth.subject()).param("t",auth.tenantId()).param("c",capability).param("r",resource).param("l",label==null?"UNRESOLVED":label).param("o",outcome).param("d",auth.decisionRef(capability)).param("x",auth.correlationId()).update();}
-  private static int size(int n,int max){if(n<1||n>max)throw new IllegalArgumentException("UDP_PAGE_SIZE_OUT_OF_RANGE");return n;}private static String encode(String value){return Base64.getUrlEncoder().withoutPadding().encodeToString(value.getBytes(StandardCharsets.UTF_8));}private static String encode(long value){return encode(Long.toString(value));}private static String decode(String cursor){try{return new String(Base64.getUrlDecoder().decode(cursor),StandardCharsets.UTF_8);}catch(Exception e){throw new IllegalArgumentException("UDP_CURSOR_INVALID");}}private static long decodeLong(String cursor,long fallback){return cursor==null?fallback:Long.parseLong(decode(cursor));}private static UUID decodeUuid(String cursor){return cursor==null?null:UUID.fromString(decode(cursor));}
+  private static int size(int n,int max){if(n<1||n>max)throw new IllegalArgumentException("UDP_PAGE_SIZE_OUT_OF_RANGE");return n;}
   private Map<String,Object> read(String v){try{return json.readValue(v,new TypeReference<>(){});}catch(Exception e){throw new IllegalStateException(e);}}private Object readAny(String v){try{return json.readValue(v,Object.class);}catch(Exception e){throw new IllegalStateException(e);}}
   public record SearchPage(List<Map<String,Object>> items,String nextCursor,boolean partial,SearchOutcome outcome,
                            @JsonInclude(JsonInclude.Include.NON_NULL) Integer pollAfterSeconds,

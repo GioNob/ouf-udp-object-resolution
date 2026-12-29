@@ -84,6 +84,31 @@ class MaterializationJobsTest {
         "source_id","roads","type_code","ROAD","ingestion_run_id","run","access_label","OPEN"));
   }
 
+  @Test void equalTimesAndDeniedWindowsPastTenThousandResumeByJobId(){
+    var created=java.sql.Timestamp.from(java.time.Instant.parse("2026-03-01T12:00:00.123456Z"));
+    var seek=new java.util.concurrent.atomic.AtomicInteger();
+    doAnswer(call->{seek.set((int)call.<UUID>getArgument(1).getLeastSignificantBits());return statement;})
+        .when(statement).param(eq("job"),any(UUID.class));
+    when(rows.listOfRows()).thenAnswer(call->java.util.stream.IntStream.rangeClosed(seek.get()+1,Math.min(10001,seek.get()+51))
+        .mapToObj(i->{
+          var item=candidate();
+          item.put("created_at",created);
+          item.put("job_id",new UUID(0,i));
+          return item;
+        }).toList());
+    var checked=new java.util.concurrent.atomic.AtomicInteger();
+    String cursor=null;
+    for(int page=0;page<=200;page++){
+      var result=service.list(50,cursor,user,r->{checked.incrementAndGet();return false;});
+      assertThat(result.items()).isEmpty();
+      cursor=result.nextCursor();
+      if(page<200)assertThat(cursor).isNotBlank();
+      else assertThat(cursor).isNull();
+    }
+    assertThat(checked.get()).isEqualTo(10001);
+    verifyNoInteractions(catalog);
+  }
+
   @Test void deniedWindowStopsAtFiftyWithoutReadingContracts(){
     var candidates=java.util.stream.IntStream.range(0,51).mapToObj(i->candidate()).toList();
     when(rows.listOfRows()).thenReturn(candidates);

@@ -138,7 +138,11 @@ class LotReferencesServingTest {
     var page=service.relationships(A.id(),1,null,auth);
     assertThat(page.items()).hasSize(1);
     assertThat(page.partial()).isFalse();
-    for(int i=0;i<2;i++)assertThat(service.relationships(A.id(),1,null,auth))
+    var empty=service.relationships(A.id(),1,null,auth);
+    assertThat(empty.items()).isEmpty();
+    assertThat(empty.partial()).isTrue();
+    assertThat(empty.nextCursor()).isNotBlank();
+    assertThat(service.relationships(A.id(),1,null,auth))
         .isEqualTo(new GovernedServingService.Page<>(List.of(),null,true));
     var sentinel=service.relationships(A.id(),1,null,auth);
     assertThat(sentinel.items()).isEqualTo(page.items());
@@ -146,6 +150,11 @@ class LotReferencesServingTest {
     assertThat(sentinel.partial()).isFalse();
     assertThat(service.relationships(A.id(),2,null,auth))
         .isEqualTo(new GovernedServingService.Page<>(page.items(),null,true));
+    when(result.listOfRows()).thenReturn(List.of(row),List.of(shown));
+    assertThatThrownBy(()->service.relationships(A.id(),1,empty.nextCursor(),"INBOUND",auth))
+        .hasMessageContaining("CURSOR_INVALID");
+    assertThat(service.relationships(A.id(),1,empty.nextCursor(),auth)).isEqualTo(page);
+    verify(sql).param("a",B.id(),java.sql.Types.OTHER);
   }
 
   @Test void hiddenComputedRowsDoNotUseUpAPageOrCreateASentinel(){

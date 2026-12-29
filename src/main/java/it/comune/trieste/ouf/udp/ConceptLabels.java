@@ -198,9 +198,10 @@ final class ConceptLabels {
   }
 
   // Only current, authorized, still pending occurrences. Never project sibling fields.
-  void pending(List<Map<String,Object>> out,UUID object,String property,ServingAuthorizationContext auth,
+  boolean pending(List<Map<String,Object>> out,UUID object,String property,ServingAuthorizationContext auth,
                String visible,java.util.function.Predicate<String> canRead){
-    if(!v2() || !"HUMAN".equals(auth.principalType()) || out.size()>=200)return;
+    if(!v2() || !"HUMAN".equals(auth.principalType()))return false;
+    int remaining=200-out.size();
     // Two questions with an index each: "is not distinct from" would use none.
     String generation=visible==null?"s.visible_hash is null and cast(:visible as text) is null":"s.visible_hash=:visible";
     var rows=db.sql("""
@@ -212,10 +213,10 @@ final class ConceptLabels {
           and s.proof->>'contract'='ouf.codelist.value.v2' and leaf.value->>'field'=s.field
           and leaf.value#>>'{target,propertyIri}'=s.iri
           and (cast(:property as text) is null or s.iri=:property)
-        order by s.iri,s.handoff_id limit :limit
+        order by s.iri,s.handoff_id,s.field limit :limit
         """.formatted(generation)).param("t",auth.tenantId()).param("id",object).param("visible",visible,java.sql.Types.VARCHAR)
-        .param("property",property,java.sql.Types.VARCHAR).param("limit",200-out.size()).query().listOfRows();
-    for(var row:rows){
+        .param("property",property,java.sql.Types.VARCHAR).param("limit",remaining+1).query().listOfRows();
+    for(var row:rows.subList(0,Math.min(rows.size(),remaining))){
       String iri=(String)row.get("iri"),label=(String)row.get("access_label");
       var scope=Map.of("propertyIri",iri,"sourceRef",(String)row.get("source_id"));
       if(!readable(auth,object,property,label,scope,canRead))continue;
@@ -228,6 +229,7 @@ final class ConceptLabels {
           .param("property",iri).param("visible",visible,java.sql.Types.VARCHAR).query(String.class).optional();
       original.ifPresent(value->out.add(Map.of("propertyIri",iri,"handoffRef",row.get("handoff_id"),"original",value)));
     }
+    return rows.size()>remaining;
   }
 
   void add(Map<String,Object> labels,Map<String,Object> row,String tenant,String node,String property,Object value){

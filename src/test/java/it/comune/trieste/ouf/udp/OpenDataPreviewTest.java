@@ -120,6 +120,24 @@ class OpenDataPreviewTest extends OpenDataFixture {
     }
   }
 
+  @Test void deniedWindowsContinueToLastAuthorizedRowBeyondTenThousand(){
+    var data=LongStream.rangeClosed(1,10001).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
+    com.fasterxml.jackson.databind.JsonNode cursor=JSON.nullNode();
+    for(int n=0;n<100;n++){
+      reads.set(0);
+      var empty=page(data,0,false,FILE,cursor);
+      assertThat(empty.path("items")).isEmpty();
+      cursor=empty.path("nextCursor");
+      assertThat(cursor.isTextual()).isTrue();
+    }
+    var token=cursor;
+    assertThatThrownBy(()->page(data,10001,false,FILE,JSON.valueToTree(token.asText()+"A")))
+        .isInstanceOf(IllegalArgumentException.class);
+    var tail=page(data,10001,false,FILE,cursor);
+    assertThat(tail.at("/items/0/id").asText()).isEqualTo(id(10001).toString());
+    assertThat(tail.path("nextCursor").isNull()).isTrue();
+  }
+
   @Test void fullPageAndDeniedTailHaveFixedCost(){
     var data=LongStream.rangeClosed(1,10000).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
     var out=page(data,50,false,FILE);
@@ -140,7 +158,12 @@ class OpenDataPreviewTest extends OpenDataFixture {
     right.set(0,new Row(id(1),Map.of(TEXT,one("shown"),CODE,one("person@example.invalid"))));
     for(var part:OpenDataSelection.Part.values()){
       reads.set(0);
-      assertThat(page(left,101,true,part)).isEqualTo(page(right,101,true,part));
+      var a=page(left,101,true,part);
+      var b=page(right,101,true,part);
+      var nextA=a.remove("nextCursor");
+      var nextB=b.remove("nextCursor");
+      assertThat(a).isEqualTo(b);
+      assertThat(page(left,101,true,part,nextA)).isEqualTo(page(right,101,true,part,nextB));
     }
   }
 

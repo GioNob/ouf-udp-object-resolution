@@ -494,6 +494,17 @@ class IdentityGovernanceRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.human_resolution_decision").query(Long.class).single()).isZero();
     assertThat(db.sql("select count(*) from ouf_udp.source_binding where source_object_id='incoming'").query(Long.class).single()).isZero();
   }
+  @Test void countsInSavedPlansStayInsideTheOwningTenant(){
+    var plan=governance.planMerge(object("survivor"),object("merged"),human);
+    var other=new TrustedHumanContext("HUMAN","operator","foreign",Set.of("resolution.issue.read"),"d","c");
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    var api=new TrustedHumanApi(governance,null,null);
+    try(var trusted=org.mockito.Mockito.mockStatic(TrustedHumanApi.class)){
+      trusted.when(()->TrustedHumanApi.trusted(request)).thenReturn(other);
+      assertThatThrownBy(()->api.plan(plan.planId(),request)).hasMessageContaining("404");
+    }
+  }
+
   private UUID object(String key){UUID id=UUID.randomUUID();db.sql("insert into ouf_udp.urban_object_record(urban_object_id,canonical_type,canonical_key,match_key) values(:i,'ouf:Road',:k,:m)").param("i",id).param("k",key.toLowerCase()).param("m",key.toLowerCase()).update();return id;}
   private UUID seedCandidate(String key,String match){return seedCandidate("default",key,match);}
   private UUID seedCandidate(String tenant,String key,String match){

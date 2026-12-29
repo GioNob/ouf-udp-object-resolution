@@ -40,7 +40,7 @@ public class TrustedHumanApi {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,code);
     }}
   @GetMapping("/objects/{id}/identity") Map<String,Object> identity(@PathVariable UUID id,HttpServletRequest request){TrustedHumanContext actor=trusted(request);actor.require("urban.object.read");return service.resolveIdentity(id);}
-  @GetMapping("/plans/{id}") IdentityGovernanceService.Plan plan(@PathVariable UUID id,HttpServletRequest request){TrustedHumanContext actor=trusted(request);actor.require("resolution.issue.read");return service.getPlan(id);}
+  @GetMapping("/plans/{id}") IdentityGovernanceService.Plan plan(@PathVariable UUID id,HttpServletRequest request){TrustedHumanContext actor=trusted(request);actor.require("resolution.issue.read");return service.getPlan(id,actor);}
   @PostMapping("/identity/preflight") GovernedIdentityPreflight.Attestation prepareIdentity(
       @RequestBody IdentityPreflightRequest body,HttpServletRequest request){
     return preflight.prepare(body.sourceId(),body.configurationHash(),body.configuration(),trusted(request));
