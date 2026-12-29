@@ -1,0 +1,20 @@
+package it.comune.trieste.ouf.udp;
+
+import static org.assertj.core.api.Assertions.*;
+import java.nio.file.*;
+import org.junit.jupiter.api.Test;
+
+class MigrationLayoutTest {
+  @Test void baseEndsAt48AndAllLaterVersionsBelongToLot() throws Exception {
+    for(String folder:new String[]{"migration","lot"}){
+      try(var files=Files.walk(Path.of("src/main/resources/db",folder))){
+        for(var path:files.filter(Files::isRegularFile).toList()){
+          String name=path.getFileName().toString();
+          if(!name.startsWith("V") || !name.endsWith(".sql"))continue;
+          int version=Integer.parseInt(name.substring(1,name.indexOf("__")));
+          assertThat(folder).as(name).isEqualTo(version<=48?"migration":"lot");
+        }
+      }
+    }
+  }
+}

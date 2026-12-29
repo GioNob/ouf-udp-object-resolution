@@ -98,9 +98,13 @@ class MaterializationJobsTest {
     var position=new MaterializationCursor.Position(java.time.Instant.parse("2026-03-01T12:00:00.123456Z"),UUID.randomUUID());
     String token=codec.encode(position,user);
     assertThat(new MaterializationCursor(key).decode(token,user)).isEqualTo(position);
-    assertThat(codec.encode(position,user)).isEqualTo(token);
-    for(var actor:List.of(human("other","subject"),human("tenant","other")))
+    assertThat(new MaterializationCursor(key).encode(position,user)).isEqualTo(token);
+    assertThat(codec.encode(new MaterializationCursor.Position(position.createdAt(),UUID.randomUUID()),user)).isNotEqualTo(token);
+    assertThat(codec.encode(new MaterializationCursor.Position(position.createdAt().plusNanos(1000),position.jobId()),user)).isNotEqualTo(token);
+    for(var actor:List.of(human("other","subject"),human("tenant","other"))){
+      assertThat(codec.encode(position,actor)).isNotEqualTo(token);
       assertThatThrownBy(()->codec.decode(token,actor)).isInstanceOf(ResponseStatusException.class);
+    }
     for(String altered:List.of("",token+"=",token.substring(1),(token.startsWith("A")?"B":"A")+token.substring(1),
         token.substring(0,74)+"!"))
       assertThatThrownBy(()->codec.decode(altered,user)).isInstanceOfSatisfying(
@@ -110,6 +114,31 @@ class MaterializationJobsTest {
   private static Map<String,Object> candidate(){
     return new HashMap<>(Map.of("job_id",UUID.randomUUID(),"created_at",java.sql.Timestamp.from(java.time.Instant.now()),
         "source_id","roads","type_code","ROAD","ingestion_run_id","run","access_label","OPEN"));
+  }
+
+  @Test void twentyVisibleJobsWithDeniedTailsHaveIdenticalPages(){
+    var visible=new ArrayList<Map<String,Object>>();
+    for(int i=0;i<20;i++){
+      var item=candidate();
+      item.putAll(Map.of("state","QUARANTINED","state_version",2L,"attempts",1,"integrity_attempts",1,
+          "intake_state","DURABLE","lake_state","VERIFIED","handoff_id","handoff"+i,
+          "safe_failure_code","UDP_REFERENCE_INTEGRITY_CATALOG_INVALID","binding_snapshot",List.of(),
+          "payload","{\"contractRefs\":{\"bundleRef\":\"b\"}}"));
+      visible.add(item);
+    }
+    when(catalog.resolve(anyMap())).thenReturn(new HistoricalContractCatalog.Resolution(List.of(),List.of(),"baseline"));
+    when(rows.listOfRows()).thenReturn(visible,visible,List.of());
+    var baseline=service.list(20,null,user,r->true);
+    assertThat(baseline.items()).hasSize(20);
+    assertThat(baseline.nextCursor()).isNull();
+    for(int n:List.of(1,50)){
+      var all=new ArrayList<>(visible);
+      for(int i=0;i<n;i++)all.add(candidate());
+      when(rows.listOfRows()).thenReturn(all.subList(0,Math.min(51,all.size())),visible,List.of(),
+          all.subList(Math.min(50,all.size()),all.size()));
+      assertThat(service.list(20,null,user,r->visible.stream().anyMatch(v->r.resourceId().equals(v.get("job_id").toString()))))
+          .isEqualTo(baseline);
+    }
   }
 
   @Test void equalTimesAndDeniedWindowsPastTenThousandResumeByJobId(){
@@ -125,14 +154,8 @@ class MaterializationJobsTest {
           return item;
         }).toList());
     var checked=new java.util.concurrent.atomic.AtomicInteger();
-    String cursor=null;
-    for(int page=0;page<=1;page++){
-      var result=service.list(50,cursor,user,r->{checked.incrementAndGet();return false;});
-      assertThat(result.items()).isEmpty();
-      cursor=result.nextCursor();
-      if(page==0)assertThat(cursor).isNotBlank();
-      else assertThat(cursor).isNull();
-    }
+    var result=service.list(50,null,user,r->{checked.incrementAndGet();return false;});
+    assertThat(result).isEqualTo(new MaterializationRecoveryService.Page(List.of(),null,false));
     assertThat(checked.get()).isEqualTo(10001);
     verifyNoInteractions(catalog);
   }

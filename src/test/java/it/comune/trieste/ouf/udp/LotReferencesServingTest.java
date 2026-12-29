@@ -241,15 +241,13 @@ class LotReferencesServingTest {
       var page=lots.relationships(row,inbound,null,1,auth);
       assertThat(page.items()).containsExactly(match.view(inbound));
       assertThat(page.nextCursor()).isNull();
-      UUID checkpoint=new UUID(0,10000);
-      doReturn(new LotServing.LinkPage(List.of(),true,true,checkpoint)).when(lots).links(eq(row),eq(inbound),isNull(),eq(1),eq(auth),any());
-      doReturn(new LotServing.LinkPage(List.of(match),false,false)).when(lots).links(eq(row),eq(inbound),eq(checkpoint),eq(1),eq(auth),any());
-      var partial=search.search(request,auth);
-      assertThat(partial.partial()).isTrue();
-      assertThat(partial.truncated()).isFalse();
-      assertThat(partial.nextCursor()).isNotBlank();
-      assertThat(search.search(request,auth,partial.nextCursor())).isEqualTo(result);
+      doReturn(new LotServing.LinkPage(List.of(match),true,false)).when(lots).links(eq(row),eq(inbound),isNull(),eq(1),eq(auth),any());
+      var limited=search.search(request,auth);
+      assertThat(limited.partial()).isFalse();
+      assertThat(limited.truncated()).isTrue();
+      assertThat(limited.nextCursor()).isNull();
+      assertThat(lots.relationships(row,inbound,null,1,auth).nextCursor()).isNotBlank();
     }
-    verify(budgets,times(6)).consume(auth,"GRAPH",1,1,1,192L,2000);
+    verify(budgets,times(4)).consume(auth,"GRAPH",1,1,1,192L,2000);
   }
 }

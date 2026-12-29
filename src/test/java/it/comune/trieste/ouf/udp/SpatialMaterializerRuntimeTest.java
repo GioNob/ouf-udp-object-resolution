@@ -262,8 +262,10 @@ class SpatialMaterializerRuntimeTest {
         Set.of("OPEN","RESTRICTED"),"authz://geometry","gpkg-full");
     var visibleBeforeFootprint=serving.current(first.objectId,publicReader);
 
-    new org.springframework.transaction.support.TransactionTemplate(transactions).executeWithoutResult(status->{
-      // PostgreSQL keeps transaction_timestamp() fixed while this transaction is open.
+    // Write inside the preparation transaction. A caller's uncommitted writes
+    // would be invisible to ServingSnapshot's REQUIRES_NEW preparation.
+    var snapshots=new ServingSnapshot(new org.springframework.transaction.support.TransactionTemplate(transactions));
+    var geometries=ServingSnapshot.read(snapshots,fullReader,false,()->{
       var validTo=db.sql("select transaction_timestamp()+interval '1 microsecond'")
           .query(java.time.OffsetDateTime.class).single();
       var footprint=handoff("gpkg-footprint","camera-1","CAMERA",polygon(2.1,49.1,2.2,49.2),"EPSG:4326");
@@ -288,15 +290,17 @@ class SpatialMaterializerRuntimeTest {
       assertThat(revisions).extracting(row->row.get("geometry_role"),row->row.get("access_label"),row->row.get("source_id"))
           .containsExactlyInAnyOrder(tuple("PRIMARY","OPEN","spatial-source"),tuple("FOOTPRINT","RESTRICTED","sit-footprints"));
       assertThat(serving.current(first.objectId,publicReader)).isEqualTo(visibleBeforeFootprint);
-      var geometries=json.valueToTree(serving.current(first.objectId,fullReader)).path("geometries");
-      assertThat(geometries.size()).isEqualTo(2);
-      var visibleFootprint=geometries.path(0);
-      assertThat(visibleFootprint.path("role").asText()).isEqualTo("FOOTPRINT");
-      assertThat(visibleFootprint.path("geometry").path("type").asText()).isEqualTo("Polygon");
-      assertThat(visibleFootprint.path("provenance").path("handoffRef").asText()).isEqualTo("handoff://gpkg-footprint");
-      assertThat(visibleFootprint.path("validFrom").isValueNode()).isTrue();
-      assertThat(geometries.path(1).path("role").asText()).isEqualTo("PRIMARY");
+      ServingSnapshot.check(()->assertThat(db.sql("select transaction_timestamp()")
+          .query(java.time.OffsetDateTime.class).single()).isAfterOrEqualTo(validTo));
+      return json.valueToTree(serving.current(first.objectId,fullReader)).path("geometries");
     });
+    assertThat(geometries.size()).isEqualTo(2);
+    var visibleFootprint=geometries.path(0);
+    assertThat(visibleFootprint.path("role").asText()).isEqualTo("FOOTPRINT");
+    assertThat(visibleFootprint.path("geometry").path("type").asText()).isEqualTo("Polygon");
+    assertThat(visibleFootprint.path("provenance").path("handoffRef").asText()).isEqualTo("handoff://gpkg-footprint");
+    assertThat(visibleFootprint.path("validFrom").isValueNode()).isTrue();
+    assertThat(geometries.path(1).path("role").asText()).isEqualTo("PRIMARY");
 
     // A fresh transaction sees the original footprint revision after its validity window.
     assertThat(serving.current(first.objectId,fullReader)).isEqualTo(visibleBeforeFootprint);

@@ -48,8 +48,7 @@ public class RelatedSearchService {
       String binding=PageCursor.scope(auth,"lot-related",plan,lot.get().get("visible_hash"));
       var page=lots.links(lot.get(),inbound,cursors.uuid(binding,cursor),plan.maxResults(),auth,plan);
       var hits=page.matches().stream().map(e->new Hit(e.id(),e.other(inbound),e.type())).toList();
-      return new Result(hits,page.more() && !page.partial(),plan,page.partial(),
-          page.partial()?cursors.encode(binding,page.lastInspected()):null);
+      return new Result(hits,page.more(),plan);
     }
     String scope=PageCursor.scope(auth,"related",plan);
     int offset=cursor==null?0:Math.toIntExact(cursors.before(scope,cursor));

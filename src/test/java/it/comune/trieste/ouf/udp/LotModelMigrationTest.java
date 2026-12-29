@@ -82,11 +82,18 @@ class LotModelMigrationTest extends LotPostgresContext {
       var old=Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source)
           .locations("classpath:db/migration","filesystem:"+previous.toAbsolutePath()).load();
       var latest=Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source).load();
+      var base=Flyway.configure().configuration(flyway.getConfiguration()).dataSource(source)
+          .locations("classpath:db/migration").load();
+      base.migrate();
+      assertThat(base.info().current().getVersion().getVersion()).isEqualTo("48");
       old.migrate();
       var jdbc=JdbcClient.create(source);
       jdbc.sql("insert into ouf_udp.lot_partition(id,read_number) values('previous',17)").update();
       latest.migrate();
       latest.validate();
+      jdbc.sql("select execution_intent from ouf_udp.governance_plan limit 0").query().listOfRows();
+      assertThat(jdbc.sql("select to_regclass('ouf_udp.materialization_dependency_reporting') is not null")
+          .query(Boolean.class).single()).isTrue();
       old.validate();
       assertThat(old.migrate().migrationsExecuted).isZero();
       assertThat(jdbc.sql("""

@@ -72,7 +72,7 @@ class OpenDataPreviewTest extends OpenDataFixture {
         if(call.getMethod().getName().equals("lost"))return new LinkedHashMap<>();
         if(call.getMethod().getName().equals("offset"))return (int)call.<UUID>getArgument(3).getLeastSignificantBits()-1;
         if(!call.getMethod().getName().equals("page"))return call.callRealMethod();
-        assertThat(reads.incrementAndGet()).isLessThanOrEqualTo(10);
+        assertThat(reads.incrementAndGet()).isLessThanOrEqualTo(102);
         return input.stream().skip(call.<Integer>getArgument(2)).limit(call.<Integer>getArgument(3)).map(Row::id).toList();
       })){
       return preview.page(selector,cursor,part,viewer);
@@ -119,6 +119,12 @@ class OpenDataPreviewTest extends OpenDataFixture {
       assertThat(response.get("items")).isEmpty();
       assertThat(response.toString()).doesNotContain(local,result.valueHash());
     }
+  }
+
+  @Test void privateWindowBoundaryDoesNotChangePreview(){
+    var data=LongStream.rangeClosed(1,10001).mapToObj(n->new Row(id(n),Map.of(TEXT,one("shown"),CODE,one(NS+"a")))).toList();
+    assertThat(page(data,0,false,FILE)).isEqualTo(page(List.of(),0,false,FILE));
+    assertThat(loaded.get()).isEqualTo(10001);
   }
 
   @Test void deniedRowsPastOneBlockLeaveNoContinuation(){

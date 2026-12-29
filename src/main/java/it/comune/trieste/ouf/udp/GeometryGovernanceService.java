@@ -15,10 +15,16 @@ public class GeometryGovernanceService {
   private final JdbcClient db;private final ObjectMapper json;
   public GeometryGovernanceService(JdbcClient db,ObjectMapper json){this.db=db;this.json=json;}
 
-  @Transactional(readOnly=true) public List<Map<String,Object>> open(ServingAuthorizationContext auth){
-    auth.require("resolution.issue.read");var ids=db.sql("select i.issue_id from ouf_udp.spatial_resolution_issue i join ouf_udp.urban_object_record o on o.urban_object_id=i.source_object_id where i.state='OPEN' and i.reason_code='SPATIAL_AUTHORITY_CONFLICT' and o.tenant_id=:tenant and o.status='ACTIVE' order by i.created_at,i.issue_id limit 100").param("tenant",auth.tenantId()).query(UUID.class).list();
-    var result=new ArrayList<Map<String,Object>>();for(var id:ids)try{var card=review(id,auth);result.add(Map.of("id",id,"objectId",card.get("objectId"),"propertyIri",card.get("propertyIri"),"reviewUrl","/trusted-human/r2f?kind=geometry&id="+id));}catch(ResponseStatusException denied){if(!Set.of(403,404,409).contains(denied.getStatusCode().value()))throw denied;}
-    return result;
+  @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ,timeout=10)
+  public List<Map<String,Object>> open(ServingAuthorizationContext auth){
+    auth.require("resolution.issue.read");
+    return AuthorizedPage.reviews((skip,count)->db.sql("""
+        select i.issue_id from ouf_udp.spatial_resolution_issue i
+        join ouf_udp.urban_object_record o on o.urban_object_id=i.source_object_id
+        where i.state='OPEN' and i.reason_code='SPATIAL_AUTHORITY_CONFLICT' and o.tenant_id=:tenant and o.status='ACTIVE'
+        order by i.created_at,i.issue_id limit :count offset :skip
+        """).param("tenant",auth.tenantId()).param("count",count).param("skip",skip).query(UUID.class).list(),
+        id->review(id,auth),"geometry");
   }
 
   @Transactional(readOnly=true) public Map<String,Object> review(UUID issueId,ServingAuthorizationContext auth){

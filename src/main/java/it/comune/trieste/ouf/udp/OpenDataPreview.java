@@ -179,11 +179,12 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     var binding=hash(List.of(selector,auth.tenantId(),auth.subject(),edition.toString()));
     var start=Position.start(state.lots.cursors,cursor,binding,part==OpenDataSelection.Part.OUT);
     var page=new Page(draft,binding,selection);
-    int remaining=AuthorizedPage.WORK;
+    var window=new AuthorizedPage.Window();
     int offset=start.first==null?0:OpenDataParts.offset(state.db,edition,start.history,start.first);
     boolean historical=start.history;
     while(true){
-      int count=Math.min(SCAN,remaining);
+      int count=window.count(SCAN);
+      if(count==0)return AuthorizedPage.Window.terminal(page);
       if(historical){
         var lost=OpenDataParts.lost(state.db,edition,offset,count+1);
         var ids=lost.keySet().stream().limit(count).toList();
@@ -197,16 +198,11 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
           if(!page.append(new Position(true,id),selection,table,id,new Proof(access,selection.chosen,allowed),
               lost.get(id).cells(),null))return page;
         }
-        remaining-=ids.size();
+        window.advance(ids.size(),false);
         if(lost.size()<=count){
           historical=false;
           offset=0;
           continue;
-        }
-        if(remaining==0){
-          page.body.put("partial",true);
-          page.more(new Position(true,lost.lastEntry().getKey()));
-          return page;
         }
       }else{
         var candidates=OpenDataParts.page(state.db,edition,offset,count+1);
@@ -225,13 +221,8 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
           var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
           if(!page.append(new Position(false,row.id()),selection,table,row.id(),proof,OpenDataParts.cells(line,rule,table),result))return page;
         }
-        if(candidates.size()<=count)return page;
-        remaining-=count;
-        if(remaining==0){
-          page.body.put("partial",true);
-          page.more(new Position(false,candidates.get(count)));
-          return page;
-        }
+        if(candidates.size()<=count)return AuthorizedPage.Window.terminal(page);
+        window.advance(count,false);
       }
       offset+=count;
     }

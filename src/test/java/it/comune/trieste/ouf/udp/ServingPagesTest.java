@@ -30,6 +30,17 @@ class ServingPagesTest {
     return Map.of("urban_object_id",new UUID(0,n),"canonical_type","T","revision",1);
   }
 
+  @Test void deniedReviewWindowDoesNotConsumeCardSlots(){
+    var ids=java.util.stream.IntStream.rangeClosed(1,101).mapToObj(i->new UUID(0,i)).toList();
+    for(var kind:List.of("geometry","property")){
+      var result=AuthorizedPage.reviews((skip,count)->ids.stream().skip(skip).limit(count).toList(),key->{
+        if(!key.equals(ids.getLast()))throw LotServing.invisible();
+        return Map.of("objectId",id,"propertyIri","p");
+      },kind);
+      assertThat(result).extracting("id").containsExactly(ids.getLast());
+    }
+  }
+
   @Test void csvApplicationReadsByFilePositionEvenAcrossEmptyGroups(){
     var comparison=mock(CsvComparison.class);
     var asset=LotContract.read("""
@@ -174,7 +185,7 @@ class ServingPagesTest {
     var evidence=spy(new AcquisitionEvidenceService(db,"t"));
     doReturn(null).when(evidence).pollAfterSeconds(any(),any(),any());
     var run=UUID.randomUUID();
-    String cursor=null;
+    // The scan advances without a second public request.
     var seek=new java.util.concurrent.atomic.AtomicInteger();
     doAnswer(call->{String key=call.getArgument(1);seek.set(key==null?0:Integer.parseInt(key.substring(3))-100000);return sql;})
         .when(sql).param(eq("a"),nullable(String.class),eq(java.sql.Types.VARCHAR));
@@ -185,11 +196,8 @@ class ServingPagesTest {
             "_labels","[{\"labelId\":\"OPEN\"}]"));
       return rows;
     });
-    var page=evidence.read(new AcquisitionEvidenceApi.Query("s",run,100,null),auth);
-    assertThat(page).containsEntry("items",List.of()).containsEntry("outcome",SearchOutcome.PARTIAL);
-    cursor=(String)page.get("nextHandoffId");
-    assertThat(cursor).isNotBlank();
-    var last=evidence.read(new AcquisitionEvidenceApi.Query("s",run,100,cursor),auth);
+    var last=evidence.read(new AcquisitionEvidenceApi.Query("s",run,100,null),auth);
+    assertThat(last).containsEntry("partial",false);
     assertThat(last.get("items").toString()).contains("key110001").doesNotContain("key110000");
     assertThat(last.get("nextHandoffId")).isNull();
   }
@@ -224,18 +232,39 @@ class ServingPagesTest {
     assertThat(answer.at("/columns/0/values").asLong()).isEqualTo(2);
   }
 
-  @Test void scanDeadlineAfterDeniedWindowCanResumeWithoutDisclosingItsKey(){
+  @Test void timeStopAndNaturalEndHaveTheSameBodyAndPollingHeader(){
+    var previous=org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+    try{
+      for(int shown:List.of(0,2)){
+        for(boolean stopped:List.of(false,true)){
+          var response=new org.springframework.mock.web.MockHttpServletResponse();
+          org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+              new org.springframework.web.context.request.ServletRequestAttributes(
+                  new org.springframework.mock.web.MockHttpServletRequest(),response));
+          int end=stopped?AuthorizedPage.WORK+3:2;
+          var page=AuthorizedPage.<Integer,Integer,Integer>scan(2,0,2,1000,(after,count)->{
+            assertThat(after).isLessThan(AuthorizedPage.WORK+2);
+            return java.util.stream.IntStream.rangeClosed(after+1,Math.min(end,after+count)).boxed().toList();
+          },i->i,block->i->i<=shown?i:null,()->true);
+          assertThat(page).isEqualTo(new AuthorizedPage<>(shown==0?List.of():List.of(1,2),null,false));
+          assertThat(response.getHeader("Retry-After")).isEqualTo("5");
+          assertThat(response.getStatus()).isEqualTo(200);
+        }
+      }
+    }finally{
+      org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(previous);
+    }
+  }
+
+  @Test void scanDeadlineAfterDeniedWindowResumesPrivately(){
     service.searchMs=0;
-    when(result.listOfRows()).thenReturn(List.of(row(1),row(2),row(3)),List.of(row(3)));
-    var page=service.chatSearch("T",1,null,null,reader("u"));
-    assertThat(page.items()).isEmpty();
-    assertThat(page.outcome()).isEqualTo(SearchOutcome.PARTIAL);
-    assertThat(page.nextCursor()).isNotBlank();
-    service.searchMs=5000;
-    var tail=service.chatSearch("T",1,page.nextCursor(),null,user);
+    var denied=reader("u");
+    when(result.listOfRows()).thenReturn(List.of(row(1),row(2),row(3)),List.of(row(3)),List.of());
+    var page=service.chatSearch("T",1,null,"publication",denied);
     verify(sql).param("a",new UUID(0,2),java.sql.Types.OTHER);
-    assertThat(tail.items()).extracting("urbanObjectId").containsExactly(new UUID(0,3));
-    assertThat(tail.nextCursor()).isNull();
+    assertThat(page).isEqualTo(service.chatSearch("T",1,null,"publication",denied));
+    assertThat(page.nextCursor()).isNull();
+    assertThat(page.partial()).isFalse();
   }
 
   @Test void liveSearchAfterDeletionAndInsertionsAcrossTenThousandTiedValues(){
@@ -276,47 +305,37 @@ class ServingPagesTest {
     }).when(sql).param(eq("a"),nullable(UUID.class),eq(java.sql.Types.OTHER));
     var denied=Map.<String,Object>of("canonical_type","T","_policy_source","s","_policy_job","j");
     var visible=Map.<String,Object>of("properties",Map.of(),"propertyDatatypes",Map.of());
-    doReturn(visible).when(lots).project(any(),anyString(),any());
-    String history=null,links=null;
-    for(int page=0;page<=1;page++){
-      var versions=new ArrayList<Map<String,Object>>();
-      var edges=new ArrayList<Map<String,Object>>();
-      int offset=page*10000;
-      for(int n=offset+1;n<=Math.min(10001,offset+10001);n++){
-        var row=new HashMap<>(denied);
-        row.put("revision",10002L-n);
-        row.put("current_revision_id",id);
-        row.put("recorded_at",1L);
-        row.put("status","ACTIVE");
-        versions.add(row);
-        edges.add(Map.of("relationship_id",new UUID(0,n),"target_object_id",new UUID(1,n),"source_object_id",id,
-            "_opposite_type","T","relation_iri","r","access_label",n==10001?"OPEN":"RESTRICTED",
-            "_policy_source","s","_policy_job","j"));
-      }
-      var anchor=new HashMap<>(origin);
-      anchor.put("lot_body",page==1?"{\"labels\":[{\"labelId\":\"OPEN\"}]}":"{}");
-      doReturn(Optional.of(anchor)).when(lots).current(eq(id),any());
-      var batches=new ArrayDeque<List<Map<String,Object>>>();
-      for(int i=0;i<versions.size() && i<10000;i+=100)batches.add(versions.subList(i,Math.min(i+101,versions.size())));
-      batches.add(List.of(origin));
-      for(int i=0;i<edges.size() && i<10000;i+=100)batches.add(edges.subList(i,Math.min(i+101,edges.size())));
-      doAnswer(call->batches.remove()).when(result).listOfRows();
-      var versionsPage=service.history(id,100,history,null,user);
-      var edgesPage=service.relationships(id,100,links,user);
-      assertThat(revision.get()).isEqualTo(page==0?102L:10002L-offset);
-      assertThat(edge.get()).isEqualTo(page==0?9900:offset);
-      history=versionsPage.nextCursor();
-      links=edgesPage.nextCursor();
-      assertThat(versionsPage.items()).hasSize(page==1?1:0);
-      assertThat(edgesPage.items()).hasSize(page==1?1:0);
-      if(page==1){
-        assertThat(history).isNull();
-        assertThat(links).isNull();
-      }else{
-        assertThat(history).isNotBlank();
-        assertThat(links).isNotBlank();
-      }
+    doAnswer(call->Long.valueOf(1).equals(call.<Map<String,Object>>getArgument(0).get("revision"))?visible:null)
+        .when(lots).project(any(),anyString(),any());
+    var versions=new ArrayList<Map<String,Object>>();
+    var edges=new ArrayList<Map<String,Object>>();
+    for(int n=1;n<=10001;n++){
+      var row=new HashMap<>(denied);
+      row.put("revision",10002L-n);
+      row.put("current_revision_id",id);
+      row.put("recorded_at",1L);
+      row.put("status","ACTIVE");
+      versions.add(row);
+      edges.add(Map.of("relationship_id",new UUID(0,n),"target_object_id",new UUID(1,n),"source_object_id",id,
+          "_opposite_type","T","relation_iri","r","access_label",n==10001?"OPEN":"RESTRICTED",
+          "_policy_source","s","_policy_job","j"));
     }
+    var anchor=new HashMap<>(origin);
+    anchor.put("lot_body","{\"labels\":[{\"labelId\":\"OPEN\"}]}");
+    doReturn(Optional.of(anchor)).when(lots).current(eq(id),any());
+    var batches=new ArrayDeque<List<Map<String,Object>>>();
+    for(int i=0;i<versions.size();i+=100)batches.add(versions.subList(i,Math.min(i+101,versions.size())));
+    batches.add(List.of(origin));
+    for(int i=0;i<edges.size();i+=100)batches.add(edges.subList(i,Math.min(i+101,edges.size())));
+    doAnswer(call->batches.remove()).when(result).listOfRows();
+    var versionsPage=service.history(id,100,null,null,user);
+    var edgesPage=service.relationships(id,100,null,user);
+    assertThat(revision.get()).isEqualTo(2L);
+    assertThat(edge.get()).isEqualTo(10000);
+    assertThat(versionsPage.items()).hasSize(1);
+    assertThat(edgesPage.items()).hasSize(1);
+    assertThat(versionsPage.nextCursor()).isNull();
+    assertThat(edgesPage.nextCursor()).isNull();
   }
 
   @Test void historyRejectsOtherReadersObjectsAndDates(){

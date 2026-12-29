@@ -100,6 +100,20 @@ class MaterializationRecoveryRuntimeTest {
     assertThat(events()).isZero();
   }
 
+  @Test void twentyReadableJobsIgnoreOneThenFiftyDeniedJobs(){
+    var allowed=new java.util.HashSet<String>();
+    for(int i=0;i<20;i++)allowed.add(fixture("shown-"+i).toString());
+    db.sql("update ouf_udp.materialization_job set created_at='2026-01-01'::timestamptz").update();
+    var baseline=recovery.list(20,null,human(),r->allowed.contains(r.resourceId()));
+    assertThat(baseline.items()).hasSize(20);
+    assertThat(baseline.nextCursor()).isNull();
+    for(int n=1;n<=50;n++){
+      fixture("hidden-"+n);
+      if(n==1 || n==50)
+        assertThat(recovery.list(20,null,human(),r->allowed.contains(r.resourceId()))).isEqualTo(baseline);
+    }
+  }
+
   @Test void orderedSeekSurvivesRemovedAnchorRejectsTamperingAndSeparatesTenants(){
     UUID last=fixture("last"),first=fixture("first"),middle=fixture("middle");
     db.sql("update ouf_udp.materialization_job set created_at='2026-01-01'::timestamptz "

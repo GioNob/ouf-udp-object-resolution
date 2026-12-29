@@ -83,9 +83,9 @@ public class AcquisitionEvidenceService {
       item.put("propertiesTruncated",false);
       items.add(item);
     }
-    var resume=properties(q,actor,items,start);
+    properties(q,actor,items,start);
     boolean propertiesTruncated=items.stream().anyMatch(i->Boolean.TRUE.equals(i.get("propertiesTruncated")));
-    String cursor=resume!=null?resume.token(cursors,scope):page.next()==null?null:token(scope,page.next());
+    String cursor=page.next()==null?null:token(scope,page.next());
     Integer pollAfter=cursor==null?pollAfterSeconds(null,q,actor):null;
     require(q,actor,null,"OPEN",Map.of());
     var out=new LinkedHashMap<String,Object>();out.put("schema","ouf.udp.acquisition-evidence.v1");out.put("sourceId",q.sourceId());out.put("runId",q.runId());out.put("items",items);
@@ -99,10 +99,13 @@ public class AcquisitionEvidenceService {
   // Expand contributions for the whole page. A denied property neither consumes
   // a public slot nor changes the item's truncation bit.
   @SuppressWarnings("unchecked")
-  private Position properties(AcquisitionEvidenceApi.Query q,ServingAuthorizationContext actor,List<Map<String,Object>> items,Position start){
+  private void properties(AcquisitionEvidenceApi.Query q,ServingAuthorizationContext actor,List<Map<String,Object>> items,Position start){
     var pending=new HashMap<String,Map<String,Object>>();
     for(var item:items)if(item.get("urban_object_id")!=null)pending.put((String)item.get("handoff_id"),item);
-    for(int skip=0;!pending.isEmpty() && skip<AuthorizedPage.WORK;skip+=250){
+    var window=new AuthorizedPage.Window();
+    for(int skip=0;!pending.isEmpty();skip=Math.addExact(skip,250)){
+      if(window.count(250)==0)break;
+      window.advance(250,false);
       var rows=db.sql("""
           select o.handoff_id as _handoff,p.* from ouf_udp.materialization_observation o
           cross join lateral (
@@ -142,23 +145,10 @@ public class AcquisitionEvidenceService {
       }
       pending.keySet().removeIf(id->counts.getOrDefault(id,0)<=250);
     }
-    for(int i=0;i<items.size();i++){
-      var item=items.get(i);
-      var id=(String)item.get("handoff_id");
-      if(!pending.containsKey(id))continue;
-      item.put("propertiesPartial",true);
-      items.subList(i+1,items.size()).clear();
-      return new Position(id,Math.addExact(id.equals(start.id)?start.skip:0,AuthorizedPage.WORK));
-    }
-    return null;
   }
 
-  private record Position(String id,int skip){
-    String token(PageCursor cursors,String scope){
-      return cursors.seal(scope,java.nio.ByteBuffer.allocate(122).put((byte)-2)
-          .put(HexFormat.of().parseHex(hash(id).substring(7))).putInt(skip));
-    }
-  }
+  // Accept pre-upgrade property cursors but never emit a raw scan offset.
+  private record Position(String id,int skip){}
 
   // Keep the 200-byte MCP limit without disclosing even the length of a denied handoff.
   // Long historical IDs use a scoped lookup in the same read snapshot.

@@ -517,6 +517,26 @@ class IdentityGovernanceRuntimeTest {
   private static Map<String,Object> handoff(String id,String object,String name){return new LinkedHashMap<>(Map.ofEntries(Map.entry("handoffId",id),Map.entry("ingestionRunId","run-1"),Map.entry("ingestionId","ing-"+id),Map.entry("sourceIdentity",new LinkedHashMap<>(Map.of("sourceId","roads","typeCode","ROAD","sourceObjectId",object))),Map.entry("operation","UPSERT"),Map.entry("canonicalPayload",Map.of("identity",object,"name",name)),Map.entry("contractRefs",Map.of("sourceSchemaRef","schema://1","bundleRef","bundle://1","semanticPublicationSetRef","semantic://1","adapterProfileRef","adapter://1")),Map.entry("lineageId","lineage-"+id),Map.entry("contentHash","sha256:"+id),Map.entry("acquiredAt","2026-09-13T00:00:00Z"),Map.entry("changeRepresentation",Map.of("mode","FULL_SNAPSHOT"))));}
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}
 
+  @Test void baseExecutionReplaysBeforeAndAfterInstallingIntentColumn(){
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      // The shared database can already have db/lot. Hide its optional column
+      // transactionally to exercise the same V48 path in either class order.
+      boolean installed=db.sql("""
+          select exists(select from pg_attribute where attrelid='ouf_udp.governance_plan'::regclass
+            and attname='execution_intent' and not attisdropped)
+          """).query(Boolean.class).single();
+      if(installed)db.sql("alter table ouf_udp.governance_plan rename column execution_intent to saved_intent").update();
+      var plan=governance.planMerge(object("survivor"),object("merged"),human);
+      var result=governance.executeMerge(plan.planId(),0,"same","base-key",human);
+      assertThat(governance.executeMerge(plan.planId(),0,"same","base-key",human)).isEqualTo(result);
+      db.sql("alter table ouf_udp.governance_plan add column execution_intent text").update();
+      assertThat(governance.executeMerge(plan.planId(),0,"same","base-key",human)).isEqualTo(result);
+      assertThatThrownBy(()->governance.executeMerge(plan.planId(),0,"changed","base-key",human))
+          .hasMessageContaining("UDP_IDEMPOTENCY_KEY_CONFLICT");
+    });
+  }
+
   @Test void simultaneousIdenticalDecisionsReplayOnlyTheSameIntent() throws Exception {
     var plan=governance.planMerge(object("survivor"),object("merged"),human);
     var barrier=new java.util.concurrent.CyclicBarrier(2);
