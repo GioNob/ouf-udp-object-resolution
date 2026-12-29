@@ -127,6 +127,16 @@ class CodelistRecheckPostgresTest extends LotPostgresContext {
       return counted()-before;
     });
   }
+  private String where(CodelistRecoveryOutbox worker){
+    String tables="""
+        select coalesce(string_agg(relname||'='||(seq_tup_read+coalesce(idx_tup_fetch,0)),', ' order by relname),'')
+        from pg_stat_xact_user_tables where schemaname='ouf_udp' and seq_tup_read+coalesce(idx_tup_fetch,0)>0
+        """;
+    return tx.execute(status->{
+      worker.tick();
+      return db.sql(tables).query(String.class).single();
+    });
+  }
   private long counted(){
     return db.sql("select sum(seq_tup_read+coalesce(idx_tup_fetch,0))::bigint from pg_stat_xact_user_tables where schemaname='ouf_udp'")
         .query(Long.class).single();
@@ -142,8 +152,12 @@ class CodelistRecheckPostgresTest extends LotPostgresContext {
     load(many,1500);
     for(int i=0;i<10;i++)source();
     for(int i=0;i<10;i++)worker.tick();
-    long large=idle(worker);
-    assertThat(large).as("rows read with 1520 open doubts, %s with 20",small).isLessThan(small+100);
+    for(var statistics:List.of("as they are","fresh")){
+      if("fresh".equals(statistics))db.sql("analyze").update();
+      long large=idle(worker);
+      assertThat(large).as("rows read with 1520 open doubts, %s with 20, statistics %s: %s",small,statistics,where(worker))
+          .isLessThan(small+100);
+    }
     // A suspended group is looked at in turn, one window for each cycle, however long it is.
     db.sql("update ouf_udp.codelist_recheck set state='WAITING' where source_id=:s").param("s",many.source).update();
     long suspended=0;
