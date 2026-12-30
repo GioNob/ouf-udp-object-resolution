@@ -69,16 +69,7 @@ paths:
   /api/udp/v1/objects/{id}/relationships:
     get: {parameters: [{name: direction, in: query, required: false, schema: {type: string, enum: [OUTBOUND, INBOUND], default: OUTBOUND}}], operationId: readRelationships, x-ouf-capability: urban.relationship.read, x-ouf-max-page-size: 100, x-ouf-mcp-eligible: true, responses: {'200': {description: Authorized edges without hidden degree}}}
   /api/udp/v1/objects/{id}/lineage:
-    get:
-      operationId: readObjectLineage
-      x-ouf-capability: lineage.object.read
-      x-ouf-max-results: 200
-      x-ouf-mcp-eligible: true
-      responses:
-        '200':
-          description: Redacted lineage. When truncated the length is a lower bound on readable results.
-          headers:
-            X-OUF-Truncated: {schema: {type: boolean}}
+    get: {operationId: readObjectLineage, x-ouf-capability: lineage.object.read, x-ouf-max-results: 200, x-ouf-mcp-eligible: true, responses: {'200': {description: Redacted lineage. When truncated the length is a lower bound on readable results., headers: {X-OUF-Truncated: {schema: {type: boolean}}}}}}
   /api/udp/v1/graph/neighbors:
     post: {operationId: graphNeighbors, x-ouf-capability: urban.graph.neighbors, x-ouf-max-nodes: 200, x-ouf-max-edges: 500, x-ouf-mcp-eligible: true, responses: {'200': {description: Bounded one-hop adjacency}}}
   /api/udp/v1/graph/traverse:
