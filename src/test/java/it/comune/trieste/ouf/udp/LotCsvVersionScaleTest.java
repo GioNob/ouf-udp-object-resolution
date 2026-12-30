@@ -304,8 +304,11 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     var source=str(csv.mapping.get("scope"),"sourceId");
     binding.put("tenant",LotRuntimeTest.TENANT).put("sourceId",source).put("practiceRef",csv.practice)
         .put("revision",csv.mapping.at("/model/revision").intValue()).set("configurationHash",csv.mapping.get("configurationHash"));
-    var type=csv.mapping.at("/projections/0/classIri").asText();
-    var field=csv.mapping.at("/include/1/target/propertyIri").asText();
+    var cited=csv.mapping.at("/include/1/target");
+    var field=cited.path("propertyIri").asText();
+    String type=null;
+    for(var p:csv.mapping.get("projections"))if(p.get("node").equals(cited.get("node")))type=p.path("classIri").asText();
+    assertNotNull(type);
     definition=ReferenceIngressTest.fixture("definition").put("domain",type).put("range",type).putNull("maxIn");
     spec.put("definitionHash",hash(definition)).putNull("separator");
     spec.withObject("/target").put("type",type).put("sourceId",source);

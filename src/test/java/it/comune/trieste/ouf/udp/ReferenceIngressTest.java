@@ -99,10 +99,26 @@ class ReferenceIngressTest {
   }
 
   static ObjectNode translated() throws Exception {
+    return translated(false);
+  }
+
+  @Test void aColumnOfAnotherClassIsRefusedInsteadOfNeverLinking() {
+    assertEquals("REFERENCE_COMPONENT_INVALID",assertThrows(ReferenceWire.Error.class,()->translated(true)).getMessage());
+  }
+
+  private static ObjectNode translated(boolean foreign) throws Exception {
     var event=fixture("install");
     var d=fixture("definition");
     var bundle=JSON.createObjectNode();
-    for(var field:List.of("f","k"))bundle.withArray("include").addObject().putObject("target").put("propertyIri","https://v.invalid/"+field);
+    var types=new LinkedHashSet<>(List.of(str(d,"domain"),str(d,"range"),event.at("/binding/spec/target/type").asText()));
+    int n=0;
+    for(var type:types){
+      String node="n"+n++;
+      bundle.withArray("projections").addObject().put("node",node).put("classIri",type);
+      for(var field:List.of("f","k"))bundle.withArray("include").addObject().putObject("target").put("node",node)
+          .put("propertyIri","https://v.invalid/"+field);
+    }
+    if(foreign)for(var p:bundle.get("projections"))((ObjectNode)p).put("classIri","https://v.invalid/other");
     return ReferenceRules.translate(event,d,new ReferenceRules.Partition("a","h1",bundle),new ReferenceRules.Partition("b","h2",bundle));
   }
 

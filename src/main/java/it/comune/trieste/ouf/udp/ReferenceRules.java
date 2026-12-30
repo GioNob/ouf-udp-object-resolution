@@ -191,6 +191,18 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     }
   }
 
+  // One file can describe objects of several classes. A column of another class would install a rule that never links anything.
+  private static Set<String> fields(JsonNode bundle,String type){
+    var nodes=new HashSet<String>();
+    for(var p:bundle.path("projections"))if(type.equals(p.path("classIri").textValue()))nodes.add(str(p,"node"));
+    var fields=new HashSet<String>();
+    for(var leaf:bundle.path("include")){
+      var target=leaf.path("target");
+      if(target.hasNonNull("propertyIri") && nodes.contains(target.path("node").textValue()))fields.add(str(target,"propertyIri"));
+    }
+    return fields;
+  }
+
   static ObjectNode translate(JsonNode e,JsonNode d,Partition from,Partition to){
     var b=e.get("binding");
     var s=b.get("spec");
@@ -218,8 +230,8 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     for(var k:List.of("domain","range","maxOut","maxIn"))compatibility.set(k,d.get(k));
     compatibility.set("profile",profile);
     var pairs=compatibility.putArray("componentProperties");
-    var sourceFields=LotClasses.names(from.bundle.path("include"));
-    var targetFields=LotClasses.names(to.bundle.path("include"));
+    var sourceFields=fields(from.bundle,str(plan,"sourceType"));
+    var targetFields=fields(to.bundle,type);
     var fromSet=new HashSet<String>();
     var toSet=new HashSet<String>();
     for(var c:s.get("components")){
