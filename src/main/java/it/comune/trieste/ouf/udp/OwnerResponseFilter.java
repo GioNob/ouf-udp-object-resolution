@@ -28,6 +28,7 @@ public final class OwnerResponseFilter extends OncePerRequestFilter {
       new Route("POST",ObjectSearchReceiptFilter.ACQUISITION_PATH,20),
       new Route("POST",ServingApi.Published.PATH,15),
       new Route("POST",OpenDataPreview.PATH,15),
+      new Route("POST",LotHeadApi.QUARANTINE,10),
       new Route("POST",RuntimeLakeApi.PATH,30),
       new Route("PUT",LakeOriginalApi.PATH,25),
       new Route("POST",LotBulk.MANIFESTS,25),

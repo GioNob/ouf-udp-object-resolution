@@ -30,6 +30,7 @@ class OwnerResponseFilterTest {
       "POST,/api/udp/v1/operations/acquisition,20",
       "POST,/api/udp/v1/objects/published,15",
       "POST,/api/udp/v1/open-data/preview,15",
+      "POST,/api/internal/v1/udp/lot-quarantine/ONBOARDING,10",
       "POST,/api/internal/v1/lake/objects,30",
       "PUT,/api/internal/v1/lake/originals/00000000-0000-0000-0000-000000000001/parts/2,25",
       "POST,/api/internal/v1/udp/lot-manifests,25",

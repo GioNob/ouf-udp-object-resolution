@@ -15,6 +15,7 @@ import org.springframework.web.server.ResponseStatusException;
 @ConditionalOnProperty(name="ouf.udp.deferred-visibility.enabled",havingValue="true")
 final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
   static final String PATH="/api/internal/v1/udp/lot-head/{reader:INGESTION|ONBOARDING|AUTHORIZATION}";
+  static final String QUARANTINE="/api/internal/v1/udp/lot-quarantine/ONBOARDING";
   private final RuntimeIntakeAuthorization auth;
   private final LotHead head;
 
@@ -28,7 +29,7 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
     return read(reader,request,"head",head::readHead);
   }
 
-  @PostMapping(path="/api/internal/v1/udp/lot-quarantine/ONBOARDING",consumes=MediaType.APPLICATION_JSON_VALUE)
+  @PostMapping(path=QUARANTINE,consumes=MediaType.APPLICATION_JSON_VALUE)
   ResponseEntity<?> quarantine(HttpServletRequest request){
     return read("ONBOARDING",request,"quarantine",head::quarantine);
   }
