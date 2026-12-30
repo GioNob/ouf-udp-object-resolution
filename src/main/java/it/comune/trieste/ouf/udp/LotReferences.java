@@ -24,6 +24,10 @@ final class LotReferences {
 
   enum Mode implements UnaryOperator<String> {
     identico, normalizzato, nome;
+    static Mode parse(String value){
+      try{return valueOf(value);}
+      catch(IllegalArgumentException unknown){throw LotContract.invalid();}
+    }
     private static boolean space(int c){return ValueWhitespace.contains(c) || c>=28 && c<=31;}
     private static boolean punctuation(int c){
       return switch(Character.getType(c)){
@@ -78,12 +82,13 @@ final class LotReferences {
     Edge edge(Obj who,Obj cited){return reversed?new Edge(cited,relation,who):new Edge(who,relation,cited);}
   }
 
-  enum State { OPEN, MULTIPLE, TYPE, WITHDRAWN, MATCH }
+  enum State { OPEN, MULTIPLE, TYPE, WITHDRAWN, MATCH, INCONSISTENT, UNCONFIRMED }
   record Resolution(State state,List<Obj> candidates){
     Obj target(){return state==State.MATCH?candidates.getFirst():null;}
   }
 
-  record Plan(Rule rule,Key key){
+  record Plan(Rule rule,Key key,LotReferenceProfile profile){
+    Plan(Rule rule,Key key){this(rule,key,null);}
     private boolean valid(JsonNode value){
       if(value==null || value.isNull() || !value.isValueNode())return false;
       String s=Mode.trim(value.asText());
@@ -101,24 +106,44 @@ final class LotReferences {
       return values;
     }
 
+    Token offering(JsonNode properties){
+      if(key==null || key.fields.isEmpty())return null;
+      var parts=key.fields.stream().map(properties::get).toList();
+      if(profile!=null)return parts.stream().allMatch(this::valid)?profile.project(parts,true):null;
+      var values=canonical(parts);
+      return values==null?null:new Token(null,values);
+    }
+
     List<String> offer(JsonNode properties){
-      return key==null?null:canonical(key.fields.stream().map(properties::get).toList());
+      var offer=offering(properties);
+      return offer==null?null:offer.key;
+    }
+
+    private Token citation(List<JsonNode> parts){
+      if(profile==null)return new Token(parts,canonical(parts));
+      var value=profile.project(parts,false);
+      return new Token(parts,value==null || key==null || key.fields.isEmpty()?null:value.key);
     }
 
     List<Token> citations(JsonNode properties){
       var parts=rule.columns.stream().map(properties::get).toList();
-      if(parts.size()==1 && parts.getFirst()!=null && parts.getFirst().isTextual() && rule.separator!=null){
+      int split=profile!=null && profile.sourceCategory()==0?1:0;
+      if(rule.separator!=null && (parts.size()==1 || profile!=null) && parts.get(split)!=null && parts.get(split).isTextual()){
         var tokens=new ArrayList<Token>();
         var seen=new HashSet<String>();
-        for(String slice:parts.getFirst().asText().split(Pattern.quote(rule.separator),-1)){
+        for(String slice:parts.get(split).asText().split(Pattern.quote(rule.separator),-1)){
           var value=TextNode.valueOf(slice);
           if(!valid(value) || !seen.add(slice))continue;
-          List<JsonNode> text=List.of(value);
-          tokens.add(new Token(text,canonical(text)));
+          if(parts.size()==1)tokens.add(citation(List.of(value)));
+          else{
+            var text=new ArrayList<>(parts);
+            text.set(split,value);
+            if(text.stream().allMatch(this::valid))tokens.add(citation(text));
+          }
         }
         return tokens;
       }
-      return parts.stream().allMatch(this::valid)?List.of(new Token(parts,canonical(parts))):List.of();
+      return parts.stream().allMatch(this::valid)?List.of(citation(parts)):List.of();
     }
 
     Resolution resolve(Choice decision,Collection<Obj> candidates){
@@ -132,9 +157,65 @@ final class LotReferences {
     }
   }
 
+  /** Receives only authorized candidates. A category is evidence for a
+   * correction, never a tie breaker. Checks must agree on every component. */
+  static final class Selection {
+    private final Plan plan;
+    private final Choice choice;
+    private final boolean diagnostic;
+    private final List<JsonNode> evidence;
+    private final LinkedHashSet<Obj> matches=new LinkedHashSet<>();
+    private final Set<Obj> conflicts=new LinkedHashSet<>();
+    private boolean corrected;
+
+    Selection(Plan plan,Token token,Choice choice,boolean diagnostic){
+      this.plan=plan;
+      this.choice=choice;
+      this.diagnostic=diagnostic;
+      var projected=plan.profile==null || token.key==null?null:plan.profile.project(token.text,false);
+      evidence=projected==null || !projected.key.equals(token.key)?null:projected.text;
+    }
+    boolean search(){
+      if(plan.profile==null)return choice==null;
+      return evidence!=null && plan.profile.confirmed() && (choice==null || choice.selected!=null);
+    }
+    void accept(Obj target,List<JsonNode> offered){
+      if(plan.profile!=null){
+        if(evidence==null || offered==null || evidence.size()!=offered.size()
+            || !evidence.subList(1,evidence.size()).equals(offered.subList(1,offered.size()))){
+          if(diagnostic || conflicts.isEmpty())conflicts.add(target);
+          return;
+        }
+        if(choice==null || target.equals(choice.selected))
+          corrected=!evidence.getFirst().asText().isEmpty() && !offered.getFirst().asText().isEmpty()
+              && !evidence.getFirst().equals(offered.getFirst());
+      }
+      // While serving, even a stale choice must not retain an entire bucket.
+      if(diagnostic || matches.size()<2 || choice!=null && target.equals(choice.selected))matches.add(target);
+    }
+    boolean settled(){
+      return choice==null?matches.size()>=2:matches.contains(choice.selected);
+    }
+    Obj retained(){return choice!=null?choice.selected:matches.size()==1?matches.getFirst():null;}
+    Resolution result(){
+      if(plan.profile!=null && (choice==null || choice.selected!=null)){
+        if(evidence==null)return new Resolution(State.OPEN,List.of());
+        if(!plan.profile.confirmed())return new Resolution(State.UNCONFIRMED,List.of());
+        if(matches.isEmpty() && !conflicts.isEmpty())return new Resolution(State.INCONSISTENT,List.copyOf(conflicts));
+        if(choice!=null && !matches.contains(choice.selected))
+          return new Resolution(matches.isEmpty()?State.OPEN:State.INCONSISTENT,List.copyOf(matches));
+      }
+      return plan.resolve(choice,matches);
+    }
+  }
+
   /** Only permitted evidence reaches this accumulator. Degrees never depend on iteration order. */
   static final class Graph {
     private final Map<Proof,Resolution> unresolved=new LinkedHashMap<>();
+    private final Map<Proof,String> groups=new HashMap<>();
+    private final Set<Proof> corrections=new HashSet<>();
+    String group(Proof proof){return groups.get(proof);}
+    boolean corrected(Proof proof){return corrections.contains(proof);}
     private final java.util.function.Consumer<Edge> stream;
     Graph(){this(null);}
     Graph(java.util.function.Consumer<Edge> stream){this.stream=stream;}
@@ -213,7 +294,7 @@ final class LotReferences {
     default void materialized(Graph graph,Obj near){}
     default boolean readable(Plan p,Obj origin){return true;}
     void each(Plan p,Obj near,java.util.function.Consumer<Citation> accept);
-    Collection<Obj> permittedCandidates(Plan p,Obj origin,Token token);
+    void permittedCandidates(Plan p,Obj origin,Token token,Selection selection);
     boolean permitted(Plan p,Obj origin,Obj target);
   }
 
@@ -247,10 +328,19 @@ final class LotReferences {
         if(!lookup.readable(p,c.origin))return;
         var d=c.choice;
         if(d!=null && d.selected!=null && (!rule.to.equals(d.selected.list) || !lookup.permitted(p,c.origin,d.selected)))d=null;
-        var matches=d!=null || c.token.key==null?List.<Obj>of():lookup.permittedCandidates(p,c.origin,c.token);
-        var result=p.resolve(d,matches);
-        if(graph.stream==null && result.state()!=State.MATCH && near.equals(c.origin))
-          graph.unresolved.put(new Proof(rule.id,c.origin,c.token.text),result);
+        var selection=new Selection(p,c.token,d,graph.stream==null);
+        if(selection.search() && c.token.key!=null)lookup.permittedCandidates(p,c.origin,c.token,selection);
+        var result=selection.result();
+        if(graph.stream==null){
+          var proof=new Proof(rule.id,c.origin,c.token.text);
+          if(result.state()==State.MATCH && selection.corrected)graph.corrections.add(proof);
+          if(result.state()!=State.MATCH && near.equals(c.origin)){
+            graph.unresolved.put(proof,result);
+            if(p.profile!=null && (result.state()==State.MULTIPLE || result.state()==State.INCONSISTENT))
+              graph.groups.put(proof,LotContract.hash(List.of(p.profile.scope(),result.state().name(),
+                  c.token.key,selection.evidence,result.candidates.stream().map(o->o.id.toString()).sorted().toList())));
+          }
+        }
         var target=result.target();
         if(target!=null && (near.equals(c.origin) || near.equals(target)))graph.add(rule,c.origin,target,c.token.text);
       });

@@ -652,6 +652,56 @@ class LotRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.lot_generation").query(Long.class).single()).isOne();
   }
 
+  @Test void profiledPostingsUseCurrentProjectionAndCheckBothDirections(){
+    stage();
+    var claim=worker.claim();
+    var prepared=worker.prepare(claim);
+    var doc=prepared.document().deepCopy();
+    var objects=doc.get("objects");
+    String list=claim.scope().partition();
+    String who=doc.at("/typeIndex/MOD/0").asText(),cited=doc.at("/typeIndex/MOD/1").asText();
+    ((ObjectNode)objects.get(who).get("properties")).put("x","an. Ori Lume").put("c","u7").put("n","07");
+    ((ObjectNode)objects.get(cited).get("properties")).put("k","Lume Ori").put("c","u7").put("g","Lungo").put("m","07");
+    String type=str(objects.get(cited),"classIri");
+    var spec=LotReferenceProfileTest.spec();
+    var rule=(ObjectNode)spec.path("rule");
+    rule.put("da",list).put("provenienza","ouf").withArray("colonne").add("n");
+    ((ObjectNode)rule.get("a")).put("elenco",list).put("tipo",type);
+    ((ObjectNode)spec.get("declaration")).put("tipo",type);
+    ((ObjectNode)spec.at("/declaration/chiavi/K")).withArray("campi").add("m");
+    var profile=(ObjectNode)rule.get("profilo");
+    profile.put("verifiche",1).withArray("modi").add("identico");
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      db.sql("""
+          insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+          values(:t,'regola','r',1,cast(:rule as jsonb),'d'),(:t,'tipo',:list,1,cast(:type as jsonb),'d')
+          """).param("t",TENANT).param("rule",rule.toString()).param("list",list)
+          .param("type",spec.get("declaration").toString()).update();
+      new LotReferenceInstallation(db,tx).advance();
+      var changed=new LotPromotion.Prepared(doc,prepared.items(),HistoricalContractCatalog.hash(doc.toString()),
+          prepared.proof(),prepared.renewal(),null,prepared.lifecycle(),prepared.version());
+      new LotReferencePreparation(db,tx).prepare(claim,changed,()->{});
+      worker.publish(claim,changed);
+      var lots=new LotServing(db);
+      var auth=LotVisible.READER;
+      var a=lots.current(UUID.fromString(who),auth).orElseThrow();
+      var b=lots.current(UUID.fromString(cited),auth).orElseThrow();
+      assertThat(lots.relationships(a,false,null,10,auth).items()).noneMatch(e->"p".equals(e.get("relation_iri")));
+      assertThat(lots.relationships(b,true,null,10,auth).items()).noneMatch(e->"q".equals(e.get("relation_iri")));
+      profile.put("precisioneConfermata",true);
+      db.sql("""
+          insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+          values(:t,'regola','r',2,cast(:rule as jsonb),'d2')
+          """).param("t",TENANT).param("rule",rule.toString()).update();
+      new LotReferenceInstallation(db,tx).advance();
+      assertThat(lots.relationships(a,false,null,10,auth).items()).anyMatch(e->"p".equals(e.get("relation_iri")));
+      assertThat(lots.relationships(b,true,null,10,auth).items()).anyMatch(e->"q".equals(e.get("relation_iri")));
+      assertThat(new LotReferenceReader(lots,auth,"urban.relationship.read").inspect(a))
+          .anyMatch(f->"MATCH".equals(f.state()) && f.corrected().size()==1);
+    });
+  }
+
   @Test void referencePublicationLateRuleAndDecisionShareOneVisibleGeneration(){
     stage();
     var claim=worker.claim();

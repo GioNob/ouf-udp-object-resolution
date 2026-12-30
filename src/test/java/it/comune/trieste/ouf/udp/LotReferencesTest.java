@@ -267,8 +267,9 @@ class LotReferencesTest {
       });
       return all;
     }
-    public Collection<Obj> permittedCandidates(Plan p,Obj origin,Token token){
-      return candidates(p,token).stream().filter(o->permitted(p,origin,o)).toList();
+    public void permittedCandidates(Plan p,Obj origin,Token token,Selection selection){
+      for(var obj:candidates(p,token))if(permitted(p,origin,obj))
+        selection.accept(obj,p.offering(rows.get(obj)).text());
     }
     public Collection<Obj> candidates(Plan p,Token token){
       return rows.entrySet().stream().filter(e->e.getKey().list().equals(p.rule().to()))

@@ -128,21 +128,32 @@ final class LotReferenceReader implements Lookup {
     return row;
   }
 
-  record Finding(String state,Edge edge,Set<Proof> proofs,List<Obj> candidates){}
+  record Finding(String state,Edge edge,Set<Proof> proofs,List<Obj> candidates,
+      @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+      String group,
+      @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+      Set<Proof> corrected){}
   List<Finding> inspect(Map<String,Object> origin){
     diagnostic=true;
     prepare(origin);
     var graph=around(anchor,List.copyOf(indexes.keySet()),this);
+    if(usedOwner)lots.requireReader(auth.tenantId());
+    return findings(graph,anchor);
+  }
+
+  static List<Finding> findings(Graph graph,Obj anchor){
     var result=new ArrayList<Finding>();
     var conflicts=new LinkedHashSet<>(graph.contradicted());
     for(var edges:List.of(graph.certain(),conflicts))for(var edge:edges){
       if(!edge.source().equals(anchor) && !edge.target().equals(anchor))continue;
-      result.add(new Finding(conflicts.contains(edge)?"CONTRADICTED":"MATCH",edge,graph.proofs(edge),List.of()));
+      var proofs=graph.proofs(edge);
+      var corrected=proofs.stream().filter(graph::corrected).collect(java.util.stream.Collectors.toUnmodifiableSet());
+      result.add(new Finding(conflicts.contains(edge)?"CONTRADICTED":"MATCH",edge,proofs,List.of(),null,corrected));
     }
     graph.unresolved().forEach((proof,resolution)->{
-      if(anchor.equals(proof.origin()))result.add(new Finding(resolution.state().name(),null,Set.of(proof),resolution.candidates()));
+      if(anchor.equals(proof.origin()))result.add(new Finding(resolution.state().name(),null,Set.of(proof),
+          resolution.candidates(),graph.group(proof),Set.of()));
     });
-    if(usedOwner)lots.requireReader(auth.tenantId());
     return List.copyOf(result);
   }
 
@@ -244,22 +255,25 @@ final class LotReferenceReader implements Lookup {
   }
 
   private record Wanted(Plan plan,List<String> key){}
-  private final Map<Wanted,List<Obj>> offers=new HashMap<>();
-  public Collection<Obj> permittedCandidates(Plan p,Obj origin,Token token){
+  private record Offer(Obj obj,List<JsonNode> evidence){}
+  private final Map<Wanted,List<Offer>> offers=new HashMap<>();
+  public void permittedCandidates(Plan p,Obj origin,Token token,Selection selection){
     String list=p.rule().to();
-    if(!versions.containsKey(list))return List.of();
+    if(!versions.containsKey(list))return;
     var key=new Wanted(p,token.key());
     var cached=offers.get(key);
     if(cached!=null){
-      load(list,cached.stream().map(Obj::id).toList());
-      cached.forEach(this::required);
-      return cached.stream().filter(o->permitted(p,origin,o)).toList();
+      load(list,cached.stream().map(o->o.obj.id()).toList());
+      for(var offer:cached){
+        required(offer.obj);
+        if(permitted(p,origin,offer.obj))selection.accept(offer.obj,offer.evidence);
+      }
+      return;
     }
-    var result=new ArrayList<Obj>();
     UUID after=null;
     while(true){
-      var ids=lots.db.sql("""
-          select origin from ouf_udp.lot_reference_posting l
+      var page=lots.db.sql("""
+          select origin,original::text from ouf_udp.lot_reference_posting l
           where visible_hash=:h and plan=:plan and offered
             and key_hash='sha256:'||encode(sha256(convert_to(cast(:key as jsonb)::text,'UTF8')),'hex')
             and canonical=cast(:key as jsonb) and (cast(:after as uuid) is null or origin>:after)
@@ -267,7 +281,14 @@ final class LotReferenceReader implements Lookup {
           order by origin limit :block
           """).param("h",versions.get(list)).param("plan",indexes.get(p))
           .param("key",LotContract.JSON.valueToTree(token.key()).toString()).param("after",after,Types.OTHER)
-          .param("block",BLOCK).query(UUID.class).list();
+          .param("block",BLOCK).query((rs,n)->{
+            var obj=new Obj(list,rs.getObject(1,UUID.class));
+            if(p.profile()==null || rs.getString(2)==null)return new Offer(obj,null);
+            var evidence=new ArrayList<JsonNode>();
+            stored(rs.getString(2)).forEach(evidence::add);
+            return new Offer(obj,evidence);
+          }).list();
+      var ids=page.stream().map(o->o.obj.id()).toList();
       var fresh=new HashSet<Obj>();
       for(var id:ids){
         var obj=new Obj(list,id);
@@ -276,25 +297,22 @@ final class LotReferenceReader implements Lookup {
       load(list,ids);
       if(after==null && ids.size()<BLOCK){
         if(offers.size()>=BLOCK)offers.clear();
-        offers.put(key,ids.stream().map(id->new Obj(list,id)).filter(rows::containsKey).toList());
+        offers.put(key,page.stream().filter(o->rows.containsKey(o.obj)).toList());
       }
-      for(UUID id:ids){
-        var obj=new Obj(list,id);
-        if(permitted(p,origin,obj)){
-          result.add(obj);
-          // The second distinct permitted endpoint settles ambiguity.
-          if(!diagnostic && result.size()==2)break;
+      for(var offer:page){
+        if(permitted(p,origin,offer.obj)){
+          selection.accept(offer.obj,offer.evidence);
+          if(!diagnostic && selection.settled())break;
         }
       }
       if(!diagnostic){
-        if(result.size()==1)fresh.remove(result.getFirst());
+        fresh.remove(selection.retained());
         fresh.forEach(rows::remove);
-        if(result.size()==2)break;
+        if(selection.settled())break;
       }
       if(ids.size()<BLOCK)break;
       after=ids.getLast();
     }
-    return result;
   }
 
   public boolean readable(Plan p,Obj who){

@@ -13,6 +13,7 @@ import ouf.codelist.v3.Projection.*;
 final class CodelistV3 {
   private static final byte[] LISTS=lists();
   private static final G14.Tables TABLES=G14.tables(LISTS);
+  static String normalizedWords(String text){return TABLES.normalize(text);}
   private static byte[] lists(){
     try(var in=CodelistV3.class.getResourceAsStream("/contracts/ouf.codelist.v3/g14.txt")){
       return Objects.requireNonNull(in).readAllBytes();

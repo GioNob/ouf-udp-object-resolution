@@ -24,7 +24,7 @@ record LotReferenceIndex(String id,Plan plan) {
     for(var x:r.path("segnaposto"))placeholders.add(x.asText());
     var columns=names(r,"colonne");
     var separator=r.path("separatore").textValue();
-    if(separator!=null)check(!separator.isEmpty() && columns.size()==1);
+    if(separator!=null)check(!separator.isEmpty() && (columns.size()==1 || r.has("profilo")));
     var direction=str(r,"verso");
     check(Set.of("diretto","inverso").contains(direction));
     var rule=new Rule(str(spec,"id"),str(r,"da"),str(target,"elenco"),str(r,"relazione"),str(r,"inversa"),
@@ -37,9 +37,10 @@ record LotReferenceIndex(String id,Plan plan) {
       var parents=new HashSet<String>();
       for(var parent:type.path("sottotipo_di"))parents.add(parent.asText());
       key=new Key(str(type,"tipo"),parents,definition.isObject()?names(definition,"campi"):List.of(),
-          definition.isObject()?Mode.valueOf(str(definition,"confronto")):Mode.identico);
+          definition.isObject()?Mode.parse(str(definition,"confronto")):Mode.identico);
     }
-    return new LotReferenceIndex(id,new Plan(rule,key));
+    var profile=r.has("profilo")?LotReferenceProfile.parse(id,r.get("profilo"),rule,key):null;
+    return new LotReferenceIndex(id,new Plan(rule,key,profile));
   }
 
   private static List<String> names(JsonNode definition,String key){
@@ -64,8 +65,8 @@ record LotReferenceIndex(String id,Plan plan) {
     if(plan.rule().from().equals(list))for(var token:plan.citations(properties))
       out.accept(new Posting(obj,false,token.text(),token.key()));
     if(plan.rule().to().equals(list)){
-      var key=plan.offer(properties);
-      if(key!=null)out.accept(new Posting(obj,true,null,key));
+      var offer=plan.offering(properties);
+      if(offer!=null)out.accept(new Posting(obj,true,offer.text(),offer.key()));
     }
   }
 
