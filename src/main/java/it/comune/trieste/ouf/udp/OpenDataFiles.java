@@ -19,6 +19,7 @@ final class OpenDataFiles {
   private final OpenDataTable table;
   private final OpenDataRule rule;
   final OpenDataSelection selection;
+  OpenDataProjection projection;
   /** Told of every row that is read, in order. */
   java.util.function.BiConsumer<UUID,OpenDataSelection.Result> seen=(id,result)->{};
   private final String base;
@@ -26,9 +27,13 @@ final class OpenDataFiles {
   private final Map<String,Integer> places=new HashMap<>();
 
   OpenDataFiles(OpenDataConfig config,OpenDataRule rule,OpenDataTable table){
+    this(config,rule,table,rule.name());
+  }
+
+  OpenDataFiles(OpenDataConfig config,OpenDataRule rule,OpenDataTable table,String stableSlug){
     this.table=table;
     this.rule=rule;
-    this.selection=new OpenDataSelection(rule,table,config);
+    this.selection=new OpenDataSelection(rule,table,config,stableSlug);
     this.base=config.publicBaseUrl()+"/"+rule.name()+"#";
     this.stem=config.fileStem();
     for(var column:rule.columns())places.putIfAbsent(column.key().iri(),places.size()+1);
@@ -120,6 +125,12 @@ final class OpenDataFiles {
           unique.add(index++,values.stream().map(Value::identity).toList());
         }
         linked(row,result,graph,objects);
+        if(selection.objectPrefix!=null){
+          var cells=selection.distribution(row.id(),result,line.subList(1,line.size()));
+          cells.addFirst(id);
+          line=cells;
+          if(projection!=null)projection.add(row,result,line);
+        }
         csv(csv,line);
         graph.write(ttl,json,described || published>0);
         published++;

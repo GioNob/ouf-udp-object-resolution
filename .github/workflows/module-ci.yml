@@ -119,6 +119,7 @@ jobs:
           bash scripts/install-authorization-sdk.sh
           classes="$(python3 -B scripts/ci/surefire_shards.py ${{ matrix.part }})"
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean test "-Dtest=$classes" -Dsurefire.failIfNoSpecifiedTests=true
+          python3 -B scripts/ci/check_csv_publication.py "$classes"
       - name: Upload evidence
         if: always()
         uses: actions/upload-artifact@v4

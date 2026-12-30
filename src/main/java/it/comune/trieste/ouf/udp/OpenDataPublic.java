@@ -38,6 +38,87 @@ final class OpenDataPublic {
   private static final class Gone extends RuntimeException {}
   private static final class Busy extends RuntimeException {}
 
+  private static final java.util.regex.Pattern OBJECT=java.util.regex.Pattern.compile(
+      PREFIX+"/([a-z0-9-]{1,80})/oggetti/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})");
+  private static final String NOT_FOUND="Pagina o file non trovato.";
+
+  /** Resolve the immutable name, never an old dataset alias. Only the edition carries public cells. */
+  byte[] object(String slug,UUID id){
+    record Address(String partition,String name,UUID edition,String document,JsonNode targets){}
+    var address=state.db.sql("""
+        select partition_id,name,edition_id,document,targets::text from ouf_udp.open_data_current_object
+        where tenant_id=:tenant and stable_slug=:slug and object_origin=:origin and object_id=:id
+        """).param("tenant",config.tenant()).param("slug",slug).param("origin",state.origin()).param("id",id)
+        .query((r,i)->new Address(r.getString(1),r.getString(2),r.getObject(3,UUID.class),r.getString(4),read(r.getString(5))))
+        .optional().orElseThrow(Missing::new);
+    var page=authorized(address.name()).getFirst();
+    if(!address.edition().equals(page.id()) || page.table().removed()
+        || !state.publishable(address.partition(),address.edition()))throw new Missing();
+    if(address.targets().isEmpty())return address.document().getBytes(StandardCharsets.UTF_8);
+    var allowed=new HashSet<String>();
+    var verified=new HashMap<UUID,Boolean>();
+    record Destination(String url,String partition,UUID edition){}
+    var targets=state.db.sql("""
+        select t.key,v.partition_id,v.edition_id from jsonb_each(cast(:targets as jsonb)) t
+        join ouf_udp.open_data_current_object v on v.edition_id=(t.value->>'edition')::uuid
+          and v.object_id=(t.value->>'id')::uuid and v.tenant_id=:tenant and v.object_origin=:origin
+        """).param("targets",address.targets().toString()).param("tenant",config.tenant()).param("origin",state.origin())
+        .query((r,i)->new Destination(r.getString(1),r.getString(2),r.getObject(3,UUID.class))).list();
+    for(var t:targets)if(verified.computeIfAbsent(t.edition(),e->state.publishable(t.partition(),e)))allowed.add(t.url());
+    return filtered(read(address.document()),address.targets(),allowed);
+  }
+
+  static byte[] filtered(JsonNode doc,JsonNode targets,Set<String> allowed){
+    var links=(com.fasterxml.jackson.databind.node.ArrayNode)doc.get("links");
+    for(int i=links.size()-1;i>=0;i--){
+      String url=str(links.get(i),"url");
+      if(targets.has(url) && !allowed.contains(url))links.remove(i);
+    }
+    return doc.toString().getBytes(StandardCharsets.UTF_8);
+  }
+
+  @RequestMapping("/{slug}/oggetti/{*tail}")
+  void object(HttpServletRequest request,HttpServletResponse response) throws IOException {
+    response.setHeader("Access-Control-Allow-Origin","*");
+    response.setHeader("Cache-Control","no-store");
+    response.setHeader("X-Content-Type-Options","nosniff");
+    if(!state.enabled() || !config.objectUrlEnabled()){response.setStatus(404);return;}
+    boolean head="HEAD".equals(request.getMethod());
+    int status=200;
+    byte[] data=null;
+    try{
+      var path=OBJECT.matcher(request.getRequestURI());
+      if(!head && !"GET".equals(request.getMethod()))status=405;
+      else if(!path.matches() || !OpenDataRule.slug(path.group(1)))status=404;
+      else if(request.getQueryString()!=null || request.getContentLengthLong()>0
+          || request.getHeader("Transfer-Encoding")!=null || request.getInputStream().read()!=-1)status=400;
+      else if(!downloads.tryAcquire())status=429;
+      else try{
+        var id=UUID.fromString(path.group(2));
+        data=rows.snapshot.execute(tx->object(path.group(1),id));
+      }finally{downloads.release();}
+    }catch(Missing | Gone hidden){status=404;}
+    catch(org.springframework.web.server.ResponseStatusException failure){
+      status=switch(failure.getStatusCode().value()){
+        case 403,404,410 -> 404;
+        case 429 -> 429;
+        default -> 503;
+      };
+      if(status!=404)response.setHeader("Retry-After",Objects.requireNonNullElse(
+          failure.getHeaders().getFirst("Retry-After"),"5"));
+    }catch(RuntimeException | IOException failure){
+      status=503;
+      if(failure instanceof PublicationAccessFailure e && e.retryNotBefore()!=null)
+        response.setHeader("Retry-After",Long.toString(Math.max(5,Duration.between(Instant.now(),e.retryNotBefore()).getSeconds()+1)));
+    }
+    if((status==429 || status==503) && !response.containsHeader("Retry-After"))response.setHeader("Retry-After","5");
+    response.setStatus(status);
+    response.setContentType(status==200?"application/json; charset=utf-8":"text/plain; charset=utf-8");
+    if(status!=200)data=(status==404?NOT_FOUND:"").getBytes(StandardCharsets.UTF_8);
+    response.setContentLength(data.length);
+    if(!head)response.getOutputStream().write(data);
+  }
+
   /** Common gate for pages, catalogues, full and conditional requests. Only the current file gets a locator. */
   private List<Page> authorized(String name){
     if(!state.enabled())throw new Missing();
@@ -46,8 +127,10 @@ final class OpenDataPublic {
     var candidates=state.db.sql("""
         select p.*,e.meaning from ouf_udp.open_data_page p join ouf_udp.open_data_edition e on e.id=p.id
         where p.tenant_id=:tenant and (cast(:name as text) is null or p.name=:name)
+          and (p.state<>'PUBLISHED' or e.object_origin is not distinct from cast(:origin as text))
         order by p.name
-        """).param("tenant",config.tenant()).param("name",name,java.sql.Types.VARCHAR).query((r,i)->{
+        """).param("tenant",config.tenant()).param("origin",state.origin(),java.sql.Types.VARCHAR)
+        .param("name",name,java.sql.Types.VARCHAR).query((r,i)->{
           boolean live="PUBLISHED".equals(r.getString("state"));
           var issued=r.getTimestamp("issued").toInstant().atOffset(ZoneOffset.UTC).toLocalDate();
           var changed=r.getTimestamp(live?"published_at":"removed_at").toInstant();

@@ -135,12 +135,14 @@ final class OpenDataWorker {
       var next=db.sql("""
           select s.id from ouf_udp.open_data d join ouf_udp.lot_partition s on s.id=d.partition_id
           where d.tenant_id=:tenant and d.status in ('ACTIVE','HELD') and d.observed<>s.read_number
+            and d.object_origin is not distinct from cast(:origin as text)
             and jsonb_array_length(d.effective_rule->'columns')>0
             and (d.urgent or d.last_publication is null or d.last_publication+:ms*interval '1 millisecond'<=clock_timestamp())
             and not exists(select from ouf_udp.open_data_edition e where e.partition_id=s.id and not e.draft
                            and e.state in ('COMPUTING','READY'))
           order by d.urgent desc,d.last_publication nulls first,s.id limit 1 for update of s skip locked
-          """).param("tenant",state.config.tenant()).param("ms",state.config.minInterval().toMillis()).query(String.class).optional();
+          """).param("tenant",state.config.tenant()).param("origin",state.origin(),java.sql.Types.VARCHAR)
+          .param("ms",state.config.minInterval().toMillis()).query(String.class).optional();
       next.ifPresent(p->{
         var now=head(db,p);
         state.enqueue(p,now.number(),now.effective(),null);
@@ -192,6 +194,8 @@ final class OpenDataWorker {
   }
 
   private static final class Spool implements AutoCloseable {
+    OpenDataProjection projection;
+    String slug;
     final Map<Format,FileChannel> channels=new EnumMap<>(Format.class);
     final Map<Format,OutputStream> outputs=new EnumMap<>(Format.class);
     void open() throws IOException {
@@ -211,6 +215,9 @@ final class OpenDataWorker {
       return Channels.newInputStream(channels.get(format).position(0));
     }
     @Override public void close(){
+      if(projection!=null)try{projection.close();}catch(IOException unavailable){
+        org.slf4j.LoggerFactory.getLogger(OpenDataWorker.class).warn("UDP_OPEN_DATA_TEMP_DELETE_FAILED");
+      }
       for(var channel:channels.values())try{channel.close();}catch(IOException failure){
         org.slf4j.LoggerFactory.getLogger(OpenDataWorker.class).warn("UDP_OPEN_DATA_TEMP_DELETE_FAILED");
       }
@@ -224,10 +231,23 @@ final class OpenDataWorker {
     if(!e.draft() && !meaning.equals(head(db,job.partition()).meaning()))throw new IllegalArgumentException("COLUMNS_CHANGED");
     var rule=state.rule(e.rule());
     var table=rows.table(source,rule);
-    var files=new OpenDataFiles(state.config,rule,table);
+    spool.slug=state.slug(e);
+    var files=new OpenDataFiles(state.config,rule,table,spool.slug);
     var parts=new OpenDataParts(rule,table,e.draft());
     files.seen=parts::add;
     try{
+      if(state.config.objectUrlEnabled()){
+        if(source.generation().comparison()==null || !db.sql("""
+            select exists(select from ouf_udp.csv_comparison j join ouf_udp.csv_source s on j.source=s.id
+              where s.tenant=:tenant and s.source_id=:source and s.head=j.generation and j.state='APPLIED'
+              and j.ref=:ref and j.lot=:lot and j.publication=:publication)
+            """).param("tenant",source.tenant()).param("source",str(source.selector(),"sourceId"))
+            .param("ref",source.generation().comparison()).param("lot",UUID.fromString(source.generation().lotId()))
+            .param("publication",source.data().ref()).query(Boolean.class).single())
+          throw new IllegalArgumentException("INVALID_OPEN_DATA_RULE");
+        spool.projection=new OpenDataProjection(state,source,files.selection);
+        files.projection=spool.projection;
+      }
       var report=files.write(rows.rows(source,files.selection,parts),source.generation().roots(),
           source.generation().heldRows(),spool.outputs);
       return new Computed(source,JSON.valueToTree(report),meaning,parts);
@@ -240,7 +260,7 @@ final class OpenDataWorker {
       var computed=rows.snapshot.execute(status->compute(job,spool));
       var digests=new EnumMap<Format,String>(Format.class);
       for(var format:Format.values())digests.put(format,digest(spool.rewind(format)));
-      var files=tx.execute(status->reserve(job,computed,digests));
+      var files=tx.execute(status->reserve(job,computed,digests,spool));
       if(files.isEmpty())return;
       for(var file:files)upload(job,file,spool.rewind(file.format()));
       tx.executeWithoutResult(status->{
@@ -248,6 +268,14 @@ final class OpenDataWorker {
         // A random edition is sealed once. Its external selector must not be a
         // digest of private file contents, counts or generation fingerprints.
         String draftHash=hash(List.of("open-data-edition-v1",e.id().toString()));
+        if(spool.projection!=null){
+          var source=computed.source();
+          String projection=db.sql("select projection_hash from ouf_udp.open_data_edition where id=:id")
+              .param("id",e.id()).query(String.class).single();
+          draftHash=hash(List.of("open-data-edition-v2",e.id().toString(),state.origin(),spool.slug,e.rule(),
+              source.visibility().hash(),source.generation().visibleHash(),source.readNumber(),source.permit(),
+              computed.meaning(),projection,str(computed.report(),"contentHash")));
+        }
         db.sql("""
             update ouf_udp.open_data_edition set state='READY',draft_hash=:hash,
               expires_at=case when draft then clock_timestamp()+:hours*interval '1 hour' end
@@ -255,7 +283,7 @@ final class OpenDataWorker {
             """).param("id",e.id()).param("hash",draftHash).param("hours",state.config.draftHours()).update();
         if(e.draft()){
           var ready=edition(job);
-          if(!ready.matches(OpenDataSource.current(state.lots,job.partition(),state.config.tenant())))
+          if(!state.matches(ready,OpenDataSource.current(state.lots,job.partition(),state.config.tenant())))
             discard(db,e.id());
           else if(LotServing.jsonBytes(state.state(computed.source().data(),false))>Visibility.EVENT_BYTES-512)
             refused(ready,"REPORT_TOO_LARGE");
@@ -265,21 +293,27 @@ final class OpenDataWorker {
     }catch(IOException failure){throw new UncheckedIOException(failure);}
   }
 
-  private List<File> reserve(Job job,Computed computed,Map<Format,String> digests){
+  private List<File> reserve(Job job,Computed computed,Map<Format,String> digests,Spool spool){
     var e=locked(job);
     var source=computed.source();
     var report=computed.report();
+    String projection=spool.projection==null?null:spool.projection.save(db,e.id(),report.path("rows").longValue());
     db.sql("""
         update ouf_udp.open_data_edition set report=cast(:report as jsonb),read_number=:read,visibility_number=:v,
+          object_origin=:origin,object_slug=:slug,object_generation=:generation,projection_hash=:projection,
           permit=:permit,meaning=:meaning where id=:id
         """).param("report",report.toString()).param("read",source.readNumber()).param("v",source.visibility().number())
+        .param("origin",state.origin(),java.sql.Types.VARCHAR)
+        .param("slug",projection==null?null:spool.slug,java.sql.Types.VARCHAR)
+        .param("generation",projection==null?null:source.generation().visibleHash(),java.sql.Types.VARCHAR)
+        .param("projection",projection,java.sql.Types.VARCHAR)
         .param("permit",source.permit()).param("meaning",computed.meaning()).param("id",e.id()).update();
     computed.parts().save(db,e.partition(),e.id());
     if(!e.draft()){
       var measured=edition(job);
       if(state.hold(measured)!=null || state.unchanged(measured)){
         var current=OpenDataSource.current(state.lots,job.partition(),state.config.tenant());
-        if(measured.matches(current))state.publish(measured);
+        if(state.matches(measured,current))state.publish(measured);
         else discard(db,e.id());
         return List.of();
       }
@@ -363,7 +397,8 @@ final class OpenDataWorker {
       if(!e.ready() || e.draft())return;
       var now=head(db,e.partition());
       var current=OpenDataSource.current(state.lots,e.partition(),state.config.tenant());
-      if(e.number()!=now.number() || !e.matches(current) || !now.effective().equals(e.rule())
+      if(e.number()!=now.number() || !state.matches(e,current) || !now.effective().equals(e.rule())
+          || state.config.objectUrlEnabled() && !state.targetsCurrent(e.id())
           || !Set.of("ACTIVE","HELD").contains(now.status())){
         discard(db,e.id());
         return;

@@ -1,0 +1,22 @@
+{
+  "contract": "ouf.open-data.v1",
+  "draftHash": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+  "header": [
+    "id",
+    "object_url",
+    "etichetta"
+  ],
+  "items": [
+    {
+      "id": "00000000-0000-4000-8000-000000000010",
+      "values": [
+        "https://p.invalid/opendata/gruppo-a/oggetti/00000000-0000-4000-8000-000000000010",
+        "Alfa"
+      ],
+      "signals": [],
+      "valueHash": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    }
+  ],
+  "partial": false,
+  "nextCursor": null
+}

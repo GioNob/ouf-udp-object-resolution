@@ -29,6 +29,8 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
       check(request.getQueryString()==null && request.getContentType()!=null
           && "application/json".equalsIgnoreCase(request.getContentType().split(";",2)[0].trim()));
       var body=decode(LotControl.boundedBody(request,4096));
+      if(state.config.objectUrlEnabled())check(body.path("cursor").isNull() || body.path("cursor").isTextual()
+          && !body.path("cursor").textValue().isBlank() && body.path("cursor").textValue().length()<=4096);
       check(ServingApi.csvIdentity(body) && body.size()==8 && CONTRACT.equals(str(body,"contract"))
           && str(body,"draftHash").matches("sha256:[0-9a-f]{64}") && body.has("cursor"));
       var part=OpenDataSelection.Part.valueOf(str(body,"part"));
@@ -43,7 +45,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     }catch(IllegalArgumentException invalid){return problem(400,"UDP_INVALID_SEARCH_REQUEST");}
     catch(SecurityException denied){return problem(403,null);}
     catch(ResponseStatusException error){
-      if(error.getStatusCode().value()==409)return problem(409,"OPEN_DATA_DRAFT_CHANGED");
+      if(error.getStatusCode().value()==409)return problem(state.config.objectUrlEnabled()?412:409,"OPEN_DATA_DRAFT_CHANGED");
       if(error.getStatusCode().value()==404)return problem(404,"CSV_GENERATION_NOT_VISIBLE");
       if(error.getStatusCode().value()==422)return problem(422,LotServing.ROW_TOO_LARGE);
       throw error;
@@ -83,7 +85,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     for(String field:List.of("publicationRef","sourceId","canonicalType","practiceRef"))
       if(!source.selector().get(field).equals(selector.get(field)))return null;
     return editions(state.db,partition).stream()
-        .filter(x->x.draft() && x.ready() && str(selector,"draftHash").equals(x.digest()) && x.matches(source))
+        .filter(x->x.draft() && x.ready() && str(selector,"draftHash").equals(x.digest()) && state.matches(x,source))
         .findFirst().map(e->new Draft(e,source)).orElse(null);
   }
 
@@ -129,7 +131,8 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
                    JsonNode cells,OpenDataSelection.Result result){
       proofs.put(id,proof);
       var item=JSON.createObjectNode().put("id",id.toString()).put("valueHash",result==null?null:result.valueHash());
-      item.set("values",JSON.valueToTree(OpenDataParts.line(cells,selection.rule,table,proof.allowed)));
+      item.set("values",JSON.valueToTree(selection.distribution(id,result,
+          OpenDataParts.line(cells,selection.rule,table,proof.allowed))));
       var signals=item.putArray("signals");
       if(result!=null)for(var a:result.signals())if(proof.allowed.contains(a.key()))
         signals.addObject().put("node",a.key().node()).put("iri",a.key().iri()).put("signal",a.signal().name());
@@ -181,7 +184,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     var source=draft.source();
     var rule=state.rule(draft.edition().rule());
     var table=rows.table(source,rule);
-    var selection=new OpenDataSelection(rule,table,state.config);
+    var selection=new OpenDataSelection(rule,table,state.config,state.slug(draft.edition()));
     var edition=draft.edition().id();
     var binding=hash(List.of(selector,auth.tenantId(),auth.subject(),edition.toString()));
     var start=Position.start(state.lots.cursors,cursor,binding,part==OpenDataSelection.Part.OUT);

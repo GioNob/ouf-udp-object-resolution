@@ -37,6 +37,59 @@ final class OpenDataState {
     return OpenDataRule.read(rule.toString().getBytes(StandardCharsets.UTF_8),config);
   }
 
+  static final class Problem extends RuntimeException {
+    final int status;
+    Problem(int status,String code){super(code);this.status=status;}
+  }
+
+  String origin(){return config.objectUrlEnabled()?config.publicBaseUrl():null;}
+
+  boolean publishable(String partition,UUID edition){
+    try{
+      var source=OpenDataSource.current(lots,partition,config.tenant());
+      if(source.generation().comparison()==null)return false;
+      for(var e:editions(db,partition))if(edition.equals(e.id()) && e.published()!=null && matches(e,source)){
+        OpenDataTable.layout(source.data().mapping(),source.visibility().open(),rule(e.rule()));
+        return true;
+      }
+      return false;
+    }catch(org.springframework.web.server.ResponseStatusException denied){
+      if(denied.getStatusCode().value()==404)return false;
+      throw denied;
+    }catch(IllegalArgumentException closed){return false;}
+  }
+
+  boolean targetsCurrent(UUID edition){
+    record Target(UUID edition,String partition){}
+    var targets=db.sql("""
+        select distinct (t.value->>'edition')::uuid,v.partition_id from ouf_udp.open_data_object o
+        cross join lateral jsonb_each(o.targets) t
+        left join ouf_udp.open_data_current_object v on v.edition_id=(t.value->>'edition')::uuid
+          and v.object_id=(t.value->>'id')::uuid and v.tenant_id=:tenant and v.object_origin=:origin
+        where o.edition_id=:edition
+        """).param("tenant",config.tenant()).param("origin",origin()).param("edition",edition)
+        .query((r,i)->new Target(r.getObject(1,UUID.class),r.getString(2))).list();
+    return targets.stream().allMatch(t->t.partition()!=null && publishable(t.partition(),t.edition()));
+  }
+
+  String slug(Edition e){
+    if(!config.objectUrlEnabled())return str(e.rule(),"name");
+    return db.sql("select coalesce(stable_slug,:name) from ouf_udp.open_data where partition_id=:p")
+        .param("p",e.partition()).param("name",str(e.rule(),"name")).query(String.class).single();
+  }
+
+  boolean matches(Edition e,OpenDataSource source){
+    if(!e.matches(source))return false;
+    return db.sql("""
+        select exists(select from ouf_udp.open_data_edition e join ouf_udp.open_data d using(partition_id)
+          where e.id=:id and e.object_origin is not distinct from cast(:origin as text)
+            and (e.object_origin is null or (e.object_slug=coalesce(d.stable_slug,e.name)
+              and e.object_generation=:generation and e.read_number=:n and e.projection_hash is not null
+              and (e.draft or d.object_origin=e.object_origin))))
+        """).param("id",e.id()).param("origin",origin(),Types.VARCHAR)
+        .param("generation",source.generation().visibleHash()).param("n",source.readNumber()).query(Boolean.class).single();
+  }
+
   record Head(long number,String status,JsonNode rule,JsonNode effective,String meaning,JsonNode waiting){
     ObjectNode json(boolean withdrawn){
       var node=JSON.createObjectNode().put("contract",CONTRACT).put("number",number)
@@ -173,6 +226,8 @@ final class OpenDataState {
     }
     if(n<=now.number() || from!=now.number() || !base.equals(str(now.json(false),"stateHash")))return false;
     if(requested!=null){
+      if(config.objectUrlEnabled() && requested.columns().stream().anyMatch(c->"object_url".equals(c.header())))
+        throw new Problem(422,"OPEN_DATA_RESERVED_HEADER");
       db.sql("""
           insert into ouf_udp.open_data_name(tenant_id,name,partition_id) values(:t,:name,:p) on conflict do nothing
           """).param("t",config.tenant()).param("name",requested.name()).param("p",partition).update();
@@ -186,7 +241,11 @@ final class OpenDataState {
     for(var e:editions(db,partition))if(e.draft() && e.ready() && e.code()==null && n==e.number()
         && base.equals(e.base()) && str(body,"draftHash").equals(e.digest())){
       try{
-        if(!e.matches(OpenDataSource.current(lots,partition,config.tenant())))return false;
+        if(!matches(e,OpenDataSource.current(lots,partition,config.tenant()))
+            || config.objectUrlEnabled() && !targetsCurrent(e.id())){
+          if(config.objectUrlEnabled())throw new Problem(412,"OPEN_DATA_DRAFT_CHANGED");
+          return false;
+        }
       }catch(org.springframework.web.server.ResponseStatusException denied){
         if(denied.getStatusCode().value()==404)return false;
         throw denied;
@@ -196,6 +255,7 @@ final class OpenDataState {
       publish(e);
       return true;
     }
+    if(config.objectUrlEnabled())throw new Problem(412,"OPEN_DATA_DRAFT_CHANGED");
     return false;
   }
 
@@ -287,6 +347,7 @@ final class OpenDataState {
   }
 
   boolean unchanged(Edition e){
+    if(config.objectUrlEnabled())return false;
     return editions(db,e.partition()).stream().anyMatch(old->old.published()!=null
         && old.report().get("contentHash").equals(e.report().get("contentHash")) && old.rule().equals(e.rule()));
   }
@@ -301,6 +362,11 @@ final class OpenDataState {
     if(hold==null)OpenDataParts.adopt(db,p,e.id());
     else OpenDataParts.returned(db,p,e.id());
     if(replace){
+      check(db.sql("""
+          update ouf_udp.open_data d set stable_slug=coalesce(d.stable_slug,e.name),object_origin=e.object_origin
+          from ouf_udp.open_data_edition e where e.id=:id and e.partition_id=d.partition_id
+            and (e.object_slug is null or e.object_slug=coalesce(d.stable_slug,e.name))
+          """).param("id",e.id()).update()==1);
       remove(db,p);
       check(db.sql("""
           update ouf_udp.open_data_edition set state='PUBLISHED',published_at=clock_timestamp()

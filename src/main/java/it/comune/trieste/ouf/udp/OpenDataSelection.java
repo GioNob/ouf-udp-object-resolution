@@ -15,13 +15,25 @@ final class OpenDataSelection {
   private final OpenDataSignals detector;
   final Set<Key> chosen=new HashSet<>();
   final List<String> headers;
+  final String objectPrefix;
 
   OpenDataSelection(OpenDataRule rule,OpenDataTable table,OpenDataConfig config){
+    this(rule,table,config,rule.name());
+  }
+  OpenDataSelection(OpenDataRule rule,OpenDataTable table,OpenDataConfig config,String stableSlug){
     config.requireEnabled();
     this.rule=rule;
     this.table=table;
     detector=new OpenDataSignals(config.national());
     var names=new LinkedHashSet<>(Set.of("id"));
+    objectPrefix=config.objectUrlEnabled()?config.publicBaseUrl()+"/"+stableSlug+"/oggetti/":null;
+    if(objectPrefix!=null){
+      require(slug(stableSlug));
+      names.add("object_url");
+      if(rule.columns().stream().anyMatch(c->"object_url".equals(c.header())))
+        throw new IllegalArgumentException("OPEN_DATA_RESERVED_HEADER");
+      require(rule.columns().stream().anyMatch(c->"record".equals(c.key().node())));
+    }
     for(var column:rule.columns()){
       var key=column.key();
       var field=table.fields().get(key);
@@ -41,6 +53,14 @@ final class OpenDataSelection {
       for(var group:List.of(c.out(),c.known()))
         for(var uri:group)require(field.vocabulary().lookup(uri)!=null);
     }
+  }
+
+  List<String> distribution(UUID id,Result result,List<String> values){
+    if(objectPrefix==null)return values;
+    var cells=new ArrayList<String>(values.size()+1);
+    cells.add(result!=null && result.part()==Part.FILE?objectPrefix+id:"");
+    cells.addAll(values);
+    return cells;
   }
 
   Set<Key> inputs(Row row){

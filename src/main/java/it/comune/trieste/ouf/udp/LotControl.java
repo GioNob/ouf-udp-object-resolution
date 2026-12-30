@@ -68,6 +68,9 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
                             HttpServletRequest request){
     try{
       return dispatch(producer,kind,request,false);
+    }catch(OpenDataState.Problem problem){
+      return ResponseEntity.status(problem.status).cacheControl(CacheControl.noStore())
+          .body(Map.of("status","REJECTED","code",problem.getMessage()));
     }catch(ExpiredCheck expired){
       return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).cacheControl(CacheControl.noStore())
           .header(HttpHeaders.RETRY_AFTER,"5").build();
@@ -81,12 +84,16 @@ final class LotControl implements org.springframework.beans.factory.SmartInitial
   }
 
   static byte[] boundedBody(HttpServletRequest request,int max){
+    return boundedBody(request,max,false);
+  }
+  static byte[] boundedBody(HttpServletRequest request,int max,boolean retryRead){
     if(request.getContentLengthLong()>max)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
     try{
       byte[] bytes=request.getInputStream().readNBytes(max+1);
       if(bytes.length>max)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
       return bytes;
     }catch(java.io.IOException unreadable){
+      if(retryRead)throw new CsvComparison.Wait(5);
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
     }
   }

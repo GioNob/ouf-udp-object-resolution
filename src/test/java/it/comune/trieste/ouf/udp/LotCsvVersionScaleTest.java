@@ -214,6 +214,36 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     chain(4,false,false,true);
   }
 
+  @Test void differencesRecheckBaseAndIsolateReaders() throws Exception {
+    var base=prepare(null,10,0,false,false);
+    publish(base);
+    var reading=prepare(base,11,1,true,false);
+    var other=prepare(base,11,1,false,false);
+    var query=JSON.createObjectNode().put("comparisonRef",reading.ref.toString())
+        .put("comparisonHash",str(reading.bound,"comparisonHash")).put("offset",0).put("limit",1);
+    var page=left.call("differences",query,access);
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      var denied=pool.submit(()->assertThrows(CsvComparison.Refusal.class,
+          ()->left.call("differences",query,(op,start,answer)->{
+            if(answer!=null)throw new CsvComparison.Refusal("CSV_AUTHORITY");
+            return JSON.nullNode();
+          })));
+      var allowed=pool.submit(()->right.call("differences",query,access));
+      assertEquals("CSV_AUTHORITY",denied.get().getMessage());
+      assertEquals(page,allowed.get());
+    }
+    publish(other);
+    assertEquals("CSV_BASE_CHANGED",assertThrows(CsvComparison.Refusal.class,
+        ()->left.call("differences",query,access)).getMessage());
+  }
+
+  private boolean objectUrls;
+  private Set<UUID> firstObjects;
+  @Test void stableObjectSurvivesReplacementAndRenameUntilStop() throws Exception {
+    objectUrls=true;
+    chain(4,false,false);
+  }
+
   @Test void rejectedReplacementKeepsTheRecognizedRowUntilTheNextGoodVersion() throws Exception {
     chain(4,true,false,false,true);
   }
@@ -382,6 +412,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
         return;
       }
       if(count<10000 && sequence<=2)openData(runtime,lots,claim,csv,members);
+      if(objectUrls && sequence<=2)publicEdition(runtime,lots,claim,csv,sequence);
       if(count<10000 && sequence==2){
         var before=Visibility.approved(previous.csv().mapping);
         assertTrue(before.links().contains("urn:related"));
@@ -412,6 +443,71 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
           sequence,(System.nanoTime()-began)/1000000);
       previous=new LotCsvVersionWireTest.Base(csv,start,applied,claim.event());
       csv.deliveries.clear();
+    }
+  }
+
+  private void publicEdition(LotRuntimeTest runtime,LotServing lots,LotPromotion.Claim claim,CsvLotFixture csv,int sequence)
+      throws Exception {
+    var config=OpenDataFixture.config(Map.of("tenant",LotRuntimeTest.TENANT,"object-url-enabled","true",
+        "public-base-url",OpenDataObjectTest.ORIGIN));
+    var state=new OpenDataState(lots,config);
+    var rows=new OpenDataRows(tx,state,runtime.contract,runtime.catalog,runtime.nativeIntake);
+    var lake=mock(LakeObjectStoragePort.class);
+    var data=new HashMap<String,byte[]>();
+    doAnswer(call->{
+      data.put(call.getArgument(0),call.<java.io.InputStream>getArgument(1).readAllBytes());
+      return null;
+    }).when(lake).putOriginal(anyString(),any(),anyLong(),anyString(),anyString());
+    when(lake.open(anyString(),isNull())).thenAnswer(call->new java.io.ByteArrayInputStream(data.get(call.getArgument(0))));
+    @SuppressWarnings("unchecked")
+    org.springframework.beans.factory.ObjectProvider<LakeObjectStoragePort> storage=mock(org.springframework.beans.factory.ObjectProvider.class);
+    when(storage.getObject()).thenReturn(lake);
+    var worker=new OpenDataWorker(rows,tx,storage);
+    var api=new OpenDataPublic(rows,storage);
+    var partition=claim.scope().partition();
+    var draft=OpenDataFixture.draft().put("name","set-"+sequence);
+    for(var leaf:csv.mapping.get("include")){
+      var target=leaf.get("target");
+      draft.withArray("columns").addObject().put("node",str(target,"node")).put("iri",str(target,"propertyIri"))
+          .put("header",str(leaf,"field"));
+    }
+    java.util.function.Consumer<String> send=action->tx.executeWithoutResult(status->{
+      var now=OpenDataState.head(state.db,partition);
+      var event=JSON.createObjectNode().put("tenant",LotRuntimeTest.TENANT).put("sourceId",LotCsvVersionWireTest.SOURCE)
+          .put("bundleRef",csv.ref).put("eventId",UUID.randomUUID().toString()).put("decisionRef",UUID.randomUUID().toString())
+          .put("effectiveAt",Instant.now().toString()).put("action",action).put("number",now.number()+1)
+          .put("baseNumber",now.number()).put("baseHash",str(now.json(false),"stateHash")).putNull("rule").putNull("draftHash");
+      if(action.equals("PREPARE"))event.set("rule",draft);
+      if(action.equals("APPROVE"))event.put("draftHash",OpenDataState.editions(state.db,partition).stream()
+          .filter(OpenDataState.Edition::ready).findFirst().orElseThrow().digest());
+      assertTrue(state.receive(event,hash(event),false).path("applied").asBoolean());
+    });
+    send.accept("PREPARE");
+    worker.prepare(Objects.requireNonNull(worker.claim()));
+    send.accept("APPROVE");
+    var ids=new HashSet<>(db.queryForList("""
+        select object_id from ouf_udp.open_data_object o join ouf_udp.open_data_edition e on o.edition_id=e.id
+        where e.partition_id=? and e.state='PUBLISHED'
+        """,UUID.class,partition));
+    assertFalse(ids.isEmpty());
+    if(sequence==1)firstObjects=ids;
+    else{
+      ids.retainAll(firstObjects);
+      assertFalse(ids.isEmpty());
+    }
+    var id=ids.iterator().next();
+    var object=decode(rows.snapshot.execute(status->api.object("set-1",id)));
+    assertEquals(state.origin()+"/set-1/oggetti/"+id,str(object,"url"));
+    assertEquals(state.origin()+"/set-"+sequence,str(object,"dataset"));
+    if(sequence==2){
+      assertThrows(org.springframework.dao.DataAccessException.class,()->db.update(
+          "update ouf_udp.open_data set stable_slug='set-2' where partition_id=?",partition));
+      send.accept("STOP");
+      var response=new org.springframework.mock.web.MockHttpServletResponse();
+      api.object(new org.springframework.mock.web.MockHttpServletRequest("GET",
+          OpenDataPublic.PREFIX+"/set-1/oggetti/"+id),response);
+      assertEquals(404,response.getStatus());
+      assertEquals("Pagina o file non trovato.",response.getContentAsString());
     }
   }
 

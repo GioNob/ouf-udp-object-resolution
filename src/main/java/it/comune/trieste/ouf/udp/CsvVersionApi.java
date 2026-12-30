@@ -4,7 +4,6 @@ import static it.comune.trieste.ouf.udp.LotContract.*;
 import static it.comune.trieste.ouf.udp.CsvComparison.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import it.comune.trieste.ouf.authorization.*;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.*;
 import java.util.*;
@@ -25,6 +24,9 @@ final class CsvVersionApi {
   private final CsvComparison service;
   private final JdbcClient db;
   private final Semaphore slots=new Semaphore(4);
+  @org.springframework.beans.factory.annotation.Autowired org.springframework.core.env.Environment env;
+  @org.springframework.beans.factory.annotation.Autowired LotServing lots;
+  @org.springframework.beans.factory.annotation.Autowired ServingSnapshot snapshots;
 
   CsvVersionApi(RuntimeIntakeAuthorization auth,CsvComparison service,JdbcClient db){
     this.auth=auth;
@@ -42,8 +44,10 @@ final class CsvVersionApi {
       require(request.getQueryString()==null,"ROW_ARGUMENTS");
       if(!slots.tryAcquire())return waiting(5);
       try{
-        var body=decode(LotControl.boundedBody(request,op.equals("start")?2*MIB:MIB));
-        var answer=service.call(op,body,(operation,start,page)->authorize(request,capability,operation,start,page));
+        var bytes=LotControl.boundedBody(request,op.equals("start")?2*MIB:MIB,op.equals("differences"));
+        var body=decode(bytes);
+        var answer=op.equals("differences")?differences(request,bytes,body):
+            service.call(op,body,(operation,start,page)->authorize(request,capability,operation,start,page));
         int status=answer.has("code")?status(str(answer,"code")):200;
         return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).body(answer);
       }finally{slots.release();}
@@ -53,21 +57,43 @@ final class CsvVersionApi {
       var due=failure.retryNotBefore();
       return waiting(due==null?5:Math.max(5,Duration.between(Instant.now(),due).getSeconds()+1));
     }catch(ResponseStatusException failure){
+      int http=failure.getStatusCode().value();
+      if(http==408 || http==425 || http==429 || http>=500){
+        return ResponseEntity.status(http==429?429:503).cacheControl(CacheControl.noStore())
+            .header(HttpHeaders.RETRY_AFTER,Objects.requireNonNullElse(failure.getHeaders().getFirst(HttpHeaders.RETRY_AFTER),"5"))
+            .body(Map.of("status","WAITING","code",http==429?"RATE_LIMITED":"CSV_SERVICE_WAIT"));
+      }
       return switch(failure.getStatusCode().value()){
         case 413 -> rejected("UDP_LOT_TOO_LARGE");
-        case 400,422 -> rejected("ROW_ARGUMENTS");
-        case 503,429 -> ResponseEntity.status(failure.getStatusCode()).headers(failure.getHeaders())
-            .headers(h->{if(h.getFirst(HttpHeaders.RETRY_AFTER)==null)h.set(HttpHeaders.RETRY_AFTER,"5");})
-            .cacheControl(CacheControl.noStore()).body(Map.of("status","WAITING","code",
-                failure.getStatusCode().value()==429?"RATE_LIMITED":"CSV_SERVICE_WAIT"));
+        case 400,422 -> badArguments(op);
         default -> rejected("CSV_AUTHORITY");
       };
-    }catch(Refusal | Revoked failure){return rejected(failure.getMessage());}
+    }catch(Refusal | Revoked failure){
+      return "ROW_ARGUMENTS".equals(failure.getMessage())?badArguments(op):rejected(failure.getMessage());
+    }
     catch(SecurityException denied){return rejected("CSV_AUTHORITY");}
-    catch(IllegalArgumentException bad){return rejected("ROW_ARGUMENTS");}
+    catch(IllegalArgumentException bad){return badArguments(op);}
     catch(DataAccessException | TransactionException failure){
       return LotDatabaseFailure.transientDatabase(failure)?waiting(5):CsvOwnerFailures.database(failure);
     }
+  }
+
+  private static ResponseEntity<?> badArguments(String op){
+    return op.equals("differences")?ResponseEntity.badRequest().cacheControl(CacheControl.noStore())
+        .body(rejected("ROW_ARGUMENTS").getBody()):rejected("ROW_ARGUMENTS");
+  }
+
+  private JsonNode differences(HttpServletRequest request,byte[] bytes,JsonNode body){
+    service.shape("differences",body);
+    var proof=CsvDifferences.verify(request,bytes,body,env,Clock.systemUTC());
+    require(auth.ownerBound(request),"CSV_AUTHORITY");
+    var viewer=proof.viewer(request);
+    var result=ServingSnapshot.read(snapshots,viewer,false,()->service.call("differences",body,(op,start,page)->{
+      proof.check(start,page,viewer,lots);
+      return authorize(request,LotCompatibility.CHECK,op,start,page);
+    }));
+    proof.fresh();
+    return result;
   }
 
   private JsonNode authorize(HttpServletRequest request,String capability,String op,JsonNode start,JsonNode page){
@@ -91,23 +117,6 @@ final class CsvVersionApi {
         """).param("t",tenant).param("s",source).param("r",start.at("/destination/basePublicationRef").asText(""))
         .param("practice",UUID.fromString(practice))
         .query(Boolean.class).single())throw new Revoked("CSV_AUTHORITY");
-    if(op.equals("differences") && page!=null){
-      var owner=OwnerAuthorization.bind(request);
-      try{
-        owner.require("ouf.managed-source.onboarding.review.prepare",new ResourceContext("source",source,tenant,null,
-            Map.of("module","UDP","sourceRef",source,"jobRef",practice)));
-        for(var item:page.path("items")){
-          var previous=item.path("previous");
-          if(!previous.isObject())continue;
-          object(owner,tenant,source,practice,previous.get("id"));
-          for(var id:previous.get("linkedIds"))object(owner,tenant,source,practice,id);
-        }
-      }catch(SecurityException denied){
-        if("NO_POLICY_BUNDLE".equals(denied.getMessage()) || "STALE_POLICY_BUNDLE".equals(denied.getMessage()))
-          throw new Wait(5);
-        throw new Revoked("CSV_AUTHORITY");
-      }
-    }
     if(!op.equals("finish") || page!=null || !start.has("baseGenerationRef"))return JSON.getNodeFactory().nullNode();
     var data=visibility.dataSet(tenant,source,start.at("/destination/basePublicationRef").asText());
     if(data==null){
@@ -122,11 +131,6 @@ final class CsvVersionApi {
     require(partition.equals(data.partition()),"CSV_DRIFT");
     var state=visibility.state(data);
     return JSON.createObjectNode().put("number",state.number()).put("stateHash",state.hash());
-  }
-
-  private static void object(OwnerAuthorization owner,String tenant,String source,String practice,JsonNode id){
-    owner.require("urban.object.read",new ResourceContext("object",id.asText(),tenant,null,
-        Map.of("module","UDP","sourceRef",source,"jobRef",practice,"requiresDataAccessLabel","true","dataAccessLabel","RESTRICTED")));
   }
 
   private static int status(String code){

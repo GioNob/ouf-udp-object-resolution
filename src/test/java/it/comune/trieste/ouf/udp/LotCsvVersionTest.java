@@ -132,6 +132,12 @@ class LotCsvVersionTest extends LotPostgresContext {
     }));
     assertEquals("CSV_AUTHORITY",denied.getMessage());
     same(x.get("result"),call("finish",x.get("finish")));
+    assertThrows(CsvComparison.Refusal.class,()->service.call("differences",x.get("differences"),(o,s,page)->{
+      if(page!=null)throw new CsvComparison.Refusal("CSV_AUTHORITY");
+      return JSON.getNodeFactory().nullNode();
+    }));
+    same(x.get("result"),call("lookup",x.get("lookup")));
+    same(x.at("/pages/0"),call("differences",x.get("differences")));
     assertEquals("BLOCKED",service.call("differences",x.get("differences"),(o,s,page)->{
       if(page!=null)throw new CsvComparison.Revoked("CSV_AUTHORITY");
       return JSON.getNodeFactory().nullNode();

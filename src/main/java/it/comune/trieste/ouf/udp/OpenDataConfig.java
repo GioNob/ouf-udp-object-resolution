@@ -7,7 +7,7 @@ import org.springframework.boot.context.properties.*;
 import org.springframework.context.annotation.Configuration;
 
 @ConfigurationProperties("ouf.udp.open-data")
-record OpenDataConfig(boolean enabled, String publicBaseUrl, String organization, String ipa,
+record OpenDataConfig(boolean enabled, boolean objectUrlEnabled, String publicBaseUrl, String organization, String ipa,
     Map<String,Office> offices, String title, String description, String language,
     License license, BigDecimal holdShare, boolean catalogTerritorial, String fileStem,
     Map<String,String> themes, Map<String,String> frequencies, Map<String,String> hvdCategories,
@@ -25,6 +25,8 @@ record OpenDataConfig(boolean enabled, String publicBaseUrl, String organization
   static final String LICENCES="https://w3id.org/italia/controlled-vocabulary/licences/";
 
   OpenDataConfig {
+    if(objectUrlEnabled && (!enabled || !https(publicBaseUrl) || !"/opendata".equals(URI.create(publicBaseUrl).getRawPath())
+        || publicBaseUrl.length()+126>2048))throw new IllegalArgumentException("UDP_OPEN_DATA_OBJECT_CONFIGURATION");
     if(publicBaseUrl!=null)publicBaseUrl=publicBaseUrl.replaceFirst("/+$","");
     offices=copy(offices);
     themes=copy(themes);
@@ -36,6 +38,7 @@ record OpenDataConfig(boolean enabled, String publicBaseUrl, String organization
       if(problem!=null){
         org.slf4j.LoggerFactory.getLogger(OpenDataConfig.class).warn("UDP_OPEN_DATA_DISABLED field={}",problem);
         enabled=false;
+        if(objectUrlEnabled)throw new IllegalArgumentException("UDP_OPEN_DATA_OBJECT_CONFIGURATION");
       }
     }
   }

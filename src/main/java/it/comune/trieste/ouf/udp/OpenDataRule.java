@@ -29,7 +29,7 @@ record OpenDataRule(String name,String title,String description,String theme,Str
     fields(root,"name","title","description","theme","frequency","office","hvd","territorial",
         "columns","person","accepted","rows");
     String name=text(root,"name",80);
-    require(name.matches("[a-z0-9]+(-[a-z0-9]+)*") && !Set.of("catalogo","ente","ufficio").contains(name));
+    require(slug(name));
     String office=text(root,"office");
     require(config.offices().containsKey(office));
     String theme=vocabulary(root,"theme",OpenDataConfig.EU+"data-theme/",config);
@@ -87,6 +87,11 @@ record OpenDataRule(String name,String title,String description,String theme,Str
     return new OpenDataRule(name,text(root,"title",200),text(root,"description",4000),theme,frequency,
         office,hvd,bool(root,"territorial"),List.copyOf(columns),
         new Person(answer,text(person,"reason",1000),List.copyOf(criteria)),Set.copyOf(accepted),Map.copyOf(rows));
+  }
+
+  static boolean slug(String name){
+    return name!=null && name.length()<=80 && name.matches("[a-z0-9]+(-[a-z0-9]+)*")
+        && !Set.of("catalogo","ente","ufficio").contains(name);
   }
 
   private static String uuid(JsonNode node,String name){

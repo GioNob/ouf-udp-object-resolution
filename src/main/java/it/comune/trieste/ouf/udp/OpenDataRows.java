@@ -337,9 +337,11 @@ final class OpenDataRows {
           select relationship_id,source_object_id,relation_iri,target_object_id from (
             select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_edge where visible_hash=:h
             union all select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.codelist_visible_edge where visible_hash=:h
-            union all select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_link where visible_hash=:h
+            union all select relationship_id,source_object_id,relation_iri,target_object_id from ouf_udp.lot_link
+              where visible_hash=:h and not :separateTargets
           ) e where source_object_id=any(:out) or target_object_id=any(:in)
-          """).param("h",h).param("out",out.toArray(UUID[]::new)).param("in",in.toArray(UUID[]::new)).query().listOfRows();
+          """).param("h",h).param("separateTargets",state.config.objectUrlEnabled())
+          .param("out",out.toArray(UUID[]::new)).param("in",in.toArray(UUID[]::new)).query().listOfRows();
       var adjacency=new HashMap<UUID,List<Map<String,Object>>>();
       for(var edge:edges)for(String side:List.of("source_object_id","target_object_id"))
         adjacency.computeIfAbsent((UUID)edge.get(side),k->new ArrayList<>()).add(edge);

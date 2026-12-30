@@ -108,6 +108,7 @@ final class OpenDataCatalog {
     if(!t.removed() && r.hasTerms()){
       g.properties(r,dataset);
       var details=new StringBuilder(description).append("\n\nCampi del file");
+      if(config.objectUrlEnabled())details.append("\nobject_url — Indirizzo pubblico stabile della riga");
       for(var c:r.columns()){
         details.append("\n").append(c.header()).append(" — ")
             .append(c.term()==null?"":c.term().label()+" — ").append(type(t,c));
@@ -220,12 +221,13 @@ final class OpenDataCatalog {
     return "<a href=\""+escape(iri)+"\">"+escape(label)+"</a>";
   }
 
-  private static void fields(StringBuilder html,Table table){
+  private void fields(StringBuilder html,Table table){
     html.append("<table><caption>Campi del file</caption><thead><tr>");
     for(String title:List.of("Nome","Significato","Tipo","Unità","Elenco"))
       html.append("<th scope=\"col\">").append(title).append("</th>");
     html.append("</tr></thead><tbody><tr><th scope=\"row\">id</th><td>Identificativo della riga</td>")
         .append("<td>Testo</td><td>—</td><td>—</td></tr>");
+    if(config.objectUrlEnabled())html.append("<tr><th scope=\"row\">object_url</th><td>Indirizzo pubblico stabile della riga</td><td>URL</td><td>—</td><td>—</td></tr>");
     for(var c:table.rule.columns()){
       var term=c.term();
       String name=c.header().replace('_',' ');
@@ -277,6 +279,7 @@ final class OpenDataCatalog {
       if(r.hasTerms())fields(html,table);
       else{
         html.append("<h3>Colonne</h3><ul><li>id</li>");
+        if(config.objectUrlEnabled())html.append("<li>object_url</li>");
         for(var c:r.columns()){
           html.append("<li>").append(escape(c.header()));
           unread(html,report,c);

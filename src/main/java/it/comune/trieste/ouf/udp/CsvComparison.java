@@ -108,7 +108,7 @@ final class CsvComparison {
     return list;
   }
 
-  private void shape(String op,JsonNode body){
+  void shape(String op,JsonNode body){
     require(rules.containsKey(op),"ROW_ARGUMENTS");
     try{rules.get(op).validate(body);}
     catch(FrozenContractValidator.ContractViolation invalid){throw new Refusal("ROW_ARGUMENTS");}
@@ -131,6 +131,8 @@ final class CsvComparison {
           require(j.start.equals(body),"CSV_DRIFT");
           if(j.receiving() && !current(j))return stale(j);
         }
+        boolean differences=op.equals("differences");
+        if(differences)require(current(j),"CSV_BASE_CHANGED");
         JsonNode answer=switch(op){
           case "group" -> group(j,body);
           case "finish" -> finish(j,body,access);
@@ -138,6 +140,10 @@ final class CsvComparison {
           default -> j.receiving()?progress(j,body.path("after").asInt()):j.result;
         };
         access.check(op,j.start,answer);
+        if(differences){
+          require(current(j),"CSV_BASE_CHANGED");
+          require(clock.get().isBefore(j.expires),"CSV_EXPIRED");
+        }
         return answer;
       }catch(Revoked revoked){return block(j,revoked.getMessage());}
       catch(Refusal failure){
@@ -275,7 +281,8 @@ final class CsvComparison {
 
   private JsonNode page(Job j,String op,JsonNode query){
     require(!j.receiving(),"CSV_INCOMPLETE");
-    require(query.get("comparisonHash").equals(j.result.get("comparisonHash")),"CSV_COMPARISON");
+    require(query.get("comparisonHash").equals(j.result.get("comparisonHash")),
+        op.equals("differences")?"CSV_REF":"CSV_COMPARISON");
     var out=JSON.createObjectNode().put("comparisonRef",j.ref.toString())
         .put("comparisonHash",str(j.result,"comparisonHash"));
     if(op.equals("lists")){

@@ -112,9 +112,7 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
     byte[] key;
     try{
       if(tenant.isBlank()||issuer.isBlank()||audience.isBlank()||workload.isBlank()||file.isBlank())throw new IllegalStateException();
-      String secret=Files.readString(Path.of(file),StandardCharsets.US_ASCII).strip();
-      if(!secret.matches("[a-fA-F0-9]{64}"))throw new IllegalStateException();
-      key=secret.getBytes(StandardCharsets.US_ASCII);
+      key=ownerKey(file);
     }catch(Exception e){unavailable(res);return;}
     byte[] body=req.getInputStream().readNBytes(65537);
     if(body.length>65536){res.sendError(413);return;}
@@ -123,16 +121,11 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
       String signed=req.getHeader(route.header);
       if(signed==null||signed.length()>16384)throw new SecurityException();
       if(strict){var headers=req.getHeaders(route.header);if(headers==null||!headers.hasMoreElements())throw new SecurityException();headers.nextElement();if(headers.hasMoreElements()||req.getHeader("Authorization")!=null)throw new SecurityException();}
-      String[] parts=signed.split("\\.",-1);
-      if(parts.length!=2||!parts[0].matches("[A-Za-z0-9_-]+")||!parts[1].matches("[A-Za-z0-9_-]+"))throw new SecurityException();
-      Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(key,"HmacSHA256"));
-      if(!MessageDigest.isEqual(mac.doFinal((route.domain+parts[0]).getBytes(StandardCharsets.US_ASCII)),Base64.getUrlDecoder().decode(parts[1])))throw new SecurityException();
-      JsonNode receipt=json.readTree(Base64.getUrlDecoder().decode(parts[0]));
+      JsonNode receipt=json.readTree(verifiedPayload(signed,route.domain,key,strict));
       if(receipt==null || !receipt.isObject())throw new SecurityException();
       if(strict){
         var known=Set.of("v","purpose","method","path","bodyHash","capability","iat","exp","issuer","audience","workload","subject","tenant","client","acr","roles","scope","requestHash","correlationId");
         for(var names=receipt.fieldNames();names.hasNext();)if(!known.contains(names.next()))throw new SecurityException();
-        var encoder=Base64.getUrlEncoder().withoutPadding();for(String part:parts)if(!encoder.encodeToString(Base64.getUrlDecoder().decode(part)).equals(part))throw new SecurityException();
       }
       long now=clock.instant().getEpochSecond();
       if(!receipt.path("v").isIntegralNumber()||receipt.path("v").asInt()!=1||!receipt.path("iat").isIntegralNumber()||!receipt.path("exp").isIntegralNumber())throw new SecurityException();
@@ -188,6 +181,26 @@ public final class ObjectSearchReceiptFilter extends OncePerRequestFilter {
     chain.doFilter(wrapped,res);
   }
   private static final String VERIFIED_BODY=ObjectSearchReceiptFilter.class.getName()+".body";
+
+  static byte[] ownerKey(String file) throws IOException {
+    String secret=Files.readString(Path.of(file),StandardCharsets.US_ASCII).strip();
+    if(!secret.matches("[a-fA-F0-9]{64}"))throw new IOException();
+    return secret.getBytes(StandardCharsets.US_ASCII);
+  }
+
+  static byte[] verifiedPayload(String signed,String domain,byte[] key,boolean strict) throws GeneralSecurityException {
+    if(signed==null || signed.length()>16384)throw new SecurityException();
+    String[] parts=signed.split("\\.",-1);
+    if(parts.length!=2||!parts[0].matches("[A-Za-z0-9_-]+")||!parts[1].matches("[A-Za-z0-9_-]+"))throw new SecurityException();
+    Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(key,"HmacSHA256"));
+    var decoder=Base64.getUrlDecoder();
+    if(!MessageDigest.isEqual(mac.doFinal((domain+parts[0]).getBytes(StandardCharsets.US_ASCII)),decoder.decode(parts[1])))throw new SecurityException();
+    if(strict){
+      var encoder=Base64.getUrlEncoder().withoutPadding();
+      for(String part:parts)if(!encoder.encodeToString(decoder.decode(part)).equals(part))throw new SecurityException();
+    }
+    return decoder.decode(parts[0]);
+  }
 
   private static void unavailable(HttpServletResponse response)throws IOException{
     response.setHeader("Retry-After","5");
