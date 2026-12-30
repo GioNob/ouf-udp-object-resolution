@@ -128,12 +128,16 @@ public class GovernedServingService {
         from ouf_udp.urban_object_record o
         %s
         where o.tenant_id=:t and o.canonical_type=:c and o.status='ACTIVE'
-          and (cast(:a as uuid) is null or o.urban_object_id>cast(:a as uuid))
+          %s
         order by o.urban_object_id limit :l
-        """.formatted(columns,publicationJoin);
+        """;
+    // Keep the seek in the index condition even when PostgreSQL reuses a generic plan.
+    String first=sql.formatted(columns,publicationJoin,"");
+    String following=sql.formatted(columns,publicationJoin,"and o.urban_object_id>:a");
     var scan=AuthorizedPage.<Map<String,Object>,UUID,Projection>scan(size,after,
         size+1,1000,(seek,count)->{
-      var query=db.sql(sql).param("t",auth.tenantId()).param("c",type).param("a",seek,Types.OTHER).param("l",count);
+      var query=db.sql(seek==null?first:following).param("t",auth.tenantId()).param("c",type).param("l",count);
+      if(seek!=null)query=query.param("a",seek,Types.OTHER);
       if(publicationRef!=null)query=query.param("publication",publicationRef);
       List<Map<String,Object>> rows=query.query().listOfRows();
       if(lots!=null && includeLots){

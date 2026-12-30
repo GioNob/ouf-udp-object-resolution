@@ -490,7 +490,7 @@ final class LotServing {
         with start as materialized (
           select s.visible_hash,o.urban_object_id as id from ouf_udp.lot_partition s
           cross join lateral (select x.urban_object_id from ouf_udp.lot_object x
-            where x.visible_hash=s.visible_hash and x.canonical_type=:type and (cast(:after as uuid) is null or x.urban_object_id>:after)
+            where x.visible_hash=s.visible_hash and x.canonical_type=:type %s
               and not ouf_udp.hidden(x.visible_hash,x.urban_object_id)
             order by x.urban_object_id limit 1) o
           where cast(:publication as text) is null or exists(select from ouf_udp.lot_generation g
@@ -505,7 +505,7 @@ final class LotServing {
           order by x.urban_object_id limit :size) o
         where f.id<=(select id from bound)
         group by o.urban_object_id order by o.urban_object_id limit :size
-        """).param("type",type).param("publication",publication,Types.VARCHAR).param("after",after,Types.OTHER)
+        """.formatted(after==null?"":"and x.urban_object_id>:after")).param("type",type).param("publication",publication,Types.VARCHAR).param("after",after,Types.OTHER)
         .param("size",size).query((rs,n)->Map.entry(rs.getObject(1,UUID.class),(String[])rs.getArray(2).getArray())).list();
   }
 

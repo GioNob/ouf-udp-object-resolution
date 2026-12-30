@@ -145,19 +145,25 @@ class IamKeysTest {
     }
   }
 
-  @Test void offlineStoreAllowsOnlyOneColdProbe(){
+  @Test void offlineStoreDefersColdProbesAcrossRestarts(){
     var store=mock(ReadDeadlines.class);
     when(store.load(anyString())).thenThrow(new IllegalStateException());
-    var instance=new IamKeys(issuer,"udp",clock,url->{
-      calls.incrementAndGet();
-      throw new StartupCheck.Waiting();
-    },Duration.ofMinutes(15));
-    instance.persist(store);
-    for(int i=0;i<100;i++){at(i*72);instance.check.requestRefresh();instance.check.poll();}
-    assertThat(calls.get()).isOne();
-    org.mockito.Mockito.doReturn(Instant.MIN).when(store).load(anyString());
-    at(7300);instance.check.poll();
-    assertThat(calls.get()).isEqualTo(2);
+    for(int boot=0;boot<3;boot++){
+      var instance=new IamKeys(issuer,"udp",clock,url->{
+        calls.incrementAndGet();
+        throw new StartupCheck.Waiting();
+      },Duration.ofMinutes(15));
+      instance.persist(store);
+      for(int i=0;i<100;i++){at(boot*7200+i*72);instance.check.requestRefresh();instance.check.poll();}
+      assertThat(calls.get()).isZero();
+      if(boot==2){
+        doReturn(Instant.EPOCH.plusSeconds(23000)).when(store).load(anyString());
+        at(22000);instance.check.poll();
+        assertThat(calls.get()).isZero();
+        at(23000);instance.check.poll();
+        assertThat(calls.get()).isOne();
+      }
+    }
   }
 
   @Test void retryAfterIsAFloorEvenForRotation(){

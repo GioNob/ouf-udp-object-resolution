@@ -17,7 +17,6 @@ final class StartupCheck {
   private volatile Result result = new Result(State.WAITING, false, 0);
   private ReadDeadlines deadlines;
   private String dependency;
-  private boolean probed;
   private Instant unsaved;
   private Instant retryStore=Instant.MIN;
   private int storeFailures;
@@ -37,8 +36,9 @@ final class StartupCheck {
       return !now.isBefore(retryAfter);
     }catch(RuntimeException offline){
       retryStore=now.plusSeconds(delay(storeFailures++));
-      // One cold probe is allowed while the database cannot answer.
-      return !probed;
+      // Another process may already have received Retry-After. A cold probe
+      // per boot would defeat that floor throughout a restart loop.
+      return false;
     }
   }
 
@@ -74,7 +74,6 @@ final class StartupCheck {
         requested.set(false);
       }
       if(!admitted(now))return;
-      probed=true;
       check.run();
       due = clock.instant().plusSeconds(refreshSeconds);
       result = new Result(State.READY, true, 0);

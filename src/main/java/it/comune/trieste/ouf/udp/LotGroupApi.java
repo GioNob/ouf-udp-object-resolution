@@ -13,7 +13,7 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @ConditionalOnProperty(name={"ouf.udp.deferred-visibility.enabled","ouf.udp.lot-bulk.enabled"},havingValue="true")
 final class LotGroupApi implements CsvOwnerFailures.DatabaseHandler {
-  private static final String CAPABILITY="udp.candidate.write";
+  static final String CAPABILITY="udp.candidate.write";
   private final RuntimeIntakeAuthorization auth;
   private final LotGroupIntake intake;
   // Each request holds its whole body in memory, and a connection while it writes.

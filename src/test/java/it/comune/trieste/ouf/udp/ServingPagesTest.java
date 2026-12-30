@@ -393,6 +393,18 @@ class ServingPagesTest {
     }
   }
 
+  @Test void aFastScanAlsoHasAFiniteBudget(){
+    int last=2*AuthorizedPage.WORK+1;
+    AuthorizedPage.Fetch<Integer,Integer> fetch=(after,count)->java.util.stream.IntStream
+        .rangeClosed(after+1,Math.min(last,after+count)).boxed().toList();
+    var window=new AuthorizedPage.Window(()->0L);
+    var page=AuthorizedPage.<Integer,Integer,Integer>scan(1,0,3,1000,fetch,i->i,
+        rows->i->i==last?i:null,w->false,window);
+    assertThat(page).isEqualTo(new AuthorizedPage<>(List.of(),last-1,true));
+    assertThat(AuthorizedPage.scan(1,page.next(),3,fetch,i->i,i->i))
+        .isEqualTo(new AuthorizedPage<>(List.of(last),null,false));
+  }
+
   @Test void timeStopOnlyReturnsInspectedPositionAndNeitherEndRequestsWaiting(){
     var previous=org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
     try{

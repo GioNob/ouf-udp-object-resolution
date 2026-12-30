@@ -984,8 +984,10 @@ class OpenDataPostgresTest extends LotPostgresContext {
     var calls=new AtomicInteger();
     doAnswer(invocation->{
       if(calls.incrementAndGet()==2){
-        assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-        base.withdraw(old);
+        // The final check has left the snapshot of the page: it must see what another connection just committed.
+        assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+            .isEqualTo(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+        java.util.concurrent.CompletableFuture.runAsync(()->base.withdraw(old)).get(30,java.util.concurrent.TimeUnit.SECONDS);
       }
       return invocation.callRealMethod();
     }).when(preview).current(selector,reader);

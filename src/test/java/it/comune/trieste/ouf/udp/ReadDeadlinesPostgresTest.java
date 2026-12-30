@@ -30,4 +30,50 @@ class ReadDeadlinesPostgresTest extends LotPostgresContext {
       db.sql("delete from ouf_udp.codelist_probe where probe_key=:key").param("key",key).update();
     }
   }
+
+  @Autowired org.flywaydb.core.Flyway flyway;
+
+  @Test void ownerFloorsSurviveRepeatedBaseRestartsAndEnablingLots(){
+    try(var isolated=new IsolatedPostgres(db,flyway)){
+      isolated.migrate(false);
+      var jdbc=JdbcClient.create(isolated.source);
+      assertThat(jdbc.sql("select to_regclass('ouf_udp.codelist_probe') is null").query(Boolean.class).single()).isTrue();
+      var now=Instant.parse("2027-01-01T10:00:00Z");
+      var calls=new java.util.concurrent.atomic.AtomicInteger();
+      var route=GatewayReadPacing.Route.BATCH;
+      for(int boot=0;boot<=4;boot++){
+        if(boot==3)isolated.migrate(true);
+        var store=new ReadDeadlines(jdbc);
+        var time=now.plusSeconds(boot*900L);
+        if(boot==3){
+          String key="udp:gateway:"+HistoricalContractCatalog.hash("catalog")+":"+route;
+          assertThat(store.extend(key,time.plusSeconds(5))).isEqualTo(now.plusSeconds(3600));
+        }
+        // A restart forgets the local refresh timer and cached keys, never
+        // the issuer's floor. With no floor it can cause one early refresh.
+        var keys=new IamKeys("https://issuer.invalid","udp",Clock.fixed(time,ZoneOffset.UTC),url->{
+          calls.incrementAndGet();
+          throw IamKeys.failure(429,java.util.List.of("3600"),time);
+        },Duration.ofMinutes(15));
+        keys.persist(store);
+        keys.check.poll();
+        assertThat(calls.get()).isEqualTo(boot==4?2:1);
+        var gateway=new GatewayReadPacing();
+        gateway.configure(60_000,0);
+        gateway.persist(store,"catalog");
+        try(var clock=GatewayReadPacing.recovery(()->time,()->{})){
+          if(boot==0){
+            gateway.before(route,0);
+            gateway.deferral(route,null,"3600",time);
+          }else if(boot<4){
+            assertThatThrownBy(()->gateway.before(route,0)).isInstanceOfSatisfying(PublicationAccessFailure.class,
+                failure->assertThat(failure.retryNotBefore()).isEqualTo(now.plusSeconds(3600)));
+          }else gateway.before(route,0);
+          // Local spacing can advance one read after a restart. No Retry-After
+          // was received on this independent route and no work is kept here.
+          gateway.before(GatewayReadPacing.Route.PUBLICATION,7_200_000);
+        }
+      }
+    }
+  }
 }

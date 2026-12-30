@@ -36,8 +36,10 @@ record AuthorizedPage<T,K>(List<T> items,K next,boolean partial){
       if(finalSlice)return;
       // A soft search deadline allows one last private slice. Repeated
       // expiration must not keep topping up the remaining work.
-      if(expired)finalSlice=true;
-      if(left==0 || expired)left=WORK;
+      if(left==0 || expired){
+        finalSlice=true;
+        left=WORK;
+      }
     }
   }
 

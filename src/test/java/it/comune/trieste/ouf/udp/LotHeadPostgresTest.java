@@ -21,6 +21,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -2273,6 +2274,86 @@ class LotHeadPostgresTest extends LotPostgresContext {
     return event;
   }
 
+  private LotGroupApi ownerGroups(){
+    return new LotGroupApi(auth,new LotGroupIntake(db,tx,fixture.intake,fixture.contract,fixture.nativeIntake,
+        lakes,BulkLot.originals(fixture),fixture.validator),8);
+  }
+
+  // The servlet has already authenticated the JWT. Simulate expiry at UDP's own
+  // current-bearer check, without sleeping or extending the owner's grant.
+  private BulkLot.Answer deliverGroup(LotGroupApi api,BulkLot lot,ObjectNode message,String leaf,
+                                      Jwt token) throws Exception {
+    boolean group=message.has("elements");
+    var r=lot.request(group?LotBulk.GROUPS:LotBulk.MANIFESTS,message);
+    bindIdentity(r,"INGESTION",LotGroupApi.CAPABILITY);
+    r.addHeader("X-OUF-Source-Binding","OWNER");
+    r.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{RuntimeIntakeAuthorizationTest.leaf(leaf)});
+    ingestionRole((LocalAuthorization)r.getServletContext().getAttribute(ServletAuthorization.RUNTIME),client("INGESTION"));
+    var security=org.springframework.security.core.context.SecurityContextHolder.getContext();
+    var previous=security.getAuthentication();
+    try{
+      security.setAuthentication(new UdpIamSecurityConfiguration.TrustedJwtToken(token,(TrustedPrincipal)r.getUserPrincipal(),List.of()));
+      return BulkLot.send(()->group?api.group(r):api.manifest(r));
+    }finally{security.setAuthentication(previous);}
+  }
+
+  @Test void ownerGroupsSurviveTokenExpiryLostReplyAndCertificateRenewal() throws Exception {
+    var csv=ownerCsv(true);
+    var lot=BulkLot.csv(csv);
+    fixture.intake.ownerAccept(lot.outcome,false,null,null,List.of(str(lot.outcome,"outcomeHash")),()->{});
+    var groups=lot.groups(1);
+    assertThat(groups).hasSize(3);
+    auth.deferred=true;
+    auth.gatewayCertificate=RuntimeIntakeAuthorization.fingerprint(RuntimeIntakeAuthorizationTest.leaf("primo"));
+    var api=ownerGroups();
+    var now=Instant.now();
+    var initial=Jwt.withTokenValue("first").header("alg","RS256")
+        .issuedAt(now.minusSeconds(120)).expiresAt(now.plusSeconds(180)).build();
+    assertThat(deliverGroup(api,lot,lot.manifest(true,groups),"primo",initial).status()).isEqualTo(200);
+    assertThat(deliverGroup(api,lot,groups.getFirst(),"primo",initial).status()).isEqualTo(200);
+    // Advance the delivery clock past reporting. Shift both ends of the
+    // original five-minute credential by the same elapsed time.
+    db.sql("update ouf_udp.lot_candidate set deadline=clock_timestamp()-interval '6 hours' where id=:id")
+        .param("id",lot.id()).update();
+    fixture.worker.tick();
+    assertThat(db.sql("select reason from ouf_udp.lot_issue where candidate_id=:id and resolved_at is null")
+        .param("id",lot.id()).query(String.class).single()).isEqualTo("DELIVERIES_OVERDUE");
+    var elapsed=Duration.ofHours(30);
+    var expired=Jwt.withTokenValue(initial.getTokenValue()).header("alg","RS256")
+        .issuedAt(initial.getIssuedAt().minus(elapsed)).expiresAt(initial.getExpiresAt().minus(elapsed)).build();
+    var renewed=Jwt.withTokenValue("second").header("alg","RS256")
+        .issuedAt(now).expiresAt(now.plusSeconds(300)).build();
+    assertThat(deliverGroup(api,lot,groups.get(1),"primo",expired).status()).isEqualTo(403);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Integer.class).single()).isOne();
+    var lost=deliverGroup(api,lot,groups.get(1),"primo",renewed);
+    assertThat(lost.status()).isEqualTo(200);
+    assertThat(lost.body().required("duplicate").booleanValue()).isFalse();
+
+    // The sender never saw the reply. Even a receipt lookup needs current credentials.
+    restartOwner();
+    var restarted=ownerGroups();
+    assertThat(deliverGroup(restarted,lot,groups.get(1),"altra-installazione",renewed).status()).isEqualTo(403);
+    assertThat(deliverGroup(restarted,lot,groups.get(1),"rinnovato",expired).status()).isEqualTo(403);
+    var replay=deliverGroup(restarted,lot,groups.get(1),"rinnovato",renewed);
+    assertThat(replay.status()).isEqualTo(200);
+    assertThat(replay.body()).isEqualTo(((ObjectNode)lost.body()).deepCopy().put("duplicate",true));
+    assertThat(deliverGroup(restarted,lot,groups.getLast(),"rinnovato",renewed).status()).isEqualTo(200);
+    new LotClosure(db,tx).run();
+    fixture.worker.runs=fixture.intake.runs;
+    fixture.worker.tick();
+    assertThat(db.sql("select state from ouf_udp.lot_candidate").query(String.class).single()).isEqualTo("PROMOTED");
+    assertThat(db.sql("select resolved_at is not null from ouf_udp.lot_issue where candidate_id=:id")
+        .param("id",lot.id()).query(Boolean.class).single()).isTrue();
+    assertThat(db.sql("select count(*) from ouf_udp.lot_row where candidate_id=:id")
+        .param("id",lot.id()).query(Integer.class).single()).isEqualTo(3);
+    assertThat(db.sql("""
+        select d.handoff_id from ouf_udp.lot_delivery d join ouf_udp.lot_row r
+          on r.candidate_id=d.candidate_id and r.ordinal=d.row_ordinal
+        where d.candidate_id=:id and r.ordinal=(d.payload#>>'{lotOccurrence,ordinal}')::bigint
+        """).param("id",lot.id()).query(String.class).list())
+        .containsExactlyInAnyOrderElementsOf(lot.messages.stream().map(m->str(m.get("item"),"handoffId")).toList());
+  }
+
   private void restartOwner(){
     fixture.intake=new LotIntake(db,tx,fixture.nativeIntake,fixture.contract);
     fixture.intake.head=head;
@@ -2972,8 +3053,12 @@ class LotHeadPostgresTest extends LotPostgresContext {
   }
   private MockHttpServletRequest request(String reader,String scope,JsonNode body) throws Exception {
     var request=new MockHttpServletRequest();
-    request.setSecure(true);
     request.setContent(JSON.writeValueAsBytes(body));
+    bindIdentity(request,reader,scope);
+    return request;
+  }
+  private void bindIdentity(MockHttpServletRequest request,String reader,String scope) throws Exception {
+    request.setSecure(true);
     request.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{certificate(reader)});
     var actor=PrincipalContext.ActorType.SERVICE;
     var client=client(reader);
@@ -2987,6 +3072,5 @@ class LotHeadPostgresTest extends LotPostgresContext {
         List.of(new CapabilityDescriptor(scope,"EXECUTE",scope,Set.of(actor))),
         List.of(new Grant("grant",scope,TENANT,client,client,null,now.minusSeconds(30),now.plusSeconds(60),constraints))));
     request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
-    return request;
   }
 }
