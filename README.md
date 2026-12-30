@@ -1,3 +1,13 @@
+# ouf-udp-object-resolution
+
+Questo repository fa parte di **ouf**, piattaforma aperta per dare significato, qualità e provenienza ai dati della pubblica amministrazione. Contiene la parte che riconosce lo stesso oggetto in fonti diverse, ne conserva la provenienza e lo pubblica.
+
+- **Autore:** Giovanni Enrico Nobili
+- **Licenza:** [Apache 2.0](LICENSE)
+- **Da dove cominciare:** [installare ouf](https://github.com/GioNob/ouf-deploy/blob/main/docs/INSTALLARE_OUF.md)
+
+---
+
 > **Policy di piattaforma vigente:** [Resilienza, quarantena, incidenti e alert — v3](https://github.com/GioNob/ouf-deploy/blob/main/docs/OUF_RESILIENCE_POLICY.md). Obbligatoria per sviluppo e revisione; [adozione e prove](https://github.com/GioNob/ouf-deploy/blob/main/docs/OUF_RESILIENCE_ADOPTION.md).
 
 # OUF UDP Object Resolution
