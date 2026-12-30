@@ -257,6 +257,27 @@ final class LotHead {
     CsvRunAuthority.requireOwner(db,str(scope,"tenant"),str(scope,"sourceId"),str(scope,"bundleRef"));
   }
 
+  // Keep the source and partition fences of readHead through the aggregate.
+  // Only UDP refusals belong here. Onboarding already counts its own exclusions.
+  ObjectNode quarantine(JsonNode query){
+    return tx.execute(status->{
+      var current=readHead(query);
+      var answer=JSON.createObjectNode().put("contract",LotGroupIntake.QUARANTINE);
+      var groups=answer.putArray("groups");
+      if(current.get("visibleHash").isNull())return answer;
+      String source=str(query.get("scope"),"sourceId");
+      db.sql("""
+          select q.code,min(g.recorded_at),count(distinct q.ordinal)
+          from ouf_udp.lot_generation g join ouf_udp.lot_rejection q on q.candidate_id=g.candidate_id
+          where g.visible_hash=:visible group by q.code order by q.code
+          """).param("visible",str(current,"visibleHash")).query((rs,n)->groups.addObject()
+              .put("sourceId",source).put("reason",rs.getString(1))
+              .put("oldestAt",rs.getObject(2,java.time.OffsetDateTime.class).toInstant().toString())
+              .put("count",rs.getLong(3))).list();
+      return answer;
+    });
+  }
+
   ObjectNode readHead(JsonNode query){
     var scope=query.get("scope");
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId"),ref=str(scope,"bundleRef");

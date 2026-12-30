@@ -515,11 +515,12 @@ final class LotGroupIntake {
     return response;
   }
 
+  static final String QUARANTINE="ouf.lot-quarantine.v1";
   static ObjectNode groupReceipt(UUID receipt,String itemsHash,int received,List<Rejected> rejected){
     var response=JSON.createObjectNode().put("receiptRef",receipt.toString()).put("itemsHash",itemsHash)
         .put("received",received).put("duplicate",false);
     var list=response.putArray("rejected");
-    if(!rejected.isEmpty())response.put("rejectionPolicy","ouf.lot-quarantine.v1");
+    if(!rejected.isEmpty())response.put("rejectionPolicy",QUARANTINE);
     rejected.forEach(r->list.addObject().put("handoffId",r.handoff()).put("row",r.ordinal()).put("code",r.code()));
     return response;
   }

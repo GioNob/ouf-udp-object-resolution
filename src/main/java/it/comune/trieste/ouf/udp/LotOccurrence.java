@@ -196,11 +196,30 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
     }
   }
 
+  private static boolean oversized(JsonNode cell){
+    return cell.isObject() && cell.size()==1 && "OVERSIZED_TEXT".equals(cell.path("cellType").textValue());
+  }
+
+  private static void requireCell(JsonNode cell){
+    if(oversized(cell))throw new IllegalArgumentException("UDP_CSV_CELL_TOO_LARGE");
+    check(cell.isNull() || cell.isTextual() && !cell.textValue().isEmpty());
+  }
+
+  // Like Ingestion LotCells, retain the typed marker for the attestation only.
+  static JsonNode measuredCells(JsonNode original){
+    if(original.valueStream().noneMatch(LotOccurrence::oversized))return original;
+    var values=JSON.createObjectNode();
+    original.properties().forEach(e->{
+      if(oversized(e.getValue()))values.putNull(e.getKey());
+      else values.set(e.getKey(),e.getValue());
+    });
+    return values;
+  }
+
   private static void cells(JsonNode bundle,JsonNode payload,JsonNode raw){
     check(!payload.has("apiObservation") && raw.isObject() && raw.size()==bundle.path("include").size());
     for(var leaf:bundle.path("include")){
-      var cell=raw.path(str(leaf,"field"));
-      check(cell.isNull() || cell.isTextual() && !cell.textValue().isEmpty());
+      requireCell(raw.path(str(leaf,"field")));
     }
   }
 
@@ -327,10 +346,7 @@ record LotOccurrence(long ordinal,String group,List<Integer> indices,String node
       root=row;
       var fields=pins.fields();
       check(fields.size()==raw.size());
-      for(String field:fields.keySet()){
-        var cell=raw.path(field);
-        check(cell.isNull() || cell.isTextual() && !cell.textValue().isEmpty());
-      }
+      for(String field:fields.keySet())requireCell(raw.path(field));
     }
     if(upsert){
       JsonNode group;

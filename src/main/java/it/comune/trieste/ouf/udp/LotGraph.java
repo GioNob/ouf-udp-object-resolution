@@ -1014,7 +1014,7 @@ final class LotGraph {
       }
     }
     if(!csv && !original.has("properties"))return;
-    var record=csv?original:original.get("properties");
+    var record=csv?LotOccurrence.measuredCells(original):original.get("properties");
     if(csv)observeRow(record);
     for(var projection:projections.values()){
       String type=str(projection,"typeCode"),node=str(projection,"node");

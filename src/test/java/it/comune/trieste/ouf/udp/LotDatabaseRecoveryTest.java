@@ -266,6 +266,32 @@ class LotDatabaseRecoveryTest {
     verify(results,times(2)).listOfRows();
   }
 
+  @Test void quarantineRequiresOnboardingAndRetriesAnUnavailableRead() throws Exception {
+    var auth=mock(RuntimeIntakeAuthorization.class);
+    var head=mock(LotHead.class);
+    var api=new LotHeadApi(auth,head);
+    var query=JSON.createObjectNode().put("partitionKey","partition");
+    var scope=LotContractTest.vector("esempi/bundle-liste").get("scope");
+    query.set("scope",scope);
+    String cap="ouf.udp.lot.onboarding.quarantine.read";
+    when(auth.ownerBound(any())).thenReturn(true);
+    when(auth.require(any(),eq(cap),eq(str(scope,"sourceId")),isNull()))
+        .thenReturn("another",str(scope,"tenant"));
+    when(head.quarantine(query)).thenThrow(outage()).thenReturn(JSON.createObjectNode());
+    for(int status:List.of(403,503,200)){
+      var request=new MockHttpServletRequest();
+      request.setContent(JSON.writeValueAsBytes(query));
+      var result=api.quarantine(request);
+      verify(auth).admitPeriodic(request,"ONBOARDING",cap);
+      assertThat(result.getStatusCode().value()).isEqualTo(status);
+      assertThat(result.getHeaders().getCacheControl()).isEqualTo("no-store");
+      if(status==503)assertThat(result.getHeaders().getFirst("Retry-After")).isEqualTo("5");
+      if(status==200)verify(auth,times(2)).require(request,cap,str(scope,"sourceId"),null);
+    }
+    verify(head,times(2)).requireOwner(scope);
+    verify(head,times(2)).quarantine(query);
+  }
+
   @Test void headReturnsUnavailableWithDelayOnWrappedConnectionFailure() throws Exception {
     var auth=mock(RuntimeIntakeAuthorization.class);
     var head=mock(LotHead.class);

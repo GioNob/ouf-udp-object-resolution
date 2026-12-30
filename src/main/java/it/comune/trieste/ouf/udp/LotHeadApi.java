@@ -25,9 +25,19 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
 
   @PostMapping(path=PATH,consumes=MediaType.APPLICATION_JSON_VALUE)
   ResponseEntity<?> read(@PathVariable("reader") String reader,HttpServletRequest request){
+    return read(reader,request,"head",head::readHead);
+  }
+
+  @PostMapping(path="/api/internal/v1/udp/lot-quarantine/ONBOARDING",consumes=MediaType.APPLICATION_JSON_VALUE)
+  ResponseEntity<?> quarantine(HttpServletRequest request){
+    return read("ONBOARDING",request,"quarantine",head::quarantine);
+  }
+
+  private ResponseEntity<?> read(String reader,HttpServletRequest request,String operation,
+                                 java.util.function.Function<JsonNode,JsonNode> lookup){
     return response(()->{
       // The route fixes the role. CSV checks the producer again after the database read.
-      String capability="ouf.udp.lot."+reader.toLowerCase(Locale.ROOT)+".head.read";
+      String capability="ouf.udp.lot."+reader.toLowerCase(Locale.ROOT)+"."+operation+".read";
       auth.admitPeriodic(request,reader,capability);
       var query=body(request);
       exact(query,"scope","partitionKey");
@@ -40,7 +50,7 @@ final class LotHeadApi implements CsvOwnerFailures.DatabaseHandler {
       boolean owner=auth.ownerBound(request);
       if(owner)head.requireOwner(scope);
       JsonNode result;
-      try{result=head.readHead(query);}
+      try{result=lookup.apply(query);}
       catch(LotHead.InstallHeld held){
         if(owner)auth.require(request,capability,str(scope,"sourceId"),null);
         throw held;

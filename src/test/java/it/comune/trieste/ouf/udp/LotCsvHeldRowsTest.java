@@ -49,9 +49,12 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
     assertThat(lot.announce(api,lot.manifest(true,groups)).status()).isEqualTo(200);
     for(var group:groups){
       int refusals=0;
-      for(var element:group.get("elements"))if(element.path("row").asInt()==reject){
-        ((ObjectNode)element).put("idempotencyKey","handoff:"+hash("different").substring(7));
-        refusals++;
+      for(var element:group.get("elements")){
+        int n=element.path("row").asInt();
+        if(n==reject){
+          ((ObjectNode)element).put("idempotencyKey","handoff:"+hash("different").substring(7));
+          refusals++;
+        }else if(csv.rows.get(n).path("titolo").isObject())refusals++;
       }
       var result=lot.send(api,group);
       assertThat(result.status()).isEqualTo(200);
@@ -96,6 +99,30 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
       assertThat(str(result,"visibleHash")).isEqualTo(pinned.shown());
     }
     return linked;
+  }
+
+  @Test void oversizedOutsideKeyPublishesAndReportsOnlyTheHeldRow() throws Exception {
+    var csv=new CsvLotFixture(runtime,owner.head.partitionKey,3,true,(mapping,plan,rows)->
+        ((ObjectNode)rows.get(1)).putNull("titolo"));
+    // Onboarding attests the marker. Ingestion computes the projections and measures with null.
+    var row=(ObjectNode)csv.rows.get(1);
+    var marker=JSON.createObjectNode().put("cellType","OVERSIZED_TEXT");
+    csv.asset.withArray("rowHashes").set(1,hash(row.deepCopy().set("titolo",marker)));
+    csv.candidate.set("asset",csv.asset.deepCopy());
+    owner.installOwner(csv,owner.configureOwner());
+    row.set("titolo",marker);
+    receive(csv,true);
+    publish();
+    readings(csv,2,1);
+    var result=owner.head.quarantine(csv.query);
+    assertThat(result.path("contract").asText()).isEqualTo("ouf.lot-quarantine.v1");
+    assertThat(result.get("groups")).hasSize(1);
+    var group=result.at("/groups/0");
+    assertThat(group.size()).isEqualTo(4);
+    assertThat(group.get("sourceId")).isEqualTo(csv.query.at("/scope/sourceId"));
+    assertThat(group.path("reason").asText()).isEqualTo("UDP_CSV_CELL_TOO_LARGE");
+    assertThat(group.path("count").asLong()).isOne();
+    java.time.Instant.parse(str(group,"oldestAt"));
   }
 
   @Test void mixedFilePublishesOnlyTheAttestedRootsAndTheirChildren() throws Exception {
@@ -223,6 +250,7 @@ class LotCsvHeldRowsTest extends LotPostgresContext {
     owner.installOwner(csv,owner.configureOwner());
     receive(csv,true,2);
     publish();
+    assertThat(owner.head.quarantine(csv.query).at("/groups/0/count").asLong()).isOne();
     assertThat(db.sql("select count(*) from ouf_udp.lot_open_link").query(Integer.class).single()).isEqualTo(2);
     assertThat(db.sql("select count(*) from ouf_udp.lot_edge").query(Integer.class).single()).isZero();
     for(var item:readings(csv,2,1).get("items"))assertThat(item.get("groups")).isEmpty();

@@ -55,6 +55,39 @@ class LotCsvReviewTest {
     }
   }
 
+  @Test void oversizedOutsideKeyReconcilesTheWholeLot() throws Exception {
+    csv.runtime.contract.linksChoice=true;
+    load(new CsvLotFixture(csv.runtime,"partition",3,true,(mapping,plan,rows)->
+        ((ObjectNode)rows.get(1)).putNull("titolo")));
+    var original=(ObjectNode)csv.rows.get(1).deepCopy();
+    original.putObject("titolo").put("cellType","OVERSIZED_TEXT");
+    String digest=hash(original);
+    var index=new LotIndex(id->UUID.randomUUID(),true);
+    index.settle(id->null);
+    var graph=new LotGraph(csv.mapping,event,JSON.createObjectNode(),
+        csv.candidate.at("/evidence/model/source/projection/columns"),index);
+    var good=new ArrayList<LotGraph.Contribution>();
+    var held=JSON.createArrayNode();
+    for(var delivery:csv.deliveries){
+      var p=delivery.get("payload");
+      int n=p.at("/lotOccurrence/ordinal").asInt();
+      if(n==1){
+        assertThatThrownBy(()->LotOccurrence.verify(csv.mapping,event.get("lot"),p,original,null))
+            .hasMessage("UDP_CSV_CELL_TOO_LARGE");
+        held.add(delivery.get("item"));
+      }
+      else good.add(new LotGraph.Contribution(UUID.randomUUID(),p,csv.rows.get(n)));
+    }
+    graph.part(good,Map.of());
+    var whole=new LotGraph(csv.mapping,event,JSON.createObjectNode(),
+        csv.candidate.at("/evidence/model/source/projection/columns"),index);
+    whole.absorb(graph);
+    whole.quarantine(1,original,held,null,Map.of());
+    whole.conclude(good.size(),Map.of(),List.of("evidence"));
+    assertThat(hash(original)).isEqualTo(digest);
+    assertThat(graph.objects()).hasSize(4);
+  }
+
   private JsonNode verifiedGraph(){
     LotCompatibility.verifyCandidate(csv.candidate,contract);
     var source=csv.candidate.at("/evidence/model/source");
