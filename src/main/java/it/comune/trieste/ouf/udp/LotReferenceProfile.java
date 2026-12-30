@@ -13,10 +13,10 @@ import java.util.*;
  * candidates, so a contradiction remains distinguishable from an absent key.
  */
 record LotReferenceProfile(String scope,List<Mode> modes,Map<String,String> categories,
-                           int sourceCategory,int targetCategory,int checks,boolean confirmed){
+                           int sourceCategory,int targetCategory,int checks,boolean confirmed,List<Map<String,String>> aliases){
   static LotReferenceProfile parse(String scope,JsonNode spec,Rule rule,Key key){
     check(spec.isObject());
-    var allowed=Set.of("modi","categorie","categoriaDa","categoriaA","verifiche","precisioneConfermata");
+    var allowed=Set.of("modi","categorie","categoriaDa","categoriaA","verifiche","precisioneConfermata","referenceProfile");
     spec.fieldNames().forEachRemaining(name->check(allowed.contains(name)));
     var modes=new ArrayList<Mode>();
     check(spec.path("modi").isArray());
@@ -49,7 +49,8 @@ record LotReferenceProfile(String scope,List<Mode> modes,Map<String,String> cate
     int from=category(spec,"categoriaDa",rule.columns(),modes.size());
     int to=category(spec,"categoriaA",key==null || key.fields().isEmpty()?null:key.fields(),modes.size());
     return new LotReferenceProfile(scope,List.copyOf(modes),Map.copyOf(categories),from,to,checks,
-        checks==0 || spec.path("precisioneConfermata").asBoolean());
+        checks==0 || spec.path("precisioneConfermata").asBoolean(),
+        spec.has("referenceProfile")?ReferenceWire.aliases(spec.get("referenceProfile")):List.of());
   }
 
   private static int category(JsonNode spec,String name,List<String> fields,int size){
@@ -88,7 +89,16 @@ record LotReferenceProfile(String scope,List<Mode> modes,Map<String,String> cate
     for(int i=0;i<modes.size();i++){
       var mode=modes.get(i);
       String value=parts.get(separate>=0 && i>=separate?i+1:i).asText();
-      if(mode==Mode.nome){
+      if(!aliases.isEmpty()){
+        var map=aliases.get(i);
+        value=mode.apply(value);
+        if(mode==Mode.nome && !map.isEmpty()){
+          var expanded=new ArrayList<String>();
+          for(String token:value.split(" "))Collections.addAll(expanded,map.getOrDefault(token,token).split(" "));
+          expanded.sort(Mode::compare);
+          value=String.join(" ",expanded);
+        }else value=map.getOrDefault(value,value);
+      }else if(mode==Mode.nome){
         value=words(value);
         if(i==0 && separate<0 && !categories.isEmpty()){
           // Longest whole prefix, before sorting. Never guess a truncated token.

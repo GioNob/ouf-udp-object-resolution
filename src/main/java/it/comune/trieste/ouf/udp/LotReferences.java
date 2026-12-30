@@ -129,6 +129,9 @@ final class LotReferences {
       var parts=rule.columns.stream().map(properties::get).toList();
       int split=profile!=null && profile.sourceCategory()==0?1:0;
       if(rule.separator!=null && (parts.size()==1 || profile!=null) && parts.get(split)!=null && parts.get(split).isTextual()){
+        if(profile!=null && !profile.aliases().isEmpty()
+            && parts.get(split).asText().split(Pattern.quote(rule.separator),1025).length>1024)
+          return List.of(new Token(parts,null));
         var tokens=new ArrayList<Token>();
         var seen=new HashSet<String>();
         for(String slice:parts.get(split).asText().split(Pattern.quote(rule.separator),-1)){
@@ -166,6 +169,8 @@ final class LotReferences {
     private final List<JsonNode> evidence;
     private final LinkedHashSet<Obj> matches=new LinkedHashSet<>();
     private final Set<Obj> conflicts=new LinkedHashSet<>();
+    private boolean incomplete;
+    void incomplete(){incomplete=true;}
     private boolean corrected;
 
     Selection(Plan plan,Token token,Choice choice,boolean diagnostic){
@@ -198,6 +203,7 @@ final class LotReferences {
     }
     Obj retained(){return choice!=null?choice.selected:matches.size()==1?matches.getFirst():null;}
     Resolution result(){
+      if(incomplete && choice==null && matches.size()<2)return new Resolution(State.OPEN,List.of());
       if(plan.profile!=null && (choice==null || choice.selected!=null)){
         if(evidence==null)return new Resolution(State.OPEN,List.of());
         if(!plan.profile.confirmed())return new Resolution(State.UNCONFIRMED,List.of());

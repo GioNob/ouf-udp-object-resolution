@@ -25,6 +25,35 @@ final class LotReferenceReader implements Lookup {
   private Obj anchor;
   private Graph degrees;
   private boolean diagnostic;
+  private boolean reviewing;
+  private final Set<String> incomplete=new HashSet<>();
+  private final Map<String,String> compatibility=new HashMap<>();
+  private final Set<Proof> malformed=new HashSet<>();
+  private final Map<String,String> sourceTypes=new HashMap<>();
+  private final Map<String,JsonNode> specs=new HashMap<>();
+  private final Map<Proof,Long> revisions=new HashMap<>();
+
+  record Doubt(JsonNode spec,Proof proof,String reason,List<Obj> candidates,boolean complete,
+               long revision,String sourceGeneration,String targetGeneration){}
+
+  List<Doubt> doubts(Map<String,Object> row){
+    reviewing=true;
+    var result=new ArrayList<Doubt>();
+    for(var f:inspect(row)){
+      if(Set.of("MATCH","WITHDRAWN").contains(f.state()))continue;
+      for(var proof:f.proofs()){
+        var spec=specs.get(proof.rule());
+        if(spec==null || !anchor.equals(proof.origin()))continue;
+        if("OPEN".equals(f.state()) && !malformed.contains(proof))continue;
+        String reason=malformed.contains(proof) || "INCONSISTENT".equals(f.state())?"CONTRADICTED":f.state();
+        var candidates=f.edge()==null?f.candidates():List.of(f.edge().opposite(anchor));
+        boolean complete=!malformed.contains(proof) && !incomplete.contains(proof.rule()) && candidates.size()<=25;
+        result.add(new Doubt(spec,proof,reason,candidates,complete,revisions.getOrDefault(proof,0L),
+            versions.get(anchor.list()),versions.get(spec.at("/rule/a/elenco").asText())));
+      }
+    }
+    return result;
+  }
   private boolean usedOwner;
 
   LotReferenceReader(LotServing lots,ServingAuthorizationContext auth,String capability){
@@ -73,7 +102,18 @@ final class LotReferenceReader implements Lookup {
     if(active.isEmpty())return;
     var partitions=new HashSet<String>();
     for(String spec:active){
-      var index=LotReferenceIndex.parse(LotContract.read(spec));
+      var document=LotContract.read(spec);
+      var index=LotReferenceIndex.parse(document);
+      if(document.has("binding")){
+        if(document.at("/binding/spec/target/sourceId").isNull()){
+          var target=index.plan().rule();
+          var options=ReferenceRules.partitions(lots.db,auth.tenantId(),null,target.expected());
+          if(options.size()!=1 || !options.getFirst().id().equals(target.to()))continue;
+        }
+        compatibility.put(index.id(),LotContract.str(document,"compatibilityHash"));
+        sourceTypes.put(index.id(),LotContract.str(document,"sourceType"));
+        if(reviewing)specs.put(LotContract.str(document,"id"),document);
+      }
       indexes.put(index.plan(),index.id());
       var r=index.plan().rule();
       partitions.add(r.from());
@@ -182,10 +222,10 @@ final class LotReferenceReader implements Lookup {
   }
 
   private static final String CITATIONS="""
-      select l.origin,l.original::text,l.canonical::text,d.version,d.target_list,d.target,l.link_hash
+      select l.origin,l.original::text,l.canonical::text,d.version,d.target_list,d.target,l.link_hash,d.compatibility_hash
       from ouf_udp.lot_reference_posting l
       left join lateral (
-        select version,target_list,target from ouf_udp.lot_reference_decision d
+        select version,target_list,target,compatibility_hash from ouf_udp.lot_reference_decision d
         where d.tenant_id=:tenant and d.rule_id=:rule and d.origin_list=:src and d.origin=l.origin
           and d.fingerprint=md5(l.original::text) and d.original=l.original order by version desc limit 1
       ) d on true
@@ -231,6 +271,14 @@ final class LotReferenceReader implements Lookup {
         var key=new ArrayList<String>();
         if(rs.getString(3)!=null)stored(rs.getString(3)).forEach(x->key.add(x.asText()));
         var choice=rs.getObject(4)==null?null:new Choice(rs.getString(5)==null?null:new Obj(rs.getString(5),rs.getObject(6,UUID.class)));
+        if(reviewing){
+          var proof=new Proof(r.id(),origin,text);
+          revisions.put(proof,rs.getLong(4));
+          if(key.isEmpty() && r.separator()!=null && text.size()==1 && text.getFirst().isTextual()
+              && text.getFirst().asText().split(java.util.regex.Pattern.quote(r.separator()),1025).length>1024)
+            malformed.add(proof);
+        }
+        if(!Objects.equals(rs.getString(8),compatibility.get(indexes.get(p))))choice=null;
         return new Entry(new Citation(origin,new Token(text,key.isEmpty()?null:key),choice),rs.getBytes(7));
       }).list();
       load(r.from(),entries.stream().map(e->e.citation.origin().id()).toList());
@@ -267,6 +315,10 @@ final class LotReferenceReader implements Lookup {
       for(var offer:cached){
         required(offer.obj);
         if(permitted(p,origin,offer.obj))selection.accept(offer.obj,offer.evidence);
+        else if(compatibility.containsKey(indexes.get(p))){
+          selection.incomplete();
+          if(reviewing)incomplete.add(p.rule().id());
+        }
       }
       return;
     }
@@ -295,7 +347,7 @@ final class LotReferenceReader implements Lookup {
         if(!rows.containsKey(obj))fresh.add(obj);
       }
       load(list,ids);
-      if(after==null && ids.size()<BLOCK){
+      if(after==null && ids.size()<BLOCK && (!compatibility.containsKey(indexes.get(p)) || page.stream().allMatch(o->rows.containsKey(o.obj)))){
         if(offers.size()>=BLOCK)offers.clear();
         offers.put(key,page.stream().filter(o->rows.containsKey(o.obj)).toList());
       }
@@ -303,6 +355,9 @@ final class LotReferenceReader implements Lookup {
         if(permitted(p,origin,offer.obj)){
           selection.accept(offer.obj,offer.evidence);
           if(!diagnostic && selection.settled())break;
+        }else if(compatibility.containsKey(indexes.get(p))){
+          selection.incomplete();
+          if(reviewing)incomplete.add(p.rule().id());
         }
       }
       if(!diagnostic){
@@ -317,8 +372,10 @@ final class LotReferenceReader implements Lookup {
 
   public boolean readable(Plan p,Obj who){
     var row=rows.get(who);
-    if(row==null || !inputs(row,p.rule().columns(),p.rule().relation()))return false;
-    return !diagnostic || auth.permits("lineage.raw.read","object",who.id(),"RESTRICTED",
+    var sourceType=sourceTypes.get(indexes.get(p));
+    if(row==null || sourceType!=null && !sourceType.equals(row.get("canonical_type"))
+        || !inputs(row,p.rule().columns(),p.rule().relation()))return false;
+    return !diagnostic || reviewing || auth.permits("lineage.raw.read","object",who.id(),"RESTRICTED",
         Map.of("revisionRef",row.get("current_revision_id").toString(),"sourceRef",row.get("_policy_source").toString(),
             "jobRef",row.get("_policy_job").toString()));
   }

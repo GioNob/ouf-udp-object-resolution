@@ -112,7 +112,7 @@ jobs:
           done
           cat "$RUNNER_TEMP/udp-minio.log"
           exit 1
-      - name: Run Surefire shard
+      - name: Run Surefire shard and require CSV, reference and PostgreSQL evidence
         run: |
           source scripts/ci/maven-central-retry.sh
           export MAVEN_OPTS="${MAVEN_OPTS:+$MAVEN_OPTS }${central_retry_opts[*]}"
@@ -139,7 +139,7 @@ jobs:
       - name: Verify Onboarding codelist exchange before running its code
         working-directory: contracts/ouf.codelist-exchange.v1
         run: |
-          echo 'da4d8704c46e654e672a374adfec8951e4d3a9564f8d7960ab66325b33681a03  manifest.json' | sha256sum --check
+          echo '1f8b1d0ca0c9384190e4e715f1d2481539ac3b1e533a80b1351d2665722cd5db  manifest.json' | sha256sum --check
           node -e "for (const [file, hash] of Object.entries(require('./manifest.json').files)) require('node:assert').equal('sha256:'+require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync(file)).digest('hex'),hash)"
           node verify.mjs
       - name: Verify bulk lot exchange before running its code

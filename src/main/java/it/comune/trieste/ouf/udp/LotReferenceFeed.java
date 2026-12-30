@@ -21,7 +21,10 @@ final class LotReferenceFeed {
   private final TransactionTemplate tx;
   private final String configuration;
   private final boolean enabled;
+  private final boolean onboarding;
   private final LotWorkerCycle worker=new LotWorkerCycle(LotReferenceInstallation.class);
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  private PublishedRuntimeConfiguration gateway;
   private boolean loaded;
   private int rejected;
   private String previous;
@@ -31,6 +34,7 @@ final class LotReferenceFeed {
     this.tx=tx;
     enabled=env.getProperty("ouf.udp.deferred-visibility.enabled",Boolean.class,false)
         && env.getProperty("ouf.udp.references.enabled",Boolean.class,true);
+    onboarding=env.getProperty("ouf.udp.references.onboarding-enabled",Boolean.class,false);
     configuration=env.getProperty("ouf.udp.references.configuration","");
     LOG.info("UDP_LOT_REFERENCES state={} csvPaths={}",enabled?"STARTING":"DISABLED",
         env.getProperty("ouf.udp.links-choice",Boolean.class,false));
@@ -64,7 +68,11 @@ final class LotReferenceFeed {
         }
         loaded=true;
       }
-      new LotReferenceInstallation(db,tx).advance();
+      new LotReferenceInstallation(db,tx,plan->{
+        if(!onboarding || gateway==null)throw PublicationAccessFailure.network();
+        var spec=plan.at("/binding/spec");
+        ReferenceWire.profile(spec,gateway.referenceDefinition(spec));
+      }).advance();
       var counts=db.sql("""
           select count(*) received,count(*) filter(where active#>>'{rule,attiva}'='true') active,
             count(*) filter(where pending is not null and not held) preparing,
@@ -138,7 +146,7 @@ final class LotReferenceFeed {
         .param("d",definition.toString()).param("ref",ref).query(Boolean.class).single());
   }
 
-  private record End(String list,UUID id){}
+  record End(String list,UUID id){}
   private static End end(JsonNode config,JsonNode tuple){
     check(tuple.isArray() && tuple.size()==3);
     String list=partition(config,JSON.createObjectNode().put("ente",tuple.get(0).asText()).put("elenco",tuple.get(1).asText()));
@@ -148,7 +156,7 @@ final class LotReferenceFeed {
   /** A UUID from a one-off delivery alone is not evidence that a choice
    * can be carried across versions. Require the persistent CSV registry or
    * a lifecycle-managed root and an unbroken model identity. */
-  private boolean stable(String tenant,End end){
+  boolean stable(String tenant,End end){
     return db.sql("""
         select exists(select from ouf_udp.lot_reference_input o
           join ouf_udp.lot_generation g using(visible_hash)
@@ -168,11 +176,22 @@ final class LotReferenceFeed {
     var target=event.get("scelta").isNull()?new End(null,null):end(config,event.get("scelta"));
     var rule=str(event,"regola");
     var actor=str(event,"actor");
-    var text=event.get("testo").toString();
-    var number=version(event,"numero");
-    // Configuration transports an approval. It cannot confer HUMAN authority.
-    var digest=hash(Arrays.asList(tenant,rule,origin.list,origin.id.toString(),event.get("testo"),number,
+    approve(tenant,rule,origin,event.get("testo"),version(event,"numero"),target,actor,ref);
+  }
+
+  static String evidence(String tenant,String rule,End origin,JsonNode original,long number,End target){
+    return hash(Arrays.asList(tenant,rule,origin.list,origin.id.toString(),original,number,
         target.list,Objects.toString(target.id,null)));
+  }
+
+  void approve(String tenant,String rule,End origin,JsonNode original,long number,End target,String actor,String ref){
+    approve(tenant,rule,origin,original,number,target,actor,ref,null);
+  }
+  void approve(String tenant,String rule,End origin,JsonNode original,long number,End target,String actor,String ref,
+               String compatibility){
+    var text=original.toString();
+    // Configuration transports an approval. It cannot confer HUMAN authority.
+    var digest=evidence(tenant,rule,origin,original,number,target);
     check(db.sql("""
         select exists(select from ouf_udp.governance_audit
           where audit_id=:ref and actor_type='HUMAN' and actor_subject=:actor and tenant_id=:tenant
@@ -184,14 +203,14 @@ final class LotReferenceFeed {
     java.util.function.UnaryOperator<JdbcClient.StatementSpec> bind=q->q.param("t",tenant).param("rule",rule)
         .param("list",origin.list).param("id",origin.id).param("text",text).param("v",number)
         .param("dest",target.list,Types.VARCHAR).param("target",target.id,Types.OTHER)
-        .param("actor",actor).param("ref",ref);
+        .param("actor",actor).param("ref",ref).param("compat",compatibility,Types.VARCHAR);
     if(bind.apply(db.sql("""
-        insert into ouf_udp.lot_reference_decision(tenant_id,rule_id,origin_list,origin,original,version,target_list,target,actor,decision_ref)
-        values(:t,:rule,:list,:id,cast(:text as jsonb),:v,:dest,:target,:actor,:ref) on conflict do nothing
+        insert into ouf_udp.lot_reference_decision(tenant_id,rule_id,origin_list,origin,original,version,target_list,target,actor,decision_ref,compatibility_hash)
+        values(:t,:rule,:list,:id,cast(:text as jsonb),:v,:dest,:target,:actor,:ref,:compat) on conflict do nothing
         """)).update()==0)check(bind.apply(db.sql("""
         select exists(select from ouf_udp.lot_reference_decision where tenant_id=:t and rule_id=:rule and origin_list=:list
           and origin=:id and original=cast(:text as jsonb) and version=:v and target_list is not distinct from :dest
-          and target is not distinct from :target and actor=:actor and decision_ref=:ref)
+          and target is not distinct from :target and actor=:actor and decision_ref=:ref and compatibility_hash is not distinct from :compat)
         """)).query(Boolean.class).single());
   }
 }

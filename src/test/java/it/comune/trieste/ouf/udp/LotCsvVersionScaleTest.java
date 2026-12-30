@@ -248,6 +248,160 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     chain(4,true,false,false,true);
   }
 
+
+  @Test void frozenReferencePagesRecheckVisibility() throws Exception {
+    var jdbc=org.springframework.jdbc.core.simple.JdbcClient.create(db);
+    var reader=spy(new ReferenceDoubts(jdbc,null,null,LotVisible.READER));
+    var plan=ReferenceIngressTest.translated();
+    var options=List.of(new LotReferences.Obj("b",UUID.randomUUID()),new LotReferences.Obj("b",UUID.randomUUID()));
+    var visible=new LinkedHashMap<String,ReferenceDoubts.Group>();
+    for(int i=0;i<27;i++){
+      var group=new ReferenceDoubts.Group(ReferenceIngressTest.doubt(plan,UUID.randomUUID(),"\" "+i+" \"",options,0));
+      visible.put(group.digest(),group);
+    }
+    var later=visible.remove(visible.lastEntry().getKey());
+    // Supply just the authorized projection. Page state, order, expiry and options are real database records.
+    doAnswer(call->new LinkedHashMap<>(visible)).when(reader).current();
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      var request=JSON.createObjectNode().put("contract","ReferenceDoubtsV1");
+      var first=reader.readPage(request);
+      assertEquals(26,first.get("groups").intValue());
+      assertEquals(25,first.get("items").size());
+      assertEquals(2,first.get("nextPage").intValue());
+      visible.put(later.digest(),later);
+      var next=request.deepCopy().put("listId",str(first,"listId")).put("page",2);
+      var second=reader.readPage(next);
+      assertEquals(first.get("expiresAt"),second.get("expiresAt"));
+      assertEquals(1,second.get("items").size());
+      assertEquals(1,second.get("arrivedLater").intValue());
+      assertTrue(second.get("nextPage").isNull());
+      assertEquals(hash(second),hash(reader.readPage(next)));
+      visible.remove(second.at("/items/0/groupHash").asText());
+      assertEquals("REFERENCE_GROUP_CHANGED",assertThrows(ReferenceWire.Error.class,()->reader.readPage(next)).getMessage());
+    });
+  }
+
+  private boolean governed;
+  @Test void governedReferencesResumeAndDecideAtomically() throws Exception {
+    governed=true;
+    try{chain(3,false,false);}
+    finally{
+      db.execute("""
+          truncate ouf_udp.reference_list,ouf_udp.reference_group,ouf_udp.reference_event,ouf_udp.reference_plan,
+            ouf_udp.reference_command,ouf_udp.reference_evidence,ouf_udp.lot_reference_install,ouf_udp.lot_reference_decision
+          """);
+    }
+  }
+
+  private ObjectNode approved;
+  private ObjectNode definition;
+  private void waitForPublication(LotRuntimeTest runtime,CsvLotFixture csv) throws Exception {
+    var rules=new ReferenceRules(runtime.db,tx);
+    approved=ReferenceIngressTest.fixture("install");
+    var binding=approved.withObject("/binding");
+    var spec=binding.withObject("/spec");
+    var source=str(csv.mapping.get("scope"),"sourceId");
+    binding.put("tenant",LotRuntimeTest.TENANT).put("sourceId",source).put("practiceRef",csv.practice)
+        .put("revision",csv.mapping.at("/model/revision").intValue()).set("configurationHash",csv.mapping.get("configurationHash"));
+    var type=csv.mapping.at("/projections/0/classIri").asText();
+    var field=csv.mapping.at("/include/1/target/propertyIri").asText();
+    definition=ReferenceIngressTest.fixture("definition").put("domain",type).put("range",type).putNull("maxIn");
+    spec.put("definitionHash",hash(definition)).putNull("separator");
+    spec.withObject("/target").put("type",type).put("sourceId",source);
+    ((ObjectNode)spec.at("/components/0")).put("from",field).put("to",field);
+    ReferenceWire.event(approved);
+    var lookup=JSON.createObjectNode().put("eventId",str(approved,"eventId")).put("tenant",LotRuntimeTest.TENANT)
+        .put("sourceId",source).put("bodyHash",hash(approved));
+    assertEquals("ABSENT",rules.receipt(lookup,null,true).path("status").asText());
+    var first=rules.accept(approved,definition,LotVisible.READER,"policy-test:1",()->{});
+    assertEquals("WAITING_TARGET",first.at("/state/status").asText());
+    assertEquals(first.deepCopy().put("duplicate",true),rules.receipt(lookup,null,true));
+    assertEquals(first.deepCopy().put("duplicate",true),rules.accept(approved,definition,LotVisible.READER,"policy-test:1",()->{}));
+    var other=approved.deepCopy().put("eventId",UUID.randomUUID().toString());
+    assertEquals("REFERENCE_VERSION_CONFLICT",assertThrows(ReferenceWire.Error.class,
+        ()->rules.accept(other,definition,LotVisible.READER,"policy-test:1",()->{})).getMessage());
+    assertEquals("REFERENCE_EVENT_CONFLICT",assertThrows(ReferenceWire.Error.class,
+        ()->rules.receipt(lookup.deepCopy().put("bodyHash",hash(other)),null,true)).getMessage());
+    assertThrows(ReferenceWire.Error.class,()->rules.receipt(lookup.deepCopy().put("tenant","other"),null,true));
+  }
+
+  private void decideReferences(LotRuntimeTest runtime,LotServing lots) throws Exception {
+    var rules=new ReferenceRules(runtime.db,tx);
+    db.update("update ouf_udp.reference_plan set due=clock_timestamp()");
+    rules.resume();
+    assertEquals("PREPARING",rules.receipt(approved,"reader",true).at("/state/status").asText());
+    new LotReferenceInstallation(runtime.db,tx).advance(1);
+    assertTrue(rules.receipt(approved,"reader",true).at("/state/activeVersion").isNull());
+    new LotReferenceInstallation(runtime.db,tx).advance();
+    assertEquals("ACTIVE",rules.receipt(approved,"reader",true).at("/state/status").asText());
+    var viewer=spy(LotVisible.READER);
+    doReturn(true).when(viewer).permits(anyString(),any(it.comune.trieste.ouf.authorization.ResourceContext.class));
+    doNothing().when(viewer).requireRead(anyString(),any());
+    var feed=new LotReferenceFeed(runtime.db,tx,new org.springframework.mock.env.MockEnvironment());
+    var doubts=new ReferenceDoubts(runtime.db,lots,feed,viewer);
+    var query=JSON.createObjectNode().put("contract","ReferenceDoubtsV1");
+    var page=tx.execute(status->doubts.readPage(query));
+    assertEquals(1,page.path("groups").intValue());
+    var stranger=spy(LotVisible.READER);
+    doReturn("other-reader").when(stranger).subject();
+    var foreign=new ReferenceDoubts(runtime.db,lots,feed,stranger);
+    var stolen=query.deepCopy().put("listId",str(page,"listId")).put("page",1);
+    assertEquals(404,assertThrows(ReferenceWire.Error.class,()->tx.execute(status->foreign.readPage(stolen))).status);
+    var item=page.at("/items/0");
+    assertEquals(3,item.path("rows").intValue());
+    assertEquals(3,item.path("candidates").size());
+    var again=query.deepCopy().put("listId",str(page,"listId")).put("page",1);
+    assertEquals(hash(page),hash(tx.execute(status->doubts.readPage(again))));
+    doReturn(false).when(viewer).permits(eq(ReferenceDoubts.READ),any(it.comune.trieste.ouf.authorization.ResourceContext.class));
+    assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.readPage(again)));
+    doReturn(true).when(viewer).permits(eq(ReferenceDoubts.READ),any(it.comune.trieste.ouf.authorization.ResourceContext.class));
+    var cmd=ReferenceIngressTest.fixture("decision").put("listId",str(page,"listId")).put("groupId",str(item,"groupId"))
+        .put("groupHash",str(item,"groupHash")).put("optionId",item.at("/candidates/0/optionId").asText());
+    ReferenceWire.command(cmd);
+    ReferenceDoubts.Authority allow=scope->"policy-test:1";
+    assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("expectedVersion",2),allow)));
+    assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("optionId",UUID.randomUUID().toString()),allow)));
+    var count="select count(*) from ouf_udp.lot_reference_decision";
+    var reached=new CountDownLatch(1);
+    var release=new CountDownLatch(1);
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      var pending=pool.submit(()->tx.execute(status->{
+        var result=doubts.decide(cmd,allow);
+        reached.countDown();
+        try{assertTrue(release.await(20,TimeUnit.SECONDS));}
+        catch(InterruptedException stopped){throw new AssertionError(stopped);}
+        return result;
+      }));
+      try{
+        assertTrue(reached.await(20,TimeUnit.SECONDS));
+        assertEquals(0,db.queryForObject(count,Integer.class));
+        assertEquals(503,assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd,allow))).status);
+      }finally{release.countDown();}
+      var receipt=pending.get();
+      assertEquals(3,receipt.path("affected").asInt());
+      assertEquals(3,db.queryForObject(count,Integer.class));
+      assertEquals(3,db.queryForObject("""
+          select count(*) from ouf_udp.reference_evidence e join ouf_udp.governance_audit a using(audit_id)
+          where e.decision_ref=? and a.action='LOT_REFERENCE_DECISION' and a.actor_type='HUMAN'
+          """,Integer.class,UUID.fromString(str(receipt,"decisionRef"))));
+      assertEquals(hash(receipt),hash(tx.execute(status->doubts.decide(cmd,allow))));
+      assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("reason","CONFIRMED_CONTEXT"),allow)));
+    }
+    db.update("update ouf_udp.reference_list set expires_at=clock_timestamp() where list_id=?",UUID.fromString(str(page,"listId")));
+    assertEquals(410,assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.readPage(again))).status);
+    var next=approved.deepCopy().put("eventId",UUID.randomUUID().toString()).put("decisionRef",UUID.randomUUID().toString());
+    next.withObject("/binding").put("expectedVersion",1);
+    assertEquals(1,rules.accept(next,definition,viewer,"policy-test:1",()->{}).at("/state/activeVersion").asInt());
+    var revoke=next.deepCopy().put("action","REVOKE").put("eventId",UUID.randomUUID().toString()).put("decisionRef",UUID.randomUUID().toString());
+    revoke.withObject("/binding").put("expectedVersion",2);
+    assertEquals("REVOKED",rules.accept(revoke,null,viewer,"policy-test:1",()->{}).at("/state/status").asText());
+    new LotReferenceInstallation(runtime.db,tx).advance();
+    assertTrue(rules.receipt(revoke,"reader",true).at("/state/activeVersion").isNull());
+    assertEquals(3,db.queryForObject(count,Integer.class));
+    assertEquals(3,db.queryForObject("select count(*) from ouf_udp.reference_event",Integer.class));
+  }
+
   private void chain(int count,boolean grouped,boolean references) throws Exception {
     chain(count,grouped,references,false);
   }
@@ -285,6 +439,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       long began=System.nanoTime();
       int step=sequence;
       var csv=new CsvLotFixture(runtime,owner.head.partitionKey,count,source,sequence,(b,plan,rows)->{
+        if(governed)for(var row:rows)((ObjectNode)row).put("titolo","Luce");
         if(mixed)((ObjectNode)rows.get(1)).put("sigla","");
         if(references){
           LotCsvHeldRowsTest.reference(b,plan,rows);
@@ -359,6 +514,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
             """,csv.ref));
         runtime.worker.versions=right;
       }
+      if(governed)waitForPublication(runtime,csv);
       var claim=Objects.requireNonNull(runtime.worker.claim());
       var prepared=runtime.worker.prepare(claim);
       if(sequence==1 && count<10000){
@@ -368,6 +524,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       }
       bounded(count,()->{runtime.worker.publish(claim,prepared);return null;});
       tx.executeWithoutResult(status->runtime.worker.publish(claim,prepared));
+      if(governed){decideReferences(runtime,lots);return;}
       var applied=exchange.apply("lookup",lookup);
       assertEquals("APPLIED",applied.path("state").asText());
       var pinned=lots.generation(csv.search,LotRuntimeTest.TENANT);

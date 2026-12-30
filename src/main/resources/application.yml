@@ -130,6 +130,7 @@ ouf.udp.authorization-workload: ${OUF_UDP_AUTHORIZATION_WORKLOAD:}
 ouf.udp.ingestion-workload: ${OUF_UDP_INGESTION_WORKLOAD:}
 # The rule engine requires deferred visibility. CSV path counting has a separate contract.
 ouf.udp.references.enabled: ${OUF_UDP_REFERENCES_ENABLED:true}
+ouf.udp.references.onboarding-enabled: ${OUF_UDP_REFERENCES_ONBOARDING_ENABLED:false}
 ouf.udp.references.configuration: ${OUF_UDP_REFERENCES_CONFIGURATION:}
 ouf.udp.links-choice: ${OUF_UDP_LINKS_CHOICE:false}
 ouf.udp.deferred-visibility.enabled: ${OUF_UDP_DEFERRED_VISIBILITY_ENABLED:false}

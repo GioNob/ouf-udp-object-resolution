@@ -7,13 +7,21 @@ from surefire_shards import shards
 
 
 required = {
+    "ReferenceIngressTest": {"approvedEventHasPrivateIngress", "frozenDocumentsAndOriginalEvidence",
+                             "closedGrammarAndBounds", "translationUsesPinnedDefinitionAndDoesNotSplitOversize",
+                             "frozenGroupRejectsChangedCandidatesAndForeignOptions", "onlyExactOverrideIsEvidence",
+                             "signedBindingAndExpiry", "disabledAndUnavailable", "partialEvidenceCannotMakeAUniqueMatch"},
+    "LotRuntimeTest": {"profiledPostingsUseCurrentProjectionAndCheckBothDirections",
+                       "referencePublicationLateRuleAndDecisionShareOneVisibleGeneration",
+                       "concurrentInstallationFencesLateWorkerAndResumesWithoutReplayingCommittedPages"},
     "CsvDifferencesTest": {"serviceAloneCannotReadEvenAnExistingPage", "signedPageAndCurrentVisibility",
                            "selectorIsClosedAndTransientStatusAlwaysWaits"},
     "OpenDataObjectTest": {"csvMatchesContractBytes", "previewAndObjectAreTheSameProjection",
                            "routeChecksHeadAndNeverReturnsCachedContent",
                            "onlyPublishableRowsReceiveUrlsAndOversizeIsNeverTruncated"},
     "LotCsvVersionTest": {"immutableMessagesAndDeniedReplay", "contractSequence"},
-    "LotCsvVersionScaleTest": {"differencesRecheckBaseAndIsolateReaders",
+    "LotCsvVersionScaleTest": {"governedReferencesResumeAndDecideAtomically", "frozenReferencePagesRecheckVisibility",
+                               "differencesRecheckBaseAndIsolateReaders",
                                "stableObjectSurvivesReplacementAndRenameUntilStop"},
     "MigrationLayoutTest": {"baseEndsAt48AndAllLaterVersionsBelongToLot"},
 }

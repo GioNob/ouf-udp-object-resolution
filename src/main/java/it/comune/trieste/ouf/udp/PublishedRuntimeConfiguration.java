@@ -437,9 +437,20 @@ public class PublishedRuntimeConfiguration {
     return response.body();
   }
 
+  JsonNode referenceDefinition(JsonNode spec){
+    var query=LotContract.JSON.createObjectNode().put("definitionId",LotContract.str(spec,"definitionId"));
+    query.set("version",spec.get("definitionVersion"));
+    var response=exchange("/api/internal/v1/semantic/reference-definitions/read",
+        query.toString().getBytes(StandardCharsets.UTF_8),"ouf.semantic.reference-definition.read");
+    var reply=LotContract.decode(response.body());
+    ReferenceWire.fields(reply,"definitionHash definition");
+    ReferenceWire.need(spec.get("definitionHash").equals(reply.get("definitionHash")),422,ReferenceWire.INVALID);
+    return reply.get("definition");
+  }
+
   String csvCredential(String scope){
     if(!Set.of("ouf.onboarding.configuration.read","ouf.onboarding.lot-run.read",
-        "ouf.onboarding.lot-candidate.read").contains(scope))throw PublicationAccessFailure.credential();
+        "ouf.onboarding.lot-candidate.read","ouf.semantic.reference-definition.read").contains(scope))throw PublicationAccessFailure.credential();
     // Without a usable token nothing was asked, so the owner has refused nothing: wait for the next one.
     if(csvTokens.isBlank())throw PublicationAccessFailure.credentialUnavailable(null);
     try{
@@ -533,7 +544,7 @@ public class PublishedRuntimeConfiguration {
     GatewayReadPacing.beforeSend();
     var pending=gatewayClient().sendAsync(request,info->codes!=null && (info.statusCode()==200 || info.statusCode()==202)
         ? new LimitedResponse(responseLimit,v2 && info.statusCode()==200) : info.statusCode()==200 || (csv && info.statusCode()/100!=5)
-        ? new LimitedResponse(csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
+        ? new LimitedResponse("ouf.semantic.reference-definition.read".equals(csvScope) ? 2*1024*1024 : csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
     HttpResponse<byte[]> response;
     try{response=pending.get(OwnerDeadline.nanos(5),TimeUnit.NANOSECONDS);}

@@ -82,6 +82,9 @@ final class CsvDifferences {
       fresh();
     }
     ServingAuthorizationContext viewer(HttpServletRequest request){
+      return viewer(request,PREPARE);
+    }
+    ServingAuthorizationContext viewer(HttpServletRequest request,String capability){
       var trusted=new TrustedPrincipal(principal);
       var human=new HttpServletRequestWrapper(request){
         @Override public Principal getUserPrincipal(){return trusted;}
@@ -98,7 +101,7 @@ final class CsvDifferences {
         if(!owner.decisionRef().equals(active.bundle().bundleId()+":"+active.bundle().version())
             || !active.sha256().equals(RuntimeIntakeAuthorization.activePolicy(engine).sha256()))throw new Wait(5);
         var caps=owner.candidates();
-        require(caps.contains(PREPARE),DENIED);
+        require(caps.contains(capability),DENIED);
         return new ServingAuthorizationContext("HUMAN",principal.subjectId(),principal.tenantId(),caps,Set.of(),
             owner.decisionRef(),correlation,owner,new ReadPolicy(engine,principal,active));
       }catch(SecurityException unavailable){throw new Wait(5);}
@@ -107,29 +110,35 @@ final class CsvDifferences {
   }
 
   static Proof verify(HttpServletRequest request,byte[] bytes,JsonNode query,Environment env,Clock clock){
-    String signed=request.getHeader(HEADER);
-    require(signed!=null && signed.length()<=16384 && Collections.list(request.getHeaders(HEADER)).equals(List.of(signed))
-        && PATH.equals(request.getRequestURI()) && "POST".equals(request.getMethod()),DENIED);
+    return verify(request,bytes,query,env,clock,HEADER,PATH,"udp-csv-differences-owner",PREPARE,null);
+  }
+
+  static Proof verify(HttpServletRequest request,byte[] bytes,JsonNode query,Environment env,Clock clock,
+                      String header,String path,String purpose,String capability,JsonNode expectedBinding){
+    String signed=request.getHeader(header);
+    require(signed!=null && signed.length()<=16384 && Collections.list(request.getHeaders(header)).equals(List.of(signed))
+        && path.equals(request.getRequestURI()) && "POST".equals(request.getMethod()),DENIED);
     try{
       String prefix="ouf.udp.search.";
       var key=ObjectSearchReceiptFilter.ownerKey(env.getProperty(prefix+"owner-key-file",""));
-      var doc=decode(ObjectSearchReceiptFilter.verifiedPayload(signed,"ouf-udp-csv-differences-owner-v1.",key,true));
+      var doc=decode(ObjectSearchReceiptFilter.verifiedPayload(signed,"ouf-"+purpose+"-v1.",key,true));
       require(doc.isObject() && doc.size()==20 && number(doc,"v")==1,DENIED);
-      var expected=Map.of("purpose","udp-csv-differences-owner","method","POST","path",PATH,"capability",PREPARE,
+      var expected=Map.of("purpose",purpose,"method","POST","path",path,"capability",capability,
           "tenant",env.getProperty(prefix+"tenant-id",""),"issuer",env.getProperty(prefix+"issuer",""),
           "audience",env.getProperty(prefix+"audience",""),"workload",env.getProperty("ouf.udp.onboarding-workload",""),
           "requestHash",hash(query).substring(7),
           "bodyHash",HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
       for(var e:expected.entrySet())require(e.getValue().equals(text(doc,e.getKey(),e.getKey().equals("tenant")?256:512)),DENIED);
       var binding=doc.path("binding");
-      require(binding.isObject() && binding.size()==5 && ref(binding,"sourceId").matches("csv-"+UUID_PATTERN)
+      if(expectedBinding!=null)require(binding.equals(expectedBinding),DENIED);
+      else require(binding.isObject() && binding.size()==5 && ref(binding,"sourceId").matches("csv-"+UUID_PATTERN)
           && ref(binding,"practiceRef").matches(UUID_PATTERN) && number(binding,"revision")>0
           && number(binding,"revision")<=Integer.MAX_VALUE && ref(binding,"comparisonRef").matches(UUID_PATTERN)
           && ref(binding,"comparisonHash").matches("sha256:[0-9a-f]{64}")
           && binding.get("comparisonRef").equals(query.get("comparisonRef"))
           && binding.get("comparisonHash").equals(query.get("comparisonHash")),DENIED);
       var scopes=words(doc,"scope",false);
-      require(scopes.contains(PREPARE),DENIED);
+      require(scopes.contains(capability),DENIED);
       var acr=ref(doc,"acr");
       var principal=new PrincipalContext(ref(doc,"subject"),expected.get("tenant"),PrincipalContext.ActorType.HUMAN,
           ref(doc,"client"),acr,expected.get("issuer"),expected.get("audience"),scopes,

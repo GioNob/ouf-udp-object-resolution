@@ -11,7 +11,8 @@ import org.springframework.web.server.ResponseStatusException;
 
 /** Install a changed rule beside its predecessor. Only the short pointer
  * switch excludes a simultaneous publication in the same tenant. */
-record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx) {
+record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.function.Consumer<JsonNode> revalidate) {
+  LotReferenceInstallation(JdbcClient db,TransactionTemplate tx){this(db,tx,ignored->{});}
   static final String LOCK="hashtextextended('lot-reference/'||:tenant,0)";
   /** Independent resume points per immutable generation. A null UUID
    * marks the end of a list, not the beginning of that same list. */
@@ -59,7 +60,7 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx) {
         where coalesce(old.pending,old.active) is distinct from w.spec order by w.tenant_id,w.rule_id
         on conflict(tenant_id,rule_id) do update set pending=excluded.pending,progress='{}',versions=null,last_list=null,last_object=null,
           fence=i.fence+1,due=clock_timestamp(),attempts=0,retry_since=null,reason=null,held=false
-        where ((coalesce(i.pending,i.active)->>'version')::bigint,
+        where coalesce(i.pending,i.active) is null or ((coalesce(i.pending,i.active)->>'version')::bigint,
                coalesce((coalesce(i.pending,i.active)->>'typeVersion')::bigint,0))
             < ((excluded.pending->>'version')::bigint,coalesce((excluded.pending->>'typeVersion')::bigint,0))
         """).update();
@@ -77,6 +78,9 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx) {
       if(claim.isEmpty())return;
       var work=claim.get();
       try{
+        // Remote revalidation only at the switch boundary, without holding a connection or a lock.
+        if(work.pending.has("binding") && work.checkpoint.versions!=null
+            && work.checkpoint.next(work.checkpoint.versions).isEmpty())revalidate.accept(work.pending);
         tx.executeWithoutResult(status->step(work));
       }catch(LotBuild.Lost stale){
         // A newer intent or reservation won the conditional update.
@@ -87,7 +91,9 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx) {
   }
 
   void failed(Work work,RuntimeException failure){
-    var verdict=LotRetry.of(failure);
+    var verdict=failure instanceof ReferenceWire.Error error && error.status<500
+        || failure instanceof PublicationAccessFailure remote && !remote.retryable()
+        ? new LotRetry.Verdict(false,"UDP_LOT_REFERENCE_CHANGED"):LotRetry.of(failure);
     bind(work,"""
         update ouf_udp.lot_reference_install set attempts=attempts+1,retry_since=coalesce(retry_since,clock_timestamp()),
           held=:held,reason=:reason,due=case when retry_since<=clock_timestamp()-interval '24 hours'
@@ -142,8 +148,21 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx) {
     if(!db.sql("select pg_try_advisory_xact_lock("+LOCK+")").param("tenant",w.tenant).query(Boolean.class).single()
         || !current(w,index).equals(versions))
       throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_REFERENCE_CHANGED");
-    if(index.plan()==null){
-      // A withdrawal installs no type or key. Its own fence and current intent suffice.
+    if(w.pending.has("binding")){
+      var rule=index.plan().rule();
+      if(!versions.has(rule.from()) || !versions.has(rule.to()))
+        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LOT_REFERENCE_WAIT");
+      var b=w.pending.get("binding");
+      var target=b.at("/spec/target");
+      var registry=new ReferenceRules(db,tx);
+      var from=registry.partitions(w.tenant,str(b,"sourceId"),str(w.pending,"sourceType"));
+      var to=registry.partitions(w.tenant,target.get("sourceId").textValue(),str(target,"type"));
+      if(from.isEmpty() || to.isEmpty())throw PublicationAccessFailure.network();
+      check(from.size()==1 && to.size()==1 && rule.from().equals(from.getFirst().id()) && rule.to().equals(to.getFirst().id()));
+      ReferenceRules.checkSource(b,from.getFirst().bundle());
+    }
+    if(index.plan()==null || w.pending.has("binding")){
+      // A withdrawal has no key. A governed plan owns its own declaration, independent of configured peers.
       if(bind(w,"""
           update ouf_udp.lot_reference_install set active=pending,pending=null,due=clock_timestamp(),
             fence=fence+1,issue_opened=null,retry_since=null,attempts=0,reason=null
@@ -159,7 +178,7 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx) {
         with recursive changes as (
           select d.rule_id,d.spec,i.active,d.spec#>>'{rule,a,elenco}' dest,i.active#>>'{rule,a,elenco}' prior
           from ouf_udp.lot_reference_wanted d left join ouf_udp.lot_reference_install i using(tenant_id,rule_id)
-          where d.tenant_id=:t and d.spec is distinct from i.active),
+          where d.tenant_id=:t and d.spec->'binding' is null and d.spec is distinct from i.active),
         members as (
           select * from changes where rule_id=:r
           union

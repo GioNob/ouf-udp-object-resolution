@@ -233,7 +233,7 @@ public class RuntimeIntakeAuthorization {
     catch(SecurityException unverifiable){throw PublicationAccessFailure.network();}
   }
 
-  private static void currentBearer(HttpServletRequest request){
+  static void currentBearer(HttpServletRequest request){
     var authentication=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
     if(!(authentication instanceof UdpIamSecurityConfiguration.TrustedJwtToken bearer)
         || bearer.getPrincipal()!=request.getUserPrincipal() || !bearer.validAt(java.time.Instant.now()))throw denied();
