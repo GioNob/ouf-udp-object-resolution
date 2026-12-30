@@ -13,6 +13,9 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
+NEVER_DELIVERED = {95}
+
+
 def migration_history(db):
     """Flyway SQL checksum over UTF-8 lines without line separators, as signed int32."""
     rows = {}
@@ -24,7 +27,8 @@ def migration_history(db):
             require(version not in rows, "duplicate migration version")
             crc = zlib.crc32(b"".join(path.read_bytes().splitlines()))
             rows[version] = f"{version}|{crc if crc < 2**31 else crc - 2**32}"
-    require(sorted(rows) == list(range(1, len(rows) + 1)), "migration gap")
+    # A hole in the sequence means a lost file. Declared numbers were assigned and never delivered.
+    require(rows and set(range(1, max(rows) + 1)) - set(rows) == NEVER_DELIVERED, "migration gap")
     return [rows[n] for n in sorted(rows)]
 
 
