@@ -10,7 +10,9 @@ class MigrationLayoutTest {
       try(var files=Files.walk(Path.of("src/main/resources/db",folder))){
         for(var path:files.filter(Files::isRegularFile).toList()){
           String name=path.getFileName().toString();
-          if(!name.startsWith("V") || !name.endsWith(".sql"))continue;
+          if(!name.endsWith(".sql"))continue;
+          // Installers compare the whole numbered inventory and refuse callbacks and repeatables.
+          assertThat(name).matches("V[0-9]+__[A-Za-z0-9_-]+\\.sql");
           int version=Integer.parseInt(name.substring(1,name.indexOf("__")));
           assertThat(folder).as(name).isEqualTo(version<=48?"migration":"lot");
         }

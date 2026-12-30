@@ -33,7 +33,7 @@ class ReadDeadlinesPostgresTest extends LotPostgresContext {
 
   @Autowired org.flywaydb.core.Flyway flyway;
 
-  @Test void ownerFloorsSurviveRepeatedBaseRestartsAndEnablingLots(){
+  @Test void ownerFloorsFollowTheProcessIntoLotsAndSurviveEveryRestart(){
     try(var isolated=new IsolatedPostgres(db,flyway)){
       isolated.migrate(false);
       var jdbc=JdbcClient.create(isolated.source);
@@ -41,8 +41,14 @@ class ReadDeadlinesPostgresTest extends LotPostgresContext {
       var now=Instant.parse("2027-01-01T10:00:00Z");
       var calls=new java.util.concurrent.atomic.AtomicInteger();
       var route=GatewayReadPacing.Route.BATCH;
+      var process=new ReadDeadlines(jdbc);
+      assertThat(process.extend("udp:test:base",now.plusSeconds(3600))).isEqualTo(now.plusSeconds(3600));
+      assertThat(process.extend("udp:test:base",now)).isEqualTo(now.plusSeconds(3600));
+      isolated.migrate(true);
+      assertThat(process.load("udp:test:base")).isEqualTo(now.plusSeconds(3600));
+      assertThat(process.extend("udp:test:base",now)).isEqualTo(now.plusSeconds(3600));
+      assertThat(new ReadDeadlines(jdbc).load("udp:test:base")).isEqualTo(now.plusSeconds(3600));
       for(int boot=0;boot<=4;boot++){
-        if(boot==3)isolated.migrate(true);
         var store=new ReadDeadlines(jdbc);
         var time=now.plusSeconds(boot*900L);
         if(boot==3){
