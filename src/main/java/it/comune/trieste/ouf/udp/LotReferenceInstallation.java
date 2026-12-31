@@ -150,7 +150,7 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
     var verdict=failure instanceof ReferenceWire.Error error && error.status<500
         || failure instanceof PublicationAccessFailure remote && !remote.retryable()
         ? new LotRetry.Verdict(false,"UDP_LOT_REFERENCE_CHANGED"):LotRetry.of(failure);
-    if(work.pending.has("binding")){
+    if(work.pending!=null && work.pending.has("binding")){
       var floor=LotRetry.retryAfter(failure,java.time.Instant.now());
       bind(work,"""
           update ouf_udp.lot_reference_install set
