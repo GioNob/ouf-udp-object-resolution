@@ -105,12 +105,8 @@ final class LotReferenceReader implements Lookup {
       var document=LotContract.read(spec);
       var index=LotReferenceIndex.parse(document);
       if(document.has("binding")){
-        if(document.at("/binding/spec/target/sourceId").isNull()){
-          var target=index.plan().rule();
-          var options=ReferenceRules.partitions(lots.db,auth.tenantId(),null,target.expected());
-          if(options.size()!=1 || !options.getFirst().id().equals(target.to()))continue;
-        }
-        compatibility.put(index.id(),LotContract.str(document,"compatibilityHash"));
+        if(!ReferenceRules.current(lots.db,document))continue;
+        compatibility.put(index.id(),ReferenceRules.decisionCompatibility(document));
         sourceTypes.put(index.id(),LotContract.str(document,"sourceType"));
         if(reviewing)specs.put(LotContract.str(document,"id"),document);
       }
@@ -392,23 +388,33 @@ final class LotReferenceReader implements Lookup {
 
   private boolean inputs(Map<String,Object> row,List<String> fields,String iri){
     var body=stored((String)row.get("lot_body"));
-    var id=row.get("urban_object_id");
     String h=(String)row.get("visible_hash");
     for(String field:fields){
-      if(!body.path("properties").hasNonNull(field) || !property(row,body,auth,READ,field))return false;
-      if(row.get("_inputs")!=null && !inputsAllowed(row,body.path("labels"),auth,READ,id,Map.of("propertyIri",field)))return false;
+      if(!readableInput(row,body,auth,field))return false;
     }
     if(!live.contains(h)){
       if(!lots.live(row,auth))return false;
       live.add(h);
     }
-    if(row.get("_model")!=null && !allowedModels.computeIfAbsent(h+"\n"+iri,ignored->lots.db.sql("""
-        select exists(select from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
-          join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref
-          left join ouf_udp.publication_visibility_current v on v.partition_id=g.partition_id
-          where g.visible_hash=:h and coalesce(jsonb_exists(ouf_udp.model_allowed(m.links,v.links),:iri),true))
-        """).param("h",h).param("iri",iri).query(Boolean.class).single()))return false;
+    if(row.get("_model")!=null && !allowedModels.computeIfAbsent(h+"\n"+iri,
+        ignored->modelAllows(lots.db,h,iri)))return false;
     return !fields.isEmpty() || lots.readableAnchor(row,auth);
+  }
+
+  static boolean readableInput(Map<String,Object> row,JsonNode body,ServingAuthorizationContext viewer,String field){
+    return body.path("properties").hasNonNull(field) && property(row,body,viewer,READ,field)
+        && (row.get("_inputs")==null || inputsAllowed(row,body.path("labels"),viewer,READ,
+            row.get("urban_object_id"),Map.of("propertyIri",field)));
+  }
+
+  static boolean modelAllows(org.springframework.jdbc.core.simple.JdbcClient db,String h,String iri){
+    return db.sql("""
+        select exists(select from ouf_udp.lot_generation g join ouf_udp.lot_candidate c on c.id=g.candidate_id
+          left join ouf_udp.lot_model m on m.bundle_ref=c.bundle_ref
+          left join ouf_udp.publication_visibility_current v on v.partition_id=g.partition_id
+          where g.visible_hash=:h and (m.bundle_ref is null or
+              coalesce(jsonb_exists(ouf_udp.model_allowed(m.links,v.links),:iri),true)))
+        """).param("h",h).param("iri",iri).query(Boolean.class).single();
   }
 
   private boolean end(Map<String,Object> row,Map<String,Object> view,boolean inbound){

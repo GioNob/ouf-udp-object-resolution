@@ -128,7 +128,9 @@ final class ReferenceApi {
   }
 
   private JsonNode service(HttpServletRequest request,JsonNode q,byte[] bytes,String scope,boolean lookup,boolean preview){
+    boolean discovery=preview && q.has("contract");
     if(lookup)lookup(q);
+    else if(discovery)keys(q);
     else if(preview)ReferencePreview.validate(q);
     else event(q);
     var b=lookup?q:q.get("binding");
@@ -146,6 +148,12 @@ final class ReferenceApi {
     need(decision.allowed(),403,AUTH);
     viewer.granted(Set.of(capability),resource,null);
     Runnable fresh=()->{service.run();viewer.fresh();proof.fresh();};
+    if(discovery){
+      var keys=new ReferenceKeys(rules,lots,viewer,PageCursor.configured(env.getProperty("ouf.udp.materialization-recovery.cursor-key","")));
+      var answer=ServingSnapshot.read(snapshots,viewer,true,()->keys.read(q));
+      fresh.run();
+      return answer;
+    }
     if(!preview){
       var known=rules.receipt(q,viewer.subject(),true);
       if(known!=null){fresh.run();return known;}
@@ -167,7 +175,14 @@ final class ReferenceApi {
       fresh.run();
       return answer;
     }
-    return rules.accept(q,definition,viewer,decision.decisionRef(),fresh);
+    if(definition!=null){
+      var pinned=definition;
+      var keys=new ReferenceKeys(rules,lots,viewer,PageCursor.LOCAL);
+      var visible=ServingSnapshot.read(snapshots,viewer,true,()->keys.authorizedTargets(b,pinned));
+      fresh.run();
+      return rules.accept(q,definition,viewer,decision.decisionRef(),fresh,visible);
+    }
+    return rules.accept(q,null,viewer,decision.decisionRef(),fresh);
   }
 
   private JsonNode human(HttpServletRequest request,JsonNode q,boolean decide){

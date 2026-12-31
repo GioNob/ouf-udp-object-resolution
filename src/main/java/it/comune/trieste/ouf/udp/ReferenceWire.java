@@ -59,7 +59,24 @@ final class ReferenceWire {
   static void array(JsonNode a,int min,int max){form(a.isArray() && a.size()>=min && a.size()<=max);}
   static void source(JsonNode n){
     String tenant=text(n.path("tenant"));
-    form(tenant.codePointCount(0,tenant.length())<=256 && text(n.path("sourceId")).matches("csv-"+UUID_RE));
+    form(tenant.codePointCount(0,tenant.length())<=256);
+    sourceId(n.path("sourceId"));
+  }
+  static void keys(JsonNode q){
+    fields(q,"contract binding recordType targetType targetSourceId relationIri cursor");
+    form("ReferenceKeysV1".equals(q.path("contract").textValue()));
+    var b=q.get("binding");
+    fields(b,"tenant sourceId practiceRef revision configurationHash ruleId");
+    source(b);id(b,"practiceRef");id(b,"ruleId");digest(b,"configurationHash");
+    integer(b.get("revision"),1,Integer.MAX_VALUE);
+    iri(q.get("recordType"));
+    for(String name:List.of("targetType","relationIri"))if(q.hasNonNull(name))iri(q.get(name));
+    if(q.hasNonNull("targetSourceId"))sourceId(q.get("targetSourceId"));
+    if(q.hasNonNull("cursor"))form(text(q.get("cursor")).length()<=512);
+  }
+  static void sourceId(JsonNode n){
+    String value=text(n);
+    form(value.matches("csv-"+UUID_RE) && !value.equals("csv-"+new UUID(0,0)));
   }
   static void event(JsonNode e){
     fields(e,"eventId action binding previewHash decisionRef");
@@ -82,7 +99,7 @@ final class ReferenceWire {
     form(Set.of("OUTBOUND","INBOUND").contains(text(s.get("direction"))));
     var target=s.get("target");
     fields(target,"sourceId type");
-    if(!target.get("sourceId").isNull())form(text(target.get("sourceId")).matches("csv-"+UUID_RE));
+    if(!target.get("sourceId").isNull())sourceId(target.get("sourceId"));
     iri(target.get("type"));
     form(text(s.get("profileId")).matches(PROFILE));
     array(s.get("components"),1,16);

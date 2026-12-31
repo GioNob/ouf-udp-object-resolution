@@ -59,28 +59,68 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
         left join ouf_udp.lot_reference_install old using(tenant_id,rule_id)
         where coalesce(old.pending,old.active) is distinct from w.spec order by w.tenant_id,w.rule_id
         on conflict(tenant_id,rule_id) do update set pending=excluded.pending,progress='{}',versions=null,last_list=null,last_object=null,
-          fence=i.fence+1,due=clock_timestamp(),attempts=0,retry_since=null,reason=null,held=false
-        where coalesce(i.pending,i.active) is null or ((coalesce(i.pending,i.active)->>'version')::bigint,
+          fence=i.fence+1,due=clock_timestamp(),attempts=0,retry_since=null,reason=null,held=false,
+          issue_opened=null,deadline=null,attempt_limit=128,retry_after=null,session_no=i.session_no+1,leased=false,
+          remote_started=false,incident_scope=null,waiting_since=null
+        where coalesce(i.pending,i.active) is null or
+          (excluded.pending->'binding' is not null and coalesce(i.pending,i.active)->>'version'=excluded.pending->>'version'
+            and coalesce(i.pending,i.active) is distinct from excluded.pending and not i.held
+            and exists(select from ouf_udp.lot_reference_wanted w where w.tenant_id=i.tenant_id
+              and w.rule_id=i.rule_id and w.spec=excluded.pending)) or ((coalesce(i.pending,i.active)->>'version')::bigint,
                coalesce((coalesce(i.pending,i.active)->>'typeVersion')::bigint,0))
             < ((excluded.pending->>'version')::bigint,coalesce((excluded.pending->>'typeVersion')::bigint,0))
         """).update();
+    db.sql("""
+        update ouf_udp.lot_reference_install set held=true,reason='PAUSED_EXHAUSTED',leased=false,
+          issue_opened=coalesce(issue_opened,clock_timestamp()),fence=fence+1
+        where pending->'binding' is not null and not held and waiting_since is null
+          and (deadline<=clock_timestamp() or retry_since<=clock_timestamp()-interval '24 hours'
+            or (attempts>=attempt_limit and (not leased or due<=clock_timestamp())))
+        """).update();
     for(int step=0;step<steps;step++){
-      var claim=tx.execute(status->db.sql("""
-          with next as (select tenant_id,rule_id from ouf_udp.lot_reference_install
-            where pending is not null and not held and due<=clock_timestamp()
-            order by due,tenant_id,rule_id limit 1 for update skip locked)
-          update ouf_udp.lot_reference_install i set fence=fence+1,due=clock_timestamp()+interval '5 minutes'
+      var claim=tx.execute(status->{
+        // Acquire before taking the selection snapshot, also with several replicas.
+        boolean slot=db.sql("select pg_try_advisory_xact_lock(hashtextextended('reference-claim',0))")
+            .query(Boolean.class).single();
+        return db.sql("""
+          with next as (select q.tenant_id,q.rule_id from ouf_udp.lot_reference_install q
+            where q.pending is not null and q.waiting_since is null and not q.held and q.due<=clock_timestamp()
+              and (q.pending->'binding' is null or (
+                :slot
+                and q.pending=(select spec from ouf_udp.lot_reference_wanted where tenant_id=q.tenant_id and rule_id=q.rule_id)
+                and (q.deadline is null or q.deadline>clock_timestamp()) and q.attempts<q.attempt_limit
+                and (select count(*) from ouf_udp.lot_reference_install b where b.leased and b.due>clock_timestamp())<2
+                and not exists(select from ouf_udp.lot_reference_install b where b.leased and b.due>clock_timestamp()
+                  and b.tenant_id=q.tenant_id and b.pending#>>'{binding,sourceId}'=q.pending#>>'{binding,sourceId}')))
+            order by q.due,q.tenant_id,q.rule_id limit 1 for update of q skip locked)
+          update ouf_udp.lot_reference_install i set fence=fence+1,due=clock_timestamp()+interval '5 minutes',
+            leased=pending->'binding' is not null,remote_started=false,
+            deadline=case when pending->'binding' is not null then coalesce(deadline,retry_since+interval '24 hours',
+              clock_timestamp()+interval '24 hours') end
           from next where next.tenant_id=i.tenant_id and next.rule_id=i.rule_id
           returning i.tenant_id,i.rule_id,i.fence,attempts,pending::text,versions::text,last_list,last_object,progress::text
-          """).query((rs,n)->new Work(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getInt(4),
+          """).param("slot",slot).query((rs,n)->new Work(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getInt(4),
               LotServing.stored(rs.getString(5)),new Checkpoint(rs.getString(6)==null?null:read(rs.getString(6)),
-              rs.getString(7),rs.getObject(8,UUID.class),read(rs.getString(9))))).optional());
+              rs.getString(7),rs.getObject(8,UUID.class),read(rs.getString(9))))).optional();
+      });
       if(claim.isEmpty())return;
       var work=claim.get();
       try{
         // Remote revalidation only at the switch boundary, without holding a connection or a lock.
-        if(work.pending.has("binding") && work.checkpoint.versions!=null
-            && work.checkpoint.next(work.checkpoint.versions).isEmpty())revalidate.accept(work.pending);
+        if(work.pending.has("binding")){
+          if(!ReferenceRules.current(db,work.pending)){
+            tx.executeWithoutResult(status->reconsider(work));
+            continue;
+          }
+          if(work.checkpoint.versions!=null && work.checkpoint.next(work.checkpoint.versions).isEmpty()){
+            // A crash during the read still spends the reserved attempt.
+            if(bind(work,"""
+                update ouf_udp.lot_reference_install set attempts=attempts+1,total_attempts=total_attempts+1,
+                  remote_started=true
+                """).update()!=1)throw new LotBuild.Lost();
+            revalidate.accept(work.pending);
+          }
+        }
         tx.executeWithoutResult(status->step(work));
       }catch(LotBuild.Lost stale){
         // A newer intent or reservation won the conditional update.
@@ -90,11 +130,41 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
     }
   }
 
+  private void reconsider(Work w){
+    ReferenceRules.lock(db,w.tenant);
+    if(bind(w,"update ouf_udp.lot_reference_install set leased=false,due=clock_timestamp(),fence=fence+1 ")
+        .update()!=1)throw new LotBuild.Lost();
+    db.sql("""
+        update ouf_udp.reference_plan p set status='WAITING_TARGET',due=clock_timestamp(),change_no=change_no+1
+        from ouf_udp.reference_head h where h.event_id=p.event_id and h.tenant_id=:t and h.rule_id=:r and p.automatic
+        """).param("t",w.tenant).param("r",w.rule).update();
+  }
+
   void failed(Work work,RuntimeException failure){
     var verdict=failure instanceof ReferenceWire.Error error && error.status<500
         || failure instanceof PublicationAccessFailure remote && !remote.retryable()
         ? new LotRetry.Verdict(false,"UDP_LOT_REFERENCE_CHANGED"):LotRetry.of(failure);
-    bind(work,"""
+    if(work.pending.has("binding")){
+      var floor=LotRetry.retryAfter(failure,java.time.Instant.now());
+      bind(work,true,"""
+          update ouf_udp.lot_reference_install set
+            attempts=attempts+case when remote_started then 0 else 1 end,
+            total_attempts=total_attempts+case when remote_started then 0 else 1 end,
+            incident_scope=:scope,leased=false,remote_started=false,
+            active=case when :permanent then null else active end,
+            retry_since=coalesce(retry_since,clock_timestamp()),retry_after=:floor,due=:due,
+            held=:permanent or attempts+case when remote_started then 0 else 1 end>=attempt_limit or deadline<=clock_timestamp(),
+            reason=case when :permanent then :reason when attempts+case when remote_started then 0 else 1 end>=attempt_limit or deadline<=clock_timestamp()
+              then 'PAUSED_EXHAUSTED' else :reason end,
+            issue_opened=case when :permanent or attempts+case when remote_started then 0 else 1 end>=attempt_limit or deadline<=clock_timestamp()
+              then coalesce(issue_opened,clock_timestamp()) else issue_opened end
+          """).param("floor",floor==null?null:java.time.OffsetDateTime.ofInstant(floor,java.time.ZoneOffset.UTC),Types.TIMESTAMP_WITH_TIMEZONE)
+          .param("scope",failure instanceof PublicationAccessFailure && verdict.temporary()?"semantic":work.rule)
+          .param("permanent",!verdict.temporary()).param("reason",verdict.reason())
+          .param("due",LotRetry.next(work.attempts+1,failure)).update();
+      return;
+    }
+    bind(work,true,"""
         update ouf_udp.lot_reference_install set attempts=attempts+1,retry_since=coalesce(retry_since,clock_timestamp()),
           held=:held,reason=:reason,due=case when retry_since<=clock_timestamp()-interval '24 hours'
             then greatest(:due,clock_timestamp()+interval '900 seconds') else :due end,
@@ -105,10 +175,14 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
   }
 
   private JdbcClient.StatementSpec bind(Work w,String update){
+    return bind(w,false,update);
+  }
+
+  private JdbcClient.StatementSpec bind(Work w,boolean failed,String update){
     return db.sql(update+"""
          where tenant_id=:tenant and rule_id=:rule and fence=:f and due>clock_timestamp()
            and pending=(select spec from ouf_udp.lot_reference_wanted where tenant_id=:tenant and rule_id=:rule)
-        """)
+        """+(failed?"":" and (deadline is null or deadline>clock_timestamp())"))
         .param("tenant",w.tenant).param("rule",w.rule).param("f",w.fence);
   }
 
@@ -139,7 +213,7 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
           page.get().after());
       if(bind(w,"""
           update ouf_udp.lot_reference_install set versions=cast(:versions as jsonb),last_list=:list,
-            last_object=:after,progress=cast(:progress as jsonb),due=clock_timestamp()
+            last_object=:after,progress=cast(:progress as jsonb),due=clock_timestamp(),leased=false
           """).param("progress",w.checkpoint.mark(list,versions.get(list).asText(),after).toString())
           .param("versions",versions.toString()).param("list",list).param("after",after,Types.OTHER)
           .update()!=1)throw new LotBuild.Lost();
@@ -148,24 +222,16 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
     if(!db.sql("select pg_try_advisory_xact_lock("+LOCK+")").param("tenant",w.tenant).query(Boolean.class).single()
         || !current(w,index).equals(versions))
       throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_LOT_REFERENCE_CHANGED");
-    if(w.pending.has("binding")){
-      var rule=index.plan().rule();
-      if(!versions.has(rule.from()) || !versions.has(rule.to()))
-        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"UDP_LOT_REFERENCE_WAIT");
-      var b=w.pending.get("binding");
-      var target=b.at("/spec/target");
-      var registry=new ReferenceRules(db,tx);
-      var from=registry.partitions(w.tenant,str(b,"sourceId"),str(w.pending,"sourceType"));
-      var to=registry.partitions(w.tenant,target.get("sourceId").textValue(),str(target,"type"));
-      if(from.isEmpty() || to.isEmpty())throw PublicationAccessFailure.network();
-      check(from.size()==1 && to.size()==1 && rule.from().equals(from.getFirst().id()) && rule.to().equals(to.getFirst().id()));
-      ReferenceRules.checkSource(b,from.getFirst().bundle());
+    if(w.pending.has("binding") && !ReferenceRules.current(db,w.pending)){
+      reconsider(w);
+      return;
     }
     if(index.plan()==null || w.pending.has("binding")){
       // A withdrawal has no key. A governed plan owns its own declaration, independent of configured peers.
       if(bind(w,"""
           update ouf_udp.lot_reference_install set active=pending,pending=null,due=clock_timestamp(),
-            fence=fence+1,issue_opened=null,retry_since=null,attempts=0,reason=null
+            fence=fence+1,issue_opened=null,retry_since=null,attempts=0,reason=null,leased=false,
+            deadline=null,retry_after=null,remote_started=false,incident_scope=null
           """).update()!=1)throw new LotBuild.Lost();
     }else activate(w);
   }

@@ -87,7 +87,25 @@ final class LotReferences {
     Obj target(){return state==State.MATCH?candidates.getFirst():null;}
   }
 
-  record Plan(Rule rule,Key key,LotReferenceProfile profile){
+  record Plan(Rule rule,Key key,LotReferenceProfile profile,List<String> sourceReaders,List<String> targetReaders){
+    Plan(Rule rule,Key key,LotReferenceProfile profile){this(rule,key,profile,List.of(),List.of());}
+
+    // Type the comparison tuple only. The original citation remains the decision evidence.
+    Token project(List<JsonNode> parts,boolean offered){
+      var readers=offered?targetReaders:sourceReaders;
+      if(readers.isEmpty())return profile.project(parts,offered);
+      if(parts.size()!=readers.size())return null;
+      var typed=new ArrayList<JsonNode>();
+      for(int i=0;i<parts.size();i++){
+        var raw=parts.get(i);
+        var reader=readers.get(i);
+        var value=LotValues.keyPart(reader,raw);
+        if(value==null)return null;
+        typed.add(value.get("value"));
+      }
+      return profile.project(typed,offered);
+    }
+
     Plan(Rule rule,Key key){this(rule,key,null);}
     private boolean valid(JsonNode value){
       if(value==null || value.isNull() || !value.isValueNode())return false;
@@ -109,7 +127,7 @@ final class LotReferences {
     Token offering(JsonNode properties){
       if(key==null || key.fields.isEmpty())return null;
       var parts=key.fields.stream().map(properties::get).toList();
-      if(profile!=null)return parts.stream().allMatch(this::valid)?profile.project(parts,true):null;
+      if(profile!=null)return parts.stream().allMatch(this::valid)?project(parts,true):null;
       var values=canonical(parts);
       return values==null?null:new Token(null,values);
     }
@@ -121,7 +139,7 @@ final class LotReferences {
 
     private Token citation(List<JsonNode> parts){
       if(profile==null)return new Token(parts,canonical(parts));
-      var value=profile.project(parts,false);
+      var value=project(parts,false);
       return new Token(parts,value==null || key==null || key.fields.isEmpty()?null:value.key);
     }
 
@@ -129,12 +147,12 @@ final class LotReferences {
       var parts=rule.columns.stream().map(properties::get).toList();
       int split=profile!=null && profile.sourceCategory()==0?1:0;
       if(rule.separator!=null && (parts.size()==1 || profile!=null) && parts.get(split)!=null && parts.get(split).isTextual()){
-        if(profile!=null && !profile.aliases().isEmpty()
-            && parts.get(split).asText().split(Pattern.quote(rule.separator),1025).length>1024)
+        var slices=parts.get(split).asText().split(Pattern.quote(rule.separator),1025);
+        if(slices.length>1024)
           return List.of(new Token(parts,null));
         var tokens=new ArrayList<Token>();
         var seen=new HashSet<String>();
-        for(String slice:parts.get(split).asText().split(Pattern.quote(rule.separator),-1)){
+        for(String slice:slices){
           var value=TextNode.valueOf(slice);
           if(!valid(value) || !seen.add(slice))continue;
           if(parts.size()==1)tokens.add(citation(List.of(value)));
@@ -177,7 +195,7 @@ final class LotReferences {
       this.plan=plan;
       this.choice=choice;
       this.diagnostic=diagnostic;
-      var projected=plan.profile==null || token.key==null?null:plan.profile.project(token.text,false);
+      var projected=plan.profile==null || token.key==null?null:plan.project(token.text,false);
       evidence=projected==null || !projected.key.equals(token.key)?null:projected.text;
     }
     boolean search(){

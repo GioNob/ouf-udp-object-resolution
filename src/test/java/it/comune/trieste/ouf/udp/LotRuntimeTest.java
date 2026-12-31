@@ -873,7 +873,8 @@ class LotRuntimeTest {
     var reached=new java.util.concurrent.CountDownLatch(1);
     var release=new java.util.concurrent.CountDownLatch(1);
     var delayed=BulkLot.tapped(db,sql->{
-      if(sql.contains("pg_try_advisory_xact_lock(")){
+      // Pause the final tenant switch, after the separate short queue reservation.
+      if(sql.contains(LotReferenceInstallation.LOCK)){
         reached.countDown();
         try{assertThat(release.await(30,java.util.concurrent.TimeUnit.SECONDS)).isTrue();}
         catch(InterruptedException stopped){throw new AssertionError(stopped);}

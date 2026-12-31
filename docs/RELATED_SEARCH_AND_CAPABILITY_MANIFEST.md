@@ -77,6 +77,11 @@ canonical hash of [tenant, rule ID, origin partition, origin UUID, original
 tuple, number, target partition, target UUID]. Both target fields are null
 for a withdrawal. The configuration itself cannot issue an approval.
 
+## Discovery and installation of CSV reference keys
+
+See [Reference keys and installation](REFERENCE_KEYS.md) for the private preview,
+identity evidence, indexing checkpoints and recovery introduced with V99.
+
 ## Owner authorization descriptor
 
 [`catalogue/udp-related-search-capabilities.json`](../catalogue/udp-related-search-capabilities.json)

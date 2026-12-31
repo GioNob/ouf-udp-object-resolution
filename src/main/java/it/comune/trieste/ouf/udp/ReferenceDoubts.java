@@ -31,7 +31,7 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
       var proof=doubt.proof();
       var index=LotReferenceIndex.parse(spec);
       var tuple=JSON.<JsonNode>valueToTree(proof.text());
-      var projected=index.plan().profile().project(proof.text(),false);
+      var projected=index.plan().project(proof.text(),false);
       candidates=doubt.candidates().stream().distinct().sorted(Comparator.comparing(LotReferences.Obj::list)
           .thenComparing(o->o.id().toString())).toList();
       complete=doubt.complete();
@@ -257,7 +257,7 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
         """).param("l",list).param("p",q.get("page").intValue()).param("g",UUID.fromString(str(q,"groupId")))
         .query(String.class).optional().map(LotContract::read).orElseThrow(()->new ReferenceWire.Error(404,"GROUP_NOT_FOUND"));
     need(q.get("expectedVersion").equals(item.get("version")) && q.get("groupHash").equals(item.get("groupHash")),409,"GROUP_CHANGED");
-    var group=current().get(str(q,"groupHash"));
+    var group=collect(activePlans()).get(str(q,"groupHash"));
     need(group!=null && item.path("complete").asBoolean()==group.complete,409,"GROUP_CHANGED");
     var policy=authorize(q,group.source(),group.rule(),authority);
     var target=group.target(q,item);
@@ -276,10 +276,17 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
         .param("ref",ref).param("receipt",receipt.toString()).param("policy",policy).update()==1,409,"GROUP_CHANGED");
     if(review){
       need(db.sql("""
-          update ouf_udp.reference_plan p set status='NEEDS_REVIEW' from ouf_udp.reference_head h
+          update ouf_udp.reference_plan p set status='NEEDS_REVIEW',automatic=false,spec=null from ouf_udp.reference_head h
           where h.event_id=p.event_id and h.tenant_id=:t and h.rule_id=:r and h.version=:v
           """).param("t",tenant()).param("r",group.rule()).param("v",group.key.get("ruleVersion").longValue()).update()==1,409,"GROUP_CHANGED");
+      need(db.sql("""
+          update ouf_udp.lot_reference_install set active=null,pending=null,fence=fence+1
+          where tenant_id=:t and rule_id=:r and (active->>'version')::bigint=:v
+          """).param("t",tenant()).param("r",group.rule()).param("v",group.key.get("ruleVersion").longValue())
+          .update()==1,409,"GROUP_CHANGED");
     }else apply(group,q,ref,policy,target);
+    var expectedPlans=activePlans();
+    ServingSnapshot.check(()->need(activePlans().equals(expectedPlans),409,"GROUP_CHANGED"));
     RuntimeIntakeAuthorization.beforeCommit(()->{expires(list);authorize(q,group.source(),group.rule(),authority);viewer.fresh();});
     return receipt;
   }
@@ -297,7 +304,7 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
       db.sql("insert into ouf_udp.reference_evidence(decision_ref,audit_id) values(:ref,:audit)")
           .param("ref",ref).param("audit",audit).update();
       feed.approve(tenant(),group.rule(),origin,tuple,number,target,viewer.subject(),audit.toString(),
-          str(group.spec,"compatibilityHash"));
+          ReferenceRules.decisionCompatibility(group.spec));
     }
   }
 }

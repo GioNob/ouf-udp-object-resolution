@@ -76,7 +76,10 @@ final class LotReferenceFeed {
       var counts=db.sql("""
           select count(*) received,count(*) filter(where active#>>'{rule,attiva}'='true') active,
             count(*) filter(where pending is not null and not held) preparing,
-            count(*) filter(where held) blocked,count(*) filter(where issue_opened is not null) incidents
+            count(*) filter(where held) blocked,
+            count(*) filter(where held and reason='PAUSED_EXHAUSTED') exhausted,
+            count(*) filter(where issue_opened is not null) affected,
+            (select count(*) from ouf_udp.reference_install_impact) incidents
           from ouf_udp.lot_reference_install
           """).query().singleRow().toString();
       if(!counts.equals(previous))LOG.info("UDP_LOT_REFERENCES {} rejectedInputs={}",counts,rejected);

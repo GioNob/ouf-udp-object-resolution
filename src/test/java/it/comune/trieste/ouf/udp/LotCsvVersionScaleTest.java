@@ -309,10 +309,17 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     String type=null;
     for(var p:csv.mapping.get("projections"))if(p.get("node").equals(cited.get("node")))type=p.path("classIri").asText();
     assertNotNull(type);
-    definition=ReferenceIngressTest.fixture("definition").put("domain",type).put("range",type).putNull("maxIn");
+    definition=ReferenceIngressTest.fixture("definition").put("domain",type).put("range",type).put("maxIn",1);
     spec.put("definitionHash",hash(definition)).putNull("separator");
     spec.withObject("/target").put("type",type).put("sourceId",source);
     ((ObjectNode)spec.at("/components/0")).put("from",field).put("to",field);
+    // This non-unique property is deliberately offered by the list owner.
+    var declaration=JSON.createObjectNode().put("tipo",type);
+    declaration.putObject("chiavi").putObject("alt").put("confronto","identico").putArray("campi").add(field);
+    db.update("""
+        insert into ouf_udp.lot_reference_definition(tenant_id,kind,name,version,definition,decision_ref)
+        values(?,'tipo',?,1,?::jsonb,'owner')
+        """,LotRuntimeTest.TENANT,hash(List.of(LotRuntimeTest.TENANT,source,csv.type,str(csv.query,"partitionKey"))),declaration.toString());
     ReferenceWire.event(approved);
     var lookup=JSON.createObjectNode().put("eventId",str(approved,"eventId")).put("tenant",LotRuntimeTest.TENANT)
         .put("sourceId",source).put("bodyHash",hash(approved));
@@ -365,6 +372,15 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     ReferenceDoubts.Authority allow=scope->"policy-test:1";
     assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("expectedVersion",2),allow)));
     assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("optionId",UUID.randomUUID().toString()),allow)));
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      var review=cmd.deepCopy().put("choice","REVIEW_RULE").putNull("optionId").put("reason","WRONG_PROFILE");
+      doubts.decide(review,allow);
+      assertEquals("NEEDS_REVIEW",rules.receipt(approved,"reader",true).at("/state/status").asText());
+      assertTrue(doubts.current().isEmpty());
+      rules.resume();
+      assertEquals("NEEDS_REVIEW",rules.receipt(approved,"reader",true).at("/state/status").asText());
+    });
     var count="select count(*) from ouf_udp.lot_reference_decision";
     var reached=new CountDownLatch(1);
     var release=new CountDownLatch(1);
@@ -384,6 +400,9 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       var receipt=pending.get();
       assertEquals(3,receipt.path("affected").asInt());
       assertEquals(3,db.queryForObject(count,Integer.class));
+      var conflicts=tx.execute(status->doubts.current());
+      assertFalse(conflicts.isEmpty());
+      assertTrue(conflicts.values().stream().allMatch(g->"CONTRADICTED".equals(str(g.key,"reason"))));
       assertEquals(3,db.queryForObject("""
           select count(*) from ouf_udp.reference_evidence e join ouf_udp.governance_audit a using(audit_id)
           where e.decision_ref=? and a.action='LOT_REFERENCE_DECISION' and a.actor_type='HUMAN'

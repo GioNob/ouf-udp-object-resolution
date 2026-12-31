@@ -27,7 +27,7 @@ class ReferenceIngressTest {
     assertEquals(fixture("decision").get("optionId"),page.at("/items/0/candidates/0/optionId"));
     ReferenceWire.lookup(fixture("lookup"));
     ReferenceWire.command(fixture("decision"));
-    ReferencePreview.validate(preview);
+    assertThrows(ReferenceWire.Error.class,()->ReferencePreview.validate(preview));
     var spec=event.at("/binding/spec");
     assertEquals("sha256:dba00e16362ea4125dbf66fd1f518ac1783fa83ae72c0d6abe337db4ec933443",hash(d));
     var p=ReferenceWire.profile(spec,d);
@@ -67,7 +67,9 @@ class ReferenceIngressTest {
     closed(event,ReferenceWire::event);
     closed(b,ReferenceWire::binding);
     closed(fixture("lookup"),ReferenceWire::lookup);
-    closed(fixture("preview"),ReferencePreview::validate);
+    var empty=fixture("preview");
+    empty.putArray("samples");
+    closed(empty,ReferencePreview::validate);
     closed(cmd,ReferenceWire::command);
     closed(d,x->ReferenceWire.profile(b.get("spec"),x));
     closed((ObjectNode)read("{\"contract\":\"ReferenceDoubtsV1\"}"),ReferenceWire::page);
@@ -109,17 +111,17 @@ class ReferenceIngressTest {
   private static ObjectNode translated(boolean foreign) throws Exception {
     var event=fixture("install");
     var d=fixture("definition");
-    var bundle=JSON.createObjectNode();
-    var types=new LinkedHashSet<>(List.of(str(d,"domain"),str(d,"range"),event.at("/binding/spec/target/type").asText()));
-    int n=0;
-    for(var type:types){
-      String node="n"+n++;
-      bundle.withArray("projections").addObject().put("node",node).put("classIri",type);
-      for(var field:List.of("f","k"))bundle.withArray("include").addObject().putObject("target").put("node",node)
-          .put("propertyIri","https://v.invalid/"+field);
-    }
-    if(foreign)for(var p:bundle.get("projections"))((ObjectNode)p).put("classIri","https://v.invalid/other");
-    return ReferenceRules.translate(event,d,new ReferenceRules.Partition("a","h1",bundle),new ReferenceRules.Partition("b","h2",bundle));
+    var model=new ReferenceKeysTest();
+    var bundle=model.bundle;
+    String type=str(d,"range");
+    bundle.withObject("/projections/0").put("classIri",type);
+    model.mapping.put("classIri",type);
+    bundle.withObject("/include/0/target").put("propertyIri","https://v.invalid/k");
+    bundle.withObject("/include/1/target").put("propertyIri","https://v.invalid/f");
+    var from=bundle.deepCopy();
+    from.withObject("/projections/0").put("classIri",foreign?"urn:other":str(d,"domain"));
+    return ReferenceRules.translate(event,d,new ReferenceRules.Partition("a","h1",from,model.plan,null,null),
+        new ReferenceRules.Partition("b","h2",bundle,model.plan,null,null));
   }
 
   @Test void translationUsesPinnedDefinitionAndDoesNotSplitOversize() throws Exception {
@@ -218,33 +220,41 @@ class ReferenceIngressTest {
 
   @org.junit.jupiter.api.io.TempDir Path temp;
   @Test void signedBindingAndExpiry() throws Exception {
-    var q=fixture("install");
+    verifyProof(false);
+    verifyProof(true);
+  }
+
+  private void verifyProof(boolean preview) throws Exception {
+    var path=ReferenceApi.PATH+(preview?"/preview":"");
+    var purpose=preview?"udp-reference-preview-owner":"udp-reference-binding-owner";
+    var capability=preview?CsvDifferences.PREPARE:ReferenceRules.CONFIG;
+    var q=fixture(preview?"keys":"install");
     var bytes=JSON.writeValueAsBytes(q);
-    var header="X-OUF-UDP-Reference-Binding-Receipt";
+    var header=preview?"X-OUF-UDP-Reference-Preview-Receipt":"X-OUF-UDP-Reference-Binding-Receipt";
     var key="ab".repeat(32);
     var keyFile=Files.writeString(temp.resolve("key"),key);
     var env=new org.springframework.mock.env.MockEnvironment().withProperty("ouf.udp.search.owner-key-file",keyFile.toString())
         .withProperty("ouf.udp.search.tenant-id","t1").withProperty("ouf.udp.search.issuer","https://iam.invalid")
         .withProperty("ouf.udp.search.audience","api-test").withProperty("ouf.udp.onboarding-workload","onboarding-test");
     var doc=(ObjectNode)decode(CsvDifferencesTest.sample("b-differences-receipt"));
-    doc.put("purpose","udp-reference-binding-owner").put("path",ReferenceApi.PATH).put("capability",ReferenceRules.CONFIG)
-        .put("scope",ReferenceRules.CONFIG).put("requestHash",hash(q).substring(7))
+    doc.put("purpose",purpose).put("path",path).put("capability",capability)
+        .put("scope",capability).put("requestHash",hash(q).substring(7))
         .put("bodyHash",HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)));
-    doc.set("binding",ReferenceApi.bindingProof(q,false));
-    var request=new org.springframework.mock.web.MockHttpServletRequest("POST",ReferenceApi.PATH);
+    doc.set("binding",ReferenceApi.bindingProof(q,preview));
+    var request=new org.springframework.mock.web.MockHttpServletRequest("POST",path);
     var clock=Clock.fixed(Instant.ofEpochSecond(1800000000),ZoneOffset.UTC);
-    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,bytes,q,env,clock,false));
+    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,bytes,q,env,clock,preview));
     var encoder=Base64.getUrlEncoder().withoutPadding();
     var encoded=encoder.encodeToString(JSON.writeValueAsBytes(doc));
     var mac=javax.crypto.Mac.getInstance("HmacSHA256");
     mac.init(new javax.crypto.spec.SecretKeySpec(key.getBytes(),"HmacSHA256"));
-    request.addHeader(header,encoded+"."+encoder.encodeToString(mac.doFinal(("ouf-udp-reference-binding-owner-v1."+encoded).getBytes())));
-    assertEquals("person-test",ReferenceApi.proof(request,bytes,q,env,clock,false).principal().subjectId());
-    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,bytes,q,env,Clock.offset(clock,Duration.ofSeconds(30)),false));
-    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,bytes,q.deepCopy().put("decisionRef",UUID.randomUUID().toString()),env,clock,false));
-    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,(q+" ").getBytes(),q,env,clock,false));
+    request.addHeader(header,encoded+"."+encoder.encodeToString(mac.doFinal(("ouf-"+purpose+"-v1."+encoded).getBytes())));
+    assertEquals("person-test",ReferenceApi.proof(request,bytes,q,env,clock,preview).principal().subjectId());
+    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,bytes,q,env,Clock.offset(clock,Duration.ofSeconds(30)),preview));
+    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,bytes,q.deepCopy().put("decisionRef",UUID.randomUUID().toString()),env,clock,preview));
+    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,(q+" ").getBytes(),q,env,clock,preview));
     env.setProperty("ouf.udp.search.tenant-id","t2");
-    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,bytes,q,env,clock,false));
+    assertThrows(CsvComparison.Refusal.class,()->ReferenceApi.proof(request,bytes,q,env,clock,preview));
   }
 
   @Test void disabledAndUnavailable() throws Exception {

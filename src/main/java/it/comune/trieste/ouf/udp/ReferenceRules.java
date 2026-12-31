@@ -52,11 +52,10 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
           String status=rs.getString(9),code=rs.getString(10),active=rs.getString(11);
           if(version!=rs.getLong(8))status="SUPERSEDED";
           else if("PREPARING".equals(status)){
-            if(Long.toString(version).equals(active))status="ACTIVE";
-            else if(Long.toString(version).equals(rs.getString(14)) && rs.getString(13)!=null){
-              status=rs.getBoolean(12)?"NEEDS_REVIEW":"WAITING";
-              code=rs.getBoolean(12)?"REFERENCE_PROFILE_INVALID":"REFERENCE_INSTALL_WAIT";
-            }
+            if(Long.toString(version).equals(rs.getString(14)) && rs.getString(13)!=null){
+              status="PAUSED_EXHAUSTED".equals(rs.getString(13))?"PAUSED_EXHAUSTED":rs.getBoolean(12)?"NEEDS_REVIEW":"WAITING";
+              code="NEEDS_REVIEW".equals(status)?"REFERENCE_PROFILE_INVALID":"REFERENCE_INSTALL_WAIT";
+            }else if(Long.toString(version).equals(active))status="ACTIVE";
           }
           var state=result.putObject("state").put("ruleId",rs.getString(6)).put("version",version);
           if(active==null)state.putNull("activeVersion");else state.put("activeVersion",Long.parseLong(active));
@@ -66,6 +65,11 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
   }
 
   ObjectNode accept(JsonNode e,JsonNode definition,ServingAuthorizationContext viewer,String policy,Runnable fresh){
+    return accept(e,definition,viewer,policy,fresh,null);
+  }
+
+  ObjectNode accept(JsonNode e,JsonNode definition,ServingAuthorizationContext viewer,String policy,Runnable fresh,
+                    List<String> authorized){
     var b=e.get("binding");
     String tenant=str(b,"tenant"),source=str(b,"sourceId"),rule=str(b,"ruleId");
     long expected=b.get("expectedVersion").longValue();
@@ -99,56 +103,187 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
               hash(b),e.get("previewHash"),e.get("decisionRef"))));
       // Cancel the prior lease immediately, including when a new target does not exist yet.
       db.sql("""
-          update ouf_udp.lot_reference_install set fence=fence+1,pending=null,
+          update ouf_udp.lot_reference_install set fence=fence+1,pending=null,leased=false,
             active=case when :revoke then null else active end where tenant_id=:t and rule_id=:r
           """).param("revoke",revoke).param("t",tenant).param("r",rule).update();
-      db.sql("insert into ouf_udp.reference_plan(event_id,status) values(:id,:state)")
-          .param("id",event).param("state",revoke?"REVOKED":"WAITING_TARGET").update();
-      if(!revoke)resolve(event,e,definition);
+      db.sql("insert into ouf_udp.reference_plan(event_id,status,automatic) values(:id,:state,:auto)")
+          .param("id",event).param("auto",!revoke).param("state",revoke?"REVOKED":"WAITING_TARGET").update();
+      if(!revoke)resolve(event,e,definition,authorized);
       return receipt(e,viewer.subject(),false);
     });
   }
 
-  record Partition(String id,String generation,JsonNode bundle){}
+  record Partition(String id,String generation,JsonNode bundle,JsonNode identity,JsonNode declaration,String visibility){
+    List<ReferenceKeys.Key> keys(){return ReferenceKeys.keys(bundle,identity,declaration);}
+    ReferenceKeys.Key key(JsonNode spec){
+      var wanted=new ArrayList<String>();
+      for(var c:spec.get("components"))wanted.add(str(c,"to"));
+      var matches=keys().stream().filter(k->k.type().equals(spec.at("/target/type").textValue())
+          && wanted.equals(k.properties())).toList();
+      return matches.size()==1?matches.getFirst():null;
+    }
+  }
   List<Partition> partitions(String tenant,String source,String type){
     return partitions(db,tenant,source,type);
   }
   static List<Partition> partitions(JdbcClient db,String tenant,String source,String type){
     return db.sql("""
-        select g.partition_id,g.visible_hash,p.bundle::text,c.lot->>'partitionKey'
-        from ouf_udp.lot_current g join ouf_udp.lot_candidate c on c.id=g.candidate_id
-        join ouf_udp.lot_profile p on p.bundle_ref=c.bundle_ref
-        where g.tenant_id=:t and (cast(:s as text) is null or g.source_id=:s)
-          and not p.revoked and exists(select from ouf_udp.lot_object o
-            where o.visible_hash=g.visible_hash and o.canonical_type=:type)
-        order by g.partition_id limit 2
-        """).param("t",tenant).param("s",source,Types.VARCHAR).param("type",type).query((rs,n)->{
+        select partition_id,visible_hash,bundle::text,partition_key,
+          case when same_identity then identity_plan::text end,declaration::text,state_hash
+        from ouf_udp.reference_key_publication p
+        where tenant_id=:t and (cast(:s as text) is null or source_id=:s)
+          and (cast(:type as text) is null or exists(select from ouf_udp.lot_object o
+            where o.visible_hash=p.visible_hash and o.canonical_type=:type))
+        """).param("t",tenant).param("s",source,Types.VARCHAR).param("type",type,Types.VARCHAR).query((rs,n)->{
           var bundle=read(rs.getString(3));
           var scope=bundle.get("scope");
           need(hash(List.of(tenant,str(scope,"sourceId"),str(scope,"typeCode"),rs.getString(4))).equals(rs.getString(1)),
               422,"COMPONENT_INVALID");
-          return new Partition(rs.getString(1),rs.getString(2),bundle);
+          return new Partition(rs.getString(1),rs.getString(2),bundle,rs.getString(5)==null?null:read(rs.getString(5)),
+              rs.getString(6)==null?null:read(rs.getString(6)),rs.getString(7));
         }).list();
   }
 
-  void resolve(UUID event,JsonNode e,JsonNode d){
+  static String sourceType(JsonNode s,JsonNode definition){
+    return str(definition,"INBOUND".equals(str(s,"direction"))?"range":"domain");
+  }
+
+  static String sourceProof(Partition p,String type,JsonNode spec){
+    String node=ReferenceKeys.node(p.bundle,type);
+    need(node!=null,422,"COMPONENT_INVALID");
+    String role=p.identity==null?null:ReferenceKeys.role(p.identity,node);
+    need(role!=null,422,"UNSTABLE_IDENTITY");
+    var fields=new ArrayList<Object>();
+    for(var c:spec.get("components")){
+      var leaf=ReferenceKeys.material(p.bundle,node,str(c,"from"));
+      need(leaf!=null,422,"COMPONENT_INVALID");
+      fields.add(Arrays.asList(leaf.get("target"),leaf.get("reader"),leaf.get("dependsOn")));
+    }
+    return hash(List.of(p.id,type,role,fields));
+  }
+
+  private String continuity(JsonNode b,Partition p,String type){
+    var spec=b.get("spec");
+    var proof=sourceProof(p,type,spec);
+    if(b.get("practiceRef").equals(p.bundle.get("onboardingVersionId"))){
+      checkSource(b,p.bundle);
+      return proof;
+    }
+    // Only APPLIED comparisons on this source can precede its current head.
+    // CsvComparison.current already proved the unbroken base-generation chain.
+    var original=db.sql("""
+        select p.bundle::text,j.request::jsonb->'identityPlan' as plan
+        from ouf_udp.csv_source s join ouf_udp.csv_comparison j on j.source=s.id
+        join ouf_udp.csv_comparison head on head.source=s.id and head.generation=s.head
+        join ouf_udp.lot_profile p on p.bundle_ref=j.publication
+        where s.tenant=:t and s.source_id=:s and j.practice=:practice and j.revision=:rev
+          and j.state='APPLIED' and j.seq<head.seq and head.publication=:publication
+        """).param("t",str(b,"tenant")).param("s",str(b,"sourceId")).param("practice",UUID.fromString(str(b,"practiceRef")))
+        .param("rev",b.get("revision").longValue()).param("publication",str(p.bundle.get("scope"),"bundleRef"))
+        .query((rs,n)->new Partition(p.id,null,read(rs.getString(1)),read(rs.getString(2)),null,null))
+        .optional().orElseThrow(()->new ReferenceWire.Error(412,"PREVIEW_CHANGED"));
+    checkSource(b,original.bundle);
+    need(proof.equals(sourceProof(original,type,spec)),412,"PREVIEW_CHANGED");
+    return proof;
+  }
+
+  private static boolean matches(Partition p,JsonNode spec,JsonNode readers){
+    var key=p.key(spec);
+    if(key==null)return false;
+    if(readers==null || !readers.isArray())return true;
+    if(readers.size()!=key.readers().size())return false;
+    for(int i=0;i<readers.size();i++)
+      if(!Objects.equals(ReferenceKeys.kind(readers.get(i).asText()),ReferenceKeys.kind(key.readers().get(i))))return false;
+    return true;
+  }
+
+  // Used both at the final fence and by both directions of the graph reader.
+  static boolean current(JdbcClient db,JsonNode plan){
+    var b=plan.get("binding");
+    var spec=b.get("spec");
+    var target=spec.get("target");
+    String tenant=str(b,"tenant"),type=str(plan,"sourceType");
+    var from=partitions(db,tenant,str(b,"sourceId"),type);
+    var to=partitions(db,tenant,target.get("sourceId").textValue(),str(target,"type")).stream()
+        .filter(p->matches(p,spec,plan.path("sourceReaders"))).toList();
+    if(from.size()!=1 || to.size()!=1 || !from.getFirst().id.equals(plan.at("/rule/da").textValue())
+        || !to.getFirst().id.equals(plan.at("/rule/a/elenco").textValue()))return false;
+    try{
+      return to.getFirst().key(spec).id().equals(plan.path("keyId").textValue())
+          && sourceProof(from.getFirst(),type,spec).equals(plan.path("sourceProof").textValue());
+    }catch(ReferenceWire.Error invalid){return false;}
+  }
+
+  enum State { WAITING_TARGET, PREPARING, NEEDS_REVIEW, REVOKED, WAITING, PAUSED_EXHAUSTED }
+
+  void resolve(UUID event,JsonNode e,JsonNode d,List<String> authorized){
     var b=e.get("binding");
     var s=b.get("spec");
     var t=s.get("target");
-    var tenant=str(b,"tenant");
-    var from=partitions(tenant,str(b,"sourceId"),str(d,"INBOUND".equals(str(s,"direction"))?"range":"domain"));
-    var to=partitions(tenant,t.get("sourceId").textValue(),str(t,"type"));
-    if(from.size()==1)checkSource(b,from.getFirst().bundle);
-    String state="PREPARING";
+    String tenant=str(b,"tenant"),type=sourceType(s,d);
+    var from=partitions(tenant,str(b,"sourceId"),type);
+    var candidates=partitions(tenant,t.get("sourceId").textValue(),str(t,"type"));
+    String proof=from.size()==1?continuity(b,from.getFirst(),type):null;
+    var readers=JSON.createArrayNode();
+    if(proof!=null){
+      var bundle=from.getFirst().bundle;
+      String node=ReferenceKeys.node(bundle,type);
+      for(var c:s.get("components"))readers.add(ReferenceKeys.material(bundle,node,str(c,"from")).get("reader"));
+    }
+    var to=candidates.stream().filter(p->matches(p,s,proof==null?null:readers)).toList();
+    var pin=db.sql("select key_id,source_proof from ouf_udp.reference_plan where event_id=:id for update")
+        .param("id",event).query().singleRow();
+    String key=to.size()==1?to.getFirst().key(s).id():null;
+    if(authorized!=null && t.hasNonNull("sourceId") && !(candidates.isEmpty() && authorized.contains(ReferenceKeys.FUTURE))){
+      need(to.size()==1 && authorized.contains(hash(Arrays.asList(to.getFirst().generation,to.getFirst().visibility,key))),
+          412,"PREVIEW_CHANGED");
+    }
+    if(authorized!=null && !t.hasNonNull("sourceId") && to.size()==1)
+      need(authorized.contains(hash(Arrays.asList(to.getFirst().generation,to.getFirst().visibility,key))),412,"PREVIEW_CHANGED");
+    if(t.hasNonNull("sourceId") && !candidates.isEmpty() && to.isEmpty())
+      throw new ReferenceWire.Error(422,"COMPONENT_INVALID");
+    need(key==null || pin.get("key_id")==null || key.equals(pin.get("key_id")),412,"PREVIEW_CHANGED");
+    need(proof==null || pin.get("source_proof")==null || proof.equals(pin.get("source_proof")),412,"PREVIEW_CHANGED");
+    State state;
     ObjectNode plan=null;
-    if(from.size()>1 || to.size()>1)state="NEEDS_REVIEW";
-    else if(from.isEmpty() || to.isEmpty())state="WAITING_TARGET";
-    else plan=translate(e,d,from.getFirst(),to.getFirst());
+    if(from.size()>1 || to.size()>1)state=State.NEEDS_REVIEW;
+    else if(from.isEmpty() || to.isEmpty())state=State.WAITING_TARGET;
+    else{
+      state=State.PREPARING;
+      plan=translate(e,d,from.getFirst(),to.getFirst());
+    }
     db.sql("""
-        update ouf_udp.reference_plan set status=:state,spec=cast(:spec as jsonb),
-          due=clock_timestamp()+interval '5 seconds',retry_since=null,issue_opened=null,attempts=0,code=null
+        update ouf_udp.reference_plan set status=:state,spec=cast(:spec as jsonb),checked_no=change_no,
+          key_id=coalesce(key_id,:key),source_proof=coalesce(source_proof,:proof),
+          due=clock_timestamp()+interval '15 minutes',retry_since=null,issue_opened=null,attempts=0,code=null
         where event_id=:id
-        """).param("state",state).param("spec",plan==null?null:plan.toString(),Types.VARCHAR).param("id",event).update();
+        """).param("state",state.name()).param("spec",plan==null?null:plan.toString(),Types.VARCHAR)
+        .param("key",key,Types.VARCHAR).param("proof",proof,Types.VARCHAR).param("id",event).update();
+    if(plan==null){
+      withdraw(tenant,str(b,"ruleId"));
+      return;
+    }
+    // A changed generation or the periodic local sweep also checks whether
+    // Semantic still publishes this revision. Reuse the completed page cursors.
+    db.sql("""
+        update ouf_udp.lot_reference_install set pending=active,leased=false,fence=fence+1,
+          session_no=session_no+1,attempt_limit=128,due=clock_timestamp()
+        where tenant_id=:t and rule_id=:r and active=cast(:spec as jsonb) and pending is null and not held
+        """).param("t",tenant).param("r",str(b,"ruleId")).param("spec",plan.toString()).update();
+    db.sql("""
+        update ouf_udp.lot_reference_install set
+          deadline=deadline+(clock_timestamp()-waiting_since),
+          retry_since=retry_since+(clock_timestamp()-waiting_since),waiting_since=null
+        where tenant_id=:t and rule_id=:r and waiting_since is not null and pending=cast(:spec as jsonb)
+        """).param("t",tenant).param("r",str(b,"ruleId")).param("spec",plan.toString()).update();
+  }
+
+  void withdraw(String tenant,String rule){
+    db.sql("""
+        update ouf_udp.lot_reference_install set fence=fence+1,active=null,leased=false,
+          waiting_since=coalesce(waiting_since,clock_timestamp())
+        where tenant_id=:t and rule_id=:r
+        """).param("t",tenant).param("r",rule).update();
   }
 
   static void checkSource(JsonNode b,JsonNode bundle){
@@ -160,8 +295,8 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
   // This independent queue never blocks the publisher or the ordinary index worker.
   void resume(){
     var due=db.sql("""
-        select p.event_id,h.tenant_id,p.attempts from ouf_udp.reference_plan p join ouf_udp.reference_head h using(event_id)
-        where p.status in ('WAITING_TARGET','WAITING') and p.due<=clock_timestamp()
+        select p.event_id,h.tenant_id,h.rule_id,p.attempts,p.change_no from ouf_udp.reference_plan p join ouf_udp.reference_head h using(event_id)
+        where p.automatic and p.due<=clock_timestamp()
         order by p.due,p.event_id limit 8
         """).query().listOfRows();
     for(var row:due){
@@ -171,36 +306,33 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
           lock(db,(String)row.get("tenant_id"));
           db.sql("""
               select payload::text,definition::text from ouf_udp.reference_head join ouf_udp.reference_plan using(event_id)
-              where event_id=:id and status in ('WAITING_TARGET','WAITING') and due<=clock_timestamp()
+              where event_id=:id and automatic and due<=clock_timestamp() for update of reference_plan
               """).param("id",id).query((rs,n)->List.of(read(rs.getString(1)),read(rs.getString(2)))).optional()
-              .ifPresent(pair->resolve(id,pair.getFirst(),pair.getLast()));
+              .ifPresent(pair->resolve(id,pair.getFirst(),pair.getLast(),null));
         });
       }catch(RuntimeException failure){
         boolean invalid=failure instanceof ReferenceWire.Error error && error.status<500;
-        db.sql("""
-            update ouf_udp.reference_plan set attempts=attempts+1,retry_since=coalesce(retry_since,clock_timestamp()),
+        tx.executeWithoutResult(status->{
+          int changed=db.sql("""
+            update ouf_udp.reference_plan set automatic=:auto,attempts=attempts+1,retry_since=coalesce(retry_since,clock_timestamp()),
               status=:state,code=:code,due=case when retry_since<=clock_timestamp()-interval '24 hours'
                 then greatest(:due,clock_timestamp()+interval '900 seconds') else :due end,
               issue_opened=case when attempts>=127 or retry_since<=clock_timestamp()-interval '24 hours'
                 then coalesce(issue_opened,clock_timestamp()) else issue_opened end
-            where event_id=:id and attempts=:a and status in ('WAITING_TARGET','WAITING') and due<=clock_timestamp()
-            """).param("id",id).param("a",row.get("attempts")).param("state",invalid?"NEEDS_REVIEW":"WAITING")
+            where event_id=:id and attempts=:a and change_no=:no and automatic and due<=clock_timestamp()
+              and exists(select from ouf_udp.reference_head where event_id=:id)
+            """).param("id",id).param("a",row.get("attempts")).param("auto",!invalid)
+            .param("no",row.get("change_no")).param("state",invalid?"NEEDS_REVIEW":"WAITING")
             .param("code",invalid?failure.getMessage():"REFERENCE_INSTALL_WAIT")
             .param("due",LotRetry.next((int)row.get("attempts")+1,failure)).update();
+          if(changed==1 && invalid)withdraw((String)row.get("tenant_id"),(String)row.get("rule_id"));
+        });
       }
     }
   }
 
-  // One file can describe objects of several classes. A column of another class would install a rule that never links anything.
-  private static Set<String> fields(JsonNode bundle,String type){
-    var nodes=new HashSet<String>();
-    for(var p:bundle.path("projections"))if(type.equals(p.path("classIri").textValue()))nodes.add(str(p,"node"));
-    var fields=new HashSet<String>();
-    for(var leaf:bundle.path("include")){
-      var target=leaf.path("target");
-      if(target.hasNonNull("propertyIri") && nodes.contains(target.path("node").textValue()))fields.add(str(target,"propertyIri"));
-    }
-    return fields;
+  static String decisionCompatibility(JsonNode plan){
+    return hash(List.of(str(plan,"compatibilityHash"),str(plan,"keyId"),str(plan,"sourceProof")));
   }
 
   static ObjectNode translate(JsonNode e,JsonNode d,Partition from,Partition to){
@@ -230,13 +362,22 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     for(var k:List.of("domain","range","maxOut","maxIn"))compatibility.set(k,d.get(k));
     compatibility.set("profile",profile);
     var pairs=compatibility.putArray("componentProperties");
-    var sourceFields=fields(from.bundle,str(plan,"sourceType"));
-    var targetFields=fields(to.bundle,type);
+    var offered=to.key(s);
+    need(offered!=null,422,"COMPONENT_INVALID");
+    String sourceType=str(plan,"sourceType");
+    plan.put("keyId",offered.id()).put("sourceProof",sourceProof(from,sourceType,s));
+    var readers=plan.putArray("sourceReaders");
+    plan.set("targetReaders",JSON.valueToTree(offered.readers()));
+    String node=ReferenceKeys.node(from.bundle,sourceType);
     var fromSet=new HashSet<String>();
     var toSet=new HashSet<String>();
     for(var c:s.get("components")){
       String a=str(c,"from"),z=str(c,"to");
-      need(sourceFields.contains(a) && targetFields.contains(z) && fromSet.add(a) && toSet.add(z),422,"COMPONENT_INVALID");
+      var leaf=ReferenceKeys.material(from.bundle,node,a);
+      String reader=str(leaf,"reader");
+      need(ReferenceKeys.kind(reader).equals(ReferenceKeys.kind(offered.readers().get(readers.size())))
+          && fromSet.add(a) && toSet.add(z),422,"COMPONENT_INVALID");
+      readers.add(reader);
       columns.add(a);fields.add(z);
       pairs.addObject().put("from",a).put("to",z);
     }

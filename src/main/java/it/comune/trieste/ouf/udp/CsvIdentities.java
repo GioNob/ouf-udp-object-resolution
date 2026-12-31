@@ -105,6 +105,29 @@ final class CsvIdentities {
     require(links.size()==mapping.get("projections").size()-1,"CSV_ROLE");
   }
 
+  /** Return all components in signed order, or none. Never infer identity from a projection hint. */
+  static List<JsonNode> referenceFields(JsonNode bundle,JsonNode owner){
+    if(!"LOT".equals(owner.path("scope").asText()) || !owner.path("key").isArray())return List.of();
+    var fields=index(bundle.path("include"),"field");
+    for(var group:bundle.path("groups")){
+      if(!owner.path("group").equals(group.get("id")) || !"INCLUDE".equals(group.path("action").asText())
+          || !owner.path("scope").equals(group.get("scope")))continue;
+      try{keyFields(owner,group,fields);}
+      catch(CsvComparison.Refusal | IllegalArgumentException bad){return List.of();}
+      var parts=new ArrayList<JsonNode>();
+      var refs=new HashSet<String>();
+      for(var component:owner.get("key")){
+        var leaf=fields.get(str(component,"field"));
+        String ref=component.path("componentRef").asText();
+        if(!ref.matches(ReferenceWire.UUID_RE) || !refs.add(ref) || !"record".equals(leaf.at("/target/node").asText())
+            || !"IDENTITY".equals(leaf.at("/target/role").asText()))return List.of();
+        parts.add(leaf);
+      }
+      return parts;
+    }
+    return List.of();
+  }
+
   private static void keyFields(JsonNode owner,JsonNode model,Map<String,JsonNode> fields){
     int i=0;
     for(var key:owner.get("key")){

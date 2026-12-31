@@ -40,7 +40,11 @@ record LotReferenceIndex(String id,Plan plan) {
           definition.isObject()?Mode.parse(str(definition,"confronto")):Mode.identico);
     }
     var profile=r.has("profilo")?LotReferenceProfile.parse(id,r.get("profilo"),rule,key):null;
-    return new LotReferenceIndex(id,new Plan(rule,key,profile));
+    if(!spec.has("sourceReaders"))return new LotReferenceIndex(id,new Plan(rule,key,profile));
+    var from=names(spec,"sourceReaders");
+    var to=names(spec,"targetReaders");
+    check(profile!=null && from.size()==columns.size() && to.size()==from.size());
+    return new LotReferenceIndex(id,new Plan(rule,key,profile,from,to));
   }
 
   private static List<String> names(JsonNode definition,String key){

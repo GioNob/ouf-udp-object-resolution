@@ -7,6 +7,13 @@ from surefire_shards import shards
 
 
 required = {
+    "ReferenceKeysTest": {"frozenRequestAndPage", "opaqueCursorIsScopedToAuthorizedSnapshotAndExpires",
+                          "orderedContextAndLexicalIdentity", "noTechnicalOrIncompleteIdentity",
+                          "unrelatedMaterialPropertyCannotBecomeAnInstalledKey", "noPartialPostingsWithoutAliases",
+                          "readersAreAppliedOnBothSidesWithoutReplacingEvidence"},
+    "ReferenceKeysPostgresTest": {"visibleHiddenAbsentAndCompatibleReplacement", "lateSecondListAndRevocation",
+                                  "oneHundredOrdersConverge", "interruptedIndexAndHumanRenewal",
+                                  "expirationAndRevokeFenceLateCalls", "withdrawnSemanticRevisionSuspendsBothDirections"},
     "ReferenceIngressTest": {"approvedEventHasPrivateIngress", "frozenDocumentsAndOriginalEvidence",
                              "closedGrammarAndBounds", "translationUsesPinnedDefinitionAndDoesNotSplitOversize",
                              "frozenGroupRejectsChangedCandidatesAndForeignOptions", "onlyExactOverrideIsEvidence",
