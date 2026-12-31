@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/udp/v1/objects")
 public class RelatedSearchApi implements CsvOwnerFailures.DatabaseHandler {
   @org.springframework.beans.factory.annotation.Value("${ouf.udp.links-choice:false}") boolean linksChoice;
+  @org.springframework.beans.factory.annotation.Value("${ouf.udp.references.onboarding-enabled:false}") boolean references;
   private final ObjectMapper json;
   private final RelatedSearchService service;
 
@@ -40,6 +41,11 @@ public class RelatedSearchApi implements CsvOwnerFailures.DatabaseHandler {
       var auth=ServingApi.context(request);
       String cursor=request.getHeader("X-OUF-Continuation");
       return cursor==null?service.search(inputPlan,auth):service.search(inputPlan,auth,cursor);
+    }
+    catch(PageCursor.Invalid stale){
+      // The links changed under the reader: the Gateway and MCP know this code and restart from the first page.
+      if(!references)throw stale;
+      return ReferenceApi.rejected(409,"REFERENCE_CURSOR_STALE");
     }
     catch(com.fasterxml.jackson.core.JsonProcessingException malformed){
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"UDP_RELATED_SEARCH_INPUT_INVALID");

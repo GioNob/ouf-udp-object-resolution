@@ -92,7 +92,7 @@ class ReferenceKeysPostgresTest extends LotPostgresContext {
     owner.completeOwner(csv);
     var claim=Objects.requireNonNull(runtime.worker.claim());
     var prepared=runtime.worker.prepare(claim);
-    runtime.worker.publish(claim,prepared);
+    tx.executeWithoutResult(status->runtime.worker.publish(claim,prepared));
     var result=read(db.queryForObject("select result::text from ouf_udp.csv_comparison where publication=?",String.class,csv.ref));
     return new LotCsvVersionWireTest.Base(csv,start,result,claim.event());
   }
