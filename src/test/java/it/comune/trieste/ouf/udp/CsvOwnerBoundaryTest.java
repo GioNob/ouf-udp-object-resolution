@@ -227,10 +227,88 @@ class CsvOwnerBoundaryTest {
     request.removeAttribute(OwnerAuthorization.class.getName());
   }
 
+  @org.junit.jupiter.api.io.TempDir java.nio.file.Path dir;
+
+  @Test void referenceRoutesWithOnlyTheCompiledServiceGrant() throws Exception {
+    for(String op:List.of("keys","lookup","install","revoke")){
+      var response=reference(op,null);
+      assertThat(response.getStatusCode().value()).as(op).isEqualTo(200);
+    }
+  }
+
+  @Test void pointReadConflictIsNotAnAuthorityDenial() throws Exception {
+    for(int status:List.of(409,422,403,503)){
+      var response=reference("preview",PublicationAccessFailure.status(status,"31",Instant.now()));
+      assertThat(response.getStatusCode().value()).isEqualTo(status);
+      assertThat(((Map<?,?>)response.getBody()).get("code")).isEqualTo(switch(status){
+        case 409 -> "REFERENCE_VERSION_CONFLICT";
+        case 422 -> "REFERENCE_DEFINITION_INVALID";
+        case 503 -> "REFERENCE_INSTALL_WAIT";
+        default -> "REFERENCE_AUTHORITY";
+      });
+    }
+  }
+
+  private org.springframework.http.ResponseEntity<?> reference(String op,PublicationAccessFailure failure) throws Exception {
+    boolean lookup=op.equals("lookup"),preview=op.equals("keys") || op.equals("preview");
+    var q=ReferenceIngressTest.fixture(lookup || preview?op:"discovery-install");
+    if(op.equals("revoke"))q.put("action","REVOKE");
+    if(op.equals("preview"))q.putArray("samples");
+    var request=ownerRequest();
+    request.setMethod("POST");
+    request.setRequestURI(ReferenceApi.PATH+(lookup?"/lookup":preview?"/preview":""));
+    String cap=preview?ReferenceApi.PREVIEW:ReferenceApi.WRITE,client="onboarding-test",tenant="tenant-a";
+    auth.onboardingWorkload=client;
+    auth.authorizationWorkload="authorization-client";
+    request.setUserPrincipal(new TrustedPrincipal(new PrincipalContext(client,tenant,PrincipalContext.ActorType.SERVICE,
+        client,"synthetic",auth.issuer,auth.audience,Set.of(cap))));
+    bearer(request,Instant.now().plusSeconds(120));
+    var grant=executionGrant(tenant,"onboarding",client,cap);
+    var runtime=new LocalAuthorization(java.time.Clock.systemUTC(),java.time.Duration.ofHours(1));
+    var human=preview?CsvDifferences.PREPARE:ReferenceRules.CONFIG;
+    TestAuthorization.install(runtime,new AuthorizationPolicy.PolicyBundle("synthetic",1,Instant.now(),List.of(
+        new AuthorizationPolicy.CapabilityDescriptor(cap,"EXECUTE",cap,Set.of(PrincipalContext.ActorType.SERVICE)),
+        new AuthorizationPolicy.CapabilityDescriptor(human,preview?"READ":"WRITE",human,Set.of(PrincipalContext.ActorType.HUMAN))),
+        List.of(grant,new AuthorizationPolicy.Grant("human",human,tenant,"person-test",null,null,
+                grant.validFrom(),grant.validUntil(),grant.constraints()))));
+    request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
+    request.removeAttribute(OwnerAuthorization.class.getName());
+    String key="ab".repeat(32);
+    var env=new org.springframework.mock.env.MockEnvironment()
+        .withProperty("ouf.udp.search.owner-key-file",java.nio.file.Files.writeString(dir.resolve("owner"),key).toString())
+        .withProperty("ouf.udp.search.tenant-id",tenant).withProperty("ouf.udp.search.issuer","https://iam.invalid")
+        .withProperty("ouf.udp.search.audience","api-test").withProperty("ouf.udp.onboarding-workload",client);
+    if(lookup)request.setContent(LotContract.JSON.writeValueAsBytes(q.put("tenant",tenant)));
+    else{
+      q.withObject("/binding").put("tenant",tenant);
+      String id=op.equals("install")?ReferenceIngressTest.fixture("keys-page").at("/items/0/keyId").asText():null;
+      ReferenceIngressTest.sign(request,q,preview,key,Instant.now(),id);
+    }
+    var gateway=new org.springframework.beans.factory.support.StaticListableBeanFactory();
+    var semantic=mock(PublishedRuntimeConfiguration.class);
+    gateway.addBean("client",semantic);
+    if(failure!=null)when(semantic.referenceDefinition(any())).thenThrow(failure);
+    else when(semantic.referenceDefinition(any())).thenReturn(ReferenceIngressTest.fixture("active-definition"));
+    try(var rules=mockConstruction(ReferenceRules.class,(mock,context)->{
+      if(lookup)when(mock.lookupSource(q)).thenReturn(q.path("sourceId").asText());
+    })){
+      var response=new ReferenceApi(auth,env,null,null,null,null,null,gateway.getBeanProvider(PublishedRuntimeConfiguration.class))
+          .receive(request);
+      if(failure!=null)verify(semantic).referenceDefinition(q.at("/binding/spec"));
+      if(response.getStatusCode().is2xxSuccessful()){
+        var store=rules.constructed().getFirst();
+        if(lookup)verify(store).receipt(q,null,true);
+        else if(!preview)verify(store).accept(eq(q),nullable(com.fasterxml.jackson.databind.JsonNode.class),
+            any(),any(),any(),argThat(s->op.equals("revoke")?s==null:s!=null && s.keyId()!=null));
+      }
+      return response;
+    }
+  }
+
   @Test void publishedExecutionRuleCoversEveryOwnerCallAndNothingElse() throws Exception {
     auth.onboardingWorkload="onboarding-client";
     auth.authorizationWorkload="authorization-client";
-    for(String cap:List.of("ouf.udp.mapping.check","ouf.udp.onboarding.decisions.write","ouf.udp.onboarding.withdrawals.write",
+    for(String cap:List.of(ReferenceApi.PREVIEW,ReferenceApi.WRITE,"ouf.udp.mapping.check","ouf.udp.onboarding.decisions.write","ouf.udp.onboarding.withdrawals.write",
         "ouf.udp.lot.onboarding.install","ouf.udp.lot.onboarding.installed.read","ouf.udp.lot.onboarding.head.read",
         "ouf.udp.authorization.decisions.write","ouf.udp.lot.authorization.installed.read","ouf.udp.lot.authorization.head.read")){
       String role=cap.contains(".authorization.")?"authorization":"onboarding",client=role+"-client";

@@ -296,7 +296,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
 
   private ObjectNode approved;
   private ObjectNode definition;
-  private void waitForPublication(LotRuntimeTest runtime,CsvLotFixture csv) throws Exception {
+  private void installPublishedKey(LotRuntimeTest runtime,CsvLotFixture csv,LotServing lots) throws Exception {
     var rules=new ReferenceRules(runtime.db,tx);
     approved=ReferenceIngressTest.fixture("install");
     var binding=approved.withObject("/binding");
@@ -324,13 +324,17 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     var lookup=JSON.createObjectNode().put("eventId",str(approved,"eventId")).put("tenant",LotRuntimeTest.TENANT)
         .put("sourceId",source).put("bodyHash",hash(approved));
     assertEquals("ABSENT",rules.receipt(lookup,null,true).path("status").asText());
-    var first=rules.accept(approved,definition,LotVisible.READER,"policy-test:1",()->{});
-    assertEquals("WAITING_TARGET",first.at("/state/status").asText());
+    assertEquals(source,rules.lookupSource(lookup));
+    var chosen=rules.partitions(LotRuntimeTest.TENANT,source,type).getFirst().key(spec,null);
+    assertNotNull(chosen);
+    var selection=new ReferenceKeys(rules,lots,LotVisible.READER,PageCursor.LOCAL).authorizedTargets(binding,definition,chosen.id());
+    var first=rules.accept(approved,definition,LotVisible.READER,"policy-test:1",()->{},selection);
+    assertEquals("PREPARING",first.at("/state/status").asText());
     assertEquals(first.deepCopy().put("duplicate",true),rules.receipt(lookup,null,true));
-    assertEquals(first.deepCopy().put("duplicate",true),rules.accept(approved,definition,LotVisible.READER,"policy-test:1",()->{}));
+    assertEquals(first.deepCopy().put("duplicate",true),rules.accept(approved,definition,LotVisible.READER,"policy-test:1",()->{},selection));
     var other=approved.deepCopy().put("eventId",UUID.randomUUID().toString());
     assertEquals("REFERENCE_VERSION_CONFLICT",assertThrows(ReferenceWire.Error.class,
-        ()->rules.accept(other,definition,LotVisible.READER,"policy-test:1",()->{})).getMessage());
+        ()->rules.accept(other,definition,LotVisible.READER,"policy-test:1",()->{},selection)).getMessage());
     assertEquals("REFERENCE_EVENT_CONFLICT",assertThrows(ReferenceWire.Error.class,
         ()->rules.receipt(lookup.deepCopy().put("bodyHash",hash(other)),null,true)).getMessage());
     assertThrows(ReferenceWire.Error.class,()->rules.receipt(lookup.deepCopy().put("tenant","other"),null,true));
@@ -414,10 +418,14 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     assertEquals(410,assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.readPage(again))).status);
     var next=approved.deepCopy().put("eventId",UUID.randomUUID().toString()).put("decisionRef",UUID.randomUUID().toString());
     next.withObject("/binding").put("expectedVersion",1);
-    assertEquals(1,rules.accept(next,definition,viewer,"policy-test:1",()->{}).at("/state/activeVersion").asInt());
+    var binding=next.get("binding");
+    var key=rules.db().sql("select key_id from ouf_udp.reference_plan where event_id=:event")
+        .param("event",UUID.fromString(str(approved,"eventId"))).query(String.class).single();
+    var selection=new ReferenceKeys(rules,lots,viewer,PageCursor.LOCAL).authorizedTargets(binding,definition,key);
+    assertEquals(1,rules.accept(next,definition,viewer,"policy-test:1",()->{},selection).at("/state/activeVersion").asInt());
     var revoke=next.deepCopy().put("action","REVOKE").put("eventId",UUID.randomUUID().toString()).put("decisionRef",UUID.randomUUID().toString());
     revoke.withObject("/binding").put("expectedVersion",2);
-    assertEquals("REVOKED",rules.accept(revoke,null,viewer,"policy-test:1",()->{}).at("/state/status").asText());
+    assertEquals("REVOKED",rules.accept(revoke,null,viewer,"policy-test:1",()->{},null).at("/state/status").asText());
     new LotReferenceInstallation(runtime.db,tx).advance();
     assertTrue(rules.receipt(revoke,"reader",true).at("/state/activeVersion").isNull());
     assertEquals(3,db.queryForObject(count,Integer.class));
@@ -536,7 +544,6 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
             """,csv.ref));
         runtime.worker.versions=right;
       }
-      if(governed)waitForPublication(runtime,csv);
       var claim=Objects.requireNonNull(runtime.worker.claim());
       var prepared=runtime.worker.prepare(claim);
       if(sequence==1 && count<10000){
@@ -546,7 +553,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       }
       bounded(count,()->{runtime.worker.publish(claim,prepared);return null;});
       tx.executeWithoutResult(status->runtime.worker.publish(claim,prepared));
-      if(governed){decideReferences(runtime,lots);return;}
+      if(governed){installPublishedKey(runtime,csv,lots);decideReferences(runtime,lots);return;}
       var applied=exchange.apply("lookup",lookup);
       assertEquals("APPLIED",applied.path("state").asText());
       var pinned=lots.generation(csv.search,LotRuntimeTest.TENANT);

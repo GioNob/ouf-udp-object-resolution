@@ -114,7 +114,7 @@ final class CsvDifferences {
   }
 
   static Proof verify(HttpServletRequest request,byte[] bytes,JsonNode query,Environment env,Clock clock,
-                      String header,String path,String purpose,String capability,JsonNode expectedBinding){
+                      String header,String path,String purpose,String capability,java.util.function.Predicate<JsonNode> expectedBinding){
     String signed=request.getHeader(header);
     require(signed!=null && signed.length()<=16384 && Collections.list(request.getHeaders(header)).equals(List.of(signed))
         && path.equals(request.getRequestURI()) && "POST".equals(request.getMethod()),DENIED);
@@ -130,7 +130,7 @@ final class CsvDifferences {
           "bodyHash",HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
       for(var e:expected.entrySet())require(e.getValue().equals(text(doc,e.getKey(),e.getKey().equals("tenant")?256:512)),DENIED);
       var binding=doc.path("binding");
-      if(expectedBinding!=null)require(binding.equals(expectedBinding),DENIED);
+      if(expectedBinding!=null)require(expectedBinding.test(binding),DENIED);
       else require(binding.isObject() && binding.size()==5 && ref(binding,"sourceId").matches("csv-"+UUID_PATTERN)
           && ref(binding,"practiceRef").matches(UUID_PATTERN) && number(binding,"revision")>0
           && number(binding,"revision")<=Integer.MAX_VALUE && ref(binding,"comparisonRef").matches(UUID_PATTERN)

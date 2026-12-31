@@ -60,7 +60,7 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
         where coalesce(old.pending,old.active) is distinct from w.spec order by w.tenant_id,w.rule_id
         on conflict(tenant_id,rule_id) do update set pending=excluded.pending,progress='{}',versions=null,last_list=null,last_object=null,
           fence=i.fence+1,due=clock_timestamp(),attempts=0,retry_since=null,reason=null,held=false,
-          issue_opened=null,deadline=null,attempt_limit=128,retry_after=null,session_no=i.session_no+1,leased=false,
+          issue_opened=null,deadline=null,retry_after=null,leased=false,
           remote_started=false,incident_scope=null,waiting_since=null
         where coalesce(i.pending,i.active) is null or
           (excluded.pending->'binding' is not null and coalesce(i.pending,i.active)->>'version'=excluded.pending->>'version'
@@ -70,12 +70,18 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
                coalesce((coalesce(i.pending,i.active)->>'typeVersion')::bigint,0))
             < ((excluded.pending->>'version')::bigint,coalesce((excluded.pending->>'typeVersion')::bigint,0))
         """).update();
+    // D-155. Reopen only an old exhaustion hold. Report overdue waits even when
+    // Retry-After is still in the future or a worker died after reserving a read.
     db.sql("""
-        update ouf_udp.lot_reference_install set held=true,reason='PAUSED_EXHAUSTED',leased=false,
-          issue_opened=coalesce(issue_opened,clock_timestamp()),fence=fence+1
-        where pending->'binding' is not null and not held and waiting_since is null
-          and (deadline<=clock_timestamp() or retry_since<=clock_timestamp()-interval '24 hours'
-            or (attempts>=attempt_limit and (not leased or due<=clock_timestamp())))
+        update ouf_udp.lot_reference_install set held=false,leased=false,remote_started=false,
+          reason=case when held or reason is null then 'PUBLICATION_UNAVAILABLE' else reason end,
+          issue_opened=coalesce(issue_opened,clock_timestamp()),fence=fence+1,
+          due=greatest(due,retry_after,coalesce(issue_opened,clock_timestamp())+interval '900 seconds')
+        where pending->'binding' is not null and waiting_since is null and (
+          (held and reason='PAUSED_EXHAUSTED') or
+          (not held and issue_opened is null and (not leased or due<=clock_timestamp())
+            and (attempts>=128 or retry_since<=clock_timestamp()-interval '24 hours'
+                 or (attempts>0 and deadline<=clock_timestamp()))))
         """).update();
     for(int step=0;step<steps;step++){
       var claim=tx.execute(status->{
@@ -88,7 +94,7 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
               and (q.pending->'binding' is null or (
                 :slot
                 and q.pending=(select spec from ouf_udp.lot_reference_wanted where tenant_id=q.tenant_id and rule_id=q.rule_id)
-                and (q.deadline is null or q.deadline>clock_timestamp()) and q.attempts<q.attempt_limit
+                and (q.retry_after is null or q.retry_after<=clock_timestamp())
                 and (select count(*) from ouf_udp.lot_reference_install b where b.leased and b.due>clock_timestamp())<2
                 and not exists(select from ouf_udp.lot_reference_install b where b.leased and b.due>clock_timestamp()
                   and b.tenant_id=q.tenant_id and b.pending#>>'{binding,sourceId}'=q.pending#>>'{binding,sourceId}')))
@@ -146,17 +152,19 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
         ? new LotRetry.Verdict(false,"UDP_LOT_REFERENCE_CHANGED"):LotRetry.of(failure);
     if(work.pending.has("binding")){
       var floor=LotRetry.retryAfter(failure,java.time.Instant.now());
-      bind(work,true,"""
+      bind(work,"""
           update ouf_udp.lot_reference_install set
             attempts=attempts+case when remote_started then 0 else 1 end,
             total_attempts=total_attempts+case when remote_started then 0 else 1 end,
             incident_scope=:scope,leased=false,remote_started=false,
             active=case when :permanent then null else active end,
-            retry_since=coalesce(retry_since,clock_timestamp()),retry_after=:floor,due=:due,
-            held=:permanent or attempts+case when remote_started then 0 else 1 end>=attempt_limit or deadline<=clock_timestamp(),
-            reason=case when :permanent then :reason when attempts+case when remote_started then 0 else 1 end>=attempt_limit or deadline<=clock_timestamp()
-              then 'PAUSED_EXHAUSTED' else :reason end,
-            issue_opened=case when :permanent or attempts+case when remote_started then 0 else 1 end>=attempt_limit or deadline<=clock_timestamp()
+            retry_since=coalesce(retry_since,clock_timestamp()),retry_after=:floor,
+            held=:permanent,reason=:reason,
+            due=case when issue_opened is not null or deadline<=clock_timestamp()
+                     or retry_since<=clock_timestamp()-interval '24 hours'
+                 then greatest(:due,clock_timestamp()+interval '900 seconds') else :due end,
+            issue_opened=case when :permanent or attempts+case when remote_started then 0 else 1 end>=128
+                or deadline<=clock_timestamp() or retry_since<=clock_timestamp()-interval '24 hours'
               then coalesce(issue_opened,clock_timestamp()) else issue_opened end
           """).param("floor",floor==null?null:java.time.OffsetDateTime.ofInstant(floor,java.time.ZoneOffset.UTC),Types.TIMESTAMP_WITH_TIMEZONE)
           .param("scope",failure instanceof PublicationAccessFailure && verdict.temporary()?"semantic":work.rule)
@@ -164,7 +172,7 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
           .param("due",LotRetry.next(work.attempts+1,failure)).update();
       return;
     }
-    bind(work,true,"""
+    bind(work,"""
         update ouf_udp.lot_reference_install set attempts=attempts+1,retry_since=coalesce(retry_since,clock_timestamp()),
           held=:held,reason=:reason,due=case when retry_since<=clock_timestamp()-interval '24 hours'
             then greatest(:due,clock_timestamp()+interval '900 seconds') else :due end,
@@ -175,14 +183,11 @@ record LotReferenceInstallation(JdbcClient db,TransactionTemplate tx,java.util.f
   }
 
   private JdbcClient.StatementSpec bind(Work w,String update){
-    return bind(w,false,update);
-  }
-
-  private JdbcClient.StatementSpec bind(Work w,boolean failed,String update){
     return db.sql(update+"""
          where tenant_id=:tenant and rule_id=:rule and fence=:f and due>clock_timestamp()
            and pending=(select spec from ouf_udp.lot_reference_wanted where tenant_id=:tenant and rule_id=:rule)
-        """+(failed?"":" and (deadline is null or deadline>clock_timestamp())"))
+           and (pending->'binding' is null or leased)
+        """)
         .param("tenant",w.tenant).param("rule",w.rule).param("f",w.fence);
   }
 

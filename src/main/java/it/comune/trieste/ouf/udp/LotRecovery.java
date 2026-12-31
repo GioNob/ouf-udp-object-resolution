@@ -42,10 +42,6 @@ final class LotRecovery {
         || command.reason().isBlank() || command.reason().length()>512 || command.reason().chars().anyMatch(Character::isISOControl)
         || command.maxAttempts()<1 || command.maxAttempts()>128 || command.maxSeconds()<1 || command.maxSeconds()>86400)
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
-    if(id.startsWith("reference-")){
-      tx.executeWithoutResult(status->renewReference(id,command,actor,grant));
-      return;
-    }
     tx.executeWithoutResult(status->{
       var rows=db.sql("""
           select c.lot::text,c.bundle_ref,p.source_id,p.bundle::text from ouf_udp.lot_candidate c
@@ -92,39 +88,5 @@ final class LotRecovery {
           .param("reason",command.reason()).param("limit",command.maxAttempts()).update();
       if(renewed!=1)throw new ResponseStatusException(HttpStatus.CONFLICT);
     });
-  }
-
-  private void renewReference(String id,Renewal command,TrustedHumanContext actor,
-                              java.util.function.Consumer<ResourceContext> grant){
-    String tenant=actor.tenantId();
-    var head=db.sql("""
-        select source_id,rule_id,event_id from ouf_udp.reference_head
-        where tenant_id=:tenant and 'reference-'||event_id::text=:id and payload->>'action'='INSTALL'
-        """).param("tenant",tenant).param("id",id).query().listOfRows().stream().findFirst()
-        .orElseThrow(()->new ResponseStatusException(HttpStatus.FORBIDDEN));
-    var resource=new ResourceContext("materialization-job",id,tenant,null,Map.of("module","UDP",
-        "sourceRef",head.get("source_id").toString(),"ruleId",head.get("rule_id").toString(),
-        "jobRef",head.get("event_id").toString(),"dataAccessLabel","RESTRICTED"));
-    grant.accept(resource);
-    ReferenceRules.lock(db,tenant);
-    int renewed=db.sql("""
-        update ouf_udp.lot_reference_install i set
-          session_history=session_history||jsonb_build_array(jsonb_build_object(
-            'eventId',h.event_id,'operationId',:operation,'session',session_no,'exhaustedAttempts',i.attempts,
-            'totalAttempts',total_attempts,'deadline',deadline,'actor',:actor,'decisionRef',:decision,
-            'reason',:reason,'maxAttempts',:limit,'maxSeconds',:seconds,'at',clock_timestamp())),
-          session_no=session_no+1,fence=fence+1,attempt_limit=:limit,attempts=0,retry_since=null,
-          deadline=clock_timestamp()+make_interval(secs=>:seconds),due=greatest(clock_timestamp(),retry_after),
-          reason=null,held=false,leased=false,remote_started=false
-        from ouf_udp.reference_head h join ouf_udp.reference_plan p using(event_id)
-        where i.tenant_id=:tenant and i.tenant_id=h.tenant_id and i.rule_id=h.rule_id and h.event_id=:event
-          and p.status='PREPARING' and i.pending=p.spec and i.session_no=:session and i.held
-          and i.reason='PAUSED_EXHAUSTED' and coalesce(i.retry_after,clock_timestamp())<clock_timestamp()+make_interval(secs=>:seconds)
-          and not exists(select from jsonb_array_elements(i.session_history) x where x->>'operationId'=cast(:operation as text))
-        """).param("tenant",tenant).param("event",head.get("event_id")).param("session",command.expectedSession())
-        .param("operation",command.operationId()).param("actor",actor.subject()).param("decision",actor.authorizationDecisionRef())
-        .param("reason",command.reason()).param("limit",command.maxAttempts()).param("seconds",command.maxSeconds()).update();
-    if(renewed!=1)throw new ResponseStatusException(HttpStatus.CONFLICT);
-    RuntimeIntakeAuthorization.beforeCommit(()->grant.accept(resource));
   }
 }

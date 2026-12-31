@@ -115,7 +115,7 @@ record ReferenceKeys(ReferenceRules rules,LotServing lots,ServingAuthorizationCo
     return found;
   }
 
-  static final String FUTURE="FUTURE";
+  record Selection(String keyId,List<String> targets){}
 
   record Offer(JsonNode item,String generation,String visibility){}
   ObjectNode read(JsonNode q){
@@ -134,33 +134,17 @@ record ReferenceKeys(ReferenceRules rules,LotServing lots,ServingAuthorizationCo
     return page(q,viewer.subject(),viewer.authorizationDecisionRef(),visible,cursor,Instant.now().getEpochSecond());
   }
 
-  List<String> authorizedTargets(JsonNode binding,JsonNode definition){
+  Selection authorizedTargets(JsonNode binding,JsonNode definition,String keyId){
     var spec=binding.get("spec");
     var target=spec.get("target");
     var visible=new ArrayList<String>();
     String source=target.path("sourceId").textValue();
     var destinations=rules.partitions(viewer.tenantId(),source,str(target,"type"));
-    if(source!=null && destinations.isEmpty() && future(source,spec,definition))visible.add(FUTURE);
     for(var p:destinations){
-      var k=p.key(spec);
+      var k=p.key(spec,keyId);
       if(k!=null && authorized(p,k,str(definition,"iri")))visible.add(hash(Arrays.asList(p.generation(),p.visibility(),k.id())));
     }
-    return visible;
-  }
-
-  // A named destination that has never been published needs independent source-level
-  // grants. No object grant from another list can stand in for it.
-  private boolean future(String source,JsonNode spec,JsonNode definition){
-    var scope=new HashMap<String,String>();
-    scope.put("sourceRef",source);
-    scope.put("canonicalType",spec.at("/target/type").textValue());
-    scope.put("relationIri",str(definition,"iri"));
-    if(!viewer.permits("urban.relationship.read","source",source,"RESTRICTED",scope))return false;
-    for(var c:spec.get("components")){
-      scope.put("propertyIri",str(c,"to"));
-      if(!viewer.permits("urban.object.read","source",source,"RESTRICTED",scope))return false;
-    }
-    return true;
+    return new Selection(keyId,List.copyOf(visible));
   }
 
   boolean authorized(ReferenceRules.Partition p,Key key,String relation){

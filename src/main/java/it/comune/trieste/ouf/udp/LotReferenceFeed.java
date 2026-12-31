@@ -77,7 +77,7 @@ final class LotReferenceFeed {
           select count(*) received,count(*) filter(where active#>>'{rule,attiva}'='true') active,
             count(*) filter(where pending is not null and not held) preparing,
             count(*) filter(where held) blocked,
-            count(*) filter(where held and reason='PAUSED_EXHAUSTED') exhausted,
+            count(*) filter(where pending is not null and not held and reason is not null) waiting,
             count(*) filter(where issue_opened is not null) affected,
             (select count(*) from ouf_udp.reference_install_impact) incidents
           from ouf_udp.lot_reference_install

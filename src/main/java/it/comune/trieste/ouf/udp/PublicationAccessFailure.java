@@ -23,6 +23,7 @@ final class PublicationAccessFailure extends IllegalStateException {
     if(failedRead!=null)return this;
     return new PublicationAccessFailure(getMessage(),retryable,retryNotBefore,read,httpStatus);
   }
+  int httpStatus(){return httpStatus;}
   boolean retryable(){return retryable;}
   Instant retryNotBefore(){return retryNotBefore;}
   static PublicationAccessFailure network(){return new PublicationAccessFailure("UDP_PUBLICATION_UNAVAILABLE",true,null);}

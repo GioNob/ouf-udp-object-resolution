@@ -1,6 +1,6 @@
 # Chiavi e collegamenti fra elenchi CSV
 
-## Contratto UDP 1271
+## Contratto UDP 1271 e correzioni 1285
 
 La rotta privata `POST /api/internal/v1/udp/row-model/onboarding/references/preview`
 accetta [ReferenceKeysV1](../src/test/resources/e-keys.json) e restituisce
@@ -10,6 +10,13 @@ e i controlli sulla sorgente della pratica. Il formato precedente accetta solo
 `samples: []`. Gli esempi restano in Onboarding. La ricerca delle chiavi non
 interroga Semantic. Prima di mostrare la proposta Onboarding deve ripetere
 la ricerca con la relazione scelta.
+
+Il servizio Onboarding usa il grant della regola CSV sulla risorsa `source`
+con `sourceMode=CSV` e `sourceState=APPROVED`. UDP verifica l'identità del
+servizio e la policy corrente. Per anteprima e consegna ricava sorgente e
+pratica dalla ricevuta verificata. Per il lookup usa l'evento registrato o,
+prima della consegna, la sorgente della pratica CSV registrata nello stesso ente.
+I due attributi sono interni. I documenti di richiesta restano chiusi.
 
 La V99 espone internamente `reference_key_publication`. La vista associa la
 pubblicazione corrente alla testa CSV applicata, al bundle e all'ultima
@@ -44,14 +51,19 @@ Le impronte usano il canonico UDP. Per le fixture la prova riproducibile è
 
 ## Installazione e riesame
 
-La consegna e il lookup conservano le forme della V98. UDP verifica la
-definizione puntuale e le destinazioni correnti. Per una destinazione nominata
-ancora assente servono grant indipendenti sulla sorgente per relazione e proprietà.
-Il binding congelato non trasporta `keyId` né `snapshotHash`. Onboarding deve
-verificare la continuità fra anteprima e consegna. A partire dal primo riscontro
-UDP conserva l'impronta della chiave e la prova della sorgente. Per consentire
-un confronto indipendente anche prima del primo riscontro servirebbe includere
-queste impronte nella prova firmata della decisione.
+La consegna e il lookup conservano i corpi della V98. Solo per `INSTALL` il
+`binding` della ricevuta firmata include il `keyId` dell'offerta esaminata.
+Onboarding vincola lo snapshot all'anteprima locale. UDP verifica la chiave
+esatta, anche fra chiavi con le stesse proprietà, e ricontrolla generazione
+e visibilità sotto il blocco di pubblicazione. Al primo invio un'offerta
+assente o cambiata richiede una nuova anteprima (`412 REFERENCE_PREVIEW_CHANGED`).
+Il piano conserva la chiave anche se manca ancora la pubblicazione citante.
+Un duplicato della stessa decisione mantiene la sua ricevuta. Lo stesso evento
+con una chiave diversa produce `409 REFERENCE_EVENT_CONFLICT`.
+
+La lettura puntuale Semantic conserva `409 REFERENCE_VERSION_CONFLICT` per
+una revisione ritirata e `422 REFERENCE_DEFINITION_INVALID` per una definizione
+invalida. Il diniego di autorità restituisce `403 REFERENCE_AUTHORITY`.
 
 La coda usa `reference_plan` e la testa immutabile degli eventi. I cambi di
 partizione, revoca del profilo, continuità del modello e dichiarazioni di tipo
@@ -70,23 +82,15 @@ di coda per essere rilevato.
 | `NEEDS_REVIEW` | Ambiguità fra elenchi riesaminata al cambio successivo. Una scelta `REVIEW_RULE` richiede invece una nuova decisione. |
 | `REVOKED` | Annullamento della prenotazione e ritiro immediato. |
 | `WAITING` | Attesa persistente con intervalli di 5, 15, 60, 300 e 900 secondi, jitter fino al 20% e rispetto di Retry-After. |
-| `PAUSED_EXHAUSTED` | Installazione governata sospesa dopo 128 tentativi o 24 ore. Rimangono ingresso, incidente e checkpoint. |
 
-La V99 applica il §3.13 specifico dell'incarico alle installazioni HUMAN.
-Questo arresto è in conflitto con la ripresa automatica D-155. I tentativi
-della coda locale di riconciliazione e delle regole di configurazione seguono
-ancora D-155. Prima della distribuzione va risolta la divergenza col titolare.
-Per allineare anche le installazioni a D-155 occorrerebbe mantenere aperto
-l'incidente e continuare a 900 secondi, rendendo facoltativo il rinnovo.
-
-Il comando esistente `POST /api/udp/v1/governance/materialization/lots/{id}/retry`
-usa per queste operazioni `reference-<eventId>` come id. Servono il controllo
-HUMAN già configurato, il grant per il lavoro e la sorgente, CSRF, la sessione
-attesa e i limiti. La nuova sessione conserva lo storico nel lavoro e incrementa
-il fence. Un rinnovo non riattiva un evento superato o revocato. La vista
-`reference_install_impact` aggrega gli incidenti persistenti per ente e ambito.
-La disponibilità del comando dal Gateway e i grant IAM vanno qualificati
-nell'installazione. Nessun avviso esterno viene inviato.
+Per D-155, a 128 tentativi o 24 ore di indisponibilità si apre un incidente
+persistente. Il lavoro rimane in `WAITING` e riprova ogni 900 secondi o più
+tardi se richiesto da `Retry-After`. La vista `reference_install_impact`
+aggrega gli incidenti per ente e ambito. L'attivazione chiude l'incidente.
+Il lookup traduce subito una precedente sospensione per esaurimento in
+`WAITING`. Il lavoratore riprende dalla stessa posizione, conservando tentativi,
+scadenza di ripresa e incidente. Non è previsto un comando di rinnovo.
+Restano validi i blocchi definitivi e il controllo della prenotazione corrente.
 
 ## Qualificazione
 
@@ -98,7 +102,9 @@ mvn -o -Dtest=ReferenceKeysPostgresTest,LotCsvVersionScaleTest,LotRuntimeTest,Lo
 ```
 
 Le cento permutazioni con seme 1271 alternano disponibilità delle due teste
-già pubblicate, installazione, cicli e ricostruzione del registro. Il test
+già pubblicate, installazione, cicli e ricostruzione del registro. Quando
+la prima consegna precede il ritorno del bersaglio si verifica il 412 e
+si ripete la scelta sull'offerta corrente. Il test
 confronta gli identificativi degli archi nei due versi. La pubblicazione
 effettiva della seconda sorgente e la sostituzione durante l'indicizzazione
 sono provate separatamente. La qualifica completa con Semantic, Onboarding,

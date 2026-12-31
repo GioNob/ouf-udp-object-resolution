@@ -30,7 +30,23 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
         .param("hash",evidence).update();
   }
 
+  // A lookup has no delegated HUMAN receipt. Bind it to the recorded event or, before
+  // first delivery, to the CSV practice already registered under the admitted tenant.
+  String lookupSource(JsonNode q){
+    return db.sql("""
+        select source_id from ouf_udp.reference_event where event_id=:event and tenant_id=:tenant and source_id=:source
+        union
+        select source_id from ouf_udp.csv_source s where tenant=:tenant and source_id=:source
+          and exists(select from ouf_udp.csv_comparison c where c.source=s.id)
+        """).param("event",UUID.fromString(str(q,"eventId"))).param("tenant",str(q,"tenant"))
+        .param("source",str(q,"sourceId")).query(String.class).optional()
+        .orElseThrow(()->new ReferenceWire.Error(403,AUTH));
+  }
+
   ObjectNode receipt(JsonNode q,String actor,boolean duplicate){
+    return receipt(q,actor,duplicate,null);
+  }
+  ObjectNode receipt(JsonNode q,String actor,boolean duplicate,String keyId){
     boolean lookup=q.has("bodyHash");
     var b=lookup?q:q.get("binding");
     String digest=lookup?str(q,"bodyHash"):hash(q);
@@ -38,7 +54,7 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     var result=JSON.createObjectNode().put("eventId",event).put("bodyHash",digest);
     return db.sql("""
         select e.tenant_id,e.source_id,e.actor,e.body_hash,e.receipt_ref,e.rule_id,e.version,h.version,
-          p.status,p.code,i.active->>'version',i.held,i.reason,i.pending->>'version'
+          p.status,p.code,i.active->>'version',i.held,i.reason,i.pending->>'version',p.key_id
         from ouf_udp.reference_event e join ouf_udp.reference_head h using(tenant_id,rule_id)
         join ouf_udp.reference_plan p on p.event_id=e.event_id
         left join ouf_udp.lot_reference_install i on i.tenant_id=e.tenant_id and i.rule_id=e.rule_id
@@ -46,14 +62,14 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
         """).param("id",UUID.fromString(event)).query((rs,n)->{
           need(rs.getString(1).equals(str(b,"tenant")) && rs.getString(2).equals(str(b,"sourceId"))
               && (lookup || rs.getString(3).equals(actor)),403,AUTH);
-          need(digest.equals(rs.getString(4)),409,"EVENT_CONFLICT");
+          need(digest.equals(rs.getString(4)) && (keyId==null || keyId.equals(rs.getString(15))),409,"EVENT_CONFLICT");
           result.put("duplicate",duplicate).put("applied",true).put("receiptRef",rs.getString(5));
           long version=rs.getLong(7);
           String status=rs.getString(9),code=rs.getString(10),active=rs.getString(11);
           if(version!=rs.getLong(8))status="SUPERSEDED";
           else if("PREPARING".equals(status)){
             if(Long.toString(version).equals(rs.getString(14)) && rs.getString(13)!=null){
-              status="PAUSED_EXHAUSTED".equals(rs.getString(13))?"PAUSED_EXHAUSTED":rs.getBoolean(12)?"NEEDS_REVIEW":"WAITING";
+              status=State.installation(rs.getBoolean(12),rs.getString(13)).name();
               code="NEEDS_REVIEW".equals(status)?"REFERENCE_PROFILE_INVALID":"REFERENCE_INSTALL_WAIT";
             }else if(Long.toString(version).equals(active))status="ACTIVE";
           }
@@ -64,24 +80,22 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
         }).optional().orElseGet(()->lookup?result.put("status","ABSENT").putNull("state"):null);
   }
 
-  ObjectNode accept(JsonNode e,JsonNode definition,ServingAuthorizationContext viewer,String policy,Runnable fresh){
-    return accept(e,definition,viewer,policy,fresh,null);
-  }
-
   ObjectNode accept(JsonNode e,JsonNode definition,ServingAuthorizationContext viewer,String policy,Runnable fresh,
-                    List<String> authorized){
+                    ReferenceKeys.Selection selection){
     var b=e.get("binding");
     String tenant=str(b,"tenant"),source=str(b,"sourceId"),rule=str(b,"ruleId");
     long expected=b.get("expectedVersion").longValue();
     var event=UUID.fromString(str(e,"eventId"));
     boolean revoke="REVOKE".equals(str(e,"action"));
     need("HUMAN".equals(viewer.principalType()) && viewer.tenantId().equals(tenant),403,AUTH);
+    need(revoke?selection==null:selection!=null && selection.keyId()!=null,403,AUTH);
     if(!revoke)profile(b.get("spec"),definition);
     return tx.execute(status->{
       lock(db,tenant);
       RuntimeIntakeAuthorization.beforeCommit(fresh);
-      var known=receipt(e,viewer.subject(),true);
+      var known=receipt(e,viewer.subject(),true,revoke?null:selection.keyId());
       if(known!=null)return known;
+      if(!revoke)need(!selection.targets().isEmpty(),412,"PREVIEW_CHANGED");
       var previous=db.sql("""
           select source_id,version from ouf_udp.reference_head where tenant_id=:t and rule_id=:r
           """).param("t",tenant).param("r",rule).query().listOfRows().stream().findFirst();
@@ -101,25 +115,26 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
       audit(db,ref,viewer,"LOT_REFERENCE_BINDING",CONFIG,policy,str(e,"action"),viewer.correlationId(),
           hash(List.of(tenant,source,b.get("practiceRef"),b.get("revision"),rule,expected,e.get("action"),
               hash(b),e.get("previewHash"),e.get("decisionRef"))));
-      // Cancel the prior lease immediately, including when a new target does not exist yet.
+      // A replacement or revocation invalidates the prior lease immediately.
       db.sql("""
           update ouf_udp.lot_reference_install set fence=fence+1,pending=null,leased=false,
+            held=false,reason=null,issue_opened=null,incident_scope=null,remote_started=false,
             active=case when :revoke then null else active end where tenant_id=:t and rule_id=:r
           """).param("revoke",revoke).param("t",tenant).param("r",rule).update();
       db.sql("insert into ouf_udp.reference_plan(event_id,status,automatic) values(:id,:state,:auto)")
           .param("id",event).param("auto",!revoke).param("state",revoke?"REVOKED":"WAITING_TARGET").update();
-      if(!revoke)resolve(event,e,definition,authorized);
+      if(!revoke)resolve(event,e,definition,selection);
       return receipt(e,viewer.subject(),false);
     });
   }
 
   record Partition(String id,String generation,JsonNode bundle,JsonNode identity,JsonNode declaration,String visibility){
     List<ReferenceKeys.Key> keys(){return ReferenceKeys.keys(bundle,identity,declaration);}
-    ReferenceKeys.Key key(JsonNode spec){
+    ReferenceKeys.Key key(JsonNode spec,String keyId){
       var wanted=new ArrayList<String>();
       for(var c:spec.get("components"))wanted.add(str(c,"to"));
       var matches=keys().stream().filter(k->k.type().equals(spec.at("/target/type").textValue())
-          && wanted.equals(k.properties())).toList();
+          && (keyId==null || keyId.equals(k.id())) && wanted.equals(k.properties())).toList();
       return matches.size()==1?matches.getFirst():null;
     }
   }
@@ -187,8 +202,8 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     return proof;
   }
 
-  private static boolean matches(Partition p,JsonNode spec,JsonNode readers){
-    var key=p.key(spec);
+  private static boolean matches(Partition p,JsonNode spec,JsonNode readers,String keyId){
+    var key=p.key(spec,keyId);
     if(key==null)return false;
     if(readers==null || !readers.isArray())return true;
     if(readers.size()!=key.readers().size())return false;
@@ -205,18 +220,25 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     String tenant=str(b,"tenant"),type=str(plan,"sourceType");
     var from=partitions(db,tenant,str(b,"sourceId"),type);
     var to=partitions(db,tenant,target.get("sourceId").textValue(),str(target,"type")).stream()
-        .filter(p->matches(p,spec,plan.path("sourceReaders"))).toList();
+        .filter(p->matches(p,spec,plan.path("sourceReaders"),plan.path("keyId").textValue())).toList();
     if(from.size()!=1 || to.size()!=1 || !from.getFirst().id.equals(plan.at("/rule/da").textValue())
         || !to.getFirst().id.equals(plan.at("/rule/a/elenco").textValue()))return false;
     try{
-      return to.getFirst().key(spec).id().equals(plan.path("keyId").textValue())
+      return plan.hasNonNull("keyId")
           && sourceProof(from.getFirst(),type,spec).equals(plan.path("sourceProof").textValue());
     }catch(ReferenceWire.Error invalid){return false;}
   }
 
-  enum State { WAITING_TARGET, PREPARING, NEEDS_REVIEW, REVOKED, WAITING, PAUSED_EXHAUSTED }
+  enum State {
+    WAITING_TARGET, PREPARING, NEEDS_REVIEW, REVOKED, WAITING;
 
-  void resolve(UUID event,JsonNode e,JsonNode d,List<String> authorized){
+    static State installation(boolean held,String reason){
+      // A lookup can race the first worker cycle after an upgrade.
+      return held && !"PAUSED_EXHAUSTED".equals(reason)?NEEDS_REVIEW:WAITING;
+    }
+  }
+
+  void resolve(UUID event,JsonNode e,JsonNode d,ReferenceKeys.Selection selection){
     var b=e.get("binding");
     var s=b.get("spec");
     var t=s.get("target");
@@ -230,19 +252,18 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
       String node=ReferenceKeys.node(bundle,type);
       for(var c:s.get("components"))readers.add(ReferenceKeys.material(bundle,node,str(c,"from")).get("reader"));
     }
-    var to=candidates.stream().filter(p->matches(p,s,proof==null?null:readers)).toList();
     var pin=db.sql("select key_id,source_proof from ouf_udp.reference_plan where event_id=:id for update")
         .param("id",event).query().singleRow();
-    String key=to.size()==1?to.getFirst().key(s).id():null;
-    if(authorized!=null && t.hasNonNull("sourceId") && !(candidates.isEmpty() && authorized.contains(ReferenceKeys.FUTURE))){
-      need(to.size()==1 && authorized.contains(hash(Arrays.asList(to.getFirst().generation,to.getFirst().visibility,key))),
+    String key=selection==null?(String)pin.get("key_id"):selection.keyId();
+    need(key!=null,412,"PREVIEW_CHANGED");
+    var to=candidates.stream().filter(p->matches(p,s,proof==null?null:readers,key)).toList();
+    if(selection!=null){
+      // Recheck the authorized generation under the publication fence, including the first delivery.
+      need(to.stream().anyMatch(p->selection.targets().contains(hash(Arrays.asList(p.generation,p.visibility,key)))),
           412,"PREVIEW_CHANGED");
     }
-    if(authorized!=null && !t.hasNonNull("sourceId") && to.size()==1)
-      need(authorized.contains(hash(Arrays.asList(to.getFirst().generation,to.getFirst().visibility,key))),412,"PREVIEW_CHANGED");
     if(t.hasNonNull("sourceId") && !candidates.isEmpty() && to.isEmpty())
-      throw new ReferenceWire.Error(422,"COMPONENT_INVALID");
-    need(key==null || pin.get("key_id")==null || key.equals(pin.get("key_id")),412,"PREVIEW_CHANGED");
+      throw new ReferenceWire.Error(412,"PREVIEW_CHANGED");
     need(proof==null || pin.get("source_proof")==null || proof.equals(pin.get("source_proof")),412,"PREVIEW_CHANGED");
     State state;
     ObjectNode plan=null;
@@ -250,7 +271,7 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     else if(from.isEmpty() || to.isEmpty())state=State.WAITING_TARGET;
     else{
       state=State.PREPARING;
-      plan=translate(e,d,from.getFirst(),to.getFirst());
+      plan=translate(e,d,from.getFirst(),to.getFirst(),key);
     }
     db.sql("""
         update ouf_udp.reference_plan set status=:state,spec=cast(:spec as jsonb),checked_no=change_no,
@@ -258,7 +279,7 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
           due=clock_timestamp()+interval '15 minutes',retry_since=null,issue_opened=null,attempts=0,code=null
         where event_id=:id
         """).param("state",state.name()).param("spec",plan==null?null:plan.toString(),Types.VARCHAR)
-        .param("key",key,Types.VARCHAR).param("proof",proof,Types.VARCHAR).param("id",event).update();
+        .param("key",key).param("proof",proof,Types.VARCHAR).param("id",event).update();
     if(plan==null){
       withdraw(tenant,str(b,"ruleId"));
       return;
@@ -267,7 +288,7 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     // Semantic still publishes this revision. Reuse the completed page cursors.
     db.sql("""
         update ouf_udp.lot_reference_install set pending=active,leased=false,fence=fence+1,
-          session_no=session_no+1,attempt_limit=128,due=clock_timestamp()
+          due=clock_timestamp()
         where tenant_id=:t and rule_id=:r and active=cast(:spec as jsonb) and pending is null and not held
         """).param("t",tenant).param("r",str(b,"ruleId")).param("spec",plan.toString()).update();
     db.sql("""
@@ -335,7 +356,7 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     return hash(List.of(str(plan,"compatibilityHash"),str(plan,"keyId"),str(plan,"sourceProof")));
   }
 
-  static ObjectNode translate(JsonNode e,JsonNode d,Partition from,Partition to){
+  static ObjectNode translate(JsonNode e,JsonNode d,Partition from,Partition to,String keyId){
     var b=e.get("binding");
     var s=b.get("spec");
     var profile=profile(s,d);
@@ -362,7 +383,7 @@ record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
     for(var k:List.of("domain","range","maxOut","maxIn"))compatibility.set(k,d.get(k));
     compatibility.set("profile",profile);
     var pairs=compatibility.putArray("componentProperties");
-    var offered=to.key(s);
+    var offered=to.key(s,keyId);
     need(offered!=null,422,"COMPONENT_INVALID");
     String sourceType=str(plan,"sourceType");
     plan.put("keyId",offered.id()).put("sourceProof",sourceProof(from,sourceType,s));

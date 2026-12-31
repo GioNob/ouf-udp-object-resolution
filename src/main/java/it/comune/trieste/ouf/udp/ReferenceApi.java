@@ -92,7 +92,7 @@ final class ReferenceApi {
         var due=PublicationAccessFailure.readable(e.getHeaders().getFirst(HttpHeaders.RETRY_AFTER),Instant.now());
         return waiting("POLICY_WAIT",delay(due));
       }
-      return status==400 || status==413?rejected(400,"REFERENCE_ARGUMENTS"):rejected(403,"REFERENCE_AUTHORITY");
+      return status==400 || status==413?rejected(status,"REFERENCE_ARGUMENTS"):rejected(403,"REFERENCE_AUTHORITY");
     }catch(IllegalArgumentException malformed){return rejected(400,"REFERENCE_ARGUMENTS");}
     catch(RuntimeException unavailable){return waiting("INSTALL_WAIT",5);}
     finally{slots.release();}
@@ -112,19 +112,24 @@ final class ReferenceApi {
         .body(Map.of("status","WAITING","code","REFERENCE_"+code,"retryAfterSeconds",retry));
   }
 
-  static ObjectNode bindingProof(JsonNode q,boolean preview){
+  private static boolean bindingProof(JsonNode q,boolean preview,JsonNode signed){
     var b=q.get("binding");
     var binding=JSON.createObjectNode();
     for(var k:List.of("sourceId","practiceRef","revision","ruleId",preview?"configurationHash":"expectedVersion"))
       binding.set(k,b.get(k));
     if(!preview)for(var k:List.of("decisionRef","previewHash"))binding.set(k,q.get(k));
-    return binding;
+    if(!preview && "INSTALL".equals(q.path("action").textValue())){
+      var key=signed.path("keyId");
+      if(!key.isTextual() || !key.textValue().matches("sha256:[a-f0-9]{64}"))return false;
+      binding.set("keyId",key);
+    }
+    return binding.equals(signed);
   }
   static CsvDifferences.Proof proof(HttpServletRequest request,byte[] bytes,JsonNode q,Environment env,Clock clock,boolean preview){
     return CsvDifferences.verify(request,bytes,q,env,clock,
         preview?"X-OUF-UDP-Reference-Preview-Receipt":"X-OUF-UDP-Reference-Binding-Receipt",
         preview?PATH+"/preview":PATH,preview?"udp-reference-preview-owner":"udp-reference-binding-owner",
-        preview?CsvDifferences.PREPARE:ReferenceRules.CONFIG,bindingProof(q,preview));
+        preview?CsvDifferences.PREPARE:ReferenceRules.CONFIG,signed->bindingProof(q,preview,signed));
   }
 
   private JsonNode service(HttpServletRequest request,JsonNode q,byte[] bytes,String scope,boolean lookup,boolean preview){
@@ -134,16 +139,22 @@ final class ReferenceApi {
     else if(preview)ReferencePreview.validate(q);
     else event(q);
     var b=lookup?q:q.get("binding");
-    String tenant=str(b,"tenant"),source=str(b,"sourceId");
-    Runnable service=()->need(tenant.equals(auth.requireGranted(request,scope,source)),403,AUTH);
-    service.run();
-    if(lookup)return rules.receipt(q,null,true);
+    String tenant=str(b,"tenant");
+    if(lookup){
+      need(auth.periodicTenant(tenant),403,AUTH);
+      String source=rules.lookupSource(q);
+      need(tenant.equals(auth.require(request,scope,source,null)),403,AUTH);
+      return rules.receipt(q,null,true);
+    }
     var proof=proof(request,bytes,q,env,Clock.systemUTC(),preview);
+    String source=str(proof.binding(),"sourceId"),practice=str(proof.binding(),"practiceRef");
+    Runnable service=()->need(tenant.equals(auth.require(request,scope,source,practice)),403,AUTH);
+    service.run();
     var capability=preview?CsvDifferences.PREPARE:ReferenceRules.CONFIG;
     var viewer=proof.viewer(request,capability);
     need(tenant.equals(viewer.tenantId()),403,AUTH);
     var resource=new ResourceContext("source",source,tenant,null,Map.of("module","UDP","sourceRef",source,
-        "jobRef",str(b,"practiceRef"),"ruleId",str(b,"ruleId"),"revision",b.get("revision").asText()));
+        "sourceMode","CSV","sourceState","APPROVED","jobRef",practice,"ruleId",str(b,"ruleId"),"revision",b.get("revision").asText()));
     var decision=viewer.decide(capability,resource);
     need(decision.allowed(),403,AUTH);
     viewer.granted(Set.of(capability),resource,null);
@@ -154,8 +165,9 @@ final class ReferenceApi {
       fresh.run();
       return answer;
     }
+    String keyId=proof.binding().path("keyId").textValue();
     if(!preview){
-      var known=rules.receipt(q,viewer.subject(),true);
+      var known=rules.receipt(q,viewer.subject(),true,keyId);
       if(known!=null){fresh.run();return known;}
     }
     JsonNode definition=null;
@@ -165,6 +177,13 @@ final class ReferenceApi {
       try{
         definition=client.referenceDefinition(b.get("spec"));
         profile(b.get("spec"),definition);
+      }catch(PublicationAccessFailure failure){
+        // The point selector has no cursor. Semantic reports a withdrawn revision as a version conflict.
+        switch(failure.httpStatus()){
+          case 409 -> throw new ReferenceWire.Error(409,"VERSION_CONFLICT");
+          case 422 -> throw new ReferenceWire.Error(422,INVALID);
+          default -> throw failure;
+        }
       }catch(IllegalArgumentException malformed){throw new ReferenceWire.Error(422,INVALID);}
       catch(ReferenceWire.Error e){if(e.status==400)throw new ReferenceWire.Error(422,INVALID);throw e;}
     }
@@ -178,11 +197,11 @@ final class ReferenceApi {
     if(definition!=null){
       var pinned=definition;
       var keys=new ReferenceKeys(rules,lots,viewer,PageCursor.LOCAL);
-      var visible=ServingSnapshot.read(snapshots,viewer,true,()->keys.authorizedTargets(b,pinned));
+      var visible=ServingSnapshot.read(snapshots,viewer,true,()->keys.authorizedTargets(b,pinned,keyId));
       fresh.run();
       return rules.accept(q,definition,viewer,decision.decisionRef(),fresh,visible);
     }
-    return rules.accept(q,null,viewer,decision.decisionRef(),fresh);
+    return rules.accept(q,null,viewer,decision.decisionRef(),fresh,null);
   }
 
   private JsonNode human(HttpServletRequest request,JsonNode q,boolean decide){

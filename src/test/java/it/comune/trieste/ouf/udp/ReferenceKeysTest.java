@@ -106,6 +106,29 @@ class ReferenceKeysTest {
     assertEquals(composite.id(),keys().getFirst().id());
   }
 
+  @Test void onlyTheApprovedKeySurvivesEqualPropertyLists() throws Exception {
+    var event=fixture("discovery-install");
+    var spec=event.withObject("/binding/spec");
+    var definition=fixture("active-definition");
+    var source=bundle.deepCopy();
+    source.withObject("/projections/0").put("classIri",str(definition,"domain"));
+    source.withObject("/include/1/target").put("propertyIri",spec.at("/components/0/from").asText());
+    var from=new ReferenceRules.Partition("b","g",source,plan,null,null);
+    var declaration=JSON.createObjectNode().put("tipo",type);
+    declaration.putObject("chiavi").putObject("alt").put("confronto","identico").putArray("campi").add(code);
+    var target=new ReferenceRules.Partition("a","h",bundle,plan,declaration,null);
+    String approved=fixture("keys-page").requiredAt("/items/0/keyId").asText();
+    assertEquals(2,target.keys().size());
+    for(var key:target.keys()){
+      assertEquals(key,target.key(spec,key.id()));
+      assertEquals(key.id(),str(ReferenceRules.translate(event,definition,from,target,key.id()),"keyId"));
+    }
+    assertEquals(approved,target.key(spec,approved).id());
+    group.put("roleRef",new UUID(2,3).toString());
+    assertEquals(2,target.keys().size());
+    assertNull(target.key(spec,approved));
+  }
+
   @Test void noTechnicalOrIncompleteIdentity(){
     assertTrue(ReferenceKeys.keys(bundle,null,null).isEmpty());
     var target=bundle.withObject("/include/0/target");
@@ -141,10 +164,10 @@ class ReferenceKeysTest {
     spec.put("definitionHash",hash(definition));
     var p=new ReferenceRules.Partition("a","h",bundle,plan,null,null);
     assertEquals("REFERENCE_COMPONENT_INVALID",assertThrows(ReferenceWire.Error.class,
-        ()->ReferenceRules.translate(request,definition,p,p)).getMessage());
+        ()->ReferenceRules.translate(request,definition,p,p,keys().getFirst().id())).getMessage());
     spec.withObject("/components/0").put("from","urn:other").put("to",code);
     ((ObjectNode)bundle.at("/include/1")).put("reader","INTEGER_V1");
-    assertThrows(ReferenceWire.Error.class,()->ReferenceRules.translate(request,definition,p,p));
+    assertThrows(ReferenceWire.Error.class,()->ReferenceRules.translate(request,definition,p,p,keys().getFirst().id()));
   }
 
   @Test void noPartialPostingsWithoutAliases(){

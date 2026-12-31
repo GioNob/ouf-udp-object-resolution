@@ -25,6 +25,8 @@ alter table ouf_udp.reference_plan
   add column key_id text,
   add column source_proof text,
   add column automatic boolean not null default true;
+-- Preserve existing evidence on recheck. Never infer a missing decision from a later offer.
+update ouf_udp.reference_plan set key_id=spec->>'keyId' where spec->>'keyId' is not null;
 update ouf_udp.reference_plan set automatic=false where status in ('NEEDS_REVIEW','REVOKED');
 create index reference_dependency_target on ouf_udp.reference_event
   (tenant_id,(payload#>>'{binding,spec,target,sourceId}'),(payload#>>'{binding,spec,target,type}'));
@@ -66,18 +68,15 @@ create trigger reference_profile_change after update of revoked,enabled on ouf_u
 create trigger reference_model_change after update of same_identity on ouf_udp.lot_model
   for each row execute function ouf_udp.reference_changed();
 
--- Recovery of governed installs uses the existing fenced queue and HUMAN retry command.
+-- D-155 uses the existing fenced queue. The deadline only signals an overdue incident.
 alter table ouf_udp.lot_reference_install
   add column remote_started boolean not null default false,
   add column incident_scope text,
   add column waiting_since timestamptz,
   add column leased boolean not null default false,
-  add column session_no bigint not null default 1,
-  add column attempt_limit integer not null default 128,
   add column total_attempts bigint not null default 0,
   add column deadline timestamptz,
-  add column retry_after timestamptz,
-  add column session_history jsonb not null default '[]';
+  add column retry_after timestamptz;
 update ouf_udp.lot_reference_install set total_attempts=attempts,deadline=retry_since+interval '24 hours'
   where pending->'binding' is not null;
 create view ouf_udp.reference_install_impact as

@@ -27,7 +27,7 @@ record ReferencePreview(ReferenceRules rules,LotServing lots,ServingAuthorizatio
     var spec=b.get("spec");
     var compare=comparison(profile(spec,definition));
     var discovery=new ReferenceKeys(rules,lots,viewer,PageCursor.LOCAL);
-    var visible=discovery.authorizedTargets(b,definition).stream().filter(x->!x.equals(ReferenceKeys.FUTURE)).toList();
+    var visible=discovery.authorizedTargets(b,definition,null).targets();
     return effects(q,compare,Map.of(),visible.size(),hash(List.of(hash(definition),viewer.authorizationDecisionRef(),visible)));
   }
 
