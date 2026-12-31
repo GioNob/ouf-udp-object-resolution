@@ -195,13 +195,14 @@ final class LotReferenceFeed {
     var text=original.toString();
     // Configuration transports an approval. It cannot confer HUMAN authority.
     var digest=evidence(tenant,rule,origin,original,number,target);
-    check(db.sql("""
-        select exists(select from ouf_udp.governance_audit
+    var capability=db.sql("""
+        select capability from ouf_udp.governance_audit
           where audit_id=:ref and actor_type='HUMAN' and actor_subject=:actor and tenant_id=:tenant
-            and action='LOT_REFERENCE_DECISION' and outcome='APPROVED' and capability='authority.override'
-            and evidence_hash=:digest)
+            and action='LOT_REFERENCE_DECISION' and outcome='APPROVED' and evidence_hash=:digest
         """).param("ref",UUID.fromString(ref)).param("actor",actor).param("tenant",tenant)
-        .param("digest",digest).query(Boolean.class).single());
+        .param("digest",digest).query(String.class).optional();
+    // Historical approvals retain their original capability. No override is granted here.
+    check(capability.filter(Set.of(ReferenceDoubts.DECIDE,"authority.override")::contains).isPresent());
     check(stable(tenant,origin) && (target.id==null || stable(tenant,target)));
     java.util.function.UnaryOperator<JdbcClient.StatementSpec> bind=q->q.param("t",tenant).param("rule",rule)
         .param("list",origin.list).param("id",origin.id).param("text",text).param("v",number)

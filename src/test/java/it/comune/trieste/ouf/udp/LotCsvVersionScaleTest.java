@@ -351,7 +351,10 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     assertEquals("ACTIVE",rules.receipt(approved,"reader",true).at("/state/status").asText());
     var viewer=spy(LotVisible.READER);
     doReturn(true).when(viewer).permits(anyString(),any(it.comune.trieste.ouf.authorization.ResourceContext.class));
-    doNothing().when(viewer).requireRead(anyString(),any());
+    var revoked=new java.util.concurrent.atomic.AtomicBoolean();
+    doAnswer(call->new it.comune.trieste.ouf.authorization.AuthorizationPolicy.AuthorizationDecision(
+        !revoked.get() || !ReferenceDoubts.DECIDE.equals(call.getArgument(0)),
+        "TEST","policy-test:1:"+call.getArgument(0),"policy-test",1)).when(viewer).decide(anyString(),any());
     var feed=new LotReferenceFeed(runtime.db,tx,new org.springframework.mock.env.MockEnvironment());
     var doubts=new ReferenceDoubts(runtime.db,lots,feed,viewer);
     var query=JSON.createObjectNode().put("contract","ReferenceDoubtsV1");
@@ -373,13 +376,45 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     var cmd=ReferenceIngressTest.fixture("decision").put("listId",str(page,"listId")).put("groupId",str(item,"groupId"))
         .put("groupHash",str(item,"groupHash")).put("optionId",item.at("/candidates/0/optionId").asText());
     ReferenceWire.command(cmd);
-    ReferenceDoubts.Authority allow=scope->"policy-test:1";
-    assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("expectedVersion",2),allow)));
-    assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("optionId",UUID.randomUUID().toString()),allow)));
+    assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("expectedVersion",2))));
+    assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("optionId",UUID.randomUUID().toString()))));
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      var group=doubts.current().get(str(cmd,"groupHash"));
+      var occurrence=group.occurrences.firstKey();
+      var origin=new LotReferenceFeed.End(group.origin(),UUID.fromString(occurrence));
+      var target=new LotReferenceFeed.End(null,null);
+      var tuple=group.key.get("originalTuple");
+      long number=group.occurrences.get(occurrence)+1;
+      var audit=UUID.randomUUID();
+      ReferenceRules.audit(runtime.db,audit,viewer,ReferenceDoubts.FAMILY,"authority.override","previous:1:authority.override",
+          "NO_VALID_TARGET","legacy",LotReferenceFeed.evidence(viewer.tenantId(),group.rule(),origin,tuple,number,target));
+      assertThrows(IllegalArgumentException.class,()->feed.approve(viewer.tenantId(),group.rule(),origin,tuple,number,
+          target,"other",audit.toString()));
+      assertThrows(IllegalArgumentException.class,()->feed.approve(viewer.tenantId(),group.rule(),origin,tuple,number+1,
+          target,viewer.subject(),audit.toString()));
+      feed.approve(viewer.tenantId(),group.rule(),origin,tuple,number,target,viewer.subject(),audit.toString());
+      assertEquals(1,db.queryForObject("select count(*) from ouf_udp.lot_reference_decision where decision_ref=?",
+          Integer.class,audit.toString()));
+    });
+    try{
+      assertEquals(403,assertThrows(ReferenceWire.Error.class,()->tx.executeWithoutResult(status->{
+        doubts.decide(cmd);
+        revoked.set(true);
+      })).status);
+    }finally{revoked.set(false);}
+    assertEquals(0,db.queryForObject("select count(*) from ouf_udp.reference_command where command_key=?",
+        Integer.class,UUID.fromString(str(cmd,"commandKey"))));
+    assertEquals(0,db.queryForObject("select count(*) from ouf_udp.lot_reference_decision",Integer.class));
     tx.executeWithoutResult(status->{
       status.setRollbackOnly();
       var review=cmd.deepCopy().put("choice","REVIEW_RULE").putNull("optionId").put("reason","WRONG_PROFILE");
-      doubts.decide(review,allow);
+      var receipt=doubts.decide(review);
+      assertEquals(hash(receipt),hash(doubts.decide(review)));
+      assertEquals("policy-test:1:"+ReferenceRules.CONFIG,db.queryForObject("""
+          select authorization_decision_ref from ouf_udp.governance_audit
+          where audit_id=? and action='LOT_REFERENCE_REVIEW_RULE' and capability='ouf.onboarding.configuration.write'
+          """,String.class,UUID.fromString(str(receipt,"decisionRef"))));
       assertEquals("NEEDS_REVIEW",rules.receipt(approved,"reader",true).at("/state/status").asText());
       assertTrue(doubts.current().isEmpty());
       rules.resume();
@@ -390,7 +425,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       status.setRollbackOnly();
       var other=doubts.readPage(query);
       var reject=cmd.deepCopy().put("choice","REJECT").putNull("optionId").put("reason","NO_VALID_TARGET");
-      assertEquals("DECIDED",str(doubts.decide(reject,allow),"state"));
+      assertEquals("DECIDED",str(doubts.decide(reject),"state"));
       assertTrue(doubts.current().isEmpty());
       var refreshed=doubts.readPage(again);
       assertTrue(refreshed.path("items").isEmpty());
@@ -406,7 +441,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     var release=new CountDownLatch(1);
     try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
       var pending=pool.submit(()->tx.execute(status->{
-        var result=doubts.decide(cmd,allow);
+        var result=doubts.decide(cmd);
         reached.countDown();
         try{assertTrue(release.await(20,TimeUnit.SECONDS));}
         catch(InterruptedException stopped){throw new AssertionError(stopped);}
@@ -415,7 +450,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       try{
         assertTrue(reached.await(20,TimeUnit.SECONDS));
         assertEquals(0,db.queryForObject(count,Integer.class));
-        assertEquals(503,assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd,allow))).status);
+        assertEquals(503,assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd))).status);
       }finally{release.countDown();}
       var receipt=pending.get();
       assertEquals(3,receipt.path("affected").asInt());
@@ -426,13 +461,17 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       assertTrue(conflicts.values().stream().allMatch(g->"CONTRADICTED".equals(str(g.key,"reason"))));
       assertEquals(3,db.queryForObject("""
           select count(*) from ouf_udp.reference_evidence e join ouf_udp.governance_audit a using(audit_id)
+          join ouf_udp.reference_command c on c.decision_ref=e.decision_ref
           where e.decision_ref=? and a.action='LOT_REFERENCE_DECISION' and a.actor_type='HUMAN'
+            and a.capability='reference.doubt.decide' and a.authorization_decision_ref='policy-test:1:reference.doubt.decide'
+            and c.authorization_decision_ref=a.authorization_decision_ref
           """,Integer.class,UUID.fromString(str(receipt,"decisionRef"))));
-      assertEquals(hash(receipt),hash(tx.execute(status->doubts.decide(cmd,allow))));
-      assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("reason","CONFIRMED_CONTEXT"),allow)));
+      assertEquals(hash(receipt),hash(tx.execute(status->doubts.decide(cmd))));
+      assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.decide(cmd.deepCopy().put("reason","CONFIRMED_CONTEXT"))));
     }
     db.update("update ouf_udp.reference_list set expires_at=clock_timestamp() where list_id=?",UUID.fromString(str(page,"listId")));
     assertEquals(410,assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.readPage(again))).status);
+    assertEquals("DECIDED",str(tx.execute(status->doubts.decide(cmd)),"state"));
     var next=approved.deepCopy().put("eventId",UUID.randomUUID().toString()).put("decisionRef",UUID.randomUUID().toString());
     next.withObject("/binding").put("expectedVersion",1);
     var binding=next.get("binding");

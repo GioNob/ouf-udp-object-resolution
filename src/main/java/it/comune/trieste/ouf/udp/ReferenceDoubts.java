@@ -14,7 +14,7 @@ import java.nio.charset.StandardCharsets;
 
 /** A page is an index into a private, actor-bound snapshot, never a bearer permission. */
 record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,ServingAuthorizationContext viewer) {
-  static final String READ="reference.doubt.read",DECIDE="reference.doubt.decide",OVERRIDE="authority.override";
+  static final String READ="reference.doubt.read",DECIDE="reference.doubt.decide";
   static final String FAMILY="LOT_REFERENCE_DECISION";
   static final int MIB=1024*1024;
   String tenant(){return viewer.tenantId();}
@@ -255,53 +255,67 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
     return viewer.release(result);
   }
 
-  interface Authority {String require(ResourceContext resource);}
-  static String scoped(AuthorizationPolicy.PolicyBundle policy,PrincipalContext principal,ResourceContext resource){
-    var operation=policy.capabilities().stream().filter(c->OVERRIDE.equals(c.capabilityId())).findFirst()
-        .orElseThrow(()->new ReferenceWire.Error(403,AUTH)).operation();
-    var evaluation=AuthorizationPolicy.evaluateWithGrants(policy,principal,resource,OVERRIDE,operation,Instant.now());
-    need(evaluation.decision().allowed() && evaluation.applicableGrants().stream().anyMatch(grant->{
-      var c=grant.constraints();
-      return c!=null && FAMILY.equals(c.resourceType()) && resource.resourceId().equals(c.resourceId())
-          && c.resourceAttributes().entrySet().containsAll(resource.attributes().entrySet());
-    }),403,AUTH);
-    return evaluation.decision().decisionRef();
+  private String require(String capability,ResourceContext scope){
+    var decision=viewer.decide(capability,scope);
+    need(decision.allowed(),403,AUTH);
+    viewer.granted(Set.of(capability),scope,null);
+    return decision.decisionRef();
   }
 
-  private String authorize(JsonNode q,String source,String rule,Authority authority){
-    var resource=resource(source,rule);
-    viewer.requireRead(READ,resource);
-    viewer.requireRead(DECIDE,resource);
-    var scope=new ResourceContext(FAMILY,str(q,"groupId"),tenant(),null,Map.of("sourceRef",source,
-        "ruleId",rule,"version",q.get("expectedVersion").asText(),"groupHash",str(q,"groupHash")));
-    viewer.requireRead(OVERRIDE,scope);
-    return authority.require(scope);
+  private record Approval(String decision,String configuration){}
+
+  private Approval authorize(String source,String rule,ResourceContext withdrawal){
+    need("HUMAN".equals(viewer.principalType()),403,AUTH);
+    var scope=resource(source,rule);
+    viewer.requireRead(READ,scope);
+    String decision=require(DECIDE,scope);
+    String config=withdrawal==null?null:require(ReferenceRules.CONFIG,withdrawal);
+    // Revalidate all recorded grants against the active bundle, including the graph reads.
+    viewer.fresh();
+    return new Approval(decision,config);
   }
 
-  ObjectNode decide(JsonNode q,Authority authority){
+  ObjectNode decide(JsonNode q){
     UUID command=UUID.fromString(str(q,"commandKey")),list=UUID.fromString(str(q,"listId"));
+    boolean review="REVIEW_RULE".equals(str(q,"choice"));
     ReferenceRules.lock(db,tenant());
     var old=db.sql("""
-        select actor,tenant_id,source_id,rule_id,body_hash,receipt::text from ouf_udp.reference_command where command_key=:k
+        select c.actor,c.tenant_id,c.source_id,c.rule_id,c.body_hash,c.receipt::text,
+               (e.payload->'binding')::text as binding,a.audit_id
+        from ouf_udp.reference_command c
+        left join ouf_udp.governance_audit a on a.audit_id=c.decision_ref and a.action='LOT_REFERENCE_REVIEW_RULE'
+        left join ouf_udp.reference_event e on e.event_id=a.correlation_id::uuid and e.tenant_id=c.tenant_id
+          and e.source_id=c.source_id and e.rule_id=c.rule_id
+        where c.command_key=:k
         """).param("k",command).query().listOfRows().stream().findFirst();
     if(old.isPresent()){
       var row=old.get();
       need(viewer.subject().equals(row.get("actor")) && tenant().equals(row.get("tenant_id")),403,AUTH);
       need(hash(q).equals(row.get("body_hash")),409,"EVENT_CONFLICT");
-      authorize(q,(String)row.get("source_id"),(String)row.get("rule_id"),authority);
+      String source=(String)row.get("source_id"),rule=(String)row.get("rule_id");
+      // Older reviews predate the separate configuration audit. Use their immutable source and rule.
+      ResourceContext withdrawal=null;
+      if(review){
+        need(row.get("audit_id")==null || row.get("binding")!=null,409,"GROUP_CHANGED");
+        withdrawal=row.get("binding")==null?resource(source,rule):ReferenceRules.resource(read((String)row.get("binding")));
+      }
+      authorize(source,rule,withdrawal);
       return (ObjectNode)read((String)row.get("receipt"));
     }
     expires(list);
-    var item=db.sql("""
-        select item::text from ouf_udp.reference_group where list_id=:l and page=:p and group_id=:g for update
+    var frozen=db.sql("""
+        select item::text,snapshot->>'sourceId' as source_id from ouf_udp.reference_group
+          where list_id=:l and page=:p and group_id=:g for update
         """).param("l",list).param("p",q.get("page").intValue()).param("g",UUID.fromString(str(q,"groupId")))
-        .query(String.class).optional().map(LotContract::read).orElseThrow(()->new ReferenceWire.Error(404,"GROUP_NOT_FOUND"));
+        .query().listOfRows().stream().findFirst().orElseThrow(()->new ReferenceWire.Error(404,"GROUP_NOT_FOUND"));
+    var item=read((String)frozen.get("item"));
     need(q.get("expectedVersion").equals(item.get("version")) && q.get("groupHash").equals(item.get("groupHash")),409,"GROUP_CHANGED");
     var group=collect(activePlans()).get(str(q,"groupHash"));
-    need(group!=null && item.path("complete").asBoolean()==group.complete,409,"GROUP_CHANGED");
-    var policy=authorize(q,group.source(),group.rule(),authority);
+    need(group!=null && group.source().equals(frozen.get("source_id")) && group.rule().equals(str(item,"ruleId"))
+        && item.path("complete").asBoolean()==group.complete,409,"GROUP_CHANGED");
+    var withdrawal=review?ReferenceRules.resource(group.spec.get("binding")):null;
+    var approval=authorize(group.source(),group.rule(),withdrawal);
     var target=group.target(q,item);
-    boolean review="REVIEW_RULE".equals(str(q,"choice"));
     var ref=UUID.randomUUID();
     var receipt=JSON.createObjectNode().put("commandKey",command.toString()).put("groupId",str(q,"groupId"))
         .put("version",q.get("expectedVersion").longValue()+1).put("decisionRef",ref.toString())
@@ -313,21 +327,26 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
         on conflict do nothing
         """).param("k",command).param("t",tenant()).param("a",viewer.subject()).param("s",group.source())
         .param("r",group.rule()).param("g",group.digest()).param("h",hash(q)).param("q",q.toString())
-        .param("ref",ref).param("receipt",receipt.toString()).param("policy",policy).update()==1,409,"GROUP_CHANGED");
+        .param("ref",ref).param("receipt",receipt.toString()).param("policy",approval.decision()).update()==1,409,"GROUP_CHANGED");
     if(review){
-      need(db.sql("""
+      var event=db.sql("""
           update ouf_udp.reference_plan p set status='NEEDS_REVIEW',automatic=false,spec=null from ouf_udp.reference_head h
-          where h.event_id=p.event_id and h.tenant_id=:t and h.rule_id=:r and h.version=:v
-          """).param("t",tenant()).param("r",group.rule()).param("v",group.key.get("ruleVersion").longValue()).update()==1,409,"GROUP_CHANGED");
+          where h.event_id=p.event_id and h.tenant_id=:t and h.source_id=:s and h.rule_id=:r and h.version=:v
+            and h.payload->'binding'=cast(:binding as jsonb) returning p.event_id
+          """).param("t",tenant()).param("s",group.source()).param("r",group.rule()).param("v",group.key.get("ruleVersion").longValue())
+          .param("binding",group.spec.get("binding").toString()).query(UUID.class).optional()
+          .orElseThrow(()->new ReferenceWire.Error(409,"GROUP_CHANGED"));
+      ReferenceRules.audit(db,ref,viewer,"LOT_REFERENCE_REVIEW_RULE",ReferenceRules.CONFIG,approval.configuration(),
+          str(q,"reason"),event.toString(),hash(List.of(group.spec.get("binding"),q)));
       need(db.sql("""
           update ouf_udp.lot_reference_install set active=null,pending=null,fence=fence+1
           where tenant_id=:t and rule_id=:r and (active->>'version')::bigint=:v
           """).param("t",tenant()).param("r",group.rule()).param("v",group.key.get("ruleVersion").longValue())
           .update()==1,409,"GROUP_CHANGED");
-    }else apply(group,q,ref,policy,target);
+    }else apply(group,q,ref,approval.decision(),target);
     var expectedPlans=activePlans();
     ServingSnapshot.check(()->need(activePlans().equals(expectedPlans),409,"GROUP_CHANGED"));
-    RuntimeIntakeAuthorization.beforeCommit(()->{expires(list);authorize(q,group.source(),group.rule(),authority);viewer.fresh();});
+    RuntimeIntakeAuthorization.beforeCommit(()->{expires(list);authorize(group.source(),group.rule(),withdrawal);});
     return receipt;
   }
 
@@ -339,7 +358,7 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
       need(feed.stable(tenant(),origin),422,"UNSTABLE_IDENTITY");
       long number=occurrence.getValue()+1;
       UUID audit=UUID.randomUUID();
-      ReferenceRules.audit(db,audit,viewer,FAMILY,OVERRIDE,policy,str(q,"reason"),str(q,"commandKey"),
+      ReferenceRules.audit(db,audit,viewer,FAMILY,DECIDE,policy,str(q,"reason"),str(q,"commandKey"),
           LotReferenceFeed.evidence(tenant(),group.rule(),origin,tuple,number,target));
       db.sql("insert into ouf_udp.reference_evidence(decision_ref,audit_id) values(:ref,:audit)")
           .param("ref",ref).param("audit",audit).update();

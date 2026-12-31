@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.udp;
 import static it.comune.trieste.ouf.udp.LotContract.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.authorization.ResourceContext;
 import java.util.*;
 import static it.comune.trieste.ouf.udp.ReferenceWire.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -13,6 +14,13 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** Only the local, fenced part runs inside a transaction. Semantic is read before admission. */
 record ReferenceRules(JdbcClient db,TransactionTemplate tx) {
   static final String CONFIG="ouf.onboarding.configuration.write";
+
+  static ResourceContext resource(JsonNode binding){
+    String source=str(binding,"sourceId");
+    return new ResourceContext("source",source,str(binding,"tenant"),null,Map.of("module","UDP","sourceRef",source,
+        "sourceMode","CSV","sourceState","APPROVED","jobRef",str(binding,"practiceRef"),
+        "ruleId",str(binding,"ruleId"),"revision",binding.get("revision").asText()));
+  }
 
   static void lock(JdbcClient db,String tenant){
     need(db.sql("select pg_try_advisory_xact_lock("+LotReferenceInstallation.LOCK+")")

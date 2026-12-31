@@ -153,8 +153,7 @@ final class ReferenceApi {
     var capability=preview?CsvDifferences.PREPARE:ReferenceRules.CONFIG;
     var viewer=proof.viewer(request,capability);
     need(tenant.equals(viewer.tenantId()),403,AUTH);
-    var resource=new ResourceContext("source",source,tenant,null,Map.of("module","UDP","sourceRef",source,
-        "sourceMode","CSV","sourceState","APPROVED","jobRef",practice,"ruleId",str(b,"ruleId"),"revision",b.get("revision").asText()));
+    var resource=ReferenceRules.resource(b);
     var decision=viewer.decide(capability,resource);
     need(decision.allowed(),403,AUTH);
     viewer.granted(Set.of(capability),resource,null);
@@ -208,7 +207,11 @@ final class ReferenceApi {
     var viewer=ServingApi.context(request);
     need("HUMAN".equals(viewer.principalType()) && auth.periodicTenant(viewer.tenantId()),403,AUTH);
     for(String cap:List.of(ReferenceDoubts.READ,"urban.object.read","urban.relationship.read"))viewer.require(cap);
-    if(decide){viewer.require(ReferenceDoubts.DECIDE);viewer.require(ReferenceDoubts.OVERRIDE);command(q);}
+    if(decide){
+      viewer.require(ReferenceDoubts.DECIDE);
+      command(q);
+      if("REVIEW_RULE".equals(str(q,"choice")))viewer.require(ReferenceRules.CONFIG);
+    }
     else page(q);
     var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
     Runnable fresh=()->{
@@ -221,10 +224,7 @@ final class ReferenceApi {
     var doubts=new ReferenceDoubts(rules.db(),lots,feed,viewer);
     var result=ServingSnapshot.read(snapshots,viewer,false,()->{
       RuntimeIntakeAuthorization.beforeCommit(fresh);
-      return decide?doubts.decide(q,resource->{
-        fresh.run();
-        return ReferenceDoubts.scoped(engine.currentSnapshot().bundle(),viewer.owner().principal(),resource);
-      }):doubts.readPage(q);
+      return decide?doubts.decide(q):doubts.readPage(q);
     });
     fresh.run();
     return result;

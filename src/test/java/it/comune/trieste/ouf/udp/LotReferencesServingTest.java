@@ -87,9 +87,9 @@ class LotReferencesServingTest {
     var db=mock(JdbcClient.class);
     var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
     when(db.sql(anyString())).thenReturn(sql);
-    JdbcClient.MappedQuerySpec<Boolean> audit=mock();
-    when(sql.query(Boolean.class)).thenReturn(audit);
-    when(audit.single()).thenReturn(false);
+    JdbcClient.MappedQuerySpec<String> audit=mock();
+    when(sql.query(String.class)).thenReturn(audit);
+    when(audit.optional()).thenReturn(java.util.Optional.empty());
     var feed=new LotReferenceFeed(db,null,new org.springframework.mock.env.MockEnvironment());
     assertThatThrownBy(()->feed.accept(config,event)).isInstanceOf(IllegalArgumentException.class);
     verify(db).sql(contains("governance_audit"));

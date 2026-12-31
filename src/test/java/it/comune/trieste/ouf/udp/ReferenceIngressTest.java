@@ -7,7 +7,8 @@ import java.nio.file.*;
 import java.util.*;
 import java.time.*;
 import com.fasterxml.jackson.databind.JsonNode;
-import it.comune.trieste.ouf.authorization.*;
+import static org.mockito.Mockito.*;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.junit.jupiter.api.Test;
 
 class ReferenceIngressTest {
@@ -199,23 +200,29 @@ class ReferenceIngressTest {
         bundle.put("configurationHash",hash(List.of())))).status);
   }
 
-  @Test void onlyExactOverrideIsEvidence() throws Exception {
-    var q=fixture("decision");
-    var cap=ReferenceDoubts.OVERRIDE;
-    var type=PrincipalContext.ActorType.HUMAN;
-    var person=new PrincipalContext("person-test","t1",type,null,"human-test","https://iam.invalid","api-test",Set.of(cap));
-    var desc=new AuthorizationPolicy.CapabilityDescriptor(cap,"WRITE",cap,Set.of(type));
-    var scope=new ResourceContext(ReferenceDoubts.FAMILY,str(q,"groupId"),"t1",null,
-        Map.of("ruleId","r","sourceRef","s","groupHash",str(q,"groupHash"),"version","1"));
-    for(int i=0;i<5;i++){
-      var constraints=new AuthorizationPolicy.GrantConstraints("ALLOW",null,scope.resourceType(),i==1?null:scope.resourceId(),
-          i==2?Map.of():scope.attributes(),null,null,null,null,null);
-      var grant=new AuthorizationPolicy.Grant("g",cap,i==3?"t2":"t1",i==4?"other":"person-test",null,null,
-          Instant.now().minusSeconds(10),Instant.now().plusSeconds(60),constraints);
-      var policy=new AuthorizationPolicy.PolicyBundle("policy-test",1,Instant.now(),List.of(desc),List.of(grant));
-      if(i==0)assertEquals("policy-test:1:"+cap,ReferenceDoubts.scoped(policy,person,scope));
-      else assertThrows(ReferenceWire.Error.class,()->ReferenceDoubts.scoped(policy,person,scope));
+  @Test void onlyDecisionAndHistoricalOverrideEvidenceCanBeApplied(){
+    JdbcClient db=mock();
+    var sql=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    JdbcClient.MappedQuerySpec<String> evidence=mock();
+    when(db.sql(anyString())).thenReturn(sql);
+    when(sql.query(String.class)).thenReturn(evidence);
+    when(sql.update()).thenReturn(1);
+    var feed=spy(new LotReferenceFeed(db,null,new org.springframework.mock.env.MockEnvironment()));
+    doReturn(true).when(feed).stable(any(),any());
+    var origin=new LotReferenceFeed.End("a",UUID.randomUUID());
+    var target=new LotReferenceFeed.End("b",UUID.randomUUID());
+    var ref=UUID.randomUUID().toString();
+    Runnable apply=()->feed.approve("t1","rule",origin,read("[\"A\"]"),1,target,"person",ref);
+    for(String cap:Arrays.asList(null,ReferenceDoubts.READ,ReferenceRules.CONFIG)){
+      when(evidence.optional()).thenReturn(Optional.ofNullable(cap));
+      assertThrows(IllegalArgumentException.class,apply::run);
     }
+    verify(sql,never()).update();
+    for(String cap:List.of(ReferenceDoubts.DECIDE,"authority.override")){
+      when(evidence.optional()).thenReturn(Optional.of(cap));
+      apply.run();
+    }
+    verify(sql,times(2)).update();
   }
 
   @org.junit.jupiter.api.io.TempDir Path temp;

@@ -90,10 +90,25 @@ A decidi event supplies regola, numero, actor, decisionRef, testo, chi and
 scelta. Each endpoint is [tenant, list alias, public UUID]. Null scelta
 withdraws the citation. The approval must already exist in governance_audit
 under that decisionRef, tenant and HUMAN actor, with action LOT_REFERENCE_DECISION,
-outcome APPROVED, capability authority.override and evidence equal to the UDP
+outcome APPROVED, capability `reference.doubt.decide` (or `authority.override`
+for historical evidence) and evidence equal to the UDP
 canonical hash of [tenant, rule ID, origin partition, origin UUID, original
 tuple, number, target partition, target UUID]. Both target fields are null
 for a withdrawal. The configuration itself cannot issue an approval.
+
+The HUMAN doubt route requires `reference.doubt.read` and `reference.doubt.decide`
+on the originating source in the person's tenant, in addition to object and
+relationship visibility. An override cannot replace either permission. UDP
+revalidates the frozen group, options and grants before committing. A retry
+with the same actor, tenant, command key and body rechecks authorization
+and returns the original receipt even after the list expires.
+
+`REVIEW_RULE` deactivates the entire rule. It additionally requires
+`ouf.onboarding.configuration.write` on the same binding as a withdrawal.
+The command records the doubt authorization. A separate
+`LOT_REFERENCE_REVIEW_RULE` audit records the configuration authorization
+under the receipt's decision reference, with the original event ID as its
+correlation ID. This audit cannot approve a citation.
 
 ## Discovery and installation of CSV reference keys
 
