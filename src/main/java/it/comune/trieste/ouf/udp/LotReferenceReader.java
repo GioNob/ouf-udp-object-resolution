@@ -29,6 +29,7 @@ final class LotReferenceReader implements Lookup {
   private final Set<String> incomplete=new HashSet<>();
   private final Map<String,String> compatibility=new HashMap<>();
   private final Set<Proof> malformed=new HashSet<>();
+  private final Map<String,Publication> publications=new HashMap<>();
   private final Map<String,String> sourceTypes=new HashMap<>();
   private final Map<String,JsonNode> specs=new HashMap<>();
   private final Map<Proof,Long> revisions=new HashMap<>();
@@ -36,7 +37,9 @@ final class LotReferenceReader implements Lookup {
   record Doubt(JsonNode spec,Proof proof,String reason,List<Obj> candidates,boolean complete,
                long revision,String sourceGeneration,String targetGeneration){}
 
-  List<Doubt> doubts(Map<String,Object> row){
+  private UUID beforeList;
+  List<Doubt> doubts(Map<String,Object> row,UUID beforeList){
+    this.beforeList=beforeList;
     reviewing=true;
     var result=new ArrayList<Doubt>();
     for(var f:inspect(row)){
@@ -67,6 +70,25 @@ final class LotReferenceReader implements Lookup {
       return Map.of("relationship_id",id,"source_object_id",source,"relation_iri",inbound?inverse:relation,"target_object_id",target);
     }
     UUID other(boolean inbound){return inbound?source:target;}
+  }
+
+  // A stored edge managed by the graph can lead to a third partition with the same IRI.
+  private final Map<String,SortedMap<String,String>> endpoints=new TreeMap<>();
+
+  // Index identifiers are hashes of the complete active documents (including
+  // rule and definition versions). Both partitions can affect cardinality.
+  List<List<String>> dependencies(String iri,boolean inbound){
+    var result=new ArrayList<List<String>>();
+    indexes.forEach((plan,id)->{
+      var rule=plan.rule();
+      if(iri.equals(rule.relation()) || inbound && iri.equals(inverses.get(rule.relation())))
+        result.add(Arrays.asList(id,versions.get(rule.from()),versions.get(rule.to())));
+    });
+    endpoints.forEach((relation,seen)->{
+      if(iri.equals(relation) || inbound && iri.equals(inverses.get(relation)))
+        seen.forEach((generation,visibility)->result.add(Arrays.asList(relation,generation,visibility)));
+    });
+    return result;
   }
 
   boolean manages(String iri){return inverses.containsKey(iri);}
@@ -107,9 +129,10 @@ final class LotReferenceReader implements Lookup {
       if(document.has("binding")){
         if(!ReferenceRules.current(lots.db,document))continue;
         compatibility.put(index.id(),ReferenceRules.decisionCompatibility(document));
+        publications.put(index.id(),Publication.governed(document.at("/binding/spec/visibility").textValue()));
         sourceTypes.put(index.id(),LotContract.str(document,"sourceType"));
         if(reviewing)specs.put(LotContract.str(document,"id"),document);
-      }
+      }else publications.put(index.id(),Publication.LEGACY);
       indexes.put(index.plan(),index.id());
       var r=index.plan().rule();
       partitions.add(r.from());
@@ -135,6 +158,9 @@ final class LotReferenceReader implements Lookup {
       if(!anchor.equals(inbound?e.target():e.source()))return;
       var end=e.opposite(anchor);
       var other=required(end);
+      if("urban.object.related_search".equals(capability))
+        endpoints.computeIfAbsent(e.relation(),ignored->new TreeMap<>())
+            .put((String)other.get("visible_hash"),(String)other.get("_visibility"));
       take.accept(new Match(storedIds.getOrDefault(e,e.id()),e.source().id(),e.relation(),inverses.get(e.relation()),e.target().id(),
           (String)other.get("canonical_type")));
     };
@@ -223,11 +249,20 @@ final class LotReferenceReader implements Lookup {
       left join lateral (
         select version,target_list,target,compatibility_hash from ouf_udp.lot_reference_decision d
         where d.tenant_id=:tenant and d.rule_id=:rule and d.origin_list=:src and d.origin=l.origin
-          and d.fingerprint=md5(l.original::text) and d.original=l.original order by version desc limit 1
+          and d.fingerprint=md5(l.original::text) and d.original=l.original %s order by version desc limit 1
       ) d on true
       where l.visible_hash=:h and l.plan=:plan and not l.offered
         and not ouf_udp.hidden(l.visible_hash,l.origin)
         and (cast(:last as uuid) is null or (l.origin,l.link_hash)>(:last,:hash)) and
+      """;
+
+  // Validation only. Reconstruct the frozen doubts under today's permissions,
+  // excluding exactly the audit rows committed by this list, never later corrections.
+  private static final String BEFORE_LIST="""
+      and not exists (
+        select from ouf_udp.reference_evidence e join ouf_udp.reference_command c using(decision_ref)
+        where e.audit_id::text=d.decision_ref and c.tenant_id=d.tenant_id and c.rule_id=d.rule_id
+          and c.actor=:actor and c.command->>'listId'=:listId and c.receipt->>'state'='DECIDED')
       """;
 
   public void each(Plan p,Obj near,Consumer<Citation> accept){
@@ -253,11 +288,12 @@ final class LotReferenceReader implements Lookup {
     Entry after=null;
     do{
       if(degrees!=null && degrees.saturated(r))return;
-      var query=lots.db.sql(CITATIONS+predicate+" order by l.origin,l.link_hash limit :block")
+      var query=lots.db.sql(CITATIONS.formatted(beforeList==null?"":BEFORE_LIST)+predicate+" order by l.origin,l.link_hash limit :block")
           .param("tenant",auth.tenantId()).param("rule",r.id()).param("src",r.from())
           .param("h",versions.get(r.from())).param("plan",indexes.get(p)).param("id",near.id())
           .param("last",after==null?null:after.citation.origin().id(),Types.OTHER)
           .param("hash",after==null?new byte[0]:after.hash).param("block",BLOCK);
+      if(beforeList!=null)query.param("actor",auth.subject()).param("listId",beforeList.toString());
       if(predicate.contains(":other"))query.param("other",versions.get(r.to()));
       if(predicate.contains(":dest"))query.param("dest",r.to());
       var entries=query.query((rs,n)->{
@@ -369,7 +405,7 @@ final class LotReferenceReader implements Lookup {
   public boolean readable(Plan p,Obj who){
     var row=rows.get(who);
     var sourceType=sourceTypes.get(indexes.get(p));
-    if(row==null || sourceType!=null && !sourceType.equals(row.get("canonical_type"))
+    if(row==null || publications.get(indexes.get(p))==Publication.DENIED || sourceType!=null && !sourceType.equals(row.get("canonical_type"))
         || !inputs(row,p.rule().columns(),p.rule().relation()))return false;
     return !diagnostic || reviewing || auth.permits("lineage.raw.read","object",who.id(),"RESTRICTED",
         Map.of("revisionRef",row.get("current_revision_id").toString(),"sourceRef",row.get("_policy_source").toString(),
@@ -383,7 +419,10 @@ final class LotReferenceReader implements Lookup {
     if(cited==null || citing==null || p.key()==null || !p.key().type().equals(cited.get("canonical_type")))return false;
     var edge=r.edge(who,target);
     var view=new Match(edge.id(),edge.source().id(),edge.relation(),r.inverse(),edge.target().id(),"").view(false);
-    return inputs(cited,p.key().fields(),r.relation()) && end(citing,view,r.reversed()) && end(cited,view,!r.reversed());
+    var publication=publications.getOrDefault(indexes.get(p),Publication.DENIED);
+    if(publication==Publication.DENIED)return false;
+    return inputs(citing,r.columns(),r.relation()) && inputs(cited,p.key().fields(),r.relation())
+        && end(citing,view,r.reversed(),publication) && end(cited,view,!r.reversed(),publication);
   }
 
   private boolean inputs(Map<String,Object> row,List<String> fields,String iri){
@@ -417,9 +456,9 @@ final class LotReferenceReader implements Lookup {
         """).param("h",h).param("iri",iri).query(Boolean.class).single();
   }
 
-  private boolean end(Map<String,Object> row,Map<String,Object> view,boolean inbound){
+  private boolean end(Map<String,Object> row,Map<String,Object> view,boolean inbound,Publication publication){
     var body=stored((String)row.get("lot_body"));
     // The generation and at least one visible input have just been proved above.
-    return lots.authorizeEnd(row,body,inbound,view,auth,capability,true);
+    return lots.authorizeEnd(row,body,inbound,view,auth,capability,publication);
   }
 }

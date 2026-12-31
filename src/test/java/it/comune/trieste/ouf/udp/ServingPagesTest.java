@@ -95,7 +95,7 @@ class ServingPagesTest {
     }
   }
 
-  @Test void typedLotPauseDoesNotLoseComputedEdgesRankedOutsideTheIdPrefix(){
+  @Test void typedLotPauseMergesByObjectEvenWhenRelationshipOrderIsReversed(){
     var lots=spy(new LotServing(db));
     var search=new RelatedSearchService(db,mock());
     search.lots=lots;
@@ -104,8 +104,12 @@ class ServingPagesTest {
     doReturn(Optional.of(origin)).when(lots).linkAnchor(id,auth);
     doReturn(true).when(lots).readableAnchor(origin,auth);
     doReturn(true).when(lots).live(origin,auth);
+    JdbcClient.MappedQuerySpec<String> generations=mock();
+    when(sql.query(String.class)).thenReturn(generations);
+    doReturn(List.of()).when(lots).linkRows(anyString(),eq(auth),any());
     var hidden=java.util.stream.IntStream.rangeClosed(1,65).mapToObj(i->Map.<String,Object>of(
-        "relationship_id",new UUID(0,i),"relation_iri","other","target_object_id",id)).toList();
+        "relationship_id",new UUID(0,100+i),"relation_iri","p","target_object_id",new UUID(0,2),
+        "source_object_id",id,"canonical_type","T")).toList();
     when(result.listOfRows()).thenReturn(hidden,List.of());
     var request=new RelatedSearchService.Request(id,"T","p",RelatedSearchService.Direction.OUTBOUND,List.of("T"),1);
     try(var windows=oneBlockPerRequest();
@@ -119,11 +123,12 @@ class ServingPagesTest {
         })){
       var first=search.search(request,auth);
       assertThat(first.partial()).isTrue();
-      assertThat(first.hits()).extracting("relationshipId").containsExactly(new UUID(0,5));
-      assertThat(first.nextCursor()).isNotBlank().doesNotContain(new UUID(0,64).toString());
+      assertThat(first.hits()).extracting("relationshipId").containsExactly(new UUID(0,90));
+      assertThat(first.nextCursor()).isNotBlank().doesNotContain(new UUID(0,164).toString());
       var end=search.search(request,auth,first.nextCursor());
-      verify(sql).param("after",new UUID(0,64),java.sql.Types.OTHER);
-      assertThat(end.hits()).extracting("relationshipId").containsExactly(new UUID(0,90));
+      verify(sql).param("object",new UUID(0,2),java.sql.Types.OTHER);
+      verify(sql).param("edge",new UUID(0,164),java.sql.Types.OTHER);
+      assertThat(end.hits()).extracting("relationshipId").containsExactly(new UUID(0,5));
       assertThat(end.partial()).isFalse();
       assertThat(end.nextCursor()).isNull();
     }

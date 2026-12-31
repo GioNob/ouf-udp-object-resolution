@@ -12,6 +12,7 @@ final class ReadPolicy implements Runnable {
   }
   private ObjectSearchReceiptFilter.Route route;
   private Need admission;
+  String version(){return pinned.sha256();}
   boolean mediated(){return route!=null;}
 
   void admission(ObjectSearchReceiptFilter.Route route){

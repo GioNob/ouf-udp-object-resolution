@@ -102,7 +102,15 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
         """).param("t",tenant()).query(String.class).list();
   }
 
+  Map<String,Group> beforeDecisions(UUID list){
+    return collect(activePlans(),list);
+  }
+
   private Map<String,Group> collect(List<String> plans){
+    return collect(plans,null);
+  }
+
+  private Map<String,Group> collect(List<String> plans,UUID beforeList){
     var groups=new TreeMap<String,Group>();
     var seen=new HashSet<String>();
     for(String plan:plans){
@@ -126,7 +134,7 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
         for(var row:rows){
           if(!seen.add(row.get("visible_hash")+"/"+row.get("urban_object_id")) || !lots.readableAnchor(row,viewer))continue;
           var reader=new LotReferenceReader(lots,viewer,"urban.relationship.read");
-          for(var doubt:reader.doubts(row)){
+          for(var doubt:reader.doubts(row,beforeList)){
             var g=new Group(doubt);
             if(!viewer.permits(READ,resource(g.source(),g.rule())))continue;
             groups.computeIfAbsent(hash(g.key),ignored->g).add(doubt);
@@ -189,6 +197,14 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
     return expiry;
   }
 
+  // A SELECT can turn MULTIPLE into CONTRADICTED. A receipt alone does not
+  // prove that every occurrence has actually left the doubt list.
+  private record Occurrence(String rule,String origin,String object,JsonNode tuple){}
+  private static java.util.stream.Stream<Occurrence> occurrences(Group group){
+    return group.occurrences.keySet().stream().map(id->new Occurrence(group.rule(),group.origin(),id,
+        group.key.get("originalTuple")));
+  }
+
   ObjectNode readPage(JsonNode q){
     UUID list=q.has("listId")?UUID.fromString(str(q,"listId")):UUID.randomUUID();
     int page=q.path("page").asInt(1);
@@ -200,16 +216,40 @@ record ReferenceDoubts(JdbcClient db,LotServing lots,LotReferenceFeed feed,Servi
         .put("page",page).put("expiresAt",expiry.toString()).putNull("nextPage");
     var items=result.putArray("items");
     var frozen=db.sql("""
-        select group_hash,page,case when page=:p then item::text end as item
-        from ouf_udp.reference_group where list_id=:l order by page,position
-        """).param("l",list).param("p",page).query().listOfRows();
+        select g.group_hash,g.page,case when g.page=:p then g.item::text end as item,
+               (g.item->>'complete')::boolean as complete,c.command_key is not null as resolved
+        from ouf_udp.reference_group g left join ouf_udp.reference_command c
+          on c.tenant_id=:t and c.actor=:a and c.group_hash=g.group_hash
+          and c.command->>'listId'=g.list_id::text and c.command->>'groupId'=g.group_id::text
+          and c.receipt->>'state'='DECIDED'
+        where g.list_id=:l order by g.page,g.position
+        """).param("l",list).param("p",page).param("t",tenant()).param("a",viewer.subject()).query().listOfRows();
+    Map<String,Group> before=null;
+    var outstanding=new HashSet<Occurrence>();
+    int remaining=0;
+    boolean exists=page==1;
     for(var row:frozen){
-      need(groups.containsKey(row.get("group_hash")),409,"GROUP_CHANGED");
-      if(row.get("item")!=null)items.add(read((String)row.get("item")));
-      if((int)row.get("page")>page)result.put("nextPage",page+1);
+      int position=(int)row.get("page");
+      exists|=position==page;
+      if(position>page)result.put("nextPage",page+1);
+      String key=(String)row.get("group_hash");
+      var group=groups.get(key);
+      if(group==null){
+        need(Boolean.TRUE.equals(row.get("resolved")),409,"GROUP_CHANGED");
+        if(before==null){
+          before=beforeDecisions(list);
+          groups.values().forEach(g->occurrences(g).forEach(outstanding::add));
+        }
+        group=before.get(key);
+        need(group!=null && occurrences(group).noneMatch(outstanding::contains),409,"GROUP_CHANGED");
+      }else{
+        remaining++;
+        if(row.get("item")!=null)items.add(read((String)row.get("item")));
+      }
+      need(group!=null && Boolean.valueOf(group.complete).equals(row.get("complete")),409,"GROUP_CHANGED");
     }
-    need(page==1 || !items.isEmpty(),404,"GROUP_NOT_FOUND");
-    result.put("groups",frozen.size()).put("arrivedLater",groups.size()-frozen.size());
+    need(exists,404,"GROUP_NOT_FOUND");
+    result.put("groups",frozen.size()).put("arrivedLater",groups.size()-remaining);
     need(result.toString().getBytes(StandardCharsets.UTF_8).length<=MIB,503,"INSTALL_WAIT");
     expires(list);
     return viewer.release(result);

@@ -43,22 +43,20 @@ public class RelatedSearchService {
 
     if(lot.isPresent()){
       boolean inbound=plan.direction()==Direction.INBOUND;
-      String binding=PageCursor.scope(auth,"lot-related-v2",plan,lot.get().get("visible_hash"));
-      UUID after;
-      boolean legacy=false;
-      try{after=cursors.uuid(binding,cursor);}
-      catch(PageCursor.Invalid invalid){
-        // Original tokens already delivered all computed matches.
-        binding=PageCursor.scope(auth,"lot-related",plan,lot.get().get("visible_hash"));
-        after=cursors.uuid(binding,cursor);
-        legacy=true;
-      }
+      var row=lot.get();
+      String binding=PageCursor.scope(auth,"lot-related-v3",plan,row.get("visible_hash"),row.get("_visibility"),
+          row.get("_model"),new TreeSet<>(auth.allowedDataLabels()),new TreeSet<>(auth.capabilities()),
+          auth.checkPolicy() instanceof ReadPolicy policy?policy.version():null);
+      // Old ID-only positions have no evidence for the opposite list and cannot be upgraded safely.
+      var data=cursor==null?null:cursors.open(binding,cursor,36+32);
+      Hit after=data==null?null:position(plan,data);
       if(auth.allowedDataLabels().isEmpty())return new Result(List.of(),false,plan);
-      var page=legacy?lots.links(lot.get(),inbound,after,plan.maxResults(),auth,plan,false)
-          :lots.links(lot.get(),inbound,after,plan.maxResults(),auth,plan);
+      var page=lots.links(row,inbound,after,plan.maxResults(),auth,plan);
+      var digest=HexFormat.of().parseHex(LotContract.hash(page.projection()).substring("sha256:".length()));
+      if(data!=null && !data.equals(java.nio.ByteBuffer.wrap(digest)))throw new PageCursor.Invalid();
       var hits=page.matches().stream().map(e->new Hit(e.id(),e.other(inbound),e.type())).toList();
-      return new Result(hits,page.more() && !page.partial(),plan,page.partial(),
-          page.partial()?cursors.encode(binding,page.lastInspected()):null);
+      String next=page.more()?token(plan,binding,page.next(inbound),digest):null;
+      return new Result(hits,page.more() && !page.partial(),plan,next!=null,next);
     }
     String scope=PageCursor.scope(auth,"related",plan);
     Hit after=seek(plan,scope,cursor);
@@ -67,8 +65,8 @@ public class RelatedSearchService {
       var allowed=new OwnerQueryGuard(db).edges("urban.object.related_search",rows.stream().map(Hit::relationshipId).toList(),auth);
       return hit->Boolean.TRUE.equals(allowed.get(hit.relationshipId()));
     });
-    return new Result(page.items(),page.more(),plan,page.partial(),
-        page.partial()?token(plan,scope,page.next()):null);
+    String next=page.next()==null?null:token(plan,scope,page.next(),new byte[0]);
+    return new Result(page.items(),page.more(),plan,next!=null,next);
   }
 
   @org.springframework.beans.factory.annotation.Autowired(required=false) LotServing lots;
@@ -112,12 +110,14 @@ public class RelatedSearchService {
 
   private Hit seek(LogicalQueryPlan plan,String scope,String cursor){
     if(cursor==null)return null;
-    var data=cursors.open(scope,cursor,36);
+    return position(plan,cursors.open(scope,cursor,36));
+  }
+  private Hit position(LogicalQueryPlan plan,java.nio.ByteBuffer data){
     return new Hit(PageCursor.take(data),PageCursor.take(data),plan.targetTypes().get(data.getInt()));
   }
-  private String token(LogicalQueryPlan plan,String scope,Hit hit){
-    var data=PageCursor.put(java.nio.ByteBuffer.allocate(36),hit.relationshipId());
-    PageCursor.put(data,hit.urbanObjectId()).putInt(plan.targetTypes().indexOf(hit.canonicalType()));
+  private String token(LogicalQueryPlan plan,String scope,Hit hit,byte[] projection){
+    var data=PageCursor.put(java.nio.ByteBuffer.allocate(36+projection.length),hit.relationshipId());
+    PageCursor.put(data,hit.urbanObjectId()).putInt(plan.targetTypes().indexOf(hit.canonicalType())).put(projection);
     return cursors.seal(scope,data);
   }
   private List<Hit> block(LogicalQueryPlan plan,ServingAuthorizationContext auth,Hit after,int count){

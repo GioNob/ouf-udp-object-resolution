@@ -606,6 +606,35 @@ class LotRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.lot_delivery").query(Long.class).single()).isOne();
   }
 
+  @Test void typedStoredEdgesSeekInBothDirections(){
+    stage();
+    worker.tick();
+    var edge=db.sql("""
+        select e.*,a.canonical_type as origin,b.canonical_type as destination from ouf_udp.lot_edge e
+        join ouf_udp.lot_visible_object a on a.urban_object_id=e.source_object_id
+        join ouf_udp.lot_visible_object b on b.urban_object_id=e.target_object_id limit 1
+        """).query().singleRow();
+    var lots=new LotServing(db);
+    lots.linksChoice=true;
+    for(var direction:RelatedSearchService.Direction.values()){
+      boolean inbound=direction==RelatedSearchService.Direction.INBOUND;
+      var anchor=(UUID)edge.get(inbound?"target_object_id":"source_object_id");
+      var type=(String)edge.get(inbound?"destination":"origin");
+      var other=(String)edge.get(inbound?"origin":"destination");
+      var plan=new RelatedSearchService.LogicalQueryPlan(anchor,type,(String)edge.get("relation_iri"),
+          direction,List.of(other),1,"FIXED_RELATIONSHIP_JOIN");
+      var row=lots.linkAnchor(anchor,LotVisible.READER).orElseThrow();
+      var page=lots.links(row,inbound,null,1,LotVisible.READER,plan);
+      assertThat(page.matches()).hasSize(1);
+      var hit=page.matches().getFirst();
+      var after=new RelatedSearchService.Hit(hit.id(),hit.other(inbound),hit.type());
+      var tail=lots.links(row,inbound,after,1,LotVisible.READER,plan);
+      assertThat(tail.matches()).doesNotContain(hit);
+      assertThat(tail.matches().isEmpty()).isEqualTo(!page.more());
+      assertThat(tail.projection()).isEqualTo(page.projection());
+    }
+  }
+
   @Test void committedRevocationAfterAnchorInvalidatesPreparedRelationships(){
     stage();
     worker.tick();

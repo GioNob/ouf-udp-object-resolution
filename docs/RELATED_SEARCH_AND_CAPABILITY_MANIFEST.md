@@ -27,10 +27,28 @@ budget are enforced server-side.
 A missing or unreadable anchor yields the same 404. Page parameters are checked
 before object lookup. A readable retirement has an empty relationship page.
 For computed links, only authorized distinct edges contribute to a degree, a page or the extra row
-that establishes truncation. A cursor is an exclusive seek by relationship UUID.
+that establishes truncation. Object relationship pages seek by relationship UUID.
 Each request reads a new repeatable-read snapshot and rechecks authorization.
-Changes between calls can add or remove results. Restart from the first page
-to include additions ordered before the cursor.
+
+Typed search seeks by target type, target object UUID and relationship UUID.
+A further authorized hit sets `truncated`. Both this case and a scan time stop
+set `partial` and return an encrypted `nextCursor`. At a time stop only the
+inspected prefix can be emitted. The final page omits the cursor.
+
+For lot searches the cursor also binds the actor, plan, policy, visible generations,
+active reference documents and computed matches. When reference onboarding is
+enabled, the API returns HTTP 409 `REFERENCE_CURSOR_STALE` for a changed projection
+or an old ID-only token. Restart the query from the first page.
+
+Governed references check both endpoints and their input dependencies.
+`RESTRICTED` requires restricted relationship permission even with an open mapping.
+`FOLLOW_COLUMNS` can open a link when CSV link choices are enabled and both sides
+pass the column and relationship checks. Existing mappings still constrain access.
+
+Doubt pages keep their frozen positions. A missing group requires a committed
+decision by the reader in that list. UDP checks the original group under current
+permissions by excluding the list's own decisions during validation. An unresolved
+contradiction, a changed group or lost visibility yields HTTP 409 `REFERENCE_GROUP_CHANGED`.
 
 The CSV selector returns the count of distinct readable relationships on the
 paths of the requested published mapping (ouf.published-data.v2). Both the

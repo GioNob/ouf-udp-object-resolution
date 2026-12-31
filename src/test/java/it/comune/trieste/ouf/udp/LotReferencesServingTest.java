@@ -243,9 +243,9 @@ class LotReferencesServingTest {
       assertThat(page.nextCursor()).isNull();
       doReturn(new LotServing.LinkPage(List.of(match),true,false)).when(lots).links(eq(row),eq(inbound),isNull(),eq(1),eq(auth),any());
       var limited=search.search(request,auth);
-      assertThat(limited.partial()).isFalse();
+      assertThat(limited.partial()).isTrue();
       assertThat(limited.truncated()).isTrue();
-      assertThat(limited.nextCursor()).isNull();
+      assertThat(limited.nextCursor()).matches("[A-Za-z0-9_-]{1,256}");
       assertThat(lots.relationships(row,inbound,null,1,auth).nextCursor()).isNotBlank();
     }
     verify(budgets,times(4)).consume(auth,"GRAPH",1,1,1,192L,2000);

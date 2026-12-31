@@ -149,7 +149,11 @@ class RelatedSearchRuntimeTest {
     assertThat(limited.hits()).extracting(RelatedSearchService.Hit::urbanObjectId)
         .hasSize(1).allMatch(Set.of(open, anonymous)::contains);
     assertThat(limited.truncated()).isTrue();
-    assertThat(limited.partial()).isFalse();
+    assertThat(limited.partial()).isTrue();
+    assertThat(limited.nextCursor()).matches("[A-Za-z0-9_-]{1,256}");
+    var tail=related.search(relatedRequest(anchor,1),ownerAuth,limited.nextCursor());
+    assertThat(tail.hits()).hasSize(1).doesNotContainAnyElementsOf(limited.hits());
+    assertThat(tail.nextCursor()).isNull();
 
     UUID foreignTarget = object("foreign-target", "ouf:Dehor", "other");
     UUID inactiveTarget = object("inactive-target", "ouf:Dehor", POLICY_TENANT);
@@ -176,7 +180,7 @@ class RelatedSearchRuntimeTest {
     assertThat(result.hits()).hasSize(2);
     assertThat(result.truncated()).isFalse();
 
-    budgets.consume(ownerAuth, "GRAPH", 1, 0, 0, 0, 16000);
+    budgets.consume(ownerAuth, "GRAPH", 1, 0, 0, 0, 14000);
     assertStatus(HttpStatus.TOO_MANY_REQUESTS, relatedRequest(anchor, 10), ownerAuth);
   }
 

@@ -385,6 +385,22 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       rules.resume();
       assertEquals("NEEDS_REVIEW",rules.receipt(approved,"reader",true).at("/state/status").asText());
     });
+    // Real per-occurrence audit rows must justify a disappearance only in the deciding list.
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      var other=doubts.readPage(query);
+      var reject=cmd.deepCopy().put("choice","REJECT").putNull("optionId").put("reason","NO_VALID_TARGET");
+      assertEquals("DECIDED",str(doubts.decide(reject,allow),"state"));
+      assertTrue(doubts.current().isEmpty());
+      var refreshed=doubts.readPage(again);
+      assertTrue(refreshed.path("items").isEmpty());
+      assertEquals(0,refreshed.path("arrivedLater").intValue());
+      assertEquals(409,assertThrows(ReferenceWire.Error.class,()->doubts.readPage(
+          again.deepCopy().put("listId",str(other,"listId")))).status);
+      doReturn(false).when(viewer).permits(eq(ReferenceDoubts.READ),any(it.comune.trieste.ouf.authorization.ResourceContext.class));
+      assertEquals(409,assertThrows(ReferenceWire.Error.class,()->doubts.readPage(again)).status);
+      doReturn(true).when(viewer).permits(eq(ReferenceDoubts.READ),any(it.comune.trieste.ouf.authorization.ResourceContext.class));
+    });
     var count="select count(*) from ouf_udp.lot_reference_decision";
     var reached=new CountDownLatch(1);
     var release=new CountDownLatch(1);
@@ -406,6 +422,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
       assertEquals(3,db.queryForObject(count,Integer.class));
       var conflicts=tx.execute(status->doubts.current());
       assertFalse(conflicts.isEmpty());
+      assertEquals(409,assertThrows(ReferenceWire.Error.class,()->tx.execute(status->doubts.readPage(again))).status);
       assertTrue(conflicts.values().stream().allMatch(g->"CONTRADICTED".equals(str(g.key,"reason"))));
       assertEquals(3,db.queryForObject("""
           select count(*) from ouf_udp.reference_evidence e join ouf_udp.governance_audit a using(audit_id)
