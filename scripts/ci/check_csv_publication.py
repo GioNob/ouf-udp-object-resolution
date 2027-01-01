@@ -20,7 +20,7 @@ required = {
                                   "withdrawnSemanticRevisionSuspendsBothDirections"},
     "ReferenceIngressTest": {"approvedEventHasPrivateIngress", "frozenDocumentsAndOriginalEvidence",
                              "closedGrammarAndBounds", "translationUsesPinnedDefinitionAndDoesNotSplitOversize",
-                             "frozenGroupRejectsChangedCandidatesAndForeignOptions", "onlyExactOverrideIsEvidence",
+                             "frozenGroupRejectsChangedCandidatesAndForeignOptions", "onlyDecisionAndHistoricalOverrideEvidenceCanBeApplied",
                              "signedBindingAndExpiry", "onlyDefinitiveHoldsRequireReview", "disabledAndUnavailable",
                              "partialEvidenceCannotMakeAUniqueMatch"},
     "LotRuntimeTest": {"profiledPostingsUseCurrentProjectionAndCheckBothDirections",
