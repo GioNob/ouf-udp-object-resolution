@@ -93,8 +93,8 @@ final class OpenDataFiles {
       properties.properties(rule,null);
       properties.write(ttl,json,false);
     }
-    var signals=new TreeMap<Acceptance,Long>(Comparator.comparing((Acceptance a)->a.key().node())
-        .thenComparing(a->a.key().iri()).thenComparing(Acceptance::signal));
+    var signals=new TreeMap<Finding,Long>(Comparator.comparing((Finding a)->a.key().node())
+        .thenComparing(a->a.key().iri()).thenComparing(Finding::signal));
     var unread=new HashMap<Key,Long>();
     long read=0,published=0,held=0;
     String last="";

@@ -84,14 +84,16 @@ class OpenDataLinksTest extends OpenDataFixture {
     assertThat(out.json().split("\"Costa nord\"",-1)).hasSize(2);
   }
 
-  /** A value whose object no link reaches: it may hold the row back, and nothing in public says it was there. */
+  /** A value whose object no link reaches: it still counts as a warning. */
   @Test void whatNoPublicLinkReachesIsNowhere() throws Exception {
     var schema=table(Map.of(TEXT,STRING,LINK,STRING));
     var bare=write(draft(TEXT,LINK),schema,List.of(row(id(1),Map.of(TEXT,one("uno"),LINK,List.of(new Cell("",null))))));
     for(var cell:List.of(text("nascosto",id(9)),new Cell("nascosto",null,id(9)),new Cell("nascosto",null)))
       assertThat(write(draft(TEXT,LINK),schema,List.of(row(id(1),Map.of(TEXT,one("uno"),LINK,List.of(cell)))))).isEqualTo(bare);
-    var held=write(draft(TEXT,LINK),schema,List.of(row(id(1),Map.of(TEXT,one("uno"),LINK,List.of(text(TAX,id(9)))))));
-    assertThat(held.report().toDecide()).isOne();
+    var warned=write(draft(TEXT,LINK),schema,List.of(row(id(1),Map.of(TEXT,one("uno"),LINK,List.of(text(TAX,id(9)))))));
+    assertThat(warned.report().toDecide()).isZero();
+    assertThat(warned.report().signals()).hasSize(1);
+    assertThat(warned.csv()).isEqualTo(bare.csv());
     // A link to an object with nothing recognised would only say that something is missing.
     var unread=write(draft(TEXT,LINK),schema,List.of(row(id(1),Map.of(TEXT,one("uno"),LINK,
         List.of(new Cell("n.d.",null,id(9)))),link(id(1),id(9)))));
@@ -181,29 +183,19 @@ class OpenDataLinksTest extends OpenDataFixture {
     int n=0;
     for(var key:COLUMNS)d.withArray("columns").addObject().put("node",key.node()).put("iri",key.iri()).put("header","c"+n++);
     accept(d,POSITION,"LOCATION");
-    accept(d,NOTE,"FORMULA");
     var rows=new ArrayList<Row>();
     n=0;
     for(var s:STRANGE)rows.add(sample(++n,s));
-    int good=n;
-    for(var key:List.of(PRIVATE,NOTE,EXTRA,NUMBER))
-      for(var s:List.of("Titolare "+TAX,"persona@ente.example","333 1234567")){
-        var held=sample(++n,"ok");
-        held.values().put(key,key==NUMBER?read("INTEGER_V1",s):one(s));
-        // Its own stretch of coast is of nobody else.
-        held.values().put(SAME,List.of(text("solo di una ferma "+n,id(2000+n))));
-        rows.add(new Row(held.id(),held.values(),held.localKeys(),List.of(link(held.id(),id(2000+n)))));
-      }
     var out=write(d,schema,rows);
-    assertThat(out.report().rows()).isEqualTo(good);
-    assertThat(out.report().toDecide()).isEqualTo(n-good);
+    assertThat(out.report().rows()).isEqualTo(n);
+    assertThat(out.report().toDecide()).isZero();
     var graph=same(out,schema,COLUMNS);
-    for(var row:rows.subList(0,good))assertThat(values(graph,row.id(),TEXT.iri())).hasSize(1);
+    for(var row:rows)assertThat(values(graph,row.id(),TEXT.iri())).hasSize(1);
     var catalogue=new OpenDataCatalog(CONFIG);
     var table=new OpenDataCatalog.Table(rule(d),LocalDate.of(2026,1,1),LocalDate.of(2026,1,2),out.report());
     var described=catalogue.render(List.of(table),LocalDate.of(2026,1,1));
-    assertThat(out.csv()+out.ttl()+out.json()+described+catalogue.page(table)).doesNotContain(TAX,"persona@","333 1234567","codice interno",
-        "non-scelta","AB-1","solo di una ferma",PRIVATE.iri(),EXTRA.iri());
+    assertThat(out.csv()+out.ttl()+out.json()+described+catalogue.page(table)).doesNotContain("codice interno",
+        "non-scelta","AB-1",PRIVATE.iri(),EXTRA.iri());
     // The catalogue is about the table and its files: no object of the rows is one of its subjects.
     assertThat(described.toString()+catalogue.page(table)).doesNotContain(id(900).toString(),id(1).toString(),KIND,RELATION);
     // Same data in another order: same bytes.

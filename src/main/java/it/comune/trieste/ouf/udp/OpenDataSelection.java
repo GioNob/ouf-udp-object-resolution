@@ -9,7 +9,7 @@ final class OpenDataSelection {
   enum Part { FILE, HELD, OUT }
   record Linked(Key key,UUID object,Value value) {}
   /** @param values the cells of the row @param linked those of its linked objects again, each with its object */
-  record Result(Part part,String valueHash,Set<Acceptance> signals,Map<Key,List<Value>> values,Set<Linked> linked,Set<Key> unread) {}
+  record Result(Part part,String valueHash,Set<Finding> signals,Map<Key,List<Value>> values,Set<Linked> linked,Set<Key> unread) {}
   final OpenDataRule rule;
   private final OpenDataTable table;
   private final OpenDataSignals detector;
@@ -39,14 +39,14 @@ final class OpenDataSelection {
       var field=table.fields().get(key);
       if(field==null || !field.open())throw new IllegalArgumentException("COLUMN_NOT_OPEN");
       require(Objects.equals(column.term(),field.term()));
-      if("geometry".equals(field.type()) && !rule.accepted().contains(new Acceptance(key,Signal.LOCATION)))
+      if("geometry".equals(field.type()) && !rule.locations().contains(key))
         throw new IllegalArgumentException("LOCATION_NOT_ACCEPTED");
       chosen.add(key);
       require(names.add(column.header()));
       if(field.controlled())require(names.add(column.header()+"_uri") && names.add(column.header()+"_fino_al"));
     }
     headers=List.copyOf(names);
-    for(var a:rule.accepted())require(table.fields().containsKey(a.key()));
+    require(table.fields().keySet().containsAll(rule.locations()));
     for(var c:rule.person().rowCriteria()){
       var field=table.fields().get(c.key());
       require(field!=null && field.controlled());
@@ -99,7 +99,7 @@ final class OpenDataSelection {
     var linked=new LinkedHashSet<Linked>();
     var unread=new HashSet<Key>();
     var incomplete=new HashSet<Key>();
-    var signals=new HashSet<Acceptance>();
+    var signals=new HashSet<Finding>();
     var raw=new TreeMap<String,Map<String,List<List<String>>>>();
     var inspect=new HashMap<Key,List<String>>();
     for(var item:row.values().entrySet()){
@@ -141,14 +141,14 @@ final class OpenDataSelection {
       }
       if(entries.isEmpty() || incomplete.contains(key)
           || entries.stream().anyMatch(v->!criterion.known().contains(v.uri())))
-        signals.add(new Acceptance(key,Signal.NEW_VALUE));
+        signals.add(new Finding(key,Signal.NEW_VALUE));
     }
     inspect.put(LOCAL_KEY,List.copyOf(row.localKeys().values()));
     inspect.forEach((key,texts)->{
       for(var text:texts)for(var signal:detector.detect(text))
-        if(signal!=Signal.FORMULA || chosen.contains(key))signals.add(new Acceptance(key,signal));
+        signals.add(new Finding(key,signal));
     });
-    boolean held=signals.stream().anyMatch(a->a.signal()==Signal.NEW_VALUE || !rule.accepted().contains(a));
+    boolean held=signals.stream().anyMatch(a->a.signal()==Signal.NEW_VALUE);
     var choice=rule.rows().get(row.id());
     // A yes is for the values that the person saw. A no is for the row, until a person takes it back.
     Part part=choice!=null && !choice.publish()?Part.OUT

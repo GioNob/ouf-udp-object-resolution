@@ -196,7 +196,6 @@ class OpenDataTermTest extends OpenDataFixture {
     var m=mapping();
     m.withObject("/include/0").put("reader","DECIMAL_DOT_V1");
     var schema=schema(m,d);
-    accept(d,NUMBER,"PHONE");
     for(String value:List.of("0.000000000000000001","12345678901234567890.123456789012345678","50000000000000000000")){
       var read=LotServing.stored("{\"n\":"+value+"}").get("n");
       var row=new Row(id(1),Map.of(NUMBER,List.of(new Cell(value,read))));

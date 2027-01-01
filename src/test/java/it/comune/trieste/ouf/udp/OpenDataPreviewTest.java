@@ -124,11 +124,12 @@ class OpenDataPreviewTest extends OpenDataFixture {
     assertThat(page(List.of(row),1,false,FILE).at("/items/0/valueHash").asText()).isEqualTo(full);
   }
 
-  @Test void aRowThatWaitsForAReservedValueIsShownOnlyToWhoReadsIt(){
+  @Test void aReservedWarningIsVisibleOnlyWithAccessToItsColumn(){
     request.setAll(draft(TEXT));
-    var row=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one("person@example.invalid")));
-    for(var part:OpenDataSelection.Part.values())assertThat(page(List.of(row),1,true,part).get("items")).isEmpty();
-    assertThat(page(List.of(row),1,false,OpenDataSelection.Part.HELD).get("items")).hasSize(1);
+    var input=List.of(new Row(id(1),Map.of(TEXT,one("shown"),CODE,one("person@example.invalid"))));
+    assertThat(page(input,1,true,FILE).at("/items/0/signals")).isEmpty();
+    assertThat(page(input,1,false,FILE).at("/items/0/signals/0/signal").asText()).isEqualTo("EMAIL");
+    assertThat(page(input,1,false,OpenDataSelection.Part.HELD).get("items")).isEmpty();
   }
 
   @Test void aLocalKeyIsNotAnAuthorizedPropertyOrAPublicFingerprint(){
@@ -136,7 +137,7 @@ class OpenDataPreviewTest extends OpenDataFixture {
       var row=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one(NS+"a")),Map.of("local",local));
       var result=new OpenDataSelection(rule(request),schema,CONFIG).select(row);
       var response=page(List.of(row),1,false,result.part());
-      assertThat(response.get("items")).hasSize(result.part()==FILE?1:0);
+      assertThat(response.get("items")).hasSize(1);
       assertThat(response.toString()).doesNotContain(local,result.valueHash());
     }
   }
@@ -246,14 +247,14 @@ class OpenDataPreviewTest extends OpenDataFixture {
   @Test void draftSummaryTellsTheOwnerWhatToApproveWithoutNamingReservedColumns(){
     var report=read("""
         {"rows":9,"notIncluded":3,"toDecide":1,"unique":[1],"unread":[1],"files":[{"hash":"private"}],
-         "signals":[{"iri":"urn:open","open":true,"signal":"PHONE"},{"iri":"urn:reserved","open":false,"signal":"EMAIL"}]}
+         "signals":[{"iri":"urn:open","open":true,"signal":"PLATE"},{"iri":"urn:reserved","open":false,"signal":"EMAIL"}]}
         """);
     var edition=new OpenDataState.Edition(id(0),"p",1,request,true,"READY",null,"base","draft",1,1,"p","m",report,null);
     var summary=edition.summary();
     for(String key:List.of("rows","notIncluded","toDecide","unique","unread"))assertThat(summary.get(key)).isEqualTo(report.get(key));
     assertThat(summary.get("files")).isEmpty();
     assertThat(summary.get("signals")).hasSize(1);
-    assertThat(summary.toString()).contains("PHONE").doesNotContain("EMAIL","urn:reserved","private");
+    assertThat(summary.toString()).contains("PLATE").doesNotContain("EMAIL","urn:reserved","private");
     var computing=new OpenDataState.Edition(id(0),"p",1,request,true,"COMPUTING",null,"base",null,1,1,"p","m",JSON.nullNode(),null).summary();
     assertThat(computing.get("rows").isNull()).isTrue();
     assertThat(computing.get("signals").isArray()).isTrue();

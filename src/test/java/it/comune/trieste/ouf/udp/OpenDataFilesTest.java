@@ -33,29 +33,21 @@ class OpenDataFilesTest extends OpenDataFixture {
     return model;
   }
 
-  @Test void restrictedAndUnselectedStayOutEvenAfterDecision() throws Exception {
+  @Test void restrictedAndUnselectedValuesStayPrivate() throws Exception {
     var draft=draft(TEXT);
     var schema=table(Map.of(TEXT,STRING,PRIVATE,new Field("string",false,null),EXTRA,STRING));
     var other=new Row(id(1),Map.of(TEXT,one("uno"),PRIVATE,one("interno")));
     var suspect=new Row(id(2),Map.of(TEXT,one("due"),PRIVATE,one("Titolare "+TAX),EXTRA,one("omesso")));
     var first=write(draft,schema,List.of(other,suspect));
-    assertThat(first.report.rows()).isOne();
-    assertThat(first.report.notIncluded()).isEqualTo(2);
-    assertThat(first.report.toDecide()).isOne();
+    assertThat(first.report.rows()).isEqualTo(2);
+    assertThat(first.report.notIncluded()).isOne();
+    assertThat(first.report.toDecide()).isZero();
     assertThat(first.report.signals()).singleElement().satisfies(s->{
       assertThat(s.open()).isFalse();
       assertThat(s.signal()).isEqualTo(OpenDataSignals.Signal.TAX_CODE);
     });
-    assertThat(first.csv+first.ttl+first.json).doesNotContain("due",TAX,"interno","omesso",PRIVATE.iri(),EXTRA.iri());
+    assertThat(first.csv+first.ttl+first.json).contains("due").doesNotContain(TAX,"interno","omesso",PRIVATE.iri(),EXTRA.iri());
     assertThat(JSON.writeValueAsString(first.report)).doesNotContain(TAX,"interno","omesso");
-    var hash=new OpenDataSelection(rule(draft),schema,CONFIG).select(suspect).valueHash();
-    draft.withArray("rows").addObject().put("id",id(2).toString()).put("valueHash",hash).put("publish",true);
-    var second=write(draft,schema,List.of(other,suspect));
-    assertThat(second.report.rows()).isEqualTo(2);
-    assertThat(second.report.contentHash()).isNotEqualTo(first.report.contentHash());
-    assertThat(second.csv+second.ttl+second.json).contains("due").doesNotContain(TAX,"interno","omesso","private","extra");
-    var changed=new Row(id(2),Map.of(TEXT,one("due"),PRIVATE,one(TAX),EXTRA,one("omesso")));
-    assertThat(write(draft,schema,List.of(other,changed)).report.toDecide()).isOne();
     assertThatIllegalArgumentException().isThrownBy(()->new OpenDataFiles(CONFIG,rule(draft(PRIVATE)),schema))
         .withMessage("COLUMN_NOT_OPEN");
   }
@@ -70,7 +62,7 @@ class OpenDataFilesTest extends OpenDataFixture {
       d.withArray("rows").addObject().put("id",id(2).toString()).put("valueHash",hash).put("publish",publish);
       var after=new Row(id(2),Map.of(TEXT,one(text),EXTRA,one("dopo")));
       assertThat(new OpenDataSelection(rule(d),schema,CONFIG).select(after).part())
-          .isEqualTo(!publish?OUT:text.equals(TAX)?HELD:OpenDataSelection.Part.FILE);
+          .isEqualTo(publish?OpenDataSelection.Part.FILE:OUT);
       if(publish)continue;
       var output=write(d,schema,List.of(new Row(id(1),Map.of(TEXT,one("uno"))),after));
       assertThat(output.report.rows()).isOne();
@@ -78,7 +70,7 @@ class OpenDataFilesTest extends OpenDataFixture {
     }
   }
 
-  @Test void criterionWinsAndUnknownNeedsDecision(){
+  @Test void criterionWinsAndUnknownNeedsDecision() throws Exception {
     var d=draft(TEXT);
     var person=(ObjectNode)d.get("person");
     var c=person.put("answer","SOME_ROWS").withArray("rowCriteria").addObject()
@@ -94,11 +86,22 @@ class OpenDataFilesTest extends OpenDataFixture {
     for(var value:List.of("",NS+"c","unknown")){
       var result=selection.select(new Row(id(2),Map.of(CODE,one(value))));
       assertThat(result.part()).isEqualTo(HELD);
-      assertThat(result.signals()).contains(new OpenDataRule.Acceptance(CODE,OpenDataSignals.Signal.NEW_VALUE));
+      assertThat(result.signals()).contains(new OpenDataRule.Finding(CODE,OpenDataSignals.Signal.NEW_VALUE));
     }
     assertThat(selection.select(new Row(id(3),Map.of(CODE,one(NS+"a")))).part()).isEqualTo(OpenDataSelection.Part.FILE);
     d.withArray("rows").addObject().put("id",id(1).toString()).put("valueHash",out.valueHash()).put("publish",true);
     assertThat(new OpenDataSelection(rule(d),schema,CONFIG).select(excluded).part()).isEqualTo(OUT);
+    var unknown=new Row(id(2),Map.of(CODE,one(NS+"c"),TEXT,one(TAX)));
+    var held=write(d,schema,List.of(unknown));
+    assertThat(held.report.rows()).isZero();
+    assertThat(held.report.toDecide()).isOne();
+    assertThat(held.report.signals()).extracting(SignalCount::signal)
+        .containsExactlyInAnyOrder(OpenDataSignals.Signal.NEW_VALUE,OpenDataSignals.Signal.TAX_CODE);
+    d.withArray("rows").addObject().put("id",id(2).toString())
+        .put("valueHash",selection.select(unknown).valueHash()).put("publish",true);
+    assertThat(write(d,schema,List.of(unknown)).csv).contains(TAX);
+    var changed=new Row(id(2),Map.of(CODE,one(NS+"c"),TEXT,one("altro")));
+    assertThat(write(d,schema,List.of(changed)).report.toDecide()).isOne();
     c.withArray("known").add(NS+"absent");
     assertThatIllegalArgumentException().isThrownBy(()->new OpenDataSelection(rule(d),schema,CONFIG));
   }
@@ -172,28 +175,27 @@ class OpenDataFilesTest extends OpenDataFixture {
     }
   }
 
-  /** A numeric local key looks like a phone number: the reason is visible and one acceptance is enough. */
-  @Test void localKeySignalsAreCountedAndAcceptable() throws Exception {
-    var schema=table(Map.of(TEXT,STRING));
-    var d=draft(TEXT);
-    var rows=List.of(new Row(id(1),Map.of(TEXT,one("uno")),Map.of("k","00012345")),
-        new Row(id(2),Map.of(TEXT,one("due")),Map.of("k",TAX)));
-    var before=write(d,schema,rows);
-    assertThat(before.report.toDecide()).isEqualTo(2);
-    assertThat(before.report.signals()).allMatch(s->!s.open() && s.iri().equals(LOCAL_KEY.iri()))
-        .extracting(SignalCount::signal).containsExactly(OpenDataSignals.Signal.TAX_CODE,OpenDataSignals.Signal.PHONE);
-    assertThat(before.toString()).doesNotContain("00012345",TAX);
-    accept(d,LOCAL_KEY,"PHONE");
-    var after=write(d,schema,rows);
-    assertThat(after.report.rows()).isOne();
-    assertThat(after.report.toDecide()).isOne();
-    assertThat(after.csv+after.ttl+after.json).doesNotContain(LOCAL_KEY.iri(),"00012345",TAX,"due");
+  @Test void warningsCountOncePerRowAndColumnWithoutHoldingRows() throws Exception {
+    var schema=table(Map.of(TEXT,STRING,PRIVATE,new Field("string",false,null),EXTRA,STRING));
+    var samples=Map.of("TAX_CODE",TAX,"EMAIL","a@b.example","IBAN","IT60X0542811101000000123456",
+        "PLATE","AB 123 CD","NAME_SHAPE","Mario Rossi","FORMULA","=1+1");
+    for(var sample:samples.entrySet()){
+      var value=sample.getValue();
+      var row=new Row(id(1),Map.of(TEXT,one(value),PRIVATE,one(value),EXTRA,one(value)),
+          Map.of("a",value,"b",value));
+      var out=write(draft(TEXT),schema,List.of(row));
+      assertThat(out.csv).contains(id(1)+","+value+"\r\n");
+      assertThat(out.report.rows()).isOne();
+      assertThat(out.report.toDecide()).isZero();
+      assertThat(out.report.signals()).allMatch(s->s.signal().name().equals(sample.getKey()) && s.rows()==1)
+          .extracting(SignalCount::iri).containsExactlyInAnyOrder(TEXT.iri(),PRIVATE.iri(),EXTRA.iri(),LOCAL_KEY.iri());
+    }
     assertThatIllegalArgumentException().isThrownBy(()->new OpenDataFiles(CONFIG,
         rule(draft().set("columns",JSON.createArrayNode().add(JSON.createObjectNode().put("node",LOCAL_KEY.node())
             .put("iri",LOCAL_KEY.iri()).put("header","k")))),schema)).withMessage("COLUMN_NOT_OPEN");
   }
 
-  @Test void formulasWaitForAPersonOnlyWhereTheyWouldBePublished() throws Exception {
+  @Test void formulasAreCountedEvenOutsideTheFile() throws Exception {
     var schema=table(Map.of(TEXT,STRING,EXTRA,STRING,NUMBER,new Field("decimal",true,null)));
     var number=List.of(Cell.scalar("DECIMAL_COMMA_V1","-1,50"));
     var rows=new ArrayList<Row>();
@@ -202,12 +204,8 @@ class OpenDataFilesTest extends OpenDataFixture {
     for(String v:List.of("-","- nessuna","+39","a=b","-5"))rows.add(new Row(id(++n),Map.of(TEXT,one(v),EXTRA,one("=1"),NUMBER,number)));
     var d=draft(TEXT,NUMBER);
     var report=write(d,schema,rows).report;
-    assertThat(report.rows()).isEqualTo(5);
-    assertThat(report.signals()).singleElement().satisfies(s->{
-      assertThat(s.signal()).isEqualTo(OpenDataSignals.Signal.FORMULA);
-      assertThat(s.rows()).isEqualTo(5);
-    });
-    accept(d,TEXT,"FORMULA");
+    assertThat(report.rows()).isEqualTo(10);
+    assertThat(report.signals()).hasSize(2).allMatch(s->s.signal()==OpenDataSignals.Signal.FORMULA && s.rows()==5);
     assertThat(write(d,schema,rows).csv).contains(",=1+1,");
   }
 
@@ -257,19 +255,17 @@ class OpenDataFilesTest extends OpenDataFixture {
     assertThat(after.contentHash()).isNotEqualTo(write(d,schema,List.of(left,changed)).report.contentHash());
   }
 
-  @Test void approvalIsScopedAndUnreadTextIsStillScanned() throws Exception {
+  @Test void unreadTextIsStillScanned() throws Exception {
     var d=draft(TEXT,DATE);
     var schema=table(Map.of(TEXT,STRING,DATE,new Field("date",true,null),PRIVATE,new Field("string",false,null)));
-    accept(d,TEXT,"EMAIL");
     var rows=List.of(new Row(id(1),Map.of(TEXT,one("unit@example.invalid"))),
         new Row(id(2),Map.of(PRIVATE,one("unit@example.invalid"))),
         new Row(id(3),Map.of(DATE,List.of(Cell.scalar("DATE_ISO_V1",TAX)))));
     var result=write(d,schema,rows);
-    assertThat(result.report.rows()).isOne();
-    assertThat(result.report.toDecide()).isEqualTo(2);
+    assertThat(result.report.rows()).isEqualTo(3);
+    assertThat(result.report.toDecide()).isZero();
+    assertThat(result.report.signals()).extracting(SignalCount::iri)
+        .containsExactlyInAnyOrder(TEXT.iri(),PRIVATE.iri(),DATE.iri());
     assertThat(result.toString()).doesNotContain(TAX);
-    var first=new OpenDataSelection(rule(d),schema,CONFIG).select(rows.getFirst());
-    d.withArray("rows").addObject().put("id",id(1).toString()).put("valueHash",first.valueHash()).put("publish",false);
-    assertThat(write(d,schema,rows).report.rows()).isZero();
   }
 }

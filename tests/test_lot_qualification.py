@@ -16,7 +16,7 @@ EXCHANGE = Path(os.environ.get("OUF_LOT_VECTORS", ROOT / "src/test/resources/exc
 PINS = {
     "withdrawals": "2d1b3d08e8be7723e24301f7aedde01ac3909989ce89cac43eef3be0cad9c38b",
     "lot-control": "edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
-    "row-model-exchange": "48460bbf05efaa2f89b14a0f5e748b798601f51b0a5288d2c09c9e5dc99ffc65",
+    "row-model-exchange": "fa7ca2683554d6480f0db0905ce8b8515fa97318ae16949bfa067d53acd80348",
     "ths-api": "7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6"
 }
 

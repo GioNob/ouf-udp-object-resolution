@@ -56,12 +56,12 @@ class OpenDataObjectTest extends OpenDataFixture {
     var schema=table(Map.of(TEXT,STRING,CODE,CONTROLLED));
     var selection=new OpenDataSelection(rule(draft(TEXT,CODE)),schema,config);
     var row=row(ID,Map.of(TEXT,one(TAX)));
-    var held=selection.select(row);
-    assertEquals(OpenDataSelection.Part.HELD,held.part());
-    assertEquals("",selection.distribution(ID,held,List.of(TAX)).getFirst());
+    var warned=selection.select(row);
+    assertEquals(OpenDataSelection.Part.FILE,warned.part());
+    assertEquals(selection.objectPrefix+ID,selection.distribution(ID,warned,List.of(TAX)).getFirst());
     assertEquals(List.of("id","object_url","text","code","code_uri","code_fino_al"),selection.headers);
     var draft=draft(TEXT);
-    draft.withArray("rows").addObject().put("id",ID.toString()).put("valueHash",held.valueHash()).put("publish",false);
+    draft.withArray("rows").addObject().put("id",ID.toString()).put("valueHash",warned.valueHash()).put("publish",false);
     var out=new OpenDataSelection(rule(draft),schema,config).select(row);
     assertEquals(OpenDataSelection.Part.OUT,out.part());
     assertEquals("",selection.distribution(ID,out,List.of(TAX)).getFirst());

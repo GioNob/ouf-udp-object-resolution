@@ -21,7 +21,7 @@ Il custode dell'installazione fornisce i valori effettivi nel profilo privato. L
 | `themes`, `frequencies`, `hvd-categories` | Mappe da codice ufficiale a nome italiano, verificate dal custode. Di serie ECON e TRAN, CONT, DAILY e IRREG, nessuna categoria HVD. Conservare maiuscole e trattini bassi usando chiavi tra parentesi quadre. Voci mancanti rifiutate. |
 | `catalog-territorial` | `false`. Filtra solo il catalogo DCAT. |
 | `hold-share` | Frazione da 0 a 1, di serie 0,20. Il gestore delle edizioni confronta con questa soglia la quota di righe da decidere. |
-| `national.tax-code`, `national.plate`, `national.phone` | Espressioni regolari del profilo italiano in `application.yml`. Codice fiscale con controllo finale e telefono anche nel testo, targa a cella intera. |
+| `national.tax-code`, `national.plate` | Espressioni regolari del profilo italiano in `application.yml`. Codice fiscale con controllo finale anche nel testo, targa a cella intera. |
 | `national.iban-lengths` | Lunghezza per sigla nazionale, IT 27. Per le altre sigle si applica il limite internazionale di 15–34 caratteri. Sempre verifica modulo 97. |
 
 La consegna e il lookup richiedono `ouf.udp.onboarding.open-data.write`. La lettura anonima usa solo il prefisso `/api/public/v1/open-data/`. Ogni file richiede una nuova verifica della generazione, compreso il limite `ouf.udp.permits-not-before` dopo un ripristino. Il gestore riserva spazio temporaneo privato per i tre formati e per il conteggio dei valori unici. Il registro `open_data_file` conserva le chiavi opache EXPORT fino alla conferma della cancellazione. Le vecchie edizioni non hanno URL dedicati.

@@ -572,27 +572,44 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(files).isEmpty();
   }
 
-  @Test void doubtfulRowsAreWithheldAndTheRuleResumesOnTheNextGoodVersion() throws Exception {
-    approve();
-    csv=base.next(2,(mapping,plan,data)->((ObjectNode)data.get(0)).put("titolo",OpenDataFixture.TAX));
-    run();
-    var safe=current();
-    assertThat(safe.at("/waiting/code").asText()).isEqualTo("ROWS_TO_DECIDE");
-    assertThat(safe.at("/published/rows").asLong()).isEqualTo(8);
-    assertThat(readFile().getContentAsString()).doesNotContain(OpenDataFixture.TAX);
-    csv=base.next(3,(mapping,plan,data)->{
+  @Test void warningsSurvivePreviewAndAutomaticPublicationAfterRestart() throws Exception {
+    csv=base.next(2,(mapping,plan,data)->{
       for(int i=0;i<2;i++)((ObjectNode)data.get(i)).put("titolo",OpenDataFixture.TAX);
     });
-    run();
-    assertThat(current().path("status").asText()).isEqualTo("HELD");
-    assertThat(current().at("/waiting/code").asText()).isEqualTo("TOO_MANY_HELD");
-    assertThat(current().get("published")).isEqualTo(safe.get("published"));
-    csv=base.next(4);
-    run();
+    draft();
+    var report=current().get("draft");
+    assertThat(report.path("toDecide").asInt(-1)).isZero();
+    assertThat(report.at("/signals/0/signal").asText()).isEqualTo("TAX_CODE");
+    assertThat(report.at("/signals/0/rows").asInt()).isEqualTo(2);
+    assertThat(preview(OpenDataSelection.Part.HELD)).isEmpty();
+    assertThat(preview(OpenDataSelection.Part.FILE)).hasSize(9)
+        .filteredOn(item->item.path("signals").toString().contains("TAX_CODE")).hasSize(2);
+    confirmed();
+    assertThat(readFile().getContentAsString()).contains(OpenDataFixture.TAX);
+    csv=base.next(3,(mapping,plan,data)->{
+      for(int i=0;i<3;i++)((ObjectNode)data.get(i)).put("titolo","person@example.invalid");
+    });
+    var job=worker.claim();
+    worker.prepare(job);
+    worker=restart();
+    worker.execute(job);
     assertThat(current().path("status").asText()).isEqualTo("ACTIVE");
     assertThat(current().get("waiting").isNull()).isTrue();
+    assertThat(current().at("/published/rows").asLong()).isEqualTo(9);
+    assertThat(readFile().getContentAsString()).contains("person@example.invalid");
     cleanup();
     assertThat(files).hasSize(3);
+  }
+
+  @Test void oldDraftRequiresFreshPreparation() throws Exception {
+    draft();
+    var stale=event("APPROVE");
+    try(var sql=getClass().getResourceAsStream("/db/lot/V100__open_data_warnings.sql")){
+      db.sql(new String(sql.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8)).update();
+    }
+    assertThat(current().at("/draft/code").asText()).isEqualTo("OPEN_DATA_DRAFT_CHANGED");
+    assertThat(send(stale).path("applied").asBoolean()).isFalse();
+    approve();
   }
 
   @Test void newRuleReplacesEveryFormatAndDraftCannotOutliveItsGeneration() throws Exception {
@@ -631,7 +648,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
         Set.of("urban.object.search","urban.object.read","urban.relationship.read","urban.object.history.read"),Set.of("OPEN"),"d","r");
   }
 
-  @Test void restrictedSignalStillHoldsTheRowWithoutDisclosingItsColumn() throws Exception {
+  @Test void restrictedSignalDoesNotDiscloseItsColumn() throws Exception {
     csv=base.next(2,(mapping,plan,data)->((ObjectNode)data.get(0)).put("titolo","person@example.invalid"));
     closeColumn();
     var request=event("PREPARE");
@@ -641,12 +658,11 @@ class OpenDataPostgresTest extends LotPostgresContext {
     var held=page(OpenDataSelection.Part.HELD,JSON.nullNode());
     assertThat(held.get("items")).isEmpty();
     var leaves=preview(OpenDataSelection.Part.FILE);
-    assertThat(leaves).hasSize(8);
+    assertThat(leaves).hasSize(9);
     assertThat(leaves.toString()).doesNotContain("EMAIL","person@",str(csv.mapping.at("/include/1/target"),"propertyIri"));
     assertThat(held.toString()).doesNotContain("EMAIL","person@",str(csv.mapping.at("/include/1/target"),"propertyIri"));
     assertThat(current().path("draft").toString()).doesNotContain("EMAIL",str(csv.mapping.at("/include/1/target"),"propertyIri"));
-    // The owner still learns that one row waits, or could not approve.
-    assertThat(current().at("/draft/toDecide").asInt()).isOne();
+    assertThat(current().at("/draft/toDecide").asInt(-1)).isZero();
     assertThat(current().at("/draft/rows").isIntegralNumber()).isTrue();
   }
 
@@ -808,37 +824,34 @@ class OpenDataPostgresTest extends LotPostgresContext {
   }
 
   /** Rows meet at one object and each attaches its own to it. The last row stays out: what it alone says stays out too. */
-  @ParameterizedTest @CsvSource({"false,OUT","false,HELD","true,OUT","true,HELD"})
-  void whatOnlyAnExcludedRowSaysIsNowhere(boolean direct,OpenDataSelection.Part part) throws Exception {
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void whatOnlyAnExcludedRowSaysIsNowhere(boolean direct) throws Exception {
     csv=base.next(2,(mapping,plan,data)->{
       if(direct)shared(mapping,plan,data);
       else several(mapping,plan,data);
-      if(part==OpenDataSelection.Part.HELD)((ObjectNode)data.get(8)).put(str(mapping.at("/include/0"),"field"),"M09 persona@ente.example");
     });
     String below=db.sql("""
         select o.urban_object_id::text from ouf_udp.lot_object o join ouf_udp.lot_partition s using(visible_hash)
         where o.body->>'typeCode'='BELOW' and o.body->>'properties' like '%"  M01"%'
         """).query(String.class).single();
-    if(part==OpenDataSelection.Part.OUT){
-      approve();
-      for(var format:OpenDataFiles.Format.values())
-        assertThat(get("items",state.config.fileStem()+"."+format).getContentAsString()).contains(SAID);
-      assertThat(graph(OpenDataFiles.Format.ttl).toString()).contains(below);
-      draft();
-      JsonNode last=null;
-      for(var item:preview(OpenDataSelection.Part.FILE)){
-        // Every row shows its own cell, not those of the rows it meets.
-        boolean own=item.at("/values/0").asText().equals("M09");
-        assertThat(item.at("/values/1").asText()).isEqualTo(own?SAID:!direct && item.at("/values/0").asText().equals("M01")?"M02":"M01");
-        if(own)last=item;
-      }
-      var request=event("PREPARE");
-      ((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",str(last,"id"))
-          .put("valueHash",str(last,"valueHash")).put("publish",false);
-      send(request);
-      run();
-    }else draft();
-    assertThat(preview(part)).hasSize(1);
+    approve();
+    for(var format:OpenDataFiles.Format.values())
+      assertThat(get("items",state.config.fileStem()+"."+format).getContentAsString()).contains(SAID);
+    assertThat(graph(OpenDataFiles.Format.ttl).toString()).contains(below);
+    draft();
+    JsonNode last=null;
+    for(var item:preview(OpenDataSelection.Part.FILE)){
+      // Every row shows its own cell, not those of the rows it meets.
+      boolean own=item.at("/values/0").asText().equals("M09");
+      assertThat(item.at("/values/1").asText()).isEqualTo(own?SAID:!direct && item.at("/values/0").asText().equals("M01")?"M02":"M01");
+      if(own)last=item;
+    }
+    var request=event("PREPARE");
+    ((ObjectNode)request.get("rule")).withArray("rows").addObject().put("id",str(last,"id"))
+        .put("valueHash",str(last,"valueHash")).put("publish",false);
+    send(request);
+    run();
+    assertThat(preview(OpenDataSelection.Part.OUT)).hasSize(1);
     var others=preview(OpenDataSelection.Part.FILE);
     assertThat(others).hasSize(8);
     assertThat(others.toString()).doesNotContain(SAID,below);
@@ -849,7 +862,7 @@ class OpenDataPostgresTest extends LotPostgresContext {
     // The one that says M02, when there is one, is still alone.
     assertThat(draft.at("/unique/1/rows").asInt()).isEqualTo(direct?0:1);
     assertThat(send(event("APPROVE")).get("applied").asBoolean()).isTrue();
-    nowhere(8,SAID,below,"persona@");
+    nowhere(8,SAID,below);
     var graph=graph(OpenDataFiles.Format.ttl);
     // Each of the others keeps its own object, reached through the common one.
     assertThat(graph.listSubjectsWithProperty(graph.createProperty(str(csv.mapping.at("/include/1/target"),"propertyIri"))).toList()).hasSize(8);
@@ -1252,32 +1265,6 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(current().at("/published/rows").asInt()).isEqualTo(9);
     assertThat(readFile().getContentAsString()).contains(str(first,"id"));
     assertThat(db.sql("select count(*) from ouf_udp.open_data_excluded").query(Integer.class).single()).isZero();
-  }
-
-  /** It came back with a file that did not leave. The next time it is missing the person is asked again. */
-  @Test void aRowLeftOutThatComesBackWithAFileThatDoesNotLeaveIsKnownAgain() throws Exception {
-    csv=base.next(2,(mapping,plan,data)->{
-      for(int i=0;i<2;i++)((ObjectNode)data.get(i)).put("titolo",OpenDataFixture.TAX);
-    });
-    var doubtful=csv;
-    String one=visible();
-    draft();
-    var first=preview(OpenDataSelection.Part.FILE).get(0);
-    prepared(first);
-    assertThat(send(event("APPROVE")).at("/state/status").asText()).isEqualTo("ACTIVE");
-    csv=base.next(3);
-    var good=csv;
-    String two=visible();
-    prepared(first);
-    confirmed();
-    back(one);
-    csv=doubtful;
-    run();
-    assertThat(current().at("/waiting/code").asText()).isEqualTo("TOO_MANY_HELD");
-    back(two);
-    csv=good;
-    run();
-    assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
   }
 
   @Test void aRowLeftOutWithOtherValuesStaysOut() throws Exception {

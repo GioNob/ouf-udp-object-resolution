@@ -5,7 +5,7 @@ import java.util.*;
 import java.util.regex.Pattern;
 
 final class OpenDataSignals {
-  enum Signal { TAX_CODE, IBAN, EMAIL, PHONE, PLATE, NAME_SHAPE, NEW_VALUE, LOCATION, FORMULA }
+  enum Signal { TAX_CODE, IBAN, EMAIL, PLATE, NAME_SHAPE, NEW_VALUE, FORMULA }
 
   // Onboarding RowCsvAccess.NAME and warning(): strip, 128 UTF-16 units, whole value.
   private static final Pattern NAME=Pattern.compile("\\p{Lu}[\\p{L}’'-]+(?: +\\p{Lu}[\\p{L}’'-]+){1,4}");
@@ -15,12 +15,11 @@ final class OpenDataSignals {
   private static final Pattern FORMULA=Pattern.compile("(?s)\\s*(?:=|[+@-].*[(|!]).*");
   private static final Pattern START=Pattern.compile("(?i)(?<![a-z0-9])[a-z]{2}\\d{2}");
   private static final int[] ODD={1,0,5,7,9,13,15,17,19,21,1,0,5,7,9,13,15,17,19,21,2,4,18,20,11,3,6,8,12,14,16,10,22,25,24,23};
-  private final Pattern tax,phone,plate;
+  private final Pattern tax,plate;
   private final Map<String,Integer> lengths=new HashMap<>();
 
   OpenDataSignals(OpenDataConfig.National profile){
     tax=Pattern.compile(profile.taxCode(),Pattern.CASE_INSENSITIVE);
-    phone=Pattern.compile(profile.phone());
     plate=Pattern.compile(profile.plate(),Pattern.CASE_INSENSITIVE);
     profile.ibanLengths().forEach((country,n)->{
       if(!country.matches("[A-Za-z]{2}") || n<15 || n>34)throw new IllegalArgumentException("INVALID_IBAN_LENGTH");
@@ -47,20 +46,10 @@ final class OpenDataSignals {
       found.add(Signal.EMAIL);
       break;
     }
-    if(isPhone(s,phone))found.add(Signal.PHONE);
     if(plate.matcher(s).matches())found.add(Signal.PLATE);
     if(s.length()<=128 && NAME.matcher(s).matches())found.add(Signal.NAME_SHAPE);
     if(FORMULA.matcher(value).matches())found.add(Signal.FORMULA);
     return found;
-  }
-
-  // A whole cell written as a date is not a phone, even when that day does not exist in the calendar. Some write the month first.
-  private static final Pattern DATE_SHAPE=Pattern.compile(
-      "(?:[12]\\d{3}([.-])\\d{2}\\1\\d{2}|(?:0?[1-9]|[12]\\d|3[01])([./-])(?:0?[1-9]|[12]\\d|3[01])\\2[12]\\d{3})"
-      +"(?:[T ]\\d{2}:\\d{2}(?::\\d{2}(?:[.,]\\d{1,9})?)? ?(?:Z|[+-]\\d{2}:?\\d{2})?)?");
-
-  private static boolean isPhone(String s,Pattern phone){
-    return !DATE_SHAPE.matcher(s).matches() && phone.matcher(s).find();
   }
 
   private static boolean validTax(String text){

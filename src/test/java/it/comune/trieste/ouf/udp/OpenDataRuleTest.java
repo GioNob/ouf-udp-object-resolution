@@ -15,7 +15,6 @@ class OpenDataRuleTest extends OpenDataFixture {
     for(int i=1;i<rows.size();i++){
       var fields=rows.get(i).split("\t",2);
       var actual=signals.detect(fields[1]);
-      actual.retainAll(EnumSet.of(TAX_CODE,IBAN,PHONE));
       var expected=fields[0].equals("NONE") ? EnumSet.noneOf(OpenDataSignals.Signal.class)
           : EnumSet.of(OpenDataSignals.Signal.valueOf(fields[0]));
       assertThat(actual).as("TSV line %d",i+1).isEqualTo(expected);
@@ -54,9 +53,11 @@ class OpenDataRuleTest extends OpenDataFixture {
           .hasMessageMatching("[A-Z_]+").hasNoCause();
     }
     assertThatIllegalArgumentException().isThrownBy(()->OpenDataRule.read(new byte[262145],CONFIG));
-    var tax=draft(TEXT);
-    accept(tax,TEXT,"TAX_CODE");
-    assertThatIllegalArgumentException().isThrownBy(()->rule(tax)).withMessage("TAX_CODE_NOT_ACCEPTABLE");
+    for(var signal:OpenDataSignals.Signal.values()){
+      var old=draft(TEXT);
+      accept(old,TEXT,signal.name());
+      assertThatIllegalArgumentException().isThrownBy(()->rule(old)).withMessage("INVALID_OPEN_DATA_RULE");
+    }
   }
 
   @Test void insideTextAndChecksums(){
@@ -65,7 +66,6 @@ class OpenDataRuleTest extends OpenDataFixture {
     assertThat(signals.detect("scrivere a mario@ente.example, oggi")).contains(EMAIL);
     assertThat(signals.detect("conto IT60 X054 2811 1010 0000 0123 456 attivo")).contains(IBAN);
     assertThat(signals.detect("conto IT61X0542811101000000123456 errato")).doesNotContain(IBAN);
-    assertThat(signals.detect("chiamare +39 333 1234567 oggi")).contains(PHONE);
     assertThat(signals.detect("AB 123 CD")).contains(PLATE);
     assertThat(signals.detect("RSSMRA80A01H501A")).doesNotContain(TAX_CODE);
     assertThat(signals.detect("protocollo 2026/123456")).doesNotContain(TAX_CODE);
@@ -84,8 +84,6 @@ class OpenDataRuleTest extends OpenDataFixture {
     for(String v:List.of("RSS MRA 80A01 H501U","RSS"+nb+"MRA"+nb+"80A01"+nb+"H501U",
         "\uff32\uff33\uff33\uff2d\uff32\uff21\uff18\uff10\uff21\uff10\uff11\uff28\uff15\uff10\uff11\uff35"))
       assertThat(signals.detect(v)).contains(TAX_CODE);
-    for(String v:List.of("333"+nb+"1234567","(040) 6751234","040 - 6751234","+39 (0)40 6751234","(+39) 040 6751234"))
-      assertThat(signals.detect(v)).as(v).contains(PHONE);
     assertThat(signals.detect("Mario"+nb+"Rossi")).contains(NAME_SHAPE);
     for(String v:List.of("Sala 12 (345) posti","protocollo 2026/123456","01/02/2026","2026-01-02","RSS MRA 80A01 H501A"))
       assertThat(signals.detect(v)).as(v).isEmpty();

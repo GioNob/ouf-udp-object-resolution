@@ -18,7 +18,7 @@ record OpenDataConfig(boolean enabled, boolean objectUrlEnabled, String publicBa
 
   record Office(String name, String email) {}
   record License(String uri, String name, String type, String typeLabel) {}
-  record National(String taxCode, String plate, String phone, Map<String,Integer> ibanLengths) {}
+  record National(String taxCode, String plate, Map<String,Integer> ibanLengths) {}
 
   static final String EU="http://publications.europa.eu/resource/authority/";
   static final String HVD="http://data.europa.eu/bna/";

@@ -423,7 +423,7 @@ final class OpenDataWorker {
     if(!(failure instanceof IllegalArgumentException))return "EDITION_FAILED";
     return switch(message){
       case "COLUMN_NOT_OPEN","LOCATION_NOT_ACCEPTED","COLUMNS_CHANGED","INVALID_OPEN_DATA_RULE" -> message;
-      case "TAX_CODE_NOT_ACCEPTABLE","UNKNOWN_VOCABULARY_ENTRY" -> "INVALID_OPEN_DATA_RULE";
+      case "UNKNOWN_VOCABULARY_ENTRY" -> "INVALID_OPEN_DATA_RULE";
       default -> "EDITION_FAILED";
     };
   }

@@ -22,7 +22,7 @@ class LotGiro25Test {
     var pins=Map.of(
         "withdrawals","sha256:2d1b3d08e8be7723e24301f7aedde01ac3909989ce89cac43eef3be0cad9c38b",
         "lot-control","sha256:edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
-        "row-model-exchange","sha256:48460bbf05efaa2f89b14a0f5e748b798601f51b0a5288d2c09c9e5dc99ffc65",
+        "row-model-exchange","sha256:fa7ca2683554d6480f0db0905ce8b8515fa97318ae16949bfa067d53acd80348",
         "ths-api","sha256:7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6");
     var dir=Path.of(System.getenv().getOrDefault("OUF_LOT_VECTORS","src/test/resources/exchange"));
     var doc=decode(Files.readAllBytes(dir.resolve(name+".json")));

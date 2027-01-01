@@ -129,7 +129,7 @@ final class OpenDataState {
         if(report.path(key).isIntegralNumber())out.set(key,report.get(key));else out.putNull(key);
       out.putArray("files");
       var signals=out.putArray("signals");
-      // A signal in a reserved column still holds its row, but is never named here.
+      // Only the authorized preview may disclose signals on reserved columns.
       for(var signal:report.path("signals"))if(signal.path("open").asBoolean())signals.add(signal);
       for(String key:List.of("unique","unread"))
         if(report.path(key).isArray())out.set(key,report.get(key));else out.putArray(key);

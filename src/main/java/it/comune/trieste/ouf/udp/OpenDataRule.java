@@ -7,7 +7,7 @@ import java.util.*;
 /** Closed rule. Only the enclosing event owns the revision and the namespace of table names. */
 record OpenDataRule(String name,String title,String description,String theme,String frequency,
     String office,String hvd,boolean territorial,List<Column> columns,Person person,
-    Set<Acceptance> accepted,Map<UUID,Choice> rows) {
+    Set<Key> locations,Map<UUID,Choice> rows) {
   record Key(String node,String iri) {}
   record Unit(String label,String iri) {}
   // La regola firmata da Onboarding attesta la revisione semantica che UDP non può verificare autonomamente.
@@ -17,7 +17,7 @@ record OpenDataRule(String name,String title,String description,String theme,Str
   boolean hasTerms(){return columns.stream().anyMatch(c->c.term()!=null);}
   record Person(String answer,String reason,List<Criterion> rowCriteria) {}
   record Criterion(Key key,Set<String> out,Set<String> known) {}
-  record Acceptance(Key key,Signal signal) {}
+  record Finding(Key key,Signal signal) {}
   record Choice(String valueHash,boolean publish) {}
 
   static OpenDataRule read(byte[] bytes,OpenDataConfig config){
@@ -66,14 +66,11 @@ record OpenDataRule(String name,String title,String description,String theme,Str
     }
     require("SOME_ROWS".equals(answer) || "THINGS".equals(answer) && criteria.isEmpty());
 
-    var accepted=new HashSet<Acceptance>();
+    var locations=new HashSet<Key>();
     for(var a:array(root,"accepted")){
       fields(a,"node","iri","signal");
-      Signal signal;
-      try{signal=Signal.valueOf(text(a,"signal"));}
-      catch(IllegalArgumentException unknown){throw invalidRule();}
-      if(signal==Signal.TAX_CODE)throw new IllegalArgumentException("TAX_CODE_NOT_ACCEPTABLE");
-      accepted.add(new Acceptance(key(a),signal));
+      require("LOCATION".equals(text(a,"signal")));
+      locations.add(key(a));
     }
     var rows=new HashMap<UUID,Choice>();
     var choices=array(root,"rows");
@@ -86,7 +83,7 @@ record OpenDataRule(String name,String title,String description,String theme,Str
     }
     return new OpenDataRule(name,text(root,"title",200),text(root,"description",4000),theme,frequency,
         office,hvd,bool(root,"territorial"),List.copyOf(columns),
-        new Person(answer,text(person,"reason",1000),List.copyOf(criteria)),Set.copyOf(accepted),Map.copyOf(rows));
+        new Person(answer,text(person,"reason",1000),List.copyOf(criteria)),Set.copyOf(locations),Map.copyOf(rows));
   }
 
   static boolean slug(String name){

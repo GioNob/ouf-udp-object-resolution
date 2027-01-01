@@ -57,9 +57,8 @@ class OpenDataStateTest {
   @Test void contractExamples() throws Exception {
     try(var input=getClass().getResourceAsStream("/open-data/open-data.json")){
       var contract=decode(input.readAllBytes());
-      assertThat(hash(contract)).isEqualTo("sha256:45869aeb15c8f0a10316111693a0c29bc137b66d836653664f00ef9f2c9ecde3");
-      // The codes a person can accept and those counted are the ones UDP knows.
-      for(var list:contract.findValues("accepted"))for(var a:list)OpenDataSignals.Signal.valueOf(str(a,"signal"));
+      assertThat(hash(contract)).isEqualTo("sha256:e93e59c95d47273c48a93c01c7d4b50a962824ffb053dedf0e30be631d56b323");
+      for(var list:contract.findValues("accepted"))for(var a:list)assertThat(str(a,"signal")).isEqualTo("LOCATION");
       for(var a:contract.at("/cases/2/ack/state/draft/signals"))
         assertThat(OpenDataTable.LOCAL_KEY.iri().equals(str(a,"iri"))).isEqualTo(!a.get("open").asBoolean());
       for(var example:contract.get("cases")){
