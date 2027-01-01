@@ -643,6 +643,9 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(preview(OpenDataSelection.Part.FILE)).isEmpty();
     assertThat(held.toString()).doesNotContain("EMAIL","person@",str(csv.mapping.at("/include/1/target"),"propertyIri"));
     assertThat(current().path("draft").toString()).doesNotContain("EMAIL",str(csv.mapping.at("/include/1/target"),"propertyIri"));
+    // The owner still learns that one row waits, or could not approve.
+    assertThat(current().at("/draft/toDecide").asInt()).isOne();
+    assertThat(current().at("/draft/rows").isIntegralNumber()).isTrue();
   }
 
   private JsonNode page(OpenDataSelection.Part part,JsonNode cursor,ServingAuthorizationContext auth){
@@ -719,13 +722,8 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(expected).hasSize(9).contains("|","|T0");
     draft();
     var shown=new ArrayList<String>();
-    var viewer=previewReader();
-    if(code){
-      // The unselected reserved code still participates in signal detection.
-      assertThat(preview(OpenDataSelection.Part.FILE)).isEmpty();
-      viewer=new ServingAuthorizationContext("HUMAN","reviewer",TENANT,viewer.capabilities(),Set.of("OPEN","RESTRICTED"),"d","r");
-    }
-    for(var item:page(OpenDataSelection.Part.FILE,JSON.nullNode(),viewer).get("items"))
+    // The unselected reserved code does not hide what leaves from the person who approves it.
+    for(var item:preview(OpenDataSelection.Part.FILE))
       shown.add(item.at(code?"/values/1":"/values/0").asText()+"|"+item.at(code?"/values/0":"/values/1").asText());
     Collections.sort(shown);
     assertThat(shown).isEqualTo(expected);
