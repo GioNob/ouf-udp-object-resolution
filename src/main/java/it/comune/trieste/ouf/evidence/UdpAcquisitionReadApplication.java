@@ -17,7 +17,8 @@ import org.springframework.security.web.SecurityFilterChain;
 /** Separate owner READ entrypoint. Never scans or initializes execution workers. */
 @SpringBootConfiguration
 @EnableAutoConfiguration
-@Import({AcquisitionEvidenceApi.class,AcquisitionEvidenceService.class,ObjectSearchReceiptFilter.class})
+@Import({AcquisitionEvidenceApi.class,AcquisitionEvidenceService.class,ServingSnapshot.class,ObjectSearchReceiptFilter.class,
+    OwnerResponseFilter.class})
 public class UdpAcquisitionReadApplication {
   public static SpringApplication application(){
     var app=new SpringApplication(UdpAcquisitionReadApplication.class);app.setWebApplicationType(WebApplicationType.SERVLET);

@@ -148,6 +148,56 @@ class AcquisitionEvidenceApiTest {
     verify(service).read(eq(new AcquisitionEvidenceApi.Query("s",UUID.fromString(id),50,null)),any());
   }
 
+  @Test void onlyTheAcquisitionDenialHasAPublicCode() throws Exception {
+    var bytes=RECEIPTS.body;
+    when(service.read(any(),any())).thenThrow(AcquisitionEvidenceService.denied())
+        .thenThrow(new org.springframework.web.server.ResponseStatusException(
+            org.springframework.http.HttpStatus.FORBIDDEN,"PRIVATE_REASON"));
+    var query=request(ACQUISITION_PATH,bytes).header(ACQUISITION_HEADER,signedReceipt(ACQUISITION_PATH,bytes));
+    http.perform(query).andExpect(status().isForbidden())
+        .andExpect(content().string("{\"code\":\"UDP_ACQUISITION_NOT_AUTHORIZED\"}"));
+    http.perform(query).andExpect(status().isForbidden()).andExpect(content().string(""));
+  }
+
+  @Test void aRevocationDuringSearchIsCheckedAgainBeforeRelease() throws Exception {
+    byte[] bytes="{\"type\":\"ouf:Asset\"}".getBytes(StandardCharsets.UTF_8);
+    var engine=(it.comune.trieste.ouf.authorization.LocalAuthorization)servletContext.getAttribute(ServletAuthorization.RUNTIME);
+    var bundle=engine.currentSnapshot().bundle();
+    when(serving.search(eq("ouf:Asset"),eq(50),isNull(),any())).thenAnswer(call->{
+      var auth=call.<ServingAuthorizationContext>getArgument(3);
+      TestAuthorization.install(engine,new it.comune.trieste.ouf.authorization.AuthorizationPolicy.PolicyBundle(
+          bundle.bundleId(),bundle.version()+1,Instant.now(),bundle.capabilities(),List.of()));
+      auth.fresh();
+      throw new AssertionError("released revoked data");
+    });
+    http.perform(request(PATH,bytes).header(HEADER,signedReceipt(PATH,bytes)))
+        .andExpect(status().isForbidden()).andExpect(content().string("{\"code\":\"UDP_READ_NOT_AUTHORIZED\"}"));
+  }
+
+  @Test void objectSearchAnswersEvenWhileTheOwnerIsStillBlocked() throws Exception {
+    byte[] bytes="{\"type\":\"ouf:Asset\"}".getBytes(StandardCharsets.UTF_8);
+    var response=new java.util.concurrent.CompletableFuture<jakarta.servlet.http.HttpServletResponse>();
+    var release=new java.util.concurrent.CountDownLatch(1);
+    when(serving.search(eq("ouf:Asset"),eq(50),isNull(),any())).thenAnswer(call->{
+      var attributes=(org.springframework.web.context.request.ServletRequestAttributes)
+          org.springframework.web.context.request.RequestContextHolder.currentRequestAttributes();
+      response.complete(attributes.getResponse());
+      release.await(14,java.util.concurrent.TimeUnit.SECONDS);
+      return new GovernedServingService.SearchPage(List.of(),null,false,SearchOutcome.NO_OBJECTS,null);
+    });
+    var query=request(PATH,bytes).header(HEADER,signedReceipt(PATH,bytes));
+    try(var executor=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()){
+      var result=executor.submit(()->http.perform(query));
+      try{
+        var pending=response.get(5,java.util.concurrent.TimeUnit.SECONDS);
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10))
+            .until(()->pending.isCommitted() && pending.getStatus()==503);
+      }finally{release.countDown();}
+      result.get().andExpect(status().isServiceUnavailable()).andExpect(header().string("Retry-After","5"))
+          .andExpect(content().string(""));
+    }
+  }
+
   private static MockHttpServletRequestBuilder request(String path,byte[] body) {
     return post(path).contentType("application/json").content(body);
   }

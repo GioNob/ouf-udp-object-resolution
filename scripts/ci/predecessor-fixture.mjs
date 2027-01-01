@@ -34,9 +34,10 @@ writeBearer('bearer-public-lineage', lineage, publicReader);
 writeBearer('bearer-no-source', lineage, otherSourceReader);
 
 const sourceType = {sourceId: 'worksites', typeCode: 'WORKSITE'};
+const instant = seconds => new Date(seconds * 1000).toISOString(); // D-244: permissions never carry numbers.
 function grant(capabilityId, subjectId, constraints) {
   return {grantId: 'grant:' + subjectId + ':' + capabilityId, capabilityId,
-    tenantId: tenant, subjectId, validFrom: now - 5, validUntil: now + 3600, constraints};
+    tenantId: tenant, subjectId, validFrom: instant(now - 5), validUntil: instant(now + 3600), constraints};
 }
 
 const policy = {bundleId: 'return-fixture', version: 1, publishedAt: now,

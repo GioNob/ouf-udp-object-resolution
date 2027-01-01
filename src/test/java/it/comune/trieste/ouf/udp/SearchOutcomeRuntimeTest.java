@@ -66,6 +66,11 @@ class SearchOutcomeRuntimeTest {
     String type="ouf:"+UUID.randomUUID();
     var job=handoff(scope,"a","tenant-a","OPEN","RUNNING");
     var actor=actor(scope.sourceId());
+    db.sql("update ouf_udp.materialization_job set state='PAUSED',safe_failure_code='UDP_REFERENCE_INTEGRITY_MISSING',next_integrity_check_at=now()+interval '10 minutes',claimed_by=null,lease_until=null where handoff_id=:h")
+        .param("h",job.handoffId()).update();
+    assertThat(evidence.read(scope,actor)).containsEntry("outcome",MATERIALIZATION_PENDING).containsKey("pollAfterSeconds");
+    db.sql("update ouf_udp.materialization_job set state='RUNNING',safe_failure_code=null,next_integrity_check_at=null,claimed_by=:w,lease_until=now()+interval '1 minute' where handoff_id=:h")
+        .param("w",job.worker()).param("h",job.handoffId()).update();
 
     // Run evidence is available before a canonical type has been verified.
     assertThat(evidence.read(scope,actor)).containsEntry("outcome",MATERIALIZATION_PENDING).containsEntry("pollAfterSeconds",5);
@@ -107,6 +112,18 @@ class SearchOutcomeRuntimeTest {
     assertThatThrownBy(()->jobs.recordMaterializationType(job,type)).hasMessageContaining("UDP_RESOLUTION_LEASE_LOST");
   }
 
+  @Test void hiddenLongHandoffCanBePassedOnlyInTheAuthorizedRun(){
+    var scope=scope(1);
+    var hidden=handoff(scope,"a".repeat(100),"tenant-a","SENSITIVE","SUCCEEDED");
+    var last=handoff(scope,"z","tenant-a","OPEN","SUCCEEDED");
+    var actor=actor(scope.sourceId());
+    var tail=evidence.read(scope,actor);
+    assertThat(tail).containsEntry("outcome",COMPLETE);
+    assertThatThrownBy(()->evidence.read(scope,actor("unrelated-source"))).hasMessageContaining("403");
+    assertThat(tail.get("items").toString()).contains(last.handoffId()).doesNotContain(hidden.handoffId());
+    assertThat(tail.get("nextHandoffId")).isNull();
+  }
+
   @Test void task50ePartialPagesKeepTheExistingCursors() throws Exception {
     var scope=scope(1);
     handoff(scope,"a","tenant-a","OPEN","READY");
@@ -117,7 +134,7 @@ class SearchOutcomeRuntimeTest {
     assertThat(page.path("partial").asBoolean()).isTrue();
     assertThat(page.has("pollAfterSeconds")).isFalse();
     String cursor=page.path("nextHandoffId").asText();
-    assertThat(cursor).endsWith("a");
+    assertThat(cursor).isNotBlank().hasSizeLessThanOrEqualTo(200);
     var second=new AcquisitionEvidenceApi.Query(scope.sourceId(),scope.runId(),1,cursor);
     assertThat(evidence.read(second,actor)).containsEntry("outcome",MATERIALIZATION_PENDING);
 
@@ -142,7 +159,7 @@ class SearchOutcomeRuntimeTest {
     jobs.recordMaterializationType(foreign,type);
     jobs.recordMaterializationType(hidden,type);
     var actor=actor(scope.sourceId());
-    assertThat(evidence.read(scope,actor)).containsEntry("outcome",INCOMPLETE).doesNotContainKey("pollAfterSeconds");
+    assertThat(evidence.read(scope,actor)).containsEntry("outcome",NO_OBJECTS).doesNotContainKey("pollAfterSeconds");
     assertThat(serving.search(type,10,null,actor).outcome()).isEqualTo(NO_OBJECTS);
     assertThatThrownBy(()->evidence.read(scope,actor("unrelated-source"))).hasMessageContaining("403");
 

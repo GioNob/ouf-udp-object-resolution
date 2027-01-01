@@ -24,11 +24,11 @@ public class ResolutionWorker {
       String bundle=HandoffIntakeService.text(refs,"bundleRef");
       var resolutionProfile=resolutionConfig.resolve(bundle,claim.typeCode());
       var materializationProfile=materializationConfig.resolve(bundle,claim.typeCode());
-      referenceGate.profilesReady(claim);
       materializer.validatePayload(claim.payload(),materializationProfile);
       jobs.recordMaterializationType(claim,resolutionProfile.canonicalType());
       transactions.executeWithoutResult(status->{
         jobs.lockClaim(claim);
+        referenceGate.profilesReady(claim);
         materializer.rememberProfile(claim.handoffId(),resolutionProfile.canonicalType(),bundle,materializationProfile);
         var decision=resolution.resolve(claim.handoffId(),claim.payload(),resolutionProfile);
         if("REVIEW_REQUIRED".equals(decision.outcome())){
@@ -41,7 +41,7 @@ public class ResolutionWorker {
       });
     }catch(SemanticReferenceFailure failure){referenceGate.reject(claim,failure);
     }catch(PublicationAccessFailure failure){referenceGate.transportFailure(claim,failure);}
-    catch(RuntimeException failure){jobs.fail(claim,failure.getMessage());}
+    catch(RuntimeException failure){referenceGate.executionFailure(claim,failure);}
     return Optional.of(claim.handoffId());
   }
 }

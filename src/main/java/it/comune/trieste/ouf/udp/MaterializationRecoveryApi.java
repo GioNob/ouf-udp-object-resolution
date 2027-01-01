@@ -12,11 +12,23 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 public class MaterializationRecoveryApi {
   private final MaterializationRecoveryService recovery;
   public MaterializationRecoveryApi(MaterializationRecoveryService recovery){this.recovery=recovery;}
+  @ExceptionHandler(MaterializationRecoveryService.Unavailable.class)
+  org.springframework.http.ResponseEntity<?> unavailable(MaterializationRecoveryService.Unavailable failure){
+    return org.springframework.http.ResponseEntity.status(503).headers(failure.getHeaders())
+        .body(java.util.Map.of("code",failure.getReason()));
+  }
+  @GetMapping
+  MaterializationRecoveryService.Page list(@RequestParam(defaultValue="20") int limit,
+      @RequestParam(required=false) String cursor,HttpServletRequest request){
+    var auth=ServingApi.context(request);
+    return auth.release(recovery.list(limit,cursor,admission(TrustedHumanApi.trusted(request),auth.owner()),
+        resource->auth.permits(MaterializationRecoveryService.CAPABILITY,resource)));
+  }
   @GetMapping("/{id}")
   MaterializationRecoveryService.Review review(@PathVariable UUID id,HttpServletRequest request){
-    var trusted=TrustedHumanApi.trusted(request);var owner=OwnerAuthorization.bind(request);
-    var actor=admission(trusted,owner);
-    return recovery.review(id,actor,resource->owner.require(MaterializationRecoveryService.CAPABILITY,resource));
+    var auth=ServingApi.context(request);
+    var actor=admission(TrustedHumanApi.trusted(request),auth.owner());
+    return auth.release(recovery.review(id,actor,resource->auth.requireRead(MaterializationRecoveryService.CAPABILITY,resource)));
   }
   @PostMapping("/{id}/retry")
   MaterializationRecoveryService.Receipt retry(@PathVariable UUID id,

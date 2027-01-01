@@ -1,14 +1,16 @@
 package it.comune.trieste.ouf.udp;
 
 import java.util.*;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 @Service
 public class MaterializationReferenceGate {
-  private final HistoricalContractCatalog catalog;private final ResolutionRepository jobs;private final int maxAttempts;private final long retryBaseMillis;
-  public MaterializationReferenceGate(HistoricalContractCatalog catalog,ResolutionRepository jobs,@Value("${ouf.udp.reference-integrity.max-attempts:5}") int maxAttempts,@Value("${ouf.udp.reference-integrity.retry-base-ms:30000}") long retryBaseMillis){if(maxAttempts<1||retryBaseMillis<1)throw new IllegalArgumentException("UDP_REFERENCE_INTEGRITY_CONFIG_INVALID");this.catalog=catalog;this.jobs=jobs;this.maxAttempts=maxAttempts;this.retryBaseMillis=retryBaseMillis;}
-  @org.springframework.beans.factory.annotation.Autowired private PublicationDependencyRecovery dependencies;
+  private final HistoricalContractCatalog catalog;
+  private final ResolutionRepository jobs;
+  private final PublicationDependencyRecovery dependencies;
+  public MaterializationReferenceGate(HistoricalContractCatalog catalog,ResolutionRepository jobs,PublicationDependencyRecovery dependencies){
+    this.catalog=catalog;this.jobs=jobs;this.dependencies=dependencies;
+  }
   public boolean verify(ResolutionRepository.Claim claim){
     if(!dependencies.beforeAttempt(claim))return false;
     HistoricalContractCatalog.Resolution result;
@@ -17,10 +19,18 @@ public class MaterializationReferenceGate {
     }catch(PublicationAccessFailure failure){
       if(failure.retryable())dependencies.defer(claim,failure);else jobs.quarantine(claim,failure.getMessage());
       return false;
+    }catch(SemanticReferenceBatch.Unstable unstable){
+      dependencies.defer(claim,PublicationAccessFailure.network());return false;
     }catch(SemanticReferenceFailure failure){reject(claim,failure);return false;
-    }catch(IdentityCategory.Rejected e){jobs.quarantine(claim,e.getMessage());return false;
-    }catch(IllegalArgumentException e){jobs.quarantine(claim,"UDP_REFERENCE_INTEGRITY_CONTRACT_INVALID",ReferenceFailureEvidence.detail(e));return false;}catch(IllegalStateException e){jobs.quarantine(claim,"UDP_REFERENCE_INTEGRITY_CATALOG_INVALID",ReferenceFailureEvidence.detail(e));return false;}
-    if(!result.ready()){jobs.pause(claim,result.missingRefHashes(),delay(claim.integrityAttempts()),maxAttempts);return false;}
+    }catch(IdentityCategory.Rejected|HistoricalContractCatalog.Revoked e){jobs.quarantine(claim,e.getMessage());return false;
+    }catch(IllegalArgumentException e){jobs.quarantine(claim,"UDP_REFERENCE_INTEGRITY_CONTRACT_INVALID",ReferenceFailureEvidence.detail(e));return false;}
+    catch(IllegalStateException e){
+      if(!"UDP_HISTORICAL_BASELINE_INVALID".equals(e.getMessage()) && CodelistRetry.temporary(e))
+        dependencies.defer(claim,PublicationAccessFailure.network());
+      else jobs.quarantine(claim,"UDP_REFERENCE_INTEGRITY_CATALOG_INVALID",ReferenceFailureEvidence.detail(e));
+      return false;
+    }
+    if(!result.ready()){dependencies.missing(claim,result.missingRefHashes());return false;}
     if(claim.integrityBaselineHash()!=null&&!claim.integrityBaselineHash().equals(result.baselineHash())){jobs.quarantine(claim,"UDP_REFERENCE_INTEGRITY_DRIFT");return false;}
     jobs.integrityPassed(claim,result.baselineHash());return true;
   }
@@ -31,9 +41,26 @@ public class MaterializationReferenceGate {
         .addKeyValue("semanticId",failure.detail.get("semanticId")).addKeyValue("revisionId",failure.detail.get("revisionId"))
         .log("UDP semantic reference rejected");
   }
+  // Resolution effects and completion commit together. The original claim fence also
+  // prevents a lost commit reply from requeueing an already applied handoff.
+  void executionFailure(ResolutionRepository.Claim claim,RuntimeException failure){
+    if(failure instanceof SemanticReferenceBatch.Unstable){
+      dependencies.defer(claim,PublicationAccessFailure.network());return;
+    }
+    String code=Objects.toString(failure.getMessage(),"UDP_RESOLUTION_FAILED");
+    if("UDP_RESOLUTION_LEASE_LOST".equals(code))return;
+    if(failure instanceof SecurityException || !CodelistRetry.temporary(failure)
+        || Set.of("UDP_MATERIALIZATION_TYPE_DRIFT","UDP_DELTA_BASE_MISMATCH","UDP_IDENTITY_DECISION_CONFLICT",
+            "UDP_IDENTITY_OBSERVATION_CONFLICT","UDP_IDENTITY_EVIDENCE_INVALID","UDP_API_IDENTITY_INCOMPLETE",
+            "UDP_SOURCE_BINDING_CHANGED_DURING_RESOLUTION").contains(code)){
+      jobs.fail(claim,code);
+      return;
+    }
+    dependencies.defer(claim,PublicationAccessFailure.deferred(LotRetry.retryAfter(failure,java.time.Instant.now())));
+  }
+
   public void profilesReady(ResolutionRepository.Claim claim){if(!dependencies.recovered(claim))throw new IllegalStateException("UDP_RESOLUTION_LEASE_LOST");}
   public void transportFailure(ResolutionRepository.Claim claim,PublicationAccessFailure failure){
     if(failure.retryable())dependencies.defer(claim,failure);else jobs.quarantine(claim,failure.getMessage());
   }
-  private long delay(int attempts){long factor=1L<<Math.min(attempts,10);return retryBaseMillis>3_600_000L/factor?3_600_000L:retryBaseMillis*factor;}
 }

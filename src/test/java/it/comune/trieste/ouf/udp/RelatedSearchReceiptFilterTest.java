@@ -59,6 +59,11 @@ class RelatedSearchReceiptFilterTest {
   private void assertDenied(Run run){
     assertThat(run.status()).isEqualTo(403);assertThat(run.error()).isEqualTo("INVALID_UDP_SEARCH_RECEIPT_OR_POLICY");assertThat(run.forwarded()).isFalse();
   }
+  private void assertPolicyDenial(Run run){
+    assertThat(run.status()).isEqualTo(403);
+    assertThat(run.error()).isNull();
+    assertThat(run.forwarded()).isFalse();
+  }
 
   @Test
   void ownerCataloguePreservesTheHistoricalRegistrationAndOnlyAddsHumanInV2() throws Exception {
@@ -82,9 +87,80 @@ class RelatedSearchReceiptFilterTest {
         RECEIPT_TIME.minusSeconds(60), RECEIPT_TIME.plusSeconds(60));
     String receipt = signed(related());
 
-    assertDenied(runWithRelatedRevision(receipt, 1, List.of(grant)));
-    assertDenied(runWithRelatedRevision(receipt, 2, List.of()));
+    assertPolicyDenial(runWithRelatedRevision(receipt, 1, List.of(grant)));
+    assertPolicyDenial(runWithRelatedRevision(receipt, 2, List.of()));
     assertThat(runWithRelatedRevision(receipt, 2, List.of(grant)).forwarded()).isTrue();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.MethodSource("scenarios")
+  void admissionDistinguishesDenialFromAnUnavailableVerifier(String path,String scenario)throws Exception{
+    boolean doubts=path.equals(ObjectSearchReceiptFilter.DOUBTS_PATH);
+    String capability=doubts?CodelistDoubts.COUNT:path.equals(RELATED_PATH)?RELATED:SEARCH;
+    var selector=PublishedDataTest.selector();
+    if(capability.equals(SEARCH))selector.put("limit",1);
+    byte[] body=doubts?"{\"view\":\"SUMMARY\"}".getBytes(StandardCharsets.UTF_8):LotContract.JSON.writeValueAsBytes(selector);
+    var receipt=payload(path,capability,body);
+    if(doubts)receipt.put("purpose","udp-codelist-doubts-owner");
+    String signature=doubts?signed(receipt,"ouf-udp-codelist-doubts-owner-v1."):signed(receipt);
+    var env=environment();
+    var filter=new ObjectSearchReceiptFilter(env,Clock.fixed(RECEIPT_TIME,ZoneOffset.UTC));
+    var req=new MockHttpServletRequest("POST",path);
+    req.setContentType("application/json");
+    req.setContent(body);
+    req.addHeader(doubts?ObjectSearchReceiptFilter.DOUBTS_HEADER:HEADER,signature);
+    if(scenario.equals("denied"))TestAuthorization.bind(req,"someone-else","HUMAN",Set.of(doubts?SEARCH:capability));
+    if(scenario.equals("refresh")){
+      var engine=TestAuthorization.runtime("someone-else","HUMAN",Set.of(capability));
+      engine.refresh(new LocalAuthorization.BundleReference(dir.resolve("missing"),"fixture",2,"0".repeat(64),1));
+      req.getServletContext().setAttribute(ServletAuthorization.RUNTIME,engine);
+    }
+    if(scenario.equals("key"))Files.delete(dir.resolve("owner-key"));
+    var res=new MockHttpServletResponse();
+    var chain=new MockFilterChain();
+    filter.doFilter(req,res,chain);
+    assertThat(chain.getRequest()).isNull();
+    if(scenario.equals("denied")){
+      assertThat(res.getStatus()).isEqualTo(403);
+      assertThat(res.getContentAsString()).isEqualTo("{\"code\":\"UDP_READ_NOT_AUTHORIZED\"}");
+    }else{
+      assertThat(res.getStatus()).as(scenario).isEqualTo(503);
+      assertThat(res.getHeader("Retry-After")).isEqualTo("5");
+    }
+  }
+
+  static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> scenarios(){
+    return java.util.stream.Stream.of(ObjectSearchReceiptFilter.PATH,RELATED_PATH,ObjectSearchReceiptFilter.DOUBTS_PATH)
+        .flatMap(path->java.util.stream.Stream.of("denied","key","missing","refresh")
+            .map(s->org.junit.jupiter.params.provider.Arguments.of(path,s)));
+  }
+
+  @Test void csvCountUsesOnlyTheVerifiedSelector() throws Exception {
+    var json=LotContract.JSON;
+    var service=org.mockito.Mockito.mock(RelatedSearchService.class);
+    var api=new RelatedSearchApi(service,json);
+    api.linksChoice=true;
+    var query=json.createObjectNode().put("sourceId","s").put("canonicalType","t").put("limit",1)
+        .put("practiceRef",UUID.randomUUID().toString()).put("publicationRef","ref:v:"+LotContract.hash("bundle"));
+    var result=json.createObjectNode().put("unit","LINKS").put("count",3);
+    org.mockito.Mockito.when(service.csvCount(org.mockito.Mockito.eq(query),org.mockito.Mockito.any())).thenReturn(result);
+    var bytes=json.writeValueAsBytes(query);
+    var req=new MockHttpServletRequest("POST",RELATED_PATH);
+    TestAuthorization.bind(req,"human-a","HUMAN",Set.of(RELATED));
+    req.addHeader(HEADER,signed(payload(RELATED_PATH,RELATED,bytes)));
+    req.setContent(bytes);
+    var chain=new MockFilterChain();
+    new ObjectSearchReceiptFilter(environment(),Clock.fixed(RECEIPT_TIME,ZoneOffset.UTC))
+        .doFilter(req,new MockHttpServletResponse(),chain);
+    var verified=(HttpServletRequest)chain.getRequest();
+    assertThat(verified).isNotNull();
+    var response=(org.springframework.http.ResponseEntity<?>)api.relatedSearch(query,verified);
+    assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+    assertThat(response.getBody()).isEqualTo(result);
+    for(var bad:List.of(query.deepCopy().put("sourceId","other"),query.deepCopy().put("extra",1)))
+      assertThatThrownBy(()->api.relatedSearch(bad,verified)).hasMessageContaining("400");
+    org.mockito.Mockito.verify(service).csvCount(org.mockito.Mockito.eq(query),org.mockito.Mockito.any());
+    org.mockito.Mockito.verifyNoMoreInteractions(service);
   }
 
   private Run runWithRelatedRevision(String receipt, int revision, List<Grant> grants) throws Exception {
@@ -195,8 +271,8 @@ class RelatedSearchReceiptFilterTest {
 
   @Test @DisplayName("UDP-60m-09 Ammissione tramite policy owner")
   void ownerPolicyMustAdmitRelatedSearch()throws Exception{
-    assertDenied(run("POST",RELATED_PATH,BODY,signed(related()),"someone-else",Set.of(RELATED)));
-    assertDenied(run("POST",RELATED_PATH,BODY,signed(related()),"human-a",Set.of(SEARCH)));
+    assertPolicyDenial(run("POST",RELATED_PATH,BODY,signed(related()),"someone-else",Set.of(RELATED)));
+    assertPolicyDenial(run("POST",RELATED_PATH,BODY,signed(related()),"human-a",Set.of(SEARCH)));
     for(String field:List.of("tenant","issuer","audience","workload","purpose","method")){
       var receipt=related();receipt.put(field,"other");assertDenied(related(signed(receipt)));
     }

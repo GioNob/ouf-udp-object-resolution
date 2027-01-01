@@ -29,6 +29,18 @@ class PublicationDependencyRecoveryRuntimeTest {
  @BeforeEach void clean(){
   db.sql("truncate table ouf_udp.handoff_intake restart identity cascade").update();reset(catalog);
  }
+ @Test void registryChurnRecoversWithoutHumanDecision(){
+  accept("unstable");
+  when(catalog.resolve(anyMap())).thenThrow(new SemanticReferenceBatch.Unstable(null)).thenReturn(ready());
+  assertThat(gate.verify(claim("first"))).isFalse();
+  assertThat(state()).isEqualTo("PAUSED");
+  due();
+  var next=claim("replacement");
+  assertThat(gate.verify(next)).isTrue();
+  gate.profilesReady(next);
+  jobs.complete(next);
+  assertThat(state()).isEqualTo("SUCCEEDED");
+ }
  @Test void transientReadSurvivesNewWorkerAndRecoversWithoutDiscardingCumulativeHistory(){
   accept("transient");when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.network());
   var first=claim("worker-a");assertThat(gate.verify(first)).isFalse();
@@ -41,19 +53,29 @@ class PublicationDependencyRecoveryRuntimeTest {
   assertThat(db.sql("select dependency_cumulative_attempts from ouf_udp.materialization_job").query(Long.class).single()).isEqualTo(2);
   assertThat(db.sql("select count(*) from ouf_udp.handoff_event where event_type='PUBLICATION_DEPENDENCY_RECOVERED'").query(Long.class).single()).isEqualTo(1);
  }
- @Test void exhaustionPersistsAndDoesNotReleaseOnAnotherWorkerOrTimer(){
+ @Test void reportingThresholdKeepsOneIssueAndRecoversOnAnotherWorker(){
   accept("exhausted");when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.network());
   for(int n=1;n<=3;n++){assertThat(gate.verify(claim("worker-"+n))).isFalse();if(n<3)due();}
-  assertThat(state()).isEqualTo("QUARANTINED");assertThat(attempts()).isEqualTo(3);
+  assertThat(state()).isEqualTo("PAUSED");assertThat(attempts()).isEqualTo(3);
   assertThat(jobs.claim("new-worker",Duration.ofMinutes(2))).isEmpty();
-  verify(catalog,times(3)).resolve(anyMap());
+  due();gate.verify(claim("fourth"));
+  assertThat(db.sql("select next_integrity_check_at-updated_at =interval '900 seconds' from ouf_udp.materialization_job").query(Boolean.class).single()).isTrue();
+  assertThat(db.sql("select count(*) from ouf_udp.handoff_event where event_type='PUBLICATION_DEPENDENCY_ISSUE_OPEN'").query(Long.class).single()).isOne();
+  doReturn(ready()).when(catalog).resolve(anyMap());
+  due();var current=claim("restarted");assertThat(gate.verify(current)).isTrue();gate.profilesReady(current);
+  assertThat(attempts()).isZero();
+  assertThat(db.sql("select dependency_cumulative_attempts from ouf_udp.materialization_job").query(Long.class).single()).isEqualTo(5);
  }
- @Test void deadlineIsCheckedBeforeAnyNewNetworkRead(){
+ @Test void outageBeyondOneDayStillChecksAndRecovers(){
   accept("deadline");when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.network());
   gate.verify(claim("first"));
-  db.sql("update ouf_udp.materialization_job set dependency_started_at=transaction_timestamp()-interval '25 hours',next_integrity_check_at=transaction_timestamp()-interval '1 second'").update();
-  assertThat(gate.verify(claim("late"))).isFalse();assertThat(state()).isEqualTo("QUARANTINED");
-  verify(catalog,times(1)).resolve(anyMap());
+  db.sql("update ouf_udp.materialization_job set dependency_started_at=transaction_timestamp()-interval '48 hours',next_integrity_check_at=transaction_timestamp()-interval '1 second'").update();
+  assertThat(gate.verify(claim("late"))).isFalse();assertThat(state()).isEqualTo("PAUSED");
+  verify(catalog,times(2)).resolve(anyMap());
+  assertThat(db.sql("select count(*) from ouf_udp.handoff_event where event_type='PUBLICATION_DEPENDENCY_ISSUE_OPEN'").query(Long.class).single()).isOne();
+  doReturn(ready()).when(catalog).resolve(anyMap());
+  due();var current=claim("healthy");assertThat(gate.verify(current)).isTrue();gate.profilesReady(current);
+  assertThat(attempts()).isZero();
  }
  @Test void permanentDenialNeverEntersAutomaticRetry(){
   accept("denied");when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.status(403,null,Instant.now()));
@@ -61,9 +83,26 @@ class PublicationDependencyRecoveryRuntimeTest {
   assertThat(attempts()).isZero();
   assertThat(db.sql("select safe_failure_code from ouf_udp.materialization_job").query(String.class).single()).isEqualTo("UDP_PUBLICATION_ACCESS_DENIED");
  }
- @Test void retryAfterBeyondBudgetStopsInsteadOfRetryingEarly(){
-  accept("server-delay");when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.status(429,"90000",Instant.now()));
-  assertThat(gate.verify(claim("worker"))).isFalse();assertThat(state()).isEqualTo("QUARANTINED");
+ @Test void retryAfterBeyondOneDayIsPersisted(){
+  accept("server-delay");when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.status(429,"172800",Instant.now()));
+  assertThat(gate.verify(claim("worker"))).isFalse();assertThat(state()).isEqualTo("PAUSED");
+  assertThat(db.sql("select next_integrity_check_at>transaction_timestamp()+interval '24 hours' from ouf_udp.materialization_job").query(Boolean.class).single()).isTrue();
+  assertThat(jobs.claim("new",Duration.ofMinutes(2))).isEmpty();
+  db.sql("update ouf_udp.materialization_job set dependency_started_at=now()-interval '24 hours 1 minute'").update();
+  recovery.reportOverdue();
+  recovery.reportOverdue();
+  assertThat(db.sql("select count(*) from ouf_udp.handoff_event where event_type='PUBLICATION_DEPENDENCY_ISSUE_OPEN'").query(Long.class).single()).isOne();
+  assertThat(jobs.claim("early",Duration.ofMinutes(2))).isEmpty();
+  verify(catalog).resolve(anyMap());
+ }
+ @Test void legacyExhaustionGoesThroughNormalClaimAndHonoursRevocation(){
+  accept("legacy");when(catalog.resolve(anyMap())).thenThrow(PublicationAccessFailure.network());
+  gate.verify(claim("old"));
+  db.sql("update ouf_udp.materialization_job set state='QUARANTINED',next_integrity_check_at=null,"
+      +"safe_failure_code='UDP_PUBLICATION_RETRY_EXHAUSTED',updated_at=transaction_timestamp()-interval '1 day'").update();
+  doThrow(PublicationAccessFailure.status(403,null,Instant.now())).when(catalog).resolve(anyMap());
+  assertThat(gate.verify(claim("upgrade"))).isFalse();
+  assertThat(state()).isEqualTo("QUARANTINED");
   assertThat(jobs.claim("new",Duration.ofMinutes(2))).isEmpty();
  }
  @Test void reclaimedLeaseRejectsOldClaimEvenWithSameWorkerName(){

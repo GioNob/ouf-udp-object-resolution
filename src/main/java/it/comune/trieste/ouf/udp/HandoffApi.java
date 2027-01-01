@@ -86,7 +86,15 @@ public class HandoffApi {
             "UDP_API_CONFLICT_EVIDENCE_INVALID");
       authorization.requireOutcomes(request,report.sourceId(),run);
     }
+    if(authorization.deferred && service.recordLotPage(tenant,report))
+      return ResponseEntity.status(201).cacheControl(org.springframework.http.CacheControl.noStore())
+          .body(new ApiConflictOccurrences.Receipt(handoffId,report.occurrenceRef(),report.itemSha256(),true));
     return ResponseEntity.status(201).body(conflicts.report(tenant,report));
+  }
+
+  @ModelAttribute
+  void preventCaching(jakarta.servlet.http.HttpServletResponse response){
+    response.setHeader("Cache-Control","no-store");
   }
 
   @GetMapping(LEGACY_PATH+"/{handoffId}") Map<String,Object> get(@PathVariable String handoffId,HttpServletRequest request){

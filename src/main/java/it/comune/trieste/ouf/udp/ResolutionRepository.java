@@ -21,7 +21,9 @@ public class ResolutionRepository {
     this.contracts=contracts;
   }
   void validateStoredApiHandoff(Claim claim){
-    contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",claim.payload());
+    if(claim.payload().containsKey("codeResolutions"))
+      LotContract.validatePayload(contracts,LotContract.JSON.valueToTree(claim.payload()));
+    else contracts.validate("/contracts/rc3/ingestion/handoff-payload-v1.json",claim.payload());
     RowPropertyProvenance.validateApiHandoff(claim.payload());
     ApiObservation.parse(claim.payload());
   }
@@ -31,6 +33,20 @@ public class ResolutionRepository {
   @Transactional public Optional<Claim> claimPublished(String worker,Duration lease){
     return claim(worker,lease,true);
   }
+  // Former finite read budgets stopped before resolution. Reclaim only those proven
+  // pre-effect waits, through the same file/API fences and worker as a normal pause.
+  private static final String LEGACY_WAIT="""
+      (j.state='QUARANTINED' and j.claimed_by is null and j.lease_until is null
+       and j.api_provenance_quarantine_code is null and h.state='DURABLE'
+       and j.updated_at<=transaction_timestamp()-interval '15 minutes'
+       and ((j.safe_failure_code='UDP_REFERENCE_INTEGRITY_MISSING'
+             and j.integrity_attempts>0 and jsonb_array_length(j.missing_ref_hashes)>0)
+         or (j.safe_failure_code='UDP_PUBLICATION_RETRY_EXHAUSTED' and j.dependency_episode_id is not null))
+       and not exists(select from ouf_udp.materialization_observation o where o.handoff_id=j.handoff_id)
+       and not exists(select from ouf_udp.object_revision r where r.source_handoff_id=j.handoff_id)
+       and not exists(select from ouf_udp.property_contribution p where p.handoff_id=j.handoff_id)
+       and not exists(select from ouf_udp.source_binding b where b.first_handoff_id=j.handoff_id))
+      """;
   private Optional<Claim> claim(String worker,Duration lease,boolean published){
     // Historical jobs without api_semantics retain file behavior even if their envelope carried the extension.
     return db.sql("""
@@ -39,6 +55,8 @@ public class ResolutionRepository {
           where (:published and j.api_semantics and (
               (j.state in ('PAUSED','RUNNING') and j.api_delta_dispatch_at<=transaction_timestamp())
               or (j.state in ('ROW_PAUSED','ROW_RUNNING') and j.api_provenance_dispatch_at<=transaction_timestamp())
+              or
+        """ + LEGACY_WAIT + """
               or (j.state='QUARANTINED' and coalesce(j.api_provenance_quarantine_code,j.safe_failure_code)='UDP_EVENT_CONFLICT'
                 and not exists(select 1 from ouf_udp.api_handoff_outcome a where a.handoff_id=h.handoff_id)
                 and exists(select 1 from ouf_udp.api_conflict_resolution r join ouf_udp.api_handoff_outcome a using(handoff_id)
@@ -61,7 +79,10 @@ public class ResolutionRepository {
                   select 1 from ouf_udp.api_quarantine_decision d where d.handoff_id=b.evidence_handoff
                     and d.tenant_id=b.tenant_id and d.action='ACCEPT_INCOMING'))))
           or (not j.api_semantics and (j.state in ('READY','ROW_READY') or (j.state in ('RUNNING','ROW_RUNNING') and j.lease_until<transaction_timestamp())
-            or (j.state in ('PAUSED','ROW_PAUSED') and j.next_integrity_check_at<=transaction_timestamp())))
+            or (j.state in ('PAUSED','ROW_PAUSED') and j.next_integrity_check_at<=transaction_timestamp())
+            or
+        """ + LEGACY_WAIT + """
+            ))
           order by j.created_at for update of j skip locked limit 1
         )
         update ouf_udp.materialization_job j set state='RUNNING',state_version=state_version+1,claimed_by=:w,
@@ -77,6 +98,13 @@ public class ResolutionRepository {
           j.state_version,j.updated_at,coalesce(j.api_provenance_dispatch_at,j.api_delta_dispatch_at,j.lease_until)
         """)
       .param("tenant",tenant).param("published",published).param("w",worker).param("m",lease.toMillis()).query((r,n)->new Claim(r.getObject(1,UUID.class),r.getString(2),r.getString(3),read(r.getString(4)),worker,r.getString(5),r.getInt(6),r.getLong(7),r.getTimestamp(8).toInstant(),r.getTimestamp(9).toInstant())).optional();
+  }
+  void renewClaim(Claim claim,java.time.Instant until){
+    // V42 routes RUNNING to the API clock, then V41 restores ROW_RUNNING for provenance jobs.
+    int changed=db.sql("update ouf_udp.materialization_job set state='RUNNING',lease_until=:until where "+CURRENT_CLAIM)
+        .param("until",CodelistRecoveryStore.utc(until)).param("j",claim.jobId()).param("handoff",claim.handoffId())
+        .param("w",claim.worker()).param("v",claim.stateVersion()).update();
+    if(changed!=1)throw new CodelistRecoveryStore.LeaseLost();
   }
   public void lockClaim(Claim claim){
     if(db.sql("select 1 from ouf_udp.materialization_job where "+CURRENT_CLAIM+" for update")
@@ -105,7 +133,6 @@ public class ResolutionRepository {
     }
   }
   @Transactional public void integrityPassed(Claim claim,String baselineHash){int n=db.sql("update ouf_udp.materialization_job set integrity_baseline_hash=:hash,missing_ref_hashes='[]'::jsonb,integrity_checked_at=transaction_timestamp(),next_integrity_check_at=null,safe_failure_code=null,updated_at=transaction_timestamp() where "+CURRENT_CLAIM).param("hash",baselineHash).param("j",claim.jobId()).param("w",claim.worker()).param("v",claim.stateVersion()).param("handoff",claim.handoffId()).update();if(n!=1)throw new IllegalStateException("UDP_RESOLUTION_LEASE_LOST");event(claim.handoffId(),"REFERENCE_INTEGRITY_PASSED",Map.of("baselineHash",baselineHash));}
-  @Transactional public void pause(Claim claim,List<String> missing,long delayMillis,int maxAttempts){int next=claim.integrityAttempts()+1;String state=next>=maxAttempts?"QUARANTINED":"PAUSED";int n=db.sql("update ouf_udp.materialization_job set state=:state,state_version=state_version+1,claimed_by=null,lease_until=null,missing_ref_hashes=cast(:missing as jsonb),integrity_attempts=:attempts,integrity_checked_at=transaction_timestamp(),next_integrity_check_at=case when :state='PAUSED' then transaction_timestamp()+(:delay*interval '1 millisecond') else null end,safe_failure_code='UDP_REFERENCE_INTEGRITY_MISSING',updated_at=transaction_timestamp() where "+CURRENT_CLAIM).param("state",state).param("missing",write(missing)).param("attempts",next).param("delay",delayMillis).param("j",claim.jobId()).param("w",claim.worker()).param("v",claim.stateVersion()).param("handoff",claim.handoffId()).update();if(n!=1)throw new IllegalStateException("UDP_RESOLUTION_LEASE_LOST");event(claim.handoffId(),"PAUSED".equals(state)?"REFERENCE_INTEGRITY_PAUSED":"REFERENCE_INTEGRITY_QUARANTINED",Map.of("missingRefHashes",missing,"integrityAttempt",next));}
   @Transactional public void quarantine(Claim claim,String code){quarantine(claim,code,Map.of());}
   @Transactional public void quarantine(Claim claim,String code,Map<String,Object> diagnostics){String safe=safe(code);int n=db.sql("update ouf_udp.materialization_job set state='QUARANTINED',state_version=state_version+1,claimed_by=null,lease_until=null,integrity_attempts=integrity_attempts+1,integrity_checked_at=transaction_timestamp(),next_integrity_check_at=null,safe_failure_code=:code,updated_at=transaction_timestamp() where "+CURRENT_CLAIM).param("code",safe).param("j",claim.jobId()).param("w",claim.worker()).param("v",claim.stateVersion()).param("handoff",claim.handoffId()).update();if(n!=1)throw new IllegalStateException("UDP_RESOLUTION_LEASE_LOST");var detail=new LinkedHashMap<String,Object>(diagnostics);detail.put("safeFailureCode",safe);event(claim.handoffId(),"UDP_RESOLUTION_REVIEW_REQUIRED".equals(safe)?"RESOLUTION_REVIEW_REQUIRED":"REFERENCE_INTEGRITY_QUARANTINED",detail);}
   @Transactional public void awaitValidity(Claim claim,java.time.OffsetDateTime validFrom){

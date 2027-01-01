@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.udp;
 
+import static org.mockito.Mockito.*;
 import static org.assertj.core.api.Assertions.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -30,7 +31,7 @@ class PublicationAccessFailureTest {
    }
   }finally{server.stop(0);Files.deleteIfExists(file);}
  }
- @Test void malformedSuccessfulResponseAndMissingCredentialArePermanent() throws Exception {
+ @Test void malformedResponseIsPermanentAndMissingCredentialIsRetried() throws Exception {
   var calls=new AtomicInteger();var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
   server.createContext("/",exchange->{calls.incrementAndGet();byte[] body="not-json-private".getBytes();exchange.sendResponseHeaders(200,body.length);exchange.getResponseBody().write(body);exchange.close();});
   server.start();var file=Files.createTempFile("udp-test-token-",".txt");Files.writeString(file,"test-only");
@@ -39,7 +40,9 @@ class PublicationAccessFailureTest {
    assertThatThrownBy(()->configuration.resolve("bundle","ROAD")).isInstanceOfSatisfying(PublicationAccessFailure.class,e->{
     assertThat(e.retryable()).isFalse();assertThat(e.getMessage()).isEqualTo("UDP_PUBLICATION_RESPONSE_INVALID");});
    Files.delete(file);
-   assertThatThrownBy(()->configuration.resolve("bundle","ROAD")).isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryable()).isFalse());
+   assertThatThrownBy(()->configuration.resolve("bundle","ROAD")).isInstanceOfSatisfying(PublicationAccessFailure.class,e->{
+    // The credential file can be replaced at any moment: the next attempt reads it again.
+    assertThat(e.retryable()).isTrue();assertThat(e.getMessage()).isEqualTo("UDP_PUBLICATION_CREDENTIAL_UNAVAILABLE");});
    assertThat(calls).hasValue(1);
   }finally{server.stop(0);Files.deleteIfExists(file);}
  }
@@ -67,8 +70,20 @@ class PublicationAccessFailureTest {
   var due=pacing.deferral(GatewayReadPacing.Route.BATCH,apisix,null,now);
   assertThat(due).isBetween(now.plusMillis(2500),now.plusMillis(2500+250));
   // Retry-After comes first when present.
+  var store=mock(ReadDeadlines.class);
+  var saved=new java.util.HashMap<String,Instant>();
+  when(store.load(anyString())).thenAnswer(c->saved.getOrDefault(c.getArgument(0),Instant.MIN));
+  when(store.extend(anyString(),any())).thenAnswer(c->saved.merge(c.getArgument(0),c.getArgument(1),GatewayReadPacing::later));
   var first=new GatewayReadPacing();first.configure(60_000,0);
+  first.persist(store,"catalog");
   assertThat(first.deferral(GatewayReadPacing.Route.BATCH,apisix,"5",now)).isEqualTo(now.plusSeconds(5));
+  assertThat(first.deferral(GatewayReadPacing.Route.BATCH,apisix,"3600",now)).isEqualTo(now.plusSeconds(3600));
+  var restart=new GatewayReadPacing();
+  restart.persist(store,"catalog");
+   try(var ignored=GatewayReadPacing.recovery(()->now.plusSeconds(3590),()->{})){
+    assertThatThrownBy(()->restart.before(GatewayReadPacing.Route.BATCH,0))
+        .isInstanceOfSatisfying(PublicationAccessFailure.class,e->assertThat(e.retryNotBefore()).isEqualTo(now.plusSeconds(3600)));
+  }
   // A long window is capped by the installation parameter.
   var capped=new GatewayReadPacing();capped.configure(10_000,0);
   var longWindow=h.apply(java.util.Map.of("X-RateLimit-Remaining",java.util.List.of("0"),"X-RateLimit-Reset",java.util.List.of("120")));
@@ -84,7 +99,24 @@ class PublicationAccessFailureTest {
   long[] expected={5000,15000,60000,300000,900000,900000};
   for(int n=1;n<=expected.length;n++){
    assertThat(PublicationDependencyRecovery.delayMillis(n,.8)).isEqualTo((long)(expected[n-1]*.8));
-   assertThat(PublicationDependencyRecovery.delayMillis(n,1.2)).isEqualTo((long)(expected[n-1]*1.2));
+   assertThat(PublicationDependencyRecovery.delayMillis(n,1.2)).isEqualTo(Math.min(900000L,(long)(expected[n-1]*1.2)));
   }
+ }
+
+ @Test void failedWriteIsReconciledBeforeAnyNewDispatch(){
+   var now=Instant.parse("2026-01-01T00:00:00Z");
+   var store=mock(ReadDeadlines.class);
+   var route=GatewayReadPacing.Route.PUBLICATION;
+   var pacing=new GatewayReadPacing();
+   pacing.persist(store,"catalog");
+   pacing.configure(60_000,0);
+   when(store.extend(anyString(),any())).thenThrow(new IllegalStateException()).thenAnswer(c->c.getArgument(1));
+   try(var ignored=GatewayReadPacing.recovery(()->now,()->{})){
+     assertThatThrownBy(()->pacing.deferral(route,null,"7200",now)).isInstanceOfSatisfying(
+         PublicationAccessFailure.class,e->assertThat(e.retryNotBefore()).isEqualTo(now.plusSeconds(7200)));
+     assertThatThrownBy(()->pacing.before(route,0)).isInstanceOfSatisfying(
+         PublicationAccessFailure.class,e->assertThat(e.retryNotBefore()).isEqualTo(now.plusSeconds(7200)));
+     verify(store,times(2)).extend(anyString(),eq(now.plusSeconds(7200)));
+   }
  }
 }

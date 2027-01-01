@@ -36,13 +36,13 @@ public class QueryBudgetStore {
   }
 
   public Snapshot consume(ServingAuthorizationContext auth,String workload,int calls,long nodes,long edges,long bytes,long millis) {
-    return guarded(() -> transaction.execute(status ->
+    return guarded(() -> OwnerDeadline.limit(transaction).execute(status ->
         consumeTransaction(auth, workload, calls, nodes, edges, bytes, millis)));
   }
 
   public void mismatch(ServingAuthorizationContext auth,String workload) {
     guarded(() -> {
-      transaction.executeWithoutResult(status -> mismatchTransaction(auth, workload));
+      OwnerDeadline.limit(transaction).executeWithoutResult(status -> mismatchTransaction(auth, workload));
       return null;
     });
   }
@@ -64,7 +64,8 @@ public class QueryBudgetStore {
   private <T> T guarded(Operation<T> operation) {
     boolean acquired;
     try {
-      acquired = bulkhead.tryAcquire(acquireTimeoutMs, TimeUnit.MILLISECONDS);
+      acquired = bulkhead.tryAcquire(Math.min(TimeUnit.MILLISECONDS.toNanos(acquireTimeoutMs),OwnerDeadline.remaining()),
+          TimeUnit.NANOSECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
@@ -74,6 +75,7 @@ public class QueryBudgetStore {
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
           "UDP_QUERY_BUDGET_BULKHEAD_SATURATED");
     try {
+      OwnerDeadline.check();
       return operation.run();
     } finally {
       bulkhead.release();

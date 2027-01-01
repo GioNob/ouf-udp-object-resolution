@@ -1,0 +1,343 @@
+{
+  "point": {
+    "constructor": {
+      "constructorId": "POINT_FROM_LAT_LON_V1",
+      "params": {},
+      "inputs": [{"role":"lat","fieldName":"voce","reader":"DECIMAL_DOT_V1"},{"role":"lon","fieldName":"lista","reader":"DECIMAL_COMMA_V1"}]
+    },
+    "rows": [
+      {
+        "original": {"sigla":"M01","voce":null,"lista":"13,5"},
+        "payload": {"urn:fixture:prisma:sigla":"M01","urn:ns:dcterms:identifier":"13,5"},
+        "lineageId": "e73aa36d-3afa-3a83-a4d4-e261c7211f23"
+      },
+      {
+        "original": {"sigla":"M02","voce":"  ","lista":"13,5"},
+        "payload": {"urn:fixture:prisma:sigla":"M02","urn:ns:dcterms:identifier":"13,5"},
+        "lineageId": "4644b61f-a778-34e4-839e-20d60e6bc558"
+      },
+      {"original":{"sigla":"M03","voce":null,"lista":null},"payload":{"urn:fixture:prisma:sigla":"M03"},"lineageId":"02f4e3ba-3b67-3cf7-bc25-04e8a7c02654"},
+      {"original":{"sigla":"M04","voce":"45","lista":null},"payload":{"urn:fixture:prisma:sigla":"M04"},"lineageId":"e4cc0fd0-d3aa-3c41-b0c1-44caba3215df"},
+      {
+        "original": {"sigla":"M05","voce":"91","lista":"1"},
+        "payload": {"urn:fixture:prisma:sigla":"M05","urn:ns:dcterms:identifier":"1"},
+        "lineageId": "bb9ba0d5-bba7-33f7-922e-aba0cc3c89f4"
+      },
+      {
+        "original": {"sigla":"M06","voce":"45.1","lista":"13,5"},
+        "payload": {
+          "urn:fixture:prisma:sigla": "M06",
+          "urn:ns:dcterms:identifier": "13,5",
+          "urn:fixture:prisma:voce": {"type":"Point","coordinates":[{"decimal":"13.5"},{"decimal":"45.1"}]}
+        },
+        "lineageId": "b229e0a3-72dc-3e9d-bd32-e8be56f51f3b"
+      },
+      {
+        "original": {"sigla":"M07","voce":"bad","lista":"2"},
+        "payload": {"urn:fixture:prisma:sigla":"M07","urn:ns:dcterms:identifier":"2"},
+        "lineageId": "95b8b120-e707-3d16-a98a-a436645b24aa"
+      }
+    ],
+    "measures": [
+      {
+        "field": "sigla",
+        "observations": 7,
+        "missing": 0,
+        "distinct": 7,
+        "distribution": [
+          {"bucketHash":"sha256:2fef32262c0fd976b4759c24f975aca3dbe333d877476e9c4e6180b6437261ff","count":1},
+          {"bucketHash":"sha256:520897c7d74550e1dafc84259f6f05e2bd8ed90257210367b3b624dc844c0ca4","count":1},
+          {"bucketHash":"sha256:587a185f9a2a8b18630de9360d420adb6deca1b28e0d62bd9f53b11b143d17d9","count":1},
+          {"bucketHash":"sha256:649bd2578548534126d14dff7866cd995498f20bbef2162d14906982c9aaecd2","count":1},
+          {"bucketHash":"sha256:86db523785dcff82f764160910fdea22ad1af822e8cbb5fbe0fc797f62147509","count":1},
+          {"bucketHash":"sha256:88fd9f93674e83e987bb670935dd82b2a07c491aa08194241e84797eeff77413","count":1},
+          {"bucketHash":"sha256:ba2d2f21dc9268f378c7cc15c1d85a44718592eee92ca1537276715d7613be1f","count":1}
+        ],
+        "coverage": {"matched":7,"unmatched":0,"ambiguous":0,"matchedRows":7,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "lista",
+        "observations": 5,
+        "missing": 2,
+        "distinct": 3,
+        "distribution": [
+          {"bucketHash":"sha256:391552c099c101b131feaf24c5795a6a15bc8ec82015424e0d2b4274a369a0bf","count":1},
+          {"bucketHash":"sha256:a1f6b2dacfdbd71028a76883ff24becf8493a23ccdcff88249162eb1ca3867e6","count":3},
+          {"bucketHash":"sha256:cc11310c456c3690d5a74c23aa31cc25b4e74cdae146c71e54ad9dbc1d109fde","count":1}
+        ],
+        "coverage": {"matched":3,"unmatched":0,"ambiguous":0,"matchedRows":5,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "voce",
+        "observations": 4,
+        "missing": 3,
+        "distinct": 4,
+        "distribution": [
+          {"bucketHash":"sha256:2eecac45827ede372449b7bd78a82139db639d810ebce98caef91e5d1a2fe422","count":1},
+          {"bucketHash":"sha256:422f35853dbc18f7957f9bdc900041c51248a4b5c46273ce61fe7bec9773b18c","count":1},
+          {"bucketHash":"sha256:821c1b8a5eee414642006f599d73bf35acf422f50087a45bca5d5587f04bae80","count":1},
+          {"bucketHash":"sha256:cbfeda2b1f044ccca4ea9dac0fe08a34af201914e29adf982262f1d735d08996","count":1}
+        ],
+        "coverage": {"matched":1,"unmatched":3,"ambiguous":0,"matchedRows":1,"unmatchedRows":3,"ambiguousRows":0}
+      }
+    ],
+    "anomalies": [{"field":"voce","code":"FORMAT","count":6,"evidenceRef":"trace"}],
+    "reviews": []
+  },
+  "join": {
+    "constructor": {
+      "constructorId": "TEXT_JOIN_V1",
+      "params": {"separator":" / "},
+      "inputs": [{"role":"part","fieldName":"voce","reader":"TEXT_NFC_TRIM_V1"},{"role":"part","fieldName":"lista","reader":"IDENTITY"}]
+    },
+    "rows": [
+      {"original":{"sigla":"M01","voce":null,"lista":null},"payload":{"urn:fixture:prisma:sigla":"M01"},"lineageId":"e73aa36d-3afa-3a83-a4d4-e261c7211f23"},
+      {"original":{"sigla":"M02","voce":"  ","lista":null},"payload":{"urn:fixture:prisma:sigla":"M02"},"lineageId":"4644b61f-a778-34e4-839e-20d60e6bc558"},
+      {
+        "original": {"sigla":"M03","voce":null,"lista":" Beta "},
+        "payload": {"urn:fixture:prisma:sigla":"M03","urn:ns:dcterms:identifier":" Beta ","urn:fixture:prisma:voce":" Beta "},
+        "lineageId": "02f4e3ba-3b67-3cf7-bc25-04e8a7c02654"
+      },
+      {
+        "original": {"sigla":"M04","voce":" Alfa ","lista":null},
+        "payload": {"urn:fixture:prisma:sigla":"M04","urn:fixture:prisma:voce":"Alfa"},
+        "lineageId": "e4cc0fd0-d3aa-3c41-b0c1-44caba3215df"
+      },
+      {
+        "original": {"sigla":"M05","voce":" Alfa ","lista":" Beta "},
+        "payload": {"urn:fixture:prisma:sigla":"M05","urn:ns:dcterms:identifier":" Beta ","urn:fixture:prisma:voce":"Alfa /  Beta "},
+        "lineageId": "bb9ba0d5-bba7-33f7-922e-aba0cc3c89f4"
+      }
+    ],
+    "measures": [
+      {
+        "field": "sigla",
+        "observations": 5,
+        "missing": 0,
+        "distinct": 5,
+        "distribution": [
+          {"bucketHash":"sha256:520897c7d74550e1dafc84259f6f05e2bd8ed90257210367b3b624dc844c0ca4","count":1},
+          {"bucketHash":"sha256:587a185f9a2a8b18630de9360d420adb6deca1b28e0d62bd9f53b11b143d17d9","count":1},
+          {"bucketHash":"sha256:649bd2578548534126d14dff7866cd995498f20bbef2162d14906982c9aaecd2","count":1},
+          {"bucketHash":"sha256:88fd9f93674e83e987bb670935dd82b2a07c491aa08194241e84797eeff77413","count":1},
+          {"bucketHash":"sha256:ba2d2f21dc9268f378c7cc15c1d85a44718592eee92ca1537276715d7613be1f","count":1}
+        ],
+        "coverage": {"matched":5,"unmatched":0,"ambiguous":0,"matchedRows":5,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "lista",
+        "observations": 2,
+        "missing": 3,
+        "distinct": 1,
+        "distribution": [{"bucketHash":"sha256:45dcef5400c6fdc5c19dcaf29496b5f4f483e374206036ac489a2cdaaf2f4312","count":2}],
+        "coverage": {"matched":1,"unmatched":0,"ambiguous":0,"matchedRows":2,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "voce",
+        "observations": 2,
+        "missing": 3,
+        "distinct": 1,
+        "distribution": [{"bucketHash":"sha256:3c154ba7865de531a6ee5ce2669d742a7a8a903f07b2a1591858fccaa8f38eee","count":2}],
+        "coverage": {"matched":1,"unmatched":0,"ambiguous":0,"matchedRows":2,"unmatchedRows":0,"ambiguousRows":0}
+      }
+    ],
+    "anomalies": [],
+    "reviews": []
+  },
+  "changed": {
+    "rows": [
+      {
+        "original": {"sigla":"M01","voce":"X","lista":"A"},
+        "payload": {"urn:fixture:prisma:sigla":"M01","urn:ns:dcterms:identifier":"A","urn:fixture:prisma:voce":"X"},
+        "lineageId": "e73aa36d-3afa-3a83-a4d4-e261c7211f23"
+      },
+      {
+        "original": {"sigla":"M02","voce":"Y","lista":"B"},
+        "payload": {"urn:fixture:prisma:sigla":"M02","urn:ns:dcterms:identifier":"B","urn:fixture:prisma:voce":"Y"},
+        "lineageId": "4644b61f-a778-34e4-839e-20d60e6bc558"
+      }
+    ],
+    "measures": [
+      {
+        "field": "sigla",
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {"bucketHash":"sha256:587a185f9a2a8b18630de9360d420adb6deca1b28e0d62bd9f53b11b143d17d9","count":1},
+          {"bucketHash":"sha256:649bd2578548534126d14dff7866cd995498f20bbef2162d14906982c9aaecd2","count":1}
+        ],
+        "coverage": {"matched":2,"unmatched":0,"ambiguous":0,"matchedRows":2,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "lista",
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {"bucketHash":"sha256:798640599597df7a8daa32b1132f07850a68b5e71bd295650399a38074f52804","count":1},
+          {"bucketHash":"sha256:955cca1ceba45052d85984d3a2565f4ce25b7488602c60a165598bf80b26e472","count":1}
+        ],
+        "coverage": {"matched":2,"unmatched":0,"ambiguous":0,"matchedRows":2,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "voce",
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {"bucketHash":"sha256:db5b9a971cd33ab6d8daa0e11bb224bf35a913cea3007e99b103b04a5f4b1068","count":1},
+          {"bucketHash":"sha256:de9e4020d0fe7c98642db490864cd47513a4ed41689f505166c541ec5bba3a9f","count":1}
+        ],
+        "coverage": {"matched":2,"unmatched":0,"ambiguous":0,"matchedRows":2,"unmatchedRows":0,"ambiguousRows":0}
+      }
+    ],
+    "anomalies": [],
+    "reviews": [
+      {
+        "field": "lista",
+        "reason": "LIST_CHANGED",
+        "distinctRef": "distinct",
+        "distinctHash": "sha256:b64e3448a83a5b86466465080361c1a7e1157a27ddccd4b68069cb18caffb74a",
+        "originalRef": "original",
+        "lineageId": "e73aa36d-3afa-3a83-a4d4-e261c7211f23",
+        "action": "THS_REVIEW"
+      },
+      {
+        "field": "voce",
+        "reason": "LIST_CHANGED",
+        "distinctRef": "distinct",
+        "distinctHash": "sha256:77fbb7037dfc32a84aa7fb9a02731d5fa3b2ecb8d2d83304b078cc557d8128d1",
+        "originalRef": "original",
+        "lineageId": "e73aa36d-3afa-3a83-a4d4-e261c7211f23",
+        "action": "THS_REVIEW"
+      }
+    ]
+  },
+  "mixed": {
+    "rows": [
+      {
+        "original": {"sigla":"M01","voce":"Y","lista":"B"},
+        "payload": {"urn:fixture:prisma:sigla":"M01","urn:ns:dcterms:identifier":"B","urn:fixture:prisma:voce":"Y"},
+        "lineageId": "e73aa36d-3afa-3a83-a4d4-e261c7211f23"
+      },
+      {"original":{"sigla":"M02","voce":"X","lista":null},"payload":{"urn:fixture:prisma:sigla":"M02"},"lineageId":"4644b61f-a778-34e4-839e-20d60e6bc558"}
+    ],
+    "measures": [
+      {
+        "field": "sigla",
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {"bucketHash":"sha256:587a185f9a2a8b18630de9360d420adb6deca1b28e0d62bd9f53b11b143d17d9","count":1},
+          {"bucketHash":"sha256:649bd2578548534126d14dff7866cd995498f20bbef2162d14906982c9aaecd2","count":1}
+        ],
+        "coverage": {"matched":2,"unmatched":0,"ambiguous":0,"matchedRows":2,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "lista",
+        "observations": 1,
+        "missing": 1,
+        "distinct": 1,
+        "distribution": [{"bucketHash":"sha256:955cca1ceba45052d85984d3a2565f4ce25b7488602c60a165598bf80b26e472","count":1}],
+        "coverage": {"matched":1,"unmatched":0,"ambiguous":0,"matchedRows":1,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "voce",
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {"bucketHash":"sha256:db5b9a971cd33ab6d8daa0e11bb224bf35a913cea3007e99b103b04a5f4b1068","count":1},
+          {"bucketHash":"sha256:de9e4020d0fe7c98642db490864cd47513a4ed41689f505166c541ec5bba3a9f","count":1}
+        ],
+        "coverage": {"matched":1,"unmatched":1,"ambiguous":0,"matchedRows":1,"unmatchedRows":1,"ambiguousRows":0}
+      }
+    ],
+    "anomalies": [{"field":"voce","code":"UNRESOLVED_CODE","count":1,"evidenceRef":"trace"}],
+    "reviews": [
+      {
+        "field": "lista",
+        "reason": "LIST_CHANGED",
+        "distinctRef": "distinct",
+        "distinctHash": "sha256:a1c69ab8192836489304dbe2e21027d59850019ee150fdefba58d5b9bb3a14a3",
+        "originalRef": "original",
+        "lineageId": "e73aa36d-3afa-3a83-a4d4-e261c7211f23",
+        "action": "THS_REVIEW"
+      },
+      {
+        "field": "voce",
+        "reason": "LIST_MISSING",
+        "distinctRef": "distinct",
+        "distinctHash": "sha256:77fbb7037dfc32a84aa7fb9a02731d5fa3b2ecb8d2d83304b078cc557d8128d1",
+        "originalRef": "original",
+        "lineageId": "4644b61f-a778-34e4-839e-20d60e6bc558",
+        "action": "THS_REVIEW"
+      }
+    ]
+  },
+  "missing": {
+    "rows": [
+      {
+        "original": {"sigla":"M01","voce":"Y","lista":"B"},
+        "payload": {"urn:fixture:prisma:sigla":"M01","urn:ns:dcterms:identifier":"B","urn:fixture:prisma:voce":"Y"},
+        "lineageId": "e73aa36d-3afa-3a83-a4d4-e261c7211f23"
+      },
+      {"original":{"sigla":"M02","voce":"X","lista":null},"payload":{"urn:fixture:prisma:sigla":"M02"},"lineageId":"4644b61f-a778-34e4-839e-20d60e6bc558"}
+    ],
+    "measures": [
+      {
+        "field": "sigla",
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {"bucketHash":"sha256:587a185f9a2a8b18630de9360d420adb6deca1b28e0d62bd9f53b11b143d17d9","count":1},
+          {"bucketHash":"sha256:649bd2578548534126d14dff7866cd995498f20bbef2162d14906982c9aaecd2","count":1}
+        ],
+        "coverage": {"matched":2,"unmatched":0,"ambiguous":0,"matchedRows":2,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "lista",
+        "observations": 1,
+        "missing": 1,
+        "distinct": 1,
+        "distribution": [{"bucketHash":"sha256:955cca1ceba45052d85984d3a2565f4ce25b7488602c60a165598bf80b26e472","count":1}],
+        "coverage": {"matched":1,"unmatched":0,"ambiguous":0,"matchedRows":1,"unmatchedRows":0,"ambiguousRows":0}
+      },
+      {
+        "field": "voce",
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {"bucketHash":"sha256:db5b9a971cd33ab6d8daa0e11bb224bf35a913cea3007e99b103b04a5f4b1068","count":1},
+          {"bucketHash":"sha256:de9e4020d0fe7c98642db490864cd47513a4ed41689f505166c541ec5bba3a9f","count":1}
+        ],
+        "coverage": {"matched":1,"unmatched":1,"ambiguous":0,"matchedRows":1,"unmatchedRows":1,"ambiguousRows":0}
+      }
+    ],
+    "anomalies": [{"field":"voce","code":"UNRESOLVED_CODE","count":1,"evidenceRef":"trace"}],
+    "reviews": [
+      {
+        "field": "lista",
+        "reason": "LIST_MISSING",
+        "distinctRef": "distinct",
+        "distinctHash": "sha256:a1c69ab8192836489304dbe2e21027d59850019ee150fdefba58d5b9bb3a14a3",
+        "originalRef": "original",
+        "lineageId": "e73aa36d-3afa-3a83-a4d4-e261c7211f23",
+        "action": "THS_REVIEW"
+      },
+      {
+        "field": "voce",
+        "reason": "LIST_MISSING",
+        "distinctRef": "distinct",
+        "distinctHash": "sha256:77fbb7037dfc32a84aa7fb9a02731d5fa3b2ecb8d2d83304b078cc557d8128d1",
+        "originalRef": "original",
+        "lineageId": "e73aa36d-3afa-3a83-a4d4-e261c7211f23",
+        "action": "THS_REVIEW"
+      }
+    ]
+  }
+}

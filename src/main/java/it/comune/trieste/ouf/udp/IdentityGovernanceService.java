@@ -18,20 +18,43 @@ public class IdentityGovernanceService {
   private final JdbcClient db;private final ObjectMapper json;private final GovernedIdentityScopeLock identityScope;
   public IdentityGovernanceService(JdbcClient db,ObjectMapper json,GovernedIdentityScopeLock identityScope){this.db=db;this.json=json;this.identityScope=identityScope;}
 
-  @Transactional(readOnly=true) public Map<String,Object> mergeImpact(UUID survivor,UUID merged){requireCompatibleIdentity(survivor,merged);if(survivor.equals(merged))throw new IllegalArgumentException("UDP_MERGE_SAME_OBJECT");Map<String,Object> impact=new LinkedHashMap<>();impact.put("survivorObjectId",survivor);impact.put("mergedObjectId",merged);impact.put("bindingsToMove",count("select count(*) from ouf_udp.source_binding where urban_object_id=:u",merged));impact.put("propertiesToReevaluate",count("select count(distinct property_iri) from ouf_udp.property_contribution where urban_object_id in(:a,:b)",survivor,merged));impact.put("relationshipsToRepoint",count("select count(*) from ouf_udp.urban_relationship where status='ACTIVE' and (source_object_id=:u or target_object_id=:u)",merged));impact.put("potentialDuplicateEdges",db.sql("select count(*) from ouf_udp.urban_relationship x join ouf_udp.urban_relationship y on y.source_object_id=:s and x.source_object_id=:m and y.relation_iri=x.relation_iri and y.target_object_id=x.target_object_id and y.status='ACTIVE' and x.status='ACTIVE'").param("s",survivor).param("m",merged).query(Long.class).single());impact.put("geometryDistanceMeters",geometryDistance(survivor,merged));impact.put("deprecatedObjectIds",List.of(merged));return impact;}
+  @Transactional(readOnly=true) public Map<String,Object> mergeImpact(UUID survivor,UUID merged){requireCompatibleIdentity(survivor,merged);if(survivor.equals(merged))throw new IllegalArgumentException("UDP_MERGE_SAME_OBJECT");Map<String,Object> impact=new LinkedHashMap<>();impact.put("survivorObjectId",survivor);impact.put("mergedObjectId",merged);impact.put("bindingsToMove",count("select count(*) from ouf_udp.source_binding where urban_object_id=:u and state='ACTIVE'",merged));impact.put("propertiesToReevaluate",count("select count(distinct property_iri) from ouf_udp.property_contribution where urban_object_id in(:a,:b)",survivor,merged));impact.put("relationshipsToRepoint",count("select count(*) from ouf_udp.urban_relationship where status='ACTIVE' and (source_object_id=:u or target_object_id=:u)",merged));impact.put("potentialDuplicateEdges",db.sql("select count(*) from ouf_udp.urban_relationship x join ouf_udp.urban_relationship y on y.source_object_id=:s and x.source_object_id=:m and y.relation_iri=x.relation_iri and y.target_object_id=x.target_object_id and y.status='ACTIVE' and x.status='ACTIVE'").param("s",survivor).param("m",merged).query(Long.class).single());impact.put("geometryDistanceMeters",geometryDistance(survivor,merged));impact.put("deprecatedObjectIds",List.of(merged));return impact;}
 
   @Transactional public Plan planMerge(UUID survivor,UUID merged,TrustedHumanContext actor){actor.require("urban.merge.plan");requireActorScope(survivor,merged,actor);Map<String,Object> proposal=Map.of("survivorObjectId",survivor,"mergedObjectId",merged);return createPlan("MERGE",List.of(survivor,merged),proposal,mergeImpact(survivor,merged),actor);}
 
-  @Transactional public Plan executeMerge(UUID planId,long expectedVersion,String reason,String idempotencyKey,TrustedHumanContext actor){actor.require("urban.object.merge");validateDecision(reason,idempotencyKey);Plan replay=idempotent(planId,idempotencyKey);if(replay!=null)return replay;Map<String,Object> plan=lockPlan(planId,"MERGE",expectedVersion);Map<String,Object> proposal=read(String.valueOf(plan.get("proposal")));UUID survivor=UUID.fromString(String.valueOf(proposal.get("survivorObjectId"))),merged=UUID.fromString(String.valueOf(proposal.get("mergedObjectId")));lockObjectScopes(List.of(survivor,merged));lockCompatibleIdentity(survivor,merged,actor);
+  @Transactional public Plan executeMerge(UUID planId,long expectedVersion,String reason,String idempotencyKey,TrustedHumanContext actor){actor.require("urban.object.merge");validateDecision(reason,idempotencyKey);Plan replay=idempotent(planId,idempotencyKey,actor,"MERGE",expectedVersion,reason);if(replay!=null)return replay;Map<String,Object> plan=lockPlan(planId,"MERGE",expectedVersion);Map<String,Object> proposal=read(String.valueOf(plan.get("proposal")));UUID survivor=UUID.fromString(String.valueOf(proposal.get("survivorObjectId"))),merged=UUID.fromString(String.valueOf(proposal.get("mergedObjectId")));lockObjectScopes(List.of(survivor,merged));lockCompatibleIdentity(survivor,merged,actor);
     db.sql("insert into ouf_udp.source_binding_history(history_id,source_id,type_code,source_object_id,previous_urban_object_id,new_urban_object_id,disposition,plan_id) select gen_random_uuid(),source_id,type_code,source_object_id,urban_object_id,:s,'REALLOCATED',:p from ouf_udp.source_binding where urban_object_id=:m and state='ACTIVE'").param("s",survivor).param("p",planId).param("m",merged).update();db.sql("update ouf_udp.source_binding set urban_object_id=:s where urban_object_id=:m and state='ACTIVE'").param("s",survivor).param("m",merged).update();
     db.sql("insert into ouf_udp.merge_property_contribution_link(link_id,plan_id,survivor_object_id,contribution_id) select gen_random_uuid(),:p,:s,contribution_id from ouf_udp.property_contribution where urban_object_id=:m").param("p",planId).param("s",survivor).param("m",merged).update();repointMergeRelationships(planId,survivor,merged);
     db.sql("update ouf_udp.urban_object_record set status='MERGED',redirect_to=:s,revision=revision+1,updated_at=transaction_timestamp() where urban_object_id=:m").param("s",survivor).param("m",merged).update();db.sql("insert into ouf_udp.object_identity_history(history_id,object_id,transition,successor_ids,plan_id,decision_ref) values(gen_random_uuid(),:m,'MERGED',cast(:s as jsonb),:p,:d)").param("m",merged).param("s",write(List.of(survivor))).param("p",planId).param("d",actor.authorizationDecisionRef()).update();finish(planId,expectedVersion,reason,idempotencyKey,actor,"UDP_OBJECT_MERGED");return getPlan(planId);}
 
-  @Transactional(readOnly=true) public Map<String,Object> splitImpact(UUID original,List<UUID> successors,Map<String,String> allocations){if(successors.size()<2||new HashSet<>(successors).size()!=successors.size())throw new IllegalArgumentException("UDP_SPLIT_SUCCESSORS_INVALID");requireSplitScope(original,successors);List<String> bindings=db.sql("select source_id||'|'||type_code||'|'||source_object_id from ouf_udp.source_binding where urban_object_id=:u order by 1").param("u",original).query(String.class).list();if(!allocations.keySet().containsAll(bindings))throw new IllegalArgumentException("UDP_SPLIT_BINDING_ALLOCATION_INCOMPLETE");for(String value:allocations.values())if(!"UNRESOLVED".equals(value)&&successors.stream().noneMatch(x->x.toString().equals(value)))throw new IllegalArgumentException("UDP_SPLIT_ALLOCATION_TARGET_INVALID");Map<String,Object> impact=new LinkedHashMap<>();impact.put("originalObjectId",original);impact.put("successorObjectIds",successors);impact.put("bindings",bindings.size());impact.put("unresolvedBindings",allocations.values().stream().filter("UNRESOLVED"::equals).count());impact.put("relationshipsRequiringReview",count("select count(*) from ouf_udp.urban_relationship where status='ACTIVE' and (source_object_id=:u or target_object_id=:u)",original));impact.put("propertyCopyPolicy","RECOMPUTE_FROM_CONTRIBUTIONS");impact.put("edgePolicy","REVIEW_REQUIRED_NO_AUTOMATIC_DUPLICATION");return impact;}
+  @Transactional(readOnly=true) public Map<String,Object> splitImpact(UUID original,List<UUID> successors,Map<String,String> allocations){
+    return splitImpact(original,successors,allocations,null);
+  }
+  private Map<String,Object> splitImpact(UUID original,List<UUID> successors,Map<String,String> allocations,TrustedHumanContext actor){
+    if(successors.size()<2||new HashSet<>(successors).size()!=successors.size())throw new IllegalArgumentException("UDP_SPLIT_SUCCESSORS_INVALID");
+    requireSplitScope(original,successors,actor);
+    // Match the bindings executeSplit actually visits. Old allocations have no effect.
+    List<String> bindings=db.sql("""
+        select source_id||'|'||type_code||'|'||source_object_id from ouf_udp.source_binding
+        where urban_object_id=:u and state='ACTIVE' order by 1
+        """).param("u",original).query(String.class).list();
+    if(!allocations.keySet().containsAll(bindings))throw new IllegalArgumentException("UDP_SPLIT_BINDING_ALLOCATION_INCOMPLETE");
+    for(String value:allocations.values())if(!"UNRESOLVED".equals(value)&&successors.stream().noneMatch(x->x.toString().equals(value)))
+      throw new IllegalArgumentException("UDP_SPLIT_ALLOCATION_TARGET_INVALID");
+    Map<String,Object> impact=new LinkedHashMap<>();
+    impact.put("originalObjectId",original);
+    impact.put("successorObjectIds",successors);
+    impact.put("bindings",bindings.size());
+    impact.put("unresolvedBindings",bindings.stream().map(allocations::get).filter("UNRESOLVED"::equals).count());
+    impact.put("relationshipsRequiringReview",count("select count(*) from ouf_udp.urban_relationship where status='ACTIVE' and (source_object_id=:u or target_object_id=:u)",original));
+    impact.put("propertyCopyPolicy","RECOMPUTE_FROM_CONTRIBUTIONS");
+    impact.put("edgePolicy","REVIEW_REQUIRED_NO_AUTOMATIC_DUPLICATION");
+    return impact;
+  }
 
-  @Transactional public Plan planSplit(UUID original,List<UUID> successors,Map<String,String> allocations,TrustedHumanContext actor){actor.require("urban.split.plan");Map<String,Object> proposal=new LinkedHashMap<>();proposal.put("originalObjectId",original);proposal.put("successorObjectIds",successors);proposal.put("bindingAllocations",allocations);return createPlan("SPLIT",concat(original,successors),proposal,splitImpact(original,successors,allocations),actor);}
+  @Transactional public Plan planSplit(UUID original,List<UUID> successors,Map<String,String> allocations,TrustedHumanContext actor){actor.require("urban.split.plan");Map<String,Object> proposal=new LinkedHashMap<>();proposal.put("originalObjectId",original);proposal.put("successorObjectIds",successors);proposal.put("bindingAllocations",allocations);return createPlan("SPLIT",concat(original,successors),proposal,splitImpact(original,successors,allocations,actor),actor);}
 
-  @Transactional public Plan executeSplit(UUID planId,long expectedVersion,String reason,String idempotencyKey,TrustedHumanContext actor){actor.require("urban.object.split");validateDecision(reason,idempotencyKey);Plan replay=idempotent(planId,idempotencyKey);if(replay!=null)return replay;Map<String,Object> plan=lockPlan(planId,"SPLIT",expectedVersion);Map<String,Object> proposal=read(String.valueOf(plan.get("proposal")));UUID original=UUID.fromString(String.valueOf(proposal.get("originalObjectId")));List<UUID> successors=((List<?>)proposal.get("successorObjectIds")).stream().map(x->UUID.fromString(String.valueOf(x))).toList();Map<String,String> allocations=stringMap(proposal.get("bindingAllocations"));lockObjectScopes(concat(original,successors));splitImpact(original,successors,allocations);
+  @Transactional public Plan executeSplit(UUID planId,long expectedVersion,String reason,String idempotencyKey,TrustedHumanContext actor){actor.require("urban.object.split");validateDecision(reason,idempotencyKey);Plan replay=idempotent(planId,idempotencyKey,actor,"SPLIT",expectedVersion,reason);if(replay!=null)return replay;Map<String,Object> plan=lockPlan(planId,"SPLIT",expectedVersion);Map<String,Object> proposal=read(String.valueOf(plan.get("proposal")));UUID original=UUID.fromString(String.valueOf(proposal.get("originalObjectId")));List<UUID> successors=((List<?>)proposal.get("successorObjectIds")).stream().map(x->UUID.fromString(String.valueOf(x))).toList();Map<String,String> allocations=stringMap(proposal.get("bindingAllocations"));lockObjectScopes(concat(original,successors));splitImpact(original,successors,allocations,actor);
     List<Map<String,Object>> bindings=db.sql("select source_id,type_code,source_object_id,urban_object_id from ouf_udp.source_binding where urban_object_id=:u and state='ACTIVE' for update").param("u",original).query().listOfRows();for(var b:bindings){String key=b.get("source_id")+"|"+b.get("type_code")+"|"+b.get("source_object_id"),choice=allocations.get(key);if("UNRESOLVED".equals(choice)){history(b,null,"UNRESOLVED",planId);db.sql("update ouf_udp.source_binding set state='UNRESOLVED' where source_id=:s and type_code=:c and source_object_id=:o").param("s",b.get("source_id")).param("c",b.get("type_code")).param("o",b.get("source_object_id")).update();db.sql("insert into ouf_udp.split_resolution_issue(issue_id,plan_id,issue_type,resource_ref,evidence_json) values(gen_random_uuid(),:p,'BINDING_UNRESOLVED',:r,cast(:e as jsonb))").param("p",planId).param("r","source-binding://"+key).param("e",write(Map.of("previousObjectId",original))).update();}else{UUID target=UUID.fromString(choice);history(b,target,"REALLOCATED",planId);db.sql("update ouf_udp.source_binding set urban_object_id=:t where source_id=:s and type_code=:c and source_object_id=:o").param("t",target).param("s",b.get("source_id")).param("c",b.get("type_code")).param("o",b.get("source_object_id")).update();}}
     List<Map<String,Object>> edges=db.sql("select relationship_id,source_object_id,target_object_id,relation_iri from ouf_udp.urban_relationship where status='ACTIVE' and (source_object_id=:u or target_object_id=:u)").param("u",original).query().listOfRows();for(var e:edges){db.sql("insert into ouf_udp.relationship_identity_history(history_id,relationship_id,previous_source_object_id,previous_target_object_id,disposition,plan_id) values(gen_random_uuid(),:r,:s,:t,'REVIEW_REQUIRED',:p)").param("r",e.get("relationship_id")).param("s",e.get("source_object_id")).param("t",e.get("target_object_id")).param("p",planId).update();db.sql("insert into ouf_udp.split_resolution_issue(issue_id,plan_id,issue_type,resource_ref,evidence_json) values(gen_random_uuid(),:p,'RELATIONSHIP_REVIEW_REQUIRED',:r,cast(:e as jsonb))").param("p",planId).param("r","relationship://"+e.get("relationship_id")).param("e",write(Map.of("relationIri",e.get("relation_iri"),"successorCandidates",successors))).update();}
     db.sql("update ouf_udp.urban_object_record set status='SPLIT',revision=revision+1,updated_at=transaction_timestamp() where urban_object_id=:u").param("u",original).update();db.sql("insert into ouf_udp.object_identity_history(history_id,object_id,transition,successor_ids,plan_id,decision_ref) values(gen_random_uuid(),:u,'SPLIT',cast(:s as jsonb),:p,:d)").param("u",original).param("s",write(successors)).param("p",planId).param("d",actor.authorizationDecisionRef()).update();finish(planId,expectedVersion,reason,idempotencyKey,actor,"UDP_OBJECT_SPLIT");return getPlan(planId);}
@@ -168,12 +191,102 @@ public class IdentityGovernanceService {
     }
   }
 
-  @Transactional(readOnly=true) public Map<String,Object> resolveIdentity(UUID id){Map<String,Object> source=db.sql("select urban_object_id,status,redirect_to,current_revision_id,revision from ouf_udp.urban_object_record where urban_object_id=:i").param("i",id).query().listOfRows().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_FOUND"));Map<String,Object> row=new LinkedHashMap<>(source);if("SPLIT".equals(row.get("status")))row.put("successorIds",db.sql("select successor_ids::text from ouf_udp.object_identity_history where object_id=:i order by occurred_at desc limit 1").param("i",id).query(String.class).list().stream().findFirst().map(this::readAny).orElse(List.of()));return row;}
-  @Transactional(readOnly=true) public Plan getPlan(UUID id){return db.sql("select plan_id,action,state,version,impact_json::text impact,proposal_json::text proposal from ouf_udp.governance_plan where plan_id=:i").param("i",id).query((rs,n)->new Plan(rs.getObject("plan_id",UUID.class),rs.getString("action"),rs.getString("state"),rs.getLong("version"),read(rs.getString("impact")),read(rs.getString("proposal")))).list().stream().findFirst().orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_PLAN_NOT_FOUND"));}
+  @Transactional(readOnly=true)
+  public Map<String,Object> resolveIdentity(UUID id,ServingAuthorizationContext actor){
+    actor.require("urban.object.read");
+    if(!"HUMAN".equals(actor.principalType()))throw new SecurityException("UDP_HUMAN_REQUIRED");
+    var rows=db.sql("""
+        select urban_object_id,canonical_type,status,redirect_to,current_revision_id,revision,
+          case when status='SPLIT' then (select successor_ids::text from ouf_udp.object_identity_history
+            where object_id=:i order by occurred_at desc,history_id limit 1) end successors
+        from ouf_udp.urban_object_record where urban_object_id=:i and tenant_id=:tenant
+        """).param("i",id).param("tenant",actor.tenantId()).query().listOfRows();
+    if(rows.isEmpty() || !readable(rows.getFirst(),actor))throw LotServing.invisible();
+    var row=new LinkedHashMap<>(rows.getFirst());
+    row.remove("canonical_type");
+    var successors=(String)row.remove("successors");
+    var linked=new LinkedHashSet<UUID>();
+    if(row.get("redirect_to") instanceof UUID target)linked.add(target);
+    if("SPLIT".equals(row.get("status"))){
+      var ids=successors==null?List.of():(List<?>)readAny(successors);
+      for(var value:ids)linked.add(UUID.fromString(value.toString()));
+      row.put("successorIds",ids);
+    }
+    if(!linked.isEmpty()){
+      var targets=db.sql("select urban_object_id,canonical_type from ouf_udp.urban_object_record where tenant_id=:tenant and urban_object_id in (:ids)")
+          .param("tenant",actor.tenantId()).param("ids",linked).query().listOfRows();
+      if(targets.size()!=linked.size() || !targets.stream().allMatch(target->readable(target,actor)))throw LotServing.invisible();
+    }
+    actor.fresh();
+    return row;
+  }
+
+  private static boolean readable(Map<String,Object> row,ServingAuthorizationContext actor){
+    return actor.permits("urban.object.read","object",row.get("urban_object_id"),"OPEN",
+        Map.of("canonicalType",row.get("canonical_type").toString()));
+  }
+  @Transactional(readOnly=true) public Plan getPlan(UUID id,TrustedHumanContext actor){
+    if(actor.tenantId()==null || actor.tenantId().isBlank())throw new SecurityException("UDP_IDENTITY_TENANT_MISMATCH");
+    return readPlan(id,actor.tenantId());
+  }
+
+  @Transactional(readOnly=true) Plan getPlan(UUID id){return readPlan(id,null);}
+
+  private Plan readPlan(UUID id,String tenant){
+    var query=db.sql("""
+        select plan_id,action,state,version,impact_json::text impact,proposal_json::text proposal
+        from ouf_udp.governance_plan p where plan_id=:i
+        """+(tenant==null?"":"""
+          and jsonb_array_length(p.subject_object_ids)>0 and not exists(
+            select from jsonb_array_elements_text(p.subject_object_ids) s(id)
+            left join ouf_udp.urban_object_record o on o.urban_object_id=cast(s.id as uuid)
+            where o.tenant_id is distinct from :tenant)
+        """)).param("i",id);
+    if(tenant!=null)query.param("tenant",tenant);
+    return query.query((rs,n)->new Plan(rs.getObject("plan_id",UUID.class),rs.getString("action"),rs.getString("state"),
+        rs.getLong("version"),read(rs.getString("impact")),read(rs.getString("proposal")))).optional()
+        .orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_PLAN_NOT_FOUND"));
+  }
   private Plan createPlan(String action,List<UUID> subjects,Map<String,Object> proposal,Map<String,Object> impact,TrustedHumanContext actor){UUID id=UUID.randomUUID();db.sql("insert into ouf_udp.governance_plan(plan_id,action,subject_object_ids,proposal_json,impact_json,created_by_subject) values(:i,:a,cast(:s as jsonb),cast(:p as jsonb),cast(:m as jsonb),:u)").param("i",id).param("a",action).param("s",write(subjects)).param("p",write(proposal)).param("m",write(impact)).param("u",actor.subject()).update();audit("UDP_"+action+"_PLANNED",id,actor,null,hash(impact));return getPlan(id);}
-  private Plan idempotent(UUID planId,String key){List<UUID> rows=db.sql("select plan_id from ouf_udp.governance_plan where idempotency_key=:k").param("k",key).query(UUID.class).list();if(rows.isEmpty())return null;if(!rows.getFirst().equals(planId))throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_IDEMPOTENCY_KEY_CONFLICT");return getPlan(planId);}
+  private String intent(UUID planId,TrustedHumanContext actor,String action,long version,String reason){
+    return hash(List.of(actor.actorType(),actor.subject(),actor.tenantId(),action,planId,version,reason));
+  }
+  private Plan idempotent(UUID planId,String key,TrustedHumanContext actor,String action,long version,String reason){
+    db.sql("select pg_advisory_xact_lock(hashtextextended(:key,0))")
+        .param("key","governance:"+key).query().singleRow();
+    // V48 stores the same fingerprint in the execution audit. Keep those
+    // replays valid after installing db/lot. Older unrelated hashes fail closed.
+    var previous=db.sql("""
+        select p.plan_id,coalesce(to_jsonb(p)->>'execution_intent',
+          (select a.evidence_hash from ouf_udp.governance_audit a
+           where a.plan_id=p.plan_id and a.action in ('UDP_OBJECT_MERGED','UDP_OBJECT_SPLIT')
+             and a.outcome='ALLOWED')) execution_intent
+        from ouf_udp.governance_plan p where p.idempotency_key=:k
+        """)
+        .param("k",key).query().listOfRows();
+    if(previous.isEmpty())return null;
+    var row=previous.getFirst();
+    if(!planId.equals(row.get("plan_id")) || !intent(planId,actor,action,version,reason).equals(row.get("execution_intent")))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_IDEMPOTENCY_KEY_CONFLICT");
+    return getPlan(planId,actor);
+  }
   private Map<String,Object> lockPlan(UUID id,String action,long version){List<Map<String,Object>> rows=db.sql("select plan_id,action,state,version,proposal_json::text proposal from ouf_udp.governance_plan where plan_id=:i for update").param("i",id).query().listOfRows();if(rows.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_PLAN_NOT_FOUND");Map<String,Object> p=rows.getFirst();if(!action.equals(p.get("action")))throw new IllegalArgumentException("UDP_PLAN_ACTION_MISMATCH");if(((Number)p.get("version")).longValue()!=version)throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_PLAN_VERSION_CONFLICT");return p;}
-  private void finish(UUID id,long version,String reason,String key,TrustedHumanContext actor,String action){int n=db.sql("update ouf_udp.governance_plan set state='EXECUTED',version=version+1,executed_at=transaction_timestamp(),decision_ref=:d,reason=:r,idempotency_key=:k where plan_id=:i and state='DRAFT' and version=:v").param("d",actor.authorizationDecisionRef()).param("r",reason).param("k",key).param("i",id).param("v",version).update();if(n!=1)throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_PLAN_VERSION_CONFLICT");audit(action,id,actor,reason,hash(Map.of("planId",id,"decisionRef",actor.authorizationDecisionRef())));}
+  private void finish(UUID id,long version,String reason,String key,TrustedHumanContext actor,String action){
+    boolean dedicated=db.sql("""
+        select exists(select from pg_attribute where attrelid='ouf_udp.governance_plan'::regclass
+          and attname='execution_intent' and not attisdropped)
+        """).query(Boolean.class).single();
+    String fingerprint=intent(id,actor,"UDP_OBJECT_MERGED".equals(action)?"MERGE":"SPLIT",version,reason);
+    var update=db.sql("""
+        update ouf_udp.governance_plan set state='EXECUTED',version=version+1,executed_at=transaction_timestamp(),
+          decision_ref=:d,reason=:r,idempotency_key=:k%s where plan_id=:i and state='DRAFT' and version=:v
+        """.formatted(dedicated?",execution_intent=:intent":""));
+    if(dedicated)update=update.param("intent",fingerprint);
+    int n=update.param("d",actor.authorizationDecisionRef()).param("r",reason).param("k",key)
+        .param("i",id).param("v",version).update();
+    if(n!=1)throw new ResponseStatusException(HttpStatus.CONFLICT,"UDP_PLAN_VERSION_CONFLICT");
+    audit(action,id,actor,reason,dedicated?hash(Map.of("planId",id,"decisionRef",actor.authorizationDecisionRef())):fingerprint);
+  }
   private void audit(String action,UUID plan,TrustedHumanContext actor,String reason,String evidence){db.sql("insert into ouf_udp.governance_audit(audit_id,action,outcome,plan_id,actor_type,actor_subject,tenant_id,capability,authorization_decision_ref,reason,correlation_id,evidence_hash) values(gen_random_uuid(),:a,'ALLOWED',:p,:t,:s,:n,:c,:d,:r,:x,:e)").param("a",action).param("p",plan,Types.OTHER).param("t",actor.actorType()).param("s",actor.subject()).param("n",actor.tenantId()).param("c",actor.capabilities().stream().sorted().findFirst().orElse("")).param("d",actor.authorizationDecisionRef()).param("r",reason,Types.VARCHAR).param("x",actor.correlationId()).param("e",evidence).update();}
   private void history(Map<String,Object> b,UUID target,String disposition,UUID plan){db.sql("insert into ouf_udp.source_binding_history(history_id,source_id,type_code,source_object_id,previous_urban_object_id,new_urban_object_id,disposition,plan_id) values(gen_random_uuid(),:s,:t,:o,:p,:n,:d,:i)").param("s",b.get("source_id")).param("t",b.get("type_code")).param("o",b.get("source_object_id")).param("p",b.get("urban_object_id")).param("n",target,Types.OTHER).param("d",disposition).param("i",plan).update();}
   private void repointMergeRelationships(UUID plan,UUID survivor,UUID merged){List<Map<String,Object>> edges=db.sql("select relationship_id,source_object_id,target_object_id,relation_iri from ouf_udp.urban_relationship where status='ACTIVE' and (source_object_id=:m or target_object_id=:m) for update").param("m",merged).query().listOfRows();for(var edge:edges){UUID id=(UUID)edge.get("relationship_id"),oldSource=(UUID)edge.get("source_object_id"),oldTarget=(UUID)edge.get("target_object_id"),newSource=oldSource.equals(merged)?survivor:oldSource,newTarget=oldTarget.equals(merged)?survivor:oldTarget;String disposition;if(newSource.equals(newTarget)){disposition="SUPERSEDED";db.sql("update ouf_udp.urban_relationship set status='SUPERSEDED' where relationship_id=:i").param("i",id).update();db.sql("insert into ouf_udp.merge_resolution_issue(issue_id,plan_id,relationship_id,reason_code,evidence_json) values(gen_random_uuid(),:p,:r,'SELF_LOOP_NOT_ALLOWED',cast(:e as jsonb))").param("p",plan).param("r",id).param("e",write(Map.of("survivorObjectId",survivor,"relationIri",edge.get("relation_iri")))).update();}else{long duplicate=db.sql("select count(*) from ouf_udp.urban_relationship where relationship_id<>:i and source_object_id=:s and relation_iri=:r and target_object_id=:t and status='ACTIVE'").param("i",id).param("s",newSource).param("r",edge.get("relation_iri")).param("t",newTarget).query(Long.class).single();if(duplicate>0){disposition="SUPERSEDED";db.sql("update ouf_udp.urban_relationship set status='SUPERSEDED' where relationship_id=:i").param("i",id).update();}else{disposition="REPOINTED";db.sql("update ouf_udp.urban_relationship set source_object_id=:s,target_object_id=:t where relationship_id=:i").param("s",newSource).param("t",newTarget).param("i",id).update();}}db.sql("insert into ouf_udp.relationship_identity_history(history_id,relationship_id,previous_source_object_id,previous_target_object_id,disposition,plan_id) values(gen_random_uuid(),:r,:s,:t,:d,:p)").param("r",id).param("s",oldSource).param("t",oldTarget).param("d",disposition).param("p",plan).update();}}
@@ -185,12 +298,13 @@ public class IdentityGovernanceService {
     requireSameScope(rows);
     return rows;
   }
-  private void requireSplitScope(UUID original,List<UUID> successors){
+  private void requireSplitScope(UUID original,List<UUID> successors,TrustedHumanContext actor){
     Set<UUID> ids=new HashSet<>(successors);
     ids.add(original);
     var rows=db.sql("select tenant_id,canonical_type,category_iri,status from ouf_udp.urban_object_record where urban_object_id in (:ids)")
         .param("ids",ids).query().listOfRows();
     if(rows.size()!=ids.size())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"UDP_OBJECT_NOT_FOUND");
+    if(actor!=null)validateActorScope(rows,actor);
     if(rows.stream().anyMatch(row->!"ACTIVE".equals(row.get("status"))))throw new IllegalArgumentException("UDP_OBJECT_NOT_ACTIVE");
     requireSameScope(rows);
   }

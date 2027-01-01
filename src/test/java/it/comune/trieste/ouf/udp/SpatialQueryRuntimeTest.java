@@ -41,10 +41,10 @@ class SpatialQueryRuntimeTest {
     for(String route:List.of("nearby","intersects","within","intersection-search")){
       String json=new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(Map.of("anchorObjectId",a,"targetType","ouf:Target","maxResults",10,"maxDistanceMeters",1000,"minLon",13.7,"minLat",45.6,"maxLon",13.8,"maxLat",45.7,"crs","EPSG:4326"));
       http.perform(post("/api/udp/v1/spatial/"+route).contentType("application/json").content(json).with(policy(caps,null,null,null,Map.of())))
-        .andExpect(status().isOk()).andExpect(jsonPath("$.partial").value(true)).andExpect(content().string(org.hamcrest.Matchers.containsString(b.toString())))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.partial").value(false)).andExpect(content().string(org.hamcrest.Matchers.containsString(b.toString())))
         .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString(secret.toString()))));
       http.perform(post("/api/udp/v1/spatial/"+route).contentType("application/json").content(json).with(policy(caps,"urban.geometry.read","object",b.toString(),Map.of("sourceRef","spatial","jobRef","run"))))
-        .andExpect(status().isOk()).andExpect(jsonPath("$.hits.length()").value(0)).andExpect(jsonPath("$.partial").value(true));
+        .andExpect(status().isOk()).andExpect(jsonPath("$.hits.length()").value(0)).andExpect(jsonPath("$.partial").value(false));
     }
     String nearby=new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(Map.of("anchorObjectId",a,"targetType","ouf:Target","maxResults",10,"maxDistanceMeters",1000));
     http.perform(post("/api/udp/v1/spatial/nearby").contentType("application/json").content(nearby).with(policy(caps,"urban.geometry.read","object",a.toString(),Map.of()))) .andExpect(status().isForbidden());

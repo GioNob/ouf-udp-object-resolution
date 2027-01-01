@@ -25,9 +25,9 @@ class IdentityGovernanceRuntimeTest {
 
   @BeforeEach void clean(){db.sql("truncate table ouf_udp.resolution_review_package_confirmation,ouf_udp.merge_resolution_issue,ouf_udp.merge_property_contribution_link,ouf_udp.human_resolution_decision,ouf_udp.split_resolution_issue,ouf_udp.relationship_identity_history,ouf_udp.source_binding_history,ouf_udp.object_identity_history,ouf_udp.governance_audit,ouf_udp.governance_plan,ouf_udp.spatial_resolution_issue,ouf_udp.urban_geometry_current,ouf_udp.urban_geometry,ouf_udp.relationship_issue,ouf_udp.relationship_revision,ouf_udp.relationship_contribution,ouf_udp.urban_relationship,ouf_udp.property_conflict,ouf_udp.property_value,ouf_udp.materialization_observation,ouf_udp.property_contribution_record,ouf_udp.object_revision,ouf_udp.resolution_issue,ouf_udp.resolution_decision,ouf_udp.source_binding,ouf_udp.urban_object_record,ouf_udp.materialization_job,ouf_udp.handoff_event,ouf_udp.handoff_intake restart identity cascade").update();}
 
-  @Test void mergeRequiresDryRunThenMovesBindingsRepointsEdgesAndPreservesHistory(){UUID survivor=object("S"),merged=object("M"),target=object("T");binding("hm","registry","ROAD","m-1",merged);UUID edge=UUID.randomUUID();db.sql("insert into ouf_udp.urban_relationship(relationship_id,source_object_id,relation_iri,target_object_id) values(:i,:s,'ouf:connectedTo',:t)").param("i",edge).param("s",merged).param("t",target).update();var plan=governance.planMerge(survivor,merged,human);assertThat(plan.impact()).containsEntry("bindingsToMove",1).containsEntry("relationshipsToRepoint",1);var executed=governance.executeMerge(plan.planId(),0,"same real-world entity","merge-key-1",human);assertThat(executed.state()).isEqualTo("EXECUTED");assertThat(governance.executeMerge(plan.planId(),0,"same real-world entity","merge-key-1",human)).isEqualTo(executed);Map<String,Object> identity=governance.resolveIdentity(merged);assertThat(identity.get("status")).isEqualTo("MERGED");assertThat(identity.get("redirect_to")).isEqualTo(survivor);assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='m-1'").query(UUID.class).single()).isEqualTo(survivor);assertThat(db.sql("select source_object_id from ouf_udp.urban_relationship where relationship_id=:i").param("i",edge).query(UUID.class).single()).isEqualTo(survivor);assertThat(db.sql("select previous_source_object_id from ouf_udp.relationship_identity_history where relationship_id=:i").param("i",edge).query(UUID.class).single()).isEqualTo(merged);assertThat(db.sql("select count(*) from ouf_udp.source_binding_history").query(Long.class).single()).isOne();assertThat(db.sql("select count(*) from ouf_udp.governance_audit").query(Long.class).single()).isEqualTo(2);}
+  @Test void mergeRequiresDryRunThenMovesBindingsRepointsEdgesAndPreservesHistory(){UUID survivor=object("S"),merged=object("M"),target=object("T");binding("hm","registry","ROAD","m-1",merged);UUID edge=UUID.randomUUID();db.sql("insert into ouf_udp.urban_relationship(relationship_id,source_object_id,relation_iri,target_object_id) values(:i,:s,'ouf:connectedTo',:t)").param("i",edge).param("s",merged).param("t",target).update();var plan=governance.planMerge(survivor,merged,human);assertThat(plan.impact()).containsEntry("bindingsToMove",1).containsEntry("relationshipsToRepoint",1);var executed=governance.executeMerge(plan.planId(),0,"same real-world entity","merge-key-1",human);assertThat(executed.state()).isEqualTo("EXECUTED");assertThat(governance.executeMerge(plan.planId(),0,"same real-world entity","merge-key-1",human)).isEqualTo(executed);Map<String,Object> identity=governance.resolveIdentity(merged,reader);assertThat(identity.get("status")).isEqualTo("MERGED");assertThat(identity.get("redirect_to")).isEqualTo(survivor);assertThat(db.sql("select urban_object_id from ouf_udp.source_binding where source_object_id='m-1'").query(UUID.class).single()).isEqualTo(survivor);assertThat(db.sql("select source_object_id from ouf_udp.urban_relationship where relationship_id=:i").param("i",edge).query(UUID.class).single()).isEqualTo(survivor);assertThat(db.sql("select previous_source_object_id from ouf_udp.relationship_identity_history where relationship_id=:i").param("i",edge).query(UUID.class).single()).isEqualTo(merged);assertThat(db.sql("select count(*) from ouf_udp.source_binding_history").query(Long.class).single()).isOne();assertThat(db.sql("select count(*) from ouf_udp.governance_audit").query(Long.class).single()).isEqualTo(2);}
 
-  @Test void splitAllocatesEveryBindingOrMakesUnresolvedExplicit(){UUID original=object("O"),a=object("A"),b=object("B");binding("h1","registry","ROAD","one",original);binding("h2","survey","ROAD","two",original);Map<String,String> allocations=Map.of("registry|ROAD|one",a.toString(),"survey|ROAD|two","UNRESOLVED");var plan=governance.planSplit(original,List.of(a,b),allocations,human);assertThat(plan.impact()).containsEntry("unresolvedBindings",1);governance.executeSplit(plan.planId(),0,"source aggregate was incorrect","split-key-1",human);assertThat(governance.resolveIdentity(original).get("status")).isEqualTo("SPLIT");assertThat(db.sql("select count(*) from ouf_udp.source_binding_history").query(Long.class).single()).isEqualTo(2);assertThat(db.sql("select issue_type from ouf_udp.split_resolution_issue").query(String.class).single()).isEqualTo("BINDING_UNRESOLVED");assertThat(db.sql("select state from ouf_udp.source_binding where source_object_id='two'").query(String.class).single()).isEqualTo("UNRESOLVED");}
+  @Test void splitAllocatesEveryBindingOrMakesUnresolvedExplicit(){UUID original=object("O"),a=object("A"),b=object("B");binding("h1","registry","ROAD","one",original);binding("h2","survey","ROAD","two",original);Map<String,String> allocations=Map.of("registry|ROAD|one",a.toString(),"survey|ROAD|two","UNRESOLVED");var plan=governance.planSplit(original,List.of(a,b),allocations,human);assertThat(plan.impact()).containsEntry("unresolvedBindings",1);governance.executeSplit(plan.planId(),0,"source aggregate was incorrect","split-key-1",human);assertThat(governance.resolveIdentity(original,reader).get("status")).isEqualTo("SPLIT");assertThat(db.sql("select count(*) from ouf_udp.source_binding_history").query(Long.class).single()).isEqualTo(2);assertThat(db.sql("select issue_type from ouf_udp.split_resolution_issue").query(String.class).single()).isEqualTo("BINDING_UNRESOLVED");assertThat(db.sql("select state from ouf_udp.source_binding where source_object_id='two'").query(String.class).single()).isEqualTo("UNRESOLVED");}
 
   @Test void machineActorAndStaleVersionCannotExecuteGovernance(){UUID a=object("A"),b=object("B");TrustedHumanContext machine=new TrustedHumanContext("SERVICE_IDENTITY","worker","tenant-1",Set.of("urban.merge.plan"),"authz://machine","corr-2");assertThatThrownBy(()->governance.planMerge(a,b,machine)).isInstanceOf(SecurityException.class);var plan=governance.planMerge(a,b,human);assertThatThrownBy(()->governance.executeMerge(plan.planId(),1,"reason","merge-key-stale",human)).isInstanceOf(ResponseStatusException.class).hasMessageContaining("409");assertThat(db.sql("select status from ouf_udp.urban_object_record where urban_object_id=:i").param("i",b).query(String.class).single()).isEqualTo("ACTIVE");}
 
@@ -494,6 +494,17 @@ class IdentityGovernanceRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_udp.human_resolution_decision").query(Long.class).single()).isZero();
     assertThat(db.sql("select count(*) from ouf_udp.source_binding where source_object_id='incoming'").query(Long.class).single()).isZero();
   }
+  @Test void countsInSavedPlansStayInsideTheOwningTenant(){
+    var plan=governance.planMerge(object("survivor"),object("merged"),human);
+    var other=new TrustedHumanContext("HUMAN","operator","foreign",Set.of("resolution.issue.read"),"d","c");
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    var api=new TrustedHumanApi(governance,null,null);
+    try(var trusted=org.mockito.Mockito.mockStatic(TrustedHumanApi.class)){
+      trusted.when(()->TrustedHumanApi.trusted(request)).thenReturn(other);
+      assertThatThrownBy(()->api.plan(plan.planId(),request)).hasMessageContaining("404");
+    }
+  }
+
   private UUID object(String key){UUID id=UUID.randomUUID();db.sql("insert into ouf_udp.urban_object_record(urban_object_id,canonical_type,canonical_key,match_key) values(:i,'ouf:Road',:k,:m)").param("i",id).param("k",key.toLowerCase()).param("m",key.toLowerCase()).update();return id;}
   private UUID seedCandidate(String key,String match){return seedCandidate("default",key,match);}
   private UUID seedCandidate(String tenant,String key,String match){
@@ -505,4 +516,64 @@ class IdentityGovernanceRuntimeTest {
   private void binding(String handoff,String source,String type,String sourceObject,UUID target){db.sql("insert into ouf_udp.handoff_intake(handoff_id,ingestion_run_id,ingestion_id,source_id,type_code,source_object_id,content_hash,payload_json,receipt_ref) values(:h,'run','ing',:s,:t,:o,:c,'{}',:r)").param("h",handoff).param("s",source).param("t",type).param("o",sourceObject).param("c","sha256:"+handoff).param("r","udp://"+handoff).update();db.sql("insert into ouf_udp.source_binding(source_id,type_code,source_object_id,urban_object_id,first_handoff_id) values(:s,:t,:o,:u,:h)").param("s",source).param("t",type).param("o",sourceObject).param("u",target).param("h",handoff).update();}
   private static Map<String,Object> handoff(String id,String object,String name){return new LinkedHashMap<>(Map.ofEntries(Map.entry("handoffId",id),Map.entry("ingestionRunId","run-1"),Map.entry("ingestionId","ing-"+id),Map.entry("sourceIdentity",new LinkedHashMap<>(Map.of("sourceId","roads","typeCode","ROAD","sourceObjectId",object))),Map.entry("operation","UPSERT"),Map.entry("canonicalPayload",Map.of("identity",object,"name",name)),Map.entry("contractRefs",Map.of("sourceSchemaRef","schema://1","bundleRef","bundle://1","semanticPublicationSetRef","semantic://1","adapterProfileRef","adapter://1")),Map.entry("lineageId","lineage-"+id),Map.entry("contentHash","sha256:"+id),Map.entry("acquiredAt","2026-09-13T00:00:00Z"),Map.entry("changeRepresentation",Map.of("mode","FULL_SNAPSHOT"))));}
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}
+
+  @Test void baseExecutionReplaysBeforeAndAfterInstallingIntentColumn(){
+    tx.executeWithoutResult(status->{
+      status.setRollbackOnly();
+      // The shared database can already have db/lot. Hide its optional column
+      // transactionally to exercise the same V48 path in either class order.
+      boolean installed=db.sql("""
+          select exists(select from pg_attribute where attrelid='ouf_udp.governance_plan'::regclass
+            and attname='execution_intent' and not attisdropped)
+          """).query(Boolean.class).single();
+      if(installed)db.sql("alter table ouf_udp.governance_plan rename column execution_intent to saved_intent").update();
+      var plan=governance.planMerge(object("survivor"),object("merged"),human);
+      var result=governance.executeMerge(plan.planId(),0,"same","base-key",human);
+      assertThat(governance.executeMerge(plan.planId(),0,"same","base-key",human)).isEqualTo(result);
+      db.sql("alter table ouf_udp.governance_plan add column execution_intent text").update();
+      assertThat(governance.executeMerge(plan.planId(),0,"same","base-key",human)).isEqualTo(result);
+      assertThatThrownBy(()->governance.executeMerge(plan.planId(),0,"changed","base-key",human))
+          .hasMessageContaining("UDP_IDEMPOTENCY_KEY_CONFLICT");
+    });
+  }
+
+  @Test void simultaneousIdenticalDecisionsReplayOnlyTheSameIntent() throws Exception {
+    var plan=governance.planMerge(object("survivor"),object("merged"),human);
+    var barrier=new java.util.concurrent.CyclicBarrier(2);
+    try(var pool=java.util.concurrent.Executors.newFixedThreadPool(2)){
+      java.util.concurrent.Callable<IdentityGovernanceService.Plan> call=()->{
+        barrier.await(10,java.util.concurrent.TimeUnit.SECONDS);
+        return governance.executeMerge(plan.planId(),0,"same","same-key",human);
+      };
+      var one=pool.submit(call);
+      var two=pool.submit(call);
+      assertThat(one.get()).isEqualTo(two.get());
+    }
+    assertThat(db.sql("select count(*) from ouf_udp.object_identity_history").query(Long.class).single()).isOne();
+    assertThatThrownBy(()->governance.executeMerge(plan.planId(),0,"changed","same-key",human))
+        .hasMessageContaining("UDP_IDEMPOTENCY_KEY_CONFLICT");
+    assertThatThrownBy(()->governance.executeMerge(plan.planId(),1,"same","same-key",human))
+        .hasMessageContaining("UDP_IDEMPOTENCY_KEY_CONFLICT");
+  }
+
+  private final ServingAuthorizationContext reader=new ServingAuthorizationContext("HUMAN","user","default",
+      Set.of("urban.object.read"),Set.of("OPEN"),"d","c");
+
+  @Test void foreignOrDeniedIdentityLooksAbsent(){
+    var other=object("other");
+    db.sql("update ouf_udp.urban_object_record set tenant_id='elsewhere' where urban_object_id=:id").param("id",other).update();
+    var hidden=new ServingAuthorizationContext("HUMAN","user","default",Set.of("urban.object.read"),Set.of(),"d","c");
+    for(var id:List.of(other,UUID.randomUUID()))
+      assertThatThrownBy(()->governance.resolveIdentity(id,reader)).hasMessageContaining("404");
+    var survivor=object("visible-only-to-some");
+    var merged=object("redirect");
+    var plan=governance.planMerge(survivor,merged,human);
+    governance.executeMerge(plan.planId(),0,"same","redirect-key",human);
+    var deniedTarget=org.mockito.Mockito.spy(reader);
+    org.mockito.Mockito.doReturn(false).when(deniedTarget).permits(org.mockito.Mockito.eq("urban.object.read"),
+        org.mockito.Mockito.eq("object"),org.mockito.Mockito.eq(survivor),org.mockito.Mockito.eq("OPEN"),org.mockito.Mockito.anyMap());
+    assertThatThrownBy(()->governance.resolveIdentity(merged,deniedTarget)).hasMessageContaining("404");
+    var own=object("own");
+    assertThatThrownBy(()->governance.resolveIdentity(own,hidden)).hasMessageContaining("404");
+  }
 }
