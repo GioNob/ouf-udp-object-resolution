@@ -640,7 +640,9 @@ class OpenDataPostgresTest extends LotPostgresContext {
     run();
     var held=page(OpenDataSelection.Part.HELD,JSON.nullNode());
     assertThat(held.get("items")).isEmpty();
-    assertThat(preview(OpenDataSelection.Part.FILE)).isEmpty();
+    var leaves=preview(OpenDataSelection.Part.FILE);
+    assertThat(leaves).hasSize(8);
+    assertThat(leaves.toString()).doesNotContain("EMAIL","person@",str(csv.mapping.at("/include/1/target"),"propertyIri"));
     assertThat(held.toString()).doesNotContain("EMAIL","person@",str(csv.mapping.at("/include/1/target"),"propertyIri"));
     assertThat(current().path("draft").toString()).doesNotContain("EMAIL",str(csv.mapping.at("/include/1/target"),"propertyIri"));
     // The owner still learns that one row waits, or could not approve.
