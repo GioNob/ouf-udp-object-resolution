@@ -128,7 +128,9 @@ class IdleWorkersPostgresTest extends LotPostgresContext {
     poll(polls,CodelistFetch.class,fetch::tick);
     poll(polls,CodelistLotRecovery.class,new CodelistLotRecovery(db,tx,contract)::tick);
     poll(polls,CodelistRegroup.class,new CodelistRegroup(db,tx,pending)::tick);
-    poll(polls,CodelistDoubtWorker.class,new CodelistDoubtWorker(db,tx,null)::tick);
+    // tick dispatches asynchronously. Count the single idle step on the measured connection.
+    var doubts=new CodelistDoubtWorker(db,tx,null);
+    poll(polls,CodelistDoubtWorker.class,()->assertThat(doubts.step(200)).isFalse());
     var jobs=new ResolutionRepository(db,JSON,null);
     var resolution=new PublishedResolutionLoop(jobs,null,null,null,null,null,db,tx);
     poll(polls,PublishedResolutionLoop.class,resolution::tick);

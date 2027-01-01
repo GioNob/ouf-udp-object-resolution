@@ -142,6 +142,8 @@ class VisibilityTest {
    * A number that grows is a new reading: it must start from lot_visible_object or codelist_visible_object.
    */
   private static final Map<String,Integer> STORED=new TreeMap<>(Map.ofEntries(
+      // retain checks only handoffId and conceptStatus before publication. No labels are copied.
+      Map.entry("CodelistPendingRepository.java",1),
       Map.entry("ConceptLabels.java",1),
       Map.entry("CsvApplication.java",1),
       Map.entry("CsvLocalKey.java",1),

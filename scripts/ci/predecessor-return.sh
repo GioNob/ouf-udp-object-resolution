@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-: "${PREDECESSOR:?}" "${PREDECESSOR_SCHEMA:?}" "${CANDIDATE_SCHEMA:?}"
+: "${PREDECESSOR:?}" "${PREDECESSOR_SCHEMA:?}"
+CANDIDATE_SCHEMA="$(find src/main/resources/db/{migration,lot} -maxdepth 1 -type f -name 'V*__*.sql' -printf '%f\n' | sed -E 's/^V([0-9]+)__.*/\1/' | sort -n | tail -1)"
 [[ "$PREDECESSOR" =~ ^[0-9a-f]{40}$ ]]
 candidate=$(git rev-parse HEAD)
 git merge-base --is-ancestor "$PREDECESSOR" "$candidate"

@@ -143,6 +143,12 @@ class CodelistDoubtApiTest extends LotPostgresContext {
       }));
       for(var process:processes)process.get(1,java.util.concurrent.TimeUnit.MINUTES);
     }
+    // Advance the short retry after source lock contention, once both processes have stopped.
+    db.sql("""
+        update ouf_udp.codelist_decision_work w set due=clock_timestamp() from ouf_udp.codelist_decision d
+        where d.id=w.decision_id and d.source_id=:s and d.tenant_id=:t
+          and w.due<=clock_timestamp()+interval '6 seconds'
+        """).param("s",source.source).param("t",source.tenant).update();
     applyAll();
     assertTrue(asked().isEmpty());
     assertEquals(15,linked());
