@@ -42,16 +42,21 @@ final class LotClosure {
 
   /** One lot that cannot be closed now never stops the others. */
   void run(){
-    for(String id:db.sql("""
-        select c.id from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
+    record Candidate(String id,int attempts){}
+    for(var candidate:db.sql("""
+        select c.id,c.attempts from ouf_udp.lot_candidate c join ouf_udp.lot_profile p using(bundle_ref)
         where p.enabled and not p.revoked and c.due<=clock_timestamp() and\s"""+COMPLETE+" order by c.due,c.id limit 16")
-        .query(String.class).list()){
+        .query((rs,i)->new Candidate(rs.getString(1),rs.getInt(2))).list()){
+      String id=candidate.id();
       try{close(id);}
       catch(RuntimeException failure){
         LOG.warn("UDP_LOT_CLOSURE_RETRY failure={}",failure.getClass().getSimpleName());
         try{
-          db.sql("update ouf_udp.lot_candidate set due=:due where id=:id and state='WAITING'")
-              .param("due",LotRetry.next(1,failure)).param("id",id).update();
+          db.sql("""
+              update ouf_udp.lot_candidate set due=:due,attempts=attempts+1,total_attempts=total_attempts+1
+              where id=:id and state='WAITING' and attempts=:previous
+              """).param("previous",candidate.attempts()).param("id",id)
+              .param("due",LotRetry.next(candidate.attempts()+1,failure)).update();
         }catch(RuntimeException later){return;}
       }
     }

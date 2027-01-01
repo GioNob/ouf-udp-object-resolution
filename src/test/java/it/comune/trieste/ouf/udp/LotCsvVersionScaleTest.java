@@ -238,6 +238,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
   }
 
   private boolean objectUrls;
+  boolean cancelAutomatic;
   private Set<UUID> firstObjects;
   @Test void stableObjectSurvivesReplacementAndRenameUntilStop() throws Exception {
     objectUrls=true;
@@ -488,7 +489,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     assertEquals(3,db.queryForObject("select count(*) from ouf_udp.reference_event",Integer.class));
   }
 
-  private void chain(int count,boolean grouped,boolean references) throws Exception {
+  void chain(int count,boolean grouped,boolean references) throws Exception {
     chain(count,grouped,references,false);
   }
 
@@ -654,7 +655,8 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
         return;
       }
       if(count<10000 && sequence<=2)openData(runtime,lots,claim,csv,members);
-      if(objectUrls && sequence<=2)publicEdition(runtime,lots,claim,csv,sequence);
+      if((objectUrls || cancelAutomatic) && sequence<=2)publicEdition(runtime,lots,claim,csv,sequence);
+      if(cancelAutomatic && sequence==2)return;
       if(count<10000 && sequence==2){
         var before=Visibility.approved(previous.csv().mapping);
         assertTrue(before.links().contains("urn:related"));
@@ -691,7 +693,7 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
   private void publicEdition(LotRuntimeTest runtime,LotServing lots,LotPromotion.Claim claim,CsvLotFixture csv,int sequence)
       throws Exception {
     var config=OpenDataFixture.config(Map.of("tenant",LotRuntimeTest.TENANT,"object-url-enabled","true",
-        "public-base-url",OpenDataObjectTest.ORIGIN));
+        "public-base-url",OpenDataObjectTest.ORIGIN,"min-interval",cancelAutomatic?"0s":"1h"));
     var state=new OpenDataState(lots,config);
     var rows=new OpenDataRows(tx,state,runtime.contract,runtime.catalog,runtime.nativeIntake);
     var lake=mock(LakeObjectStoragePort.class);
@@ -707,6 +709,10 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
     var worker=new OpenDataWorker(rows,tx,storage);
     var api=new OpenDataPublic(rows,storage);
     var partition=claim.scope().partition();
+    if(cancelAutomatic && sequence==2){
+      worker.execute(Objects.requireNonNull(worker.claim()));
+      return;
+    }
     var draft=OpenDataFixture.draft().put("name","set-"+sequence);
     for(var leaf:csv.mapping.get("include")){
       var target=leaf.get("target");
@@ -724,6 +730,16 @@ class LotCsvVersionScaleTest extends LotPostgresContext {
           .filter(OpenDataState.Edition::ready).findFirst().orElseThrow().digest());
       assertTrue(state.receive(event,hash(event),false).path("applied").asBoolean());
     });
+    if(cancelAutomatic){
+      // The last root is replaced by a new key in the second file.
+      var last=db.queryForObject("select object_id from ouf_udp.csv_member where is_root order by origin_pos desc limit 1",UUID.class);
+      rows.snapshot.executeWithoutResult(status->{
+        var source=OpenDataSource.current(lots,partition,LotRuntimeTest.TENANT);
+        var selection=new OpenDataSelection(OpenDataFixture.rule(draft),rows.table(source),config);
+        for(var row:rows.rows(source,selection))if(row.id().equals(last))
+          draft.withArray("rows").addObject().put("id",last.toString()).put("valueHash",selection.select(row).valueHash()).put("publish",false);
+      });
+    }
     send.accept("PREPARE");
     worker.prepare(Objects.requireNonNull(worker.claim()));
     send.accept("APPROVE");

@@ -28,8 +28,28 @@ final class CodelistPendingRepository {
   }
 
   void promote(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items){
+    retain(b,partition,visible);
     supersede(partition,visible);
     if(CodelistValueVerifier.present(b))save(b,partition,visible,items);
+  }
+
+  // A retained handoff has no new contribution. Keep its exact predecessor for keepChoices.
+  private void retain(JsonNode b,String partition,String visible){
+    if(!CodelistValueVerifier.present(b))return;
+    db.sql("""
+        insert into ouf_udp.codelist_property_state(tenant_id,source_id,unit_ref,bundle_ref,partition_id,visible_hash,
+          urban_id,source_revision,handoff_id,field,iri,family,path,context,proof,observation_key,code_key,row_key)
+        select s.tenant_id,s.source_id,s.unit_ref,n.bundle_ref,:p,:h,s.urban_id,s.source_revision,s.handoff_id,
+          s.field,s.iri,s.family,s.path,s.context,coalesce(q.latest_proof,s.proof),'retained:'||s.id,s.code_key,s.row_key
+        from ouf_udp.lot_partition p join ouf_udp.codelist_property_state s on s.visible_hash=p.visible_hash
+        join ouf_udp.codelist_pending_occurrence q on q.property_id=s.id and q.status='OPEN' and q.pending_id is not null
+        join ouf_udp.lot_object o on o.visible_hash=:h and o.urban_object_id=s.urban_id and o.body->>'handoffId'=s.handoff_id
+        join ouf_udp.lot_authorized a on a.bundle_ref=s.bundle_ref
+        join ouf_udp.lot_authorized n on n.bundle_ref=:ref and n.tenant_id=s.tenant_id and n.source_id=s.source_id
+        where p.id=:p and n.bundle->'include'=a.bundle->'include' and n.bundle->'source'=a.bundle->'source'
+          and o.body->'conceptStatus'->>s.iri='unresolved'
+        on conflict(visible_hash,handoff_id,iri) do nothing
+        """).param("p",partition).param("h",visible).param("ref",str(b.get("scope"),"bundleRef")).update();
   }
 
   /** The values of some rows of a grouped lot, before its publication. Nobody asks about them until publish(). */
@@ -52,6 +72,7 @@ final class CodelistPendingRepository {
    * own transaction, and the partition publishes nothing else until they are written.
    */
   void publish(JsonNode b,String partition,String visible){
+    retain(b,partition,visible);
     db.sql("insert into ouf_udp.lot_question_work(visible_hash,partition_id) values(:h,:p)")
         .param("h",visible).param("p",partition).update();
     for(int i=0;i<2 && step(b,visible);i++);
@@ -196,7 +217,7 @@ final class CodelistPendingRepository {
   private void save(JsonNode b,String partition,String visible,List<LotGraph.Contribution> items){
     boolean lot=visible!=null;
     var batch=states(b,visible,items,new RowKeys(b,"CSV".equals(b.at("/source/mode").asText()),lot,items)::of);
-    if(batch.isEmpty())return;
+    if(batch.isEmpty() && !lot)return;
     lock(b);
     store(b,partition,visible,batch);
     questions(b,lot?"s.visible_hash=:key":"s.visible_hash is null and s.handoff_id=:key",lot?visible:items.getFirst().handoff());
@@ -303,13 +324,14 @@ final class CodelistPendingRepository {
     db.sql("""
         with kept as (
           update ouf_udp.codelist_pending_occurrence o set decision_id=a.decision_id
-          from (select * %s) s left join ouf_udp.lot_build load on load.visible_hash=s.visible_hash cross join lateral (
+          from (select * %s) s left join ouf_udp.lot_build load on load.visible_hash=s.visible_hash left join lateral (
             -- The rows of a grouped lot are written before its publication: they count from the publication, together.
             select b.id from ouf_udp.codelist_property_state b left join ouf_udp.lot_build w on w.visible_hash=b.visible_hash
             where b.row_key=s.row_key and b.iri=s.iri and (w.state is null or w.state='PUBLISHED')
               and coalesce(w.position,b.position)<coalesce(load.position,s.position)
-            order by coalesce(w.position,b.position) desc limit 1) prior
-          join ouf_udp.codelist_pending_occurrence q on q.property_id=prior.id
+            order by coalesce(w.position,b.position) desc limit 1) prior on true
+          join ouf_udp.codelist_pending_occurrence q on q.property_id=case when starts_with(s.observation_key,'retained:')
+            then substring(s.observation_key from 10)::uuid else prior.id end
           join ouf_udp.codelist_answer a on a.occurrence_id=q.id
           where o.property_id=s.id and o.status='OPEN' and o.decision_id is null
             and q.pending_id=o.pending_id and a.decision_id is not null

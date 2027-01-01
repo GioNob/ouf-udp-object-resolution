@@ -1012,18 +1012,13 @@ class OpenDataPostgresTest extends LotPostgresContext {
   }
 
   @Test void cancelledAutomaticEditionsReleaseObjectDocuments() throws Exception {
-    var config=OpenDataFixture.config(Map.of("tenant",TENANT,"min-interval","0s","object-url-enabled","true",
-        "public-base-url",OpenDataObjectTest.ORIGIN));
-    state=new OpenDataState(base.lots(),config);
-    base.runtime.control.openData=state;
-    rows=new OpenDataRows(tx,state,base.runtime.contract,catalog,base.runtime.nativeIntake);
-    worker=restart();
-    draft();
-    prepared(preview(OpenDataSelection.Part.FILE).get(0));
-    confirmed();
-    csv=base.next(2);
-    run();
-    assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
+    var versions=new LotCsvVersionScaleTest();
+    beans.autowireBean(versions);
+    versions.setup();
+    versions.cancelAutomatic=true;
+    versions.chain(9,false,false);
+    assertThat(db.sql("select waiting->>'code' from ouf_udp.open_data").query(String.class).single())
+        .isEqualTo("EXCLUDED_ROWS_UNKNOWN");
     assertThat(db.sql("""
         select count(*) from ouf_udp.open_data_object o join ouf_udp.open_data_edition e on e.id=o.edition_id
         where e.state='PUBLISHED'

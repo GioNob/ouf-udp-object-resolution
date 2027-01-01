@@ -161,6 +161,10 @@ final class LotPromotion {
           where state='WAITING' and reason is null and deadline<=clock_timestamp() returning id,reason
         )
         insert into ouf_udp.lot_issue(candidate_id,reason) select id,reason from late
+        union all
+        select id,reason from ouf_udp.lot_candidate c
+        where state='READY' and retry_since is not null and reason<>'VERIFYING' and deadline<=clock_timestamp()
+          and not exists(select from ouf_udp.lot_issue i where i.candidate_id=c.id and i.resolved_at is null)
         on conflict(candidate_id) do update set reason=excluded.reason,resolved_at=null
         """).update();
     return db.sql("""
@@ -670,6 +674,12 @@ final class LotPromotion {
     if(pub!=null)prepared.version().compose(db,visible,event.at("/lot/baseVisibleHash").textValue(),pub);
     else if(csv)CsvRowNumber.assign(db,key,event);
     prepared.lifecycle().publish(db,key,visible);
+    // Retained objects are present only after composition and lifecycle publication.
+    if(pending!=null){
+      if(claim.bulk())pending.publish(claim.bundle(),key.partition(),visible);
+      else pending.promote(claim.bundle(),key.partition(),visible,
+          prepared.items().stream().filter(c->!c.excluded()).toList());
+    }
     references.publish(claim,batch,visible);
     if(periodic)head.installed(key.tenant(),key.source(),key.ref(),null,null);
     if(csv)head.csvInstalled(key.tenant(),key.source(),key.ref(),null,null);
@@ -706,7 +716,6 @@ final class LotPromotion {
             cross join generate_series(1,results))
         where visible_hash=:h and state='COMPLETE' and fence=:f and inputs=:inputs
         """).param("h",built.visible()).param("f",built.fence()).param("inputs",built.inputs()).update()!=1)throw new LotBuild.Lost();
-    if(pending!=null)pending.publish(claim.bundle(),key.partition(),built.visible());
   }
 
   private void write(Claim claim,Prepared prepared,String visible,String serialized){
@@ -775,8 +784,6 @@ final class LotPromotion {
       classes.write(db,visible,LotClasses.ANY);
     }
     LotClasses.waiting(db,visible);
-    if(pending!=null)pending.promote(claim.bundle(),key.partition(),visible,
-        prepared.items().stream().filter(c->!c.excluded()).toList());
     LotResults.finish(db,key,prepared.items().stream().filter(c->c.payload().has("apiObservation")).toList());
   }
 

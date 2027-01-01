@@ -305,6 +305,10 @@ final class OpenDataState {
     db.sql("update ouf_udp.open_data_file set obsolete=true where edition_id=:id and not obsolete")
         .param("id",id).update();
     OpenDataParts.discard(db,id);
+    db.sql("""
+        delete from ouf_udp.open_data_object o using ouf_udp.open_data_edition e
+        where o.edition_id=e.id and e.id=:id and e.state='CANCELLED' and not e.draft
+        """).param("id",id).update();
     finish(db,id);
   }
   static void cancel(JdbcClient db,String p,boolean draft){
