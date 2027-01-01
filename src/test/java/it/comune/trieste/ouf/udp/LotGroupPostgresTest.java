@@ -437,6 +437,21 @@ class LotGroupPostgresTest extends LotPostgresContext {
         .param("id",lot.parts().getFirst().lake()).query(Integer.class).single()).isOne();
   }
 
+  @Test void closureBackoffSurvivesWorkerReplacement() throws Exception {
+    var lot=csv(2);
+    var groups=lot.groups(2);
+    announced(lot,groups);
+    for(var group:groups)accepted(lot,group);
+    for(int attempt=1;attempt<=2;attempt++){
+      db.sql("update ouf_udp.lot_candidate set due=now() where id=:id").param("id",lot.id()).update();
+      new LotClosure(BulkLot.tapped(db,sql->{
+        if(sql.contains("lot_rejection"))throw new org.springframework.dao.QueryTimeoutException("synthetic");
+      }),tx).run();
+    }
+    assertThat(db.sql("select attempts from ouf_udp.lot_candidate where id=:id and state='WAITING' and due>now()+interval '10 seconds'")
+        .param("id",lot.id()).query(Integer.class).list()).containsExactly(2);
+  }
+
   @Test void aClosureThatFailsIsTriedAgainAndDoesNotStopAnotherLot() throws Exception {
     var csv=install(2);
     var lots=new ArrayList<BulkLot>();

@@ -28,10 +28,23 @@ final class CodelistDoubtWorker {
     row.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
   }
 
+  private final java.util.concurrent.ExecutorService thread=java.util.concurrent.Executors.newSingleThreadExecutor(
+      Thread.ofPlatform().name("codelist-doubts").daemon().factory());
+  private final java.util.concurrent.atomic.AtomicBoolean busy=new java.util.concurrent.atomic.AtomicBoolean();
+
+  @jakarta.annotation.PreDestroy void close() throws InterruptedException {
+    thread.shutdown();
+    thread.awaitTermination(10,java.util.concurrent.TimeUnit.SECONDS);
+  }
+
   @Scheduled(fixedDelayString="${ouf.udp.codelist-poll-ms:1000}")
   void tick(){
-    try{for(int i=0;i<20 && step(200);i++);}
-    catch(RuntimeException unavailable){log.warn("UDP_DOUBT_APPLICATION_INCOMPLETE");}
+    if(thread.isShutdown() || !busy.compareAndSet(false,true))return;
+    thread.execute(()->{
+      try{for(int i=0;i<20 && step(200);i++);}
+      catch(RuntimeException unavailable){log.warn("UDP_DOUBT_APPLICATION_INCOMPLETE");}
+      finally{busy.set(false);}
+    });
   }
 
   boolean step(int limit){
@@ -43,9 +56,16 @@ final class CodelistDoubtWorker {
       if(next.isEmpty())return false;
       var decision=next.getFirst();
       var id=(UUID)decision.get("id");
-      ApiQuarantineService.lockSource(db,(String)decision.get("tenant_id"),(String)decision.get("source_id"));
-      if(db.sql("select 1 from ouf_udp.codelist_decision_work where decision_id=:d for update skip locked")
+      boolean acquired=db.sql("""
+          select pg_try_advisory_xact_lock(hashtextextended('api-source:'||jsonb_build_array(cast(:t as text),cast(:s as text))::text,0))
+          """).param("t",decision.get("tenant_id")).param("s",decision.get("source_id")).query(Boolean.class).single();
+      if(db.sql("select 1 from ouf_udp.codelist_decision_work where decision_id=:d and due<=clock_timestamp() for update skip locked")
           .param("d",id).query(Integer.class).optional().isEmpty())return true;
+      if(!acquired){
+        db.sql("update ouf_udp.codelist_decision_work set due=:due where decision_id=:d")
+            .param("due",LotRetry.next(1,null)).param("d",id).update();
+        return true;
+      }
       var rows=db.sql("""
           select occurrence_id,version,tenant_id,source_id,field,iri,checked_hash,visible_hash,urban_id,handoff_id,source_revision
           from ouf_udp.codelist_question where doubt_id=:doubt and decision_id=:d and status='OPEN'

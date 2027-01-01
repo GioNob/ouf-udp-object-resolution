@@ -362,6 +362,36 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     assertEquals(1,approve(doubts,who,page,command,all(page,A)).get("saved").intValue());
   }
 
+  @Test void busySourceDoesNotDelayAnotherDecision()throws Exception{
+    applyAll();
+    var busy=source();
+    var free=source();
+    for(var item:List.of(busy,free)){
+      item.load(List.of(row("007","x","2024-01-01")));
+      var doubts=doubts();
+      var who=person(item.tenant,"p");
+      var page=open(doubts,who);
+      assertEquals(1,approve(doubts,who,page,UUID.randomUUID(),all(page,A)).get("saved").intValue());
+    }
+    var worker=worker();
+    try(var pool=Executors.newSingleThreadExecutor()){
+      tx.executeWithoutResult(status->{
+        ApiQuarantineService.lockSource(db,busy.tenant,busy.source);
+        assertDoesNotThrow(()->{
+          pool.submit(()->{while(worker.step(100));}).get(4,TimeUnit.SECONDS);
+        });
+        assertEquals(1,links(free,A));
+        assertEquals(0,links(busy,A));
+      });
+    }
+    db.sql("""
+        update ouf_udp.codelist_decision_work w set due=now() from ouf_udp.codelist_decision d
+        where d.id=w.decision_id and d.source_id=:s
+        """).param("s",busy.source).update();
+    applyAll();
+    assertEquals(1,links(busy,A));
+  }
+
   @Test void revokedSourceShowsNothingAndReceivesNoLink()throws Exception{
     var source=source();
     source.load(List.of(row("007","x","2024-01-01"),row("008","x","2024-01-01")));
@@ -476,6 +506,21 @@ class CodelistDoubtPostgresTest extends LotPostgresContext {
     approve(doubts,who,page,UUID.randomUUID(),all(page,null));
     assertFalse(doubts.notice(counter,day.plusDays(2)).get("notice").booleanValue());
     assertThrows(SecurityException.class,()->doubts.notice(who,day));
+  }
+
+  @Test void savedChoiceReachesARetainedRowWithoutRedelivery()throws Exception{
+    var source=source();
+    var kept=row("007","x","2024-01-01");
+    source.load(List.of(kept));
+    var doubts=doubts();
+    var who=person(source.tenant,"p");
+    var page=open(doubts,who);
+    assertEquals(1,approve(doubts,who,page,UUID.randomUUID(),all(page,A)).get("saved").intValue());
+    assertEquals(0,links(source,A));
+    var next=source.publish(List.of(row("008","y","2024-01-02")),kept.object());
+    if(grouped())while(Boolean.TRUE.equals(tx.execute(status->source.pending.step(next))));
+    applyAll();
+    assertEquals(1,links(source,A));
   }
 
   @Test void sameRowKeepsTheChoiceChangedOrNewRowsAskAgain()throws Exception{

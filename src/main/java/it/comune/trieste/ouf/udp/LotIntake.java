@@ -563,7 +563,7 @@ final class LotIntake {
         insert into ouf_udp.lot_tombstone(partition_id,type_code,object_id,seq,candidate_id,handoff_id,origin)
         select :p,i.type,i.root_id,:seq,:id,min(i.handoff_id),'SOURCE' from incoming i
         where not exists(
-          select from ouf_udp.lot_delivery d join ouf_udp.lot_candidate c on c.id=d.candidate_id
+          select from ouf_udp.lot_eligible_delivery d join ouf_udp.lot_candidate c on c.id=d.candidate_id
           left join ouf_udp.lot_source_event e on e.candidate_id=d.candidate_id and e.handoff_id=d.handoff_id
           where (e.outcome is null or e.outcome not in ('SUPERSEDED','CONFLICT'))
             and d.source_clock is not null and d.root_id=i.root_id and d.item->>'typeCode'=i.type

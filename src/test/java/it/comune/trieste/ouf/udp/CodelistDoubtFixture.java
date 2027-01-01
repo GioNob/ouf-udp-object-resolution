@@ -151,7 +151,8 @@ final class CodelistDoubtFixture {
     if(grouped)while(Boolean.TRUE.equals(tx.execute(status->pending.step(loaded))));
     return loaded;
   }
-  String publish(List<Row> rows){
+  String publish(List<Row> rows){return publish(rows,null);}
+  String publish(List<Row> rows,UUID kept){
     return tx.execute(status->{
       ApiQuarantineService.lockSource(db,tenant,source);
       String h=UUID.randomUUID().toString();
@@ -184,6 +185,12 @@ final class CodelistDoubtFixture {
         }
         items.add(new LotGraph.Contribution(row.object(),p,record(row)));
       }
+      // Same object and handoff, with no new contribution for the retained row.
+      if(kept!=null)org.junit.jupiter.api.Assertions.assertEquals(1,db.sql("""
+          insert into ouf_udp.lot_object(visible_hash,urban_object_id,revision_id,canonical_type,body)
+          select :h,urban_object_id,revision_id,canonical_type,body from ouf_udp.lot_object
+          where visible_hash=:previous and urban_object_id=:id
+          """).param("h",h).param("previous",visible).param("id",kept).update());
       if(grouped)publishGrouped(h,items);
       else pending.promote(bundle,partition,h,items);
       db.sql("update ouf_udp.lot_partition set seq=:n,visible_hash=:h where id=:p")

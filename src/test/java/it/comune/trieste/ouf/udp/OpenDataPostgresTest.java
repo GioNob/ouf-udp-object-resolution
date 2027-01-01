@@ -1011,6 +1011,29 @@ class OpenDataPostgresTest extends LotPostgresContext {
     assertThat(preview(OpenDataSelection.Part.FILE)).hasSize(9);
   }
 
+  @Test void cancelledAutomaticEditionsReleaseObjectDocuments() throws Exception {
+    var config=OpenDataFixture.config(Map.of("tenant",TENANT,"min-interval","0s","object-url-enabled","true",
+        "public-base-url",OpenDataObjectTest.ORIGIN));
+    state=new OpenDataState(base.lots(),config);
+    base.runtime.control.openData=state;
+    rows=new OpenDataRows(tx,state,base.runtime.contract,catalog,base.runtime.nativeIntake);
+    worker=restart();
+    draft();
+    prepared(preview(OpenDataSelection.Part.FILE).get(0));
+    confirmed();
+    csv=base.next(2);
+    run();
+    assertThat(current().at("/waiting/code").asText()).isEqualTo("EXCLUDED_ROWS_UNKNOWN");
+    assertThat(db.sql("""
+        select count(*) from ouf_udp.open_data_object o join ouf_udp.open_data_edition e on e.id=o.edition_id
+        where e.state='PUBLISHED'
+        """).query(Integer.class).single()).isEqualTo(8);
+    assertThat(db.sql("""
+        select count(o.object_id) from ouf_udp.open_data_edition e left join ouf_udp.open_data_object o on o.edition_id=e.id
+        where not e.draft and e.state='CANCELLED' and e.projection_hash is not null group by e.id
+        """).query(Integer.class).list()).containsExactly(0);
+  }
+
   /** The objects of another file have other names. No row that a person left out comes back without that person. */
   @Test void theRowsLeftOutThatCannotBeFoundGoBackToThePerson() throws Exception {
     draft();

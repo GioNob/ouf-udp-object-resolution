@@ -5,6 +5,12 @@ import java.nio.file.*;
 import org.junit.jupiter.api.Test;
 
 class MigrationLayoutTest {
+  @Test void defaultLocationsIncludeLakeVerification() throws Exception {
+    var yaml=new org.springframework.boot.env.YamlPropertySourceLoader()
+        .load("defaults",new org.springframework.core.io.ClassPathResource("application.yml")).getFirst();
+    assertThat(yaml.getProperty("spring.flyway.locations")).isEqualTo("classpath:db/migration,classpath:db/lot");
+  }
+
   @Test void baseEndsAt48AndAllLaterVersionsBelongToLot() throws Exception {
     for(String folder:new String[]{"migration","lot"}){
       try(var files=Files.walk(Path.of("src/main/resources/db",folder))){

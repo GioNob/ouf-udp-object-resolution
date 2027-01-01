@@ -11,6 +11,7 @@ spring:
       # The date is an installation parameter and never a value of the database, which a restore would bring back.
       connection-init-sql: set jit=off; set ouf.permits_not_before='${OUF_UDP_PERMITS_NOT_BEFORE:}'
   flyway:
+    locations: classpath:db/migration,classpath:db/lot
     schemas: ouf_udp
     default-schema: ouf_udp
     create-schemas: true

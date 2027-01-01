@@ -1676,6 +1676,19 @@ class LotRuntimeTest {
         .isAfterOrEqualTo(before.plusHours(1));
   }
 
+  @Test void longRetryAfterReportsOnceWithoutAdvancingTheAttempt(){
+    stage();
+    when(owner.lotPublication(BUNDLE)).thenThrow(PublicationAccessFailure.status(503,"172800",java.time.Instant.now()));
+    worker.tick();
+    var due=db.sql("select due from ouf_udp.lot_candidate where state='READY'").query(OffsetDateTime.class).single();
+    assertThat(due).isAfter(OffsetDateTime.now().plusHours(47));
+    db.sql("update ouf_udp.lot_candidate set deadline=now()-interval '1 minute',retry_since=now()-interval '25 hours'").update();
+    assertThat(worker.claim()).isNull();
+    assertThat(worker.claim()).isNull();
+    assertThat(db.sql("select due from ouf_udp.lot_candidate where attempts=1").query(OffsetDateTime.class).single()).isEqualTo(due);
+    assertThat(db.sql("select count(*) from ouf_udp.lot_issue where resolved_at is null").query(Integer.class).single()).isOne();
+  }
+
   @Test void hoursLongPauseAndRecoveryRecheckTheFence(){
     stage();
     when(owner.lotPublication(BUNDLE)).thenThrow(PublicationAccessFailure.status(503,"14400",java.time.Instant.now()));

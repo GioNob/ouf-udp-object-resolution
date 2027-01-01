@@ -543,8 +543,8 @@ public class PublishedRuntimeConfiguration {
         .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
     GatewayReadPacing.beforeSend();
     var pending=gatewayClient().sendAsync(request,info->codes!=null && (info.statusCode()==200 || info.statusCode()==202)
-        ? new LimitedResponse(responseLimit,v2 && info.statusCode()==200) : info.statusCode()==200 || (csv && info.statusCode()/100!=5)
-        ? new LimitedResponse("ouf.semantic.reference-definition.read".equals(csvScope) ? 2*1024*1024 : csv && (body!=null || info.statusCode()!=200) ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
+        ? new LimitedResponse(responseLimit,v2 && info.statusCode()==200) : info.statusCode()==200
+        ? new LimitedResponse("ouf.semantic.reference-definition.read".equals(csvScope) ? 2*1024*1024 : csv && body!=null ? 8192 : publication ? limits.bundleBytes() : 2*1024*1024)
         : HttpResponse.BodySubscribers.replacing(new byte[0]));
     HttpResponse<byte[]> response;
     try{response=pending.get(OwnerDeadline.nanos(5),TimeUnit.NANOSECONDS);}

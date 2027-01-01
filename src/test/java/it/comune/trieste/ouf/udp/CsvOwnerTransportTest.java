@@ -175,6 +175,21 @@ class CsvOwnerTransportTest {
     }
     doReturn(CompletableFuture.completedFuture(reply)).when(http).sendAsync(any(),any());
     assertThat(gateway.ownerRead("lot-runs",query)).containsExactly(1);
+    var info429=mock(HttpResponse.ResponseInfo.class);
+    when(info429.statusCode()).thenReturn(429);
+    when(reply.statusCode()).thenReturn(429);
+    when(reply.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("60")),(a,b)->true));
+    doAnswer(call->{
+      var sub=call.<HttpResponse.BodyHandler<byte[]>>getArgument(1).apply(info429);
+      sub.onSubscribe(mock(Flow.Subscription.class));
+      sub.onNext(List.of(java.nio.ByteBuffer.allocate(8193)));
+      sub.onComplete();
+      return sub.getBody().thenApply(bytes->reply).toCompletableFuture();
+    }).when(http).sendAsync(any(),any());
+    assertThatThrownBy(()->gateway.ownerRead("lot-runs",query)).isInstanceOfSatisfying(PublicationAccessFailure.class,e->{
+      assertThat(e.retryable()).isTrue();
+      assertThat(e.retryNotBefore()).isAfter(java.time.Instant.now().plusSeconds(50));
+    });
   }
   private static void waits(PublishedRuntimeConfiguration gateway,com.fasterxml.jackson.databind.JsonNode query,boolean wait,String why){
     assertThatThrownBy(()->gateway.ownerRead("lot-runs",query)).as(why).isInstanceOfSatisfying(PublicationAccessFailure.class,
