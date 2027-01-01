@@ -123,10 +123,16 @@ final class OpenDataState {
     ObjectNode summary(){
       var out=JSON.createObjectNode().put("number",number).put("status",code==null?state:"REFUSED")
           .put("draftHash",digest).put("code",code);
-      // This control response has no viewer, hence no row or history grants.
-      // Keep aggregate evidence private for publication and threshold checks.
-      for(String key:List.of("rows","notIncluded","toDecide"))out.putNull(key);
-      for(String key:List.of("files","signals","unique","unread"))out.putArray(key);
+      // Onboarding shows this only to the owner of the practice, who cannot approve without knowing how many rows
+      // go out, stay out or wait. Rows and values stay in the preview, under the grants of the viewer.
+      for(String key:List.of("rows","notIncluded","toDecide"))
+        if(report.path(key).isIntegralNumber())out.set(key,report.get(key));else out.putNull(key);
+      out.putArray("files");
+      var signals=out.putArray("signals");
+      // A signal in a reserved column still holds its row, but is never named here.
+      for(var signal:report.path("signals"))if(signal.path("open").asBoolean())signals.add(signal);
+      for(String key:List.of("unique","unread"))
+        if(report.path(key).isArray())out.set(key,report.get(key));else out.putArray(key);
       return out;
     }
   }

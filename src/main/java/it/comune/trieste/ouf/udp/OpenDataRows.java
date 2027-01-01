@@ -164,7 +164,7 @@ final class OpenDataRows {
     for(var row:page)if(others.contains(row.id())){
       known.computeIfAbsent(row.id(),id->file(selection,row));
       if(access.containsKey(row.id()) && needed.containsKey(row.id()))
-        for(var proof:needed.remove(row.id()))proof.dependsOn(access.get(row.id()),selection.inputs(row));
+        for(var proof:needed.remove(row.id()))proof.dependsOn(access.get(row.id()),inputs(selection,row,known));
     }
     others.removeAll(known.keySet());
     // A cached yes/no cannot authorize a preview or a future historical read.
@@ -176,9 +176,13 @@ final class OpenDataRows {
       for(var id:batch)if(needed.containsKey(id))evidence.put(id,null);
       for(var row:load(source,selection,batch,evidence)){
         known.put(row.id(),file(selection,row));
-        for(var proof:needed.getOrDefault(row.id(),Set.of()))proof.dependsOn(evidence.get(row.id()),selection.inputs(row));
+        for(var proof:needed.getOrDefault(row.id(),Set.of()))proof.dependsOn(evidence.get(row.id()),inputs(selection,row,known));
       }
     }
+  }
+  // A teller that leaves shows its name anyway. One that stays must not say why.
+  private static Set<OpenDataRule.Key> inputs(OpenDataSelection selection,Row row,Map<UUID,Boolean> known){
+    return selection.inputs(row,known.get(row.id())?OpenDataSelection.Part.FILE:OpenDataSelection.Part.HELD);
   }
   private static boolean file(OpenDataSelection selection,Row row){
     return selection.select(row).part()==OpenDataSelection.Part.FILE;

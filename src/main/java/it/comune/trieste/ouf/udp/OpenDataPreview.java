@@ -128,9 +128,9 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
     void more(Position at){body.put("nextCursor",at.token(state.lots.cursors,binding));}
 
     boolean append(Position at,OpenDataSelection selection,OpenDataTable table,UUID id,Proof proof,
-                   JsonNode cells,OpenDataSelection.Result result){
+                   JsonNode cells,OpenDataSelection.Result result,String hash){
       proofs.put(id,proof);
-      var item=JSON.createObjectNode().put("id",id.toString()).put("valueHash",result==null?null:result.valueHash());
+      var item=JSON.createObjectNode().put("id",id.toString()).put("valueHash",hash);
       item.set("values",JSON.valueToTree(selection.distribution(id,result,
           OpenDataParts.line(cells,selection.rule,table,proof.allowed))));
       var signals=item.putArray("signals");
@@ -217,7 +217,7 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
           if(allowed==null)continue;
           page.history.put(id,lost.get(id));
           if(!page.append(new Position(true,id),selection,table,id,new Proof(access,selection.chosen,allowed),
-              lost.get(id).cells(),null))return page;
+              lost.get(id).cells(),null,null))return page;
         }
         window.advance(ids.size(),false);
         if(lost.size()<=count){
@@ -233,16 +233,16 @@ final class OpenDataPreview implements CsvOwnerFailures.DatabaseHandler {
         var access=new HashMap<UUID,OpenDataAccess>();
         if(!ids.isEmpty())for(var row:rows.rows(source,selection,ids,access)){
           var evidence=access.get(row.id());
-          // Selection inspects even unselected text and local keys. Asking only
-          // about emitted signals leaks their absence, and the full hash binds all.
-          var keys=selection.inputs(row);
-          var allowed=evidence.visible(state.lots,auth,keys);
-          if(allowed==null || !allowed.containsAll(keys))continue;
           var result=selection.select(row);
           if(result.part()!=part)continue;
+          // Ask also about the columns that the person may read but that do not leave: signals and hash depend on them.
+          var keys=selection.inputs(row,OpenDataSelection.Part.HELD);
+          var allowed=evidence.visible(state.lots,auth,keys);
+          if(allowed==null || !allowed.containsAll(selection.inputs(row,part)))continue;
           var proof=new Proof(evidence,keys,allowed);
           var line=OpenDataFiles.line(row.id().toString(),result,rule,table);
-          if(!page.append(new Position(false,row.id()),selection,table,row.id(),proof,OpenDataParts.cells(line,rule,table),result))return page;
+          if(!page.append(new Position(false,row.id()),selection,table,row.id(),proof,OpenDataParts.cells(line,rule,table),result,
+              selection.seen(row,result,allowed)))return page;
         }
         if(candidates.size()<=count)return page;
         resume=new Position(false,candidates.get(count));

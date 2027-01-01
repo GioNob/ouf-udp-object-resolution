@@ -63,12 +63,30 @@ final class OpenDataSelection {
     return cells;
   }
 
-  Set<Key> inputs(Row row){
+  /**
+   * What a person must be able to read to see a row in this part. A row in the file or left out says nothing beyond its
+   * open values, the criterion and the choice of a person: whoever approves must see it, although every other column is
+   * reserved by default. A row that waits may wait for a reserved value, so it needs them all.
+   */
+  Set<Key> inputs(Row row,Part part){
     var required=new HashSet<>(chosen);
-    required.addAll(row.values().keySet());
-    if(!row.localKeys().isEmpty())required.add(LOCAL_KEY);
     for(var criterion:rule.person().rowCriteria())required.add(criterion.key());
+    if(part==Part.HELD){
+      required.addAll(row.values().keySet());
+      if(!row.localKeys().isEmpty())required.add(LOCAL_KEY);
+    }
     return required;
+  }
+
+  /** The hash of a row binds its reserved values too, and a short one can be guessed. Bind only what this person reads. */
+  String seen(Row row,Result result,Set<Key> allowed){
+    if(row.localKeys().isEmpty() && allowed.containsAll(row.values().keySet()))return result.valueHash();
+    var read=new TreeMap<String,Map<String,List<String>>>();
+    row.values().forEach((key,cells)->{
+      if(allowed.contains(key))read.computeIfAbsent(key.node(),k->new TreeMap<>())
+          .put(key.iri(),cells.stream().map(OpenDataTable.Cell::source).sorted().toList());
+    });
+    return LotContract.hash(List.of("SEEN",row.id().toString(),read));
   }
 
   Result select(Row row){

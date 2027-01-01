@@ -106,9 +106,29 @@ class OpenDataPreviewTest extends OpenDataFixture {
     assertThat(denied.toString()).doesNotContain(id(1).toString());
   }
 
-  @Test void hiddenSignalInputsAreRequiredEvenWhenNoSignalFired(){
+  @Test void aChosenColumnThatThePersonCannotReadHidesTheRow(){
     var row=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one(NS+"a")));
     assertThat(page(List.of(row),1,true,FILE).get("items")).isEmpty();
+  }
+
+  @Test void whoApprovesSeesWhatLeavesWithoutLearningTheReservedValues(){
+    request.setAll(draft(TEXT));
+    var row=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one(NS+"a")));
+    var other=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one(NS+"b")));
+    var full=new OpenDataSelection(rule(request),schema,CONFIG).select(row).valueHash();
+    var out=page(List.of(row),1,true,FILE);
+    assertThat(out.at("/items/0/values")).isEqualTo(read("[\"shown\"]"));
+    assertThat(out.toString()).doesNotContain(full,NS+"a");
+    // Two rows that differ only in a reserved value look the same: the fingerprint cannot be used to guess it.
+    assertThat(out).isEqualTo(page(List.of(other),1,true,FILE));
+    assertThat(page(List.of(row),1,false,FILE).at("/items/0/valueHash").asText()).isEqualTo(full);
+  }
+
+  @Test void aRowThatWaitsForAReservedValueIsShownOnlyToWhoReadsIt(){
+    request.setAll(draft(TEXT));
+    var row=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one("person@example.invalid")));
+    for(var part:OpenDataSelection.Part.values())assertThat(page(List.of(row),1,true,part).get("items")).isEmpty();
+    assertThat(page(List.of(row),1,false,OpenDataSelection.Part.HELD).get("items")).hasSize(1);
   }
 
   @Test void aLocalKeyIsNotAnAuthorizedPropertyOrAPublicFingerprint(){
@@ -116,7 +136,7 @@ class OpenDataPreviewTest extends OpenDataFixture {
       var row=new Row(id(1),Map.of(TEXT,one("shown"),CODE,one(NS+"a")),Map.of("local",local));
       var result=new OpenDataSelection(rule(request),schema,CONFIG).select(row);
       var response=page(List.of(row),1,false,result.part());
-      assertThat(response.get("items")).isEmpty();
+      assertThat(response.get("items")).hasSize(result.part()==FILE?1:0);
       assertThat(response.toString()).doesNotContain(local,result.valueHash());
     }
   }
@@ -223,13 +243,19 @@ class OpenDataPreviewTest extends OpenDataFixture {
     }
   }
 
-  @Test void draftSummaryDoesNotExposePrivateAggregates(){
+  @Test void draftSummaryTellsTheOwnerWhatToApproveWithoutNamingReservedColumns(){
     var report=read("""
-        {"rows":9,"notIncluded":3,"toDecide":1,"signals":[{"signal":"EMAIL"}],"unique":[1],"unread":[1],"files":[{"hash":"private"}]}
+        {"rows":9,"notIncluded":3,"toDecide":1,"unique":[1],"unread":[1],"files":[{"hash":"private"}],
+         "signals":[{"iri":"urn:open","open":true,"signal":"PHONE"},{"iri":"urn:reserved","open":false,"signal":"EMAIL"}]}
         """);
     var edition=new OpenDataState.Edition(id(0),"p",1,request,true,"READY",null,"base","draft",1,1,"p","m",report,null);
     var summary=edition.summary();
-    for(String key:List.of("rows","notIncluded","toDecide"))assertThat(summary.path(key).isNumber()).isFalse();
-    for(String key:List.of("signals","unique","unread","files"))assertThat(summary.path(key).size()).isZero();
+    for(String key:List.of("rows","notIncluded","toDecide","unique","unread"))assertThat(summary.get(key)).isEqualTo(report.get(key));
+    assertThat(summary.get("files")).isEmpty();
+    assertThat(summary.get("signals")).hasSize(1);
+    assertThat(summary.toString()).contains("PHONE").doesNotContain("EMAIL","urn:reserved","private");
+    var computing=new OpenDataState.Edition(id(0),"p",1,request,true,"COMPUTING",null,"base",null,1,1,"p","m",JSON.nullNode(),null).summary();
+    assertThat(computing.get("rows").isNull()).isTrue();
+    assertThat(computing.get("signals").isArray()).isTrue();
   }
 }
